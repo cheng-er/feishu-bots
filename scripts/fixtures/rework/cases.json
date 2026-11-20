@@ -1,0 +1,513 @@
+[
+  {
+    "rule": "IMPORT",
+    "name": "client-host",
+    "file": "index.client.tsx",
+    "source": "import { callPluginRpc } from \"@getpaseo/plugin/client/host\";",
+    "status": 1
+  },
+  {
+    "rule": "SDK-PUBLIC",
+    "name": "client-host",
+    "file": "index.client.tsx",
+    "source": "import { callPluginRpc } from \"@getpaseo/plugin/client/host\";",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "client-public",
+    "file": "index.client.tsx",
+    "source": "import \"@getpaseo/plugin\";\nimport \"@getpaseo/plugin/client\";\nimport \"@getpaseo/plugin/client/ui\";\nimport \"@getpaseo/plugin/client/react-native\";",
+    "status": 0
+  },
+  {
+    "rule": "IMPORT",
+    "name": "server-public",
+    "file": "index.server.ts",
+    "source": "import \"@getpaseo/plugin\";\nimport \"@getpaseo/plugin/server\";\nimport \"@getpaseo/plugin/server/provider\";\nimport \"@getpaseo/plugin/server/usage\";\nimport \"@getpaseo/plugin/server/acp\";",
+    "status": 0
+  },
+  {
+    "rule": "IMPORT",
+    "name": "shared-public",
+    "file": "shared/source.ts",
+    "source": "import \"@getpaseo/plugin\";",
+    "status": 0
+  },
+  {
+    "rule": "IMPORT",
+    "name": "client-server",
+    "file": "index.client.tsx",
+    "source": "import \"@getpaseo/plugin/server\";",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "server-client",
+    "file": "index.server.ts",
+    "source": "import \"@getpaseo/plugin/client/ui\";",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "shared-client",
+    "file": "shared/source.ts",
+    "source": "import \"@getpaseo/plugin/client\";",
+    "status": 1
+  },
+  {
+    "rule": "SDK-PUBLIC",
+    "name": "lifecycle",
+    "file": "index.server.ts",
+    "source": "import \"@getpaseo/plugin/internal/lifecycle\";",
+    "status": 1
+  },
+  {
+    "rule": "SDK-PUBLIC",
+    "name": "transport",
+    "file": "index.server.ts",
+    "source": "import \"@getpaseo/client/transport\";",
+    "status": 1
+  },
+  {
+    "rule": "SDK-PUBLIC",
+    "name": "private",
+    "file": "index.server.ts",
+    "source": "import \"example/dist/private\";",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "copyFile",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.copyFileSync();\nfs.promises.copyFile();\nfs.copyFile();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "cp",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.cpSync();\nfs.promises.cp();\nfs.cp();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "rmdir",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.rmdirSync();\nfs.promises.rmdir();\nfs.rmdir();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "truncate",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.truncateSync();\nfs.promises.truncate();\nfs.truncate();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "ftruncate",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.ftruncateSync();\nfs.promises.ftruncate();\nfs.ftruncate();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "symlink",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.symlinkSync();\nfs.promises.symlink();\nfs.symlink();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "link",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.linkSync();\nfs.promises.link();\nfs.link();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "mkdtemp",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.mkdtempSync();\nfs.promises.mkdtemp();\nfs.mkdtemp();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "chmod",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.chmodSync();\nfs.promises.chmod();\nfs.chmod();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "chown",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.chownSync();\nfs.promises.chown();\nfs.chown();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "lchown",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.lchownSync();\nfs.promises.lchown();\nfs.lchown();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "utimes",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.utimesSync();\nfs.promises.utimes();\nfs.utimes();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "lutimes",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.lutimesSync();\nfs.promises.lutimes();\nfs.lutimes();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "writev",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"node:fs\";\nfs.writevSync();\nfs.promises.writev();\nfs.writev();",
+    "status": 1,
+    "lines": [
+      2,
+      3,
+      4
+    ]
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "reexport",
+    "file": "server/paseo/fsx.ts",
+    "source": "export { writeFile as save } from \"node:fs/promises\";",
+    "status": 1,
+    "files": {
+      "server/paseo/use.ts": "import { save } from \"./fsx.ts\"; save(\"state\", \"\");"
+    }
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "bind-fs",
+    "file": "index.server.ts",
+    "source": "import { copyFile as copy } from \"fs\";",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "bind-node-fs",
+    "file": "index.server.ts",
+    "source": "import { copyFile as copy } from \"node:fs\";",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "bind-fs-promises",
+    "file": "index.server.ts",
+    "source": "import { copyFile as copy } from \"fs/promises\";",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "bind-node-fs-promises",
+    "file": "index.server.ts",
+    "source": "import { copyFile as copy } from \"node:fs/promises\";",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "getBuiltinModule",
+    "file": "server/core/example.ts",
+    "source": "process.getBuiltinModule(\"node:fs\").writeFileSync(\"state\", \"\");",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "getBuiltinModule",
+    "file": "index.server.ts",
+    "source": "process.getBuiltinModule(\"node:fs\").writeFileSync(\"state\", \"\");",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "binding",
+    "file": "server/core/example.ts",
+    "source": "process.binding(\"fs\");",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "binding",
+    "file": "index.server.ts",
+    "source": "process.binding(\"fs\");",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "module-require",
+    "file": "server/core/example.ts",
+    "source": "module.require(\"fs\");",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "module-require",
+    "file": "index.server.ts",
+    "source": "module.require(\"fs\");",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "createRequire",
+    "file": "server/core/example.ts",
+    "source": "import { createRequire as factory } from \"node:module\";",
+    "status": 1
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "createRequire",
+    "file": "index.server.ts",
+    "source": "import { createRequire as factory } from \"node:module\";",
+    "status": 1
+  },
+  {
+    "rule": "IMPORT",
+    "name": "loader-createRequire",
+    "file": "server/channel/feishu/runtime-loader.ts",
+    "source": "import {createRequire} from \"node:module\";",
+    "status": 0
+  },
+  {
+    "rule": "FS-WRITE",
+    "name": "fd-write-and-read-open",
+    "file": "index.server.ts",
+    "source": "import * as fs from \"fs\"; fs.openSync(\"state\", \"r\"); fs.writeSync(1, \"sample\");",
+    "status": 0
+  },
+  {
+    "rule": "DIAG",
+    "name": "handle-bind",
+    "file": "index.server.ts",
+    "source": "const register = server.handle.bind(server);",
+    "status": 1
+  },
+  {
+    "rule": "DIAG",
+    "name": "handle-key",
+    "file": "index.server.ts",
+    "source": "const register = server[\"handle\"];",
+    "status": 1
+  },
+  {
+    "rule": "DIAG",
+    "name": "emitWarning",
+    "file": "index.server.ts",
+    "source": "process.emitWarning(\"warning\");",
+    "status": 1
+  },
+  {
+    "rule": "I18N",
+    "name": "regex",
+    "file": "index.server.ts",
+    "source": "export const expression = /你好/;",
+    "status": 1
+  },
+  {
+    "rule": "I18N",
+    "name": "json",
+    "file": "server/paseo/cmds.json",
+    "source": "{\"command\":\"你好\"}",
+    "status": 1
+  },
+  {
+    "rule": "I18N",
+    "name": "json-translation",
+    "file": "shared/i18n/extra.json",
+    "source": "{\"text\":\"你好\"}",
+    "status": 0
+  },
+  {
+    "rule": "I18N",
+    "name": "comment",
+    "file": "index.server.ts",
+    "source": "// 你好",
+    "status": 0
+  },
+  {
+    "rule": "LARK-LOADER",
+    "name": "import-inline-type",
+    "file": "index.server.ts",
+    "source": "import { type Client } from \"@larksuiteoapi/node-sdk\";",
+    "status": 1
+  },
+  {
+    "rule": "LARK-LOADER",
+    "name": "export-inline-type",
+    "file": "index.server.ts",
+    "source": "export { type Client } from \"@larksuiteoapi/node-sdk\";",
+    "status": 1
+  },
+  {
+    "rule": "LARK-LOADER",
+    "name": "declaration-type",
+    "file": "index.server.ts",
+    "source": "import type { Client } from \"@larksuiteoapi/node-sdk\";",
+    "status": 0
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "paseo-plugin-install",
+    "file": "OVERVIEW.md",
+    "source": "paseo plugin install feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "paseo-plugin-add",
+    "file": "OVERVIEW.md",
+    "source": "paseo plugin add feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "npm-install",
+    "file": "OVERVIEW.md",
+    "source": "npm install feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "npm-i",
+    "file": "OVERVIEW.md",
+    "source": "npm i feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "npm-add",
+    "file": "OVERVIEW.md",
+    "source": "npm add feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "pnpm-add",
+    "file": "OVERVIEW.md",
+    "source": "pnpm add feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "yarn-add",
+    "file": "OVERVIEW.md",
+    "source": "yarn add feishu-bots",
+    "status": 1
+  },
+  {
+    "rule": "PACKAGE",
+    "name": "public-directory",
+    "file": "server/notes.md",
+    "source": "Development notes.",
+    "status": 0
+  },
+  {
+    "rule": "PERSONAL",
+    "name": "untracked",
+    "file": "docs/new.md",
+    "source": "SAMPLE_PRIVATE_MARK",
+    "status": 1,
+    "privacy": true
+  },
+  {
+    "rule": "PERSONAL",
+    "name": "path",
+    "file": "docs/SAMPLE_PRIVATE_MARK.md",
+    "source": "neutral",
+    "status": 1,
+    "privacy": true
+  },
+  {
+    "rule": "LAYOUT",
+    "name": "redacted-file",
+    "file": "SAMPLE_PRIVATE_MARK.ts",
+    "source": "export {};",
+    "status": 1,
+    "privacy": true
+  },
+  {
+    "rule": "IMPORT",
+    "name": "redacted-reason",
+    "file": "server/core/example.ts",
+    "source": "import \"SAMPLE_PRIVATE_MARK-pkg\";",
+    "status": 1,
+    "privacy": true
+  }
+]

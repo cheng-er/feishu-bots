@@ -14,30 +14,38 @@ const definitions = [
 ];
 
 function tracked(ctx) {
-  const result = spawnSync("git", ["ls-files", "--cached", "-z", "--", "."], { cwd: ctx.root, encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, maxBuffer: 16 * 1024 * 1024 });
+  const result = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."], { cwd: ctx.root, encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, maxBuffer: 16 * 1024 * 1024 });
   if (result.error) throw result.error;
   if (result.status === 0) return result.stdout.split("\0").filter(Boolean);
   if (result.status === 128 && result.stderr.includes("not a git repository")) return ctx.files;
   throw new Error("PERSONAL: git ls-files failed");
 }
 
-export default function personal(ctx) {
-  const patterns = [...definitions];
+export function localPatterns(root) {
+  const patterns = [];
   const config = ".local/personal-patterns.json";
-  if (existsSync(path.join(ctx.root, config))) {
-    const data = readJson(ctx.root, config);
+  if (existsSync(path.join(root, config))) {
+    const data = readJson(root, config);
     if (data?.version !== 1 || !Array.isArray(data.patterns)) throw new Error("Invalid PERSONAL pattern list");
     for (const item of data.patterns) {
       if (!item || typeof item.name !== "string" || !item.name.trim() || typeof item.regex !== "string" || !item.regex) throw new Error("Invalid PERSONAL pattern entry");
       try { patterns.push([item.name, new RegExp(item.regex, "u")]); }
       catch { throw new Error("Invalid PERSONAL regular expression"); }
     }
-  } else ctx.notice("NO_LOCAL_PATTERNS");
+    return patterns;
+  }
+  return null;
+}
+
+export default function personal(ctx) {
+  if (!ctx.local) ctx.notice("NO_LOCAL_PATTERNS");
+  const patterns = [...definitions, ...(ctx.local ?? [])];
   for (const file of tracked(ctx)) {
     const full = path.join(ctx.root, file);
     const stat = lstatSync(full, { throwIfNoEntry: false });
     if (!stat) continue;
     if (stat.isDirectory()) continue;
+    for (const [name, regex] of patterns) if (regex.test(file)) ctx.issue(file, 1, name);
     const bytes = stat.isSymbolicLink() ? Buffer.from(readlinkSync(full)) : readFileSync(full);
     const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf16le" : "utf8";
     ctx.cover(file);

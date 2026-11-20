@@ -34,7 +34,7 @@ test("C-FS-WRITE-bindings-and-open-flags", t => {
   ].join("\n"));
   const { rows, status } = check(root, "FS-WRITE");
   assert.equal(status, 1);
-  assert.deepEqual(rows.filter(row => row.reason).map(row => row.line), [2, 3, 4, 5, 6, 7, 8, 10, 11]);
+  assert.deepEqual(rows.filter(row => row.reason).map(row => row.line), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 });
 
 test("C-PACKAGE-packlist-and-metadata", t => {

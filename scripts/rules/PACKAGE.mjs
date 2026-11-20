@@ -75,7 +75,7 @@ export default function packaging(ctx) {
     if (key && (!entry?.resolved?.startsWith("https://registry.npmjs.org/") || !/^sha(?:1|256|384|512)-[A-Za-z0-9+/]+=*$/.test(entry?.integrity) || !entry.version)) issue(required[2], "Missing npmjs source or integrity: " + key);
   }
   for (const file of ctx.files.filter(file => /^OVERVIEW(?:\.[^/]+)?\.md$/i.test(file))) {
-    if (/\bpaseo\s+plugin\s+add\b|\bnpm\s+(?:install|i)\b/i.test(textAt(ctx.root, file))) issue(file, "Listing must omit installation commands");
+    if (/\bpaseo\s+plugin\s+(?:add|install)\b|\bnpm\s+(?:i|install|add)\b|\b(?:pnpm|yarn)\s+add\b/i.test(textAt(ctx.root, file))) issue(file, "Listing must omit installation commands");
   }
   let artifact;
   try {

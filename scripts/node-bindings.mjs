@@ -4,7 +4,7 @@ import { property } from "./project.mjs";
 function builtin(text) {
   const name = text?.replace(/^node:/, "");
   if (name === "fs/promises") return "fs.promises";
-  return ["fs", "process", "console"].includes(name) ? name : undefined;
+  return ["fs", "module", "process", "console"].includes(name) ? name : undefined;
 }
 
 export function binding(ctx, node, seen = new Set()) {
@@ -19,11 +19,11 @@ export function binding(ctx, node, seen = new Set()) {
   const member = property(node);
   if (member) {
     const owner = binding(ctx, node.expression, seen);
-    return owner && owner + "." + member;
+    return owner && (member === "default" && owner === "module" ? owner : owner + "." + member);
   }
   if (!ts.isIdentifier(node)) return undefined;
   const decl = ctx.checker.getSymbolAtLocation(node)?.declarations?.[0];
-  if (!decl) return ["process", "console", "globalThis"].includes(node.text) ? node.text : undefined;
+  if (!decl) return ["process", "console", "globalThis", "module", "Date", "Math"].includes(node.text) ? node.text : undefined;
   if (ts.isImportSpecifier(decl) || ts.isNamespaceImport(decl) || ts.isImportClause(decl)) {
     let parent = decl.parent;
     while (parent && !ts.isImportDeclaration(parent)) parent = parent.parent;
@@ -37,4 +37,21 @@ export function binding(ctx, node, seen = new Set()) {
     return owner && owner + "." + (decl.propertyName ?? decl.name).text;
   }
   if (ts.isVariableDeclaration(decl)) return binding(ctx, decl.initializer, seen);
+}
+
+export function checkModuleAccess(ctx, file, node) {
+  if (ts.isExportDeclaration(node) && builtin(node.moduleSpecifier?.text) === "module" && !node.exportClause && file !== "server/channel/feishu/runtime-loader.ts") {
+    ctx.at(file, node, "Forbidden module access: module.createRequire");
+  }
+  if (!ts.isIdentifier(node) && !property(node) && !ts.isExportSpecifier(node) && !ts.isNamespaceExport(node)) return;
+  let name = binding(ctx, node)?.replace(/^globalThis\./, "");
+  if (ts.isExportSpecifier(node) || ts.isNamespaceExport(node)) {
+    const declaration = ts.isNamespaceExport(node) ? node.parent : node.parent.parent;
+    if (builtin(declaration.moduleSpecifier?.text) === "module" &&
+        (ts.isNamespaceExport(node) || (node.propertyName ?? node.name).text === "createRequire")) name = "module.createRequire";
+  }
+  if (name === "module.createRequire" && file === "server/channel/feishu/runtime-loader.ts") return;
+  if (["process.getBuiltinModule", "process.binding", "module.require", "module.createRequire"].includes(name)) {
+    ctx.at(file, node, "Forbidden module access: " + name);
+  }
 }

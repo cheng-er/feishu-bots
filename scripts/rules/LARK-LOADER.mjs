@@ -11,7 +11,7 @@ export default function larkLoader(ctx) {
   for (const file of ctx.product) {
     ctx.cover(file);
     for (const edge of ctx.moduleEdges(file)) {
-      if (!edge.typeOnly && /^@larksuiteoapi\/node-sdk(?:\/|$)/.test(edge.spec) && (file !== location || !deferred(edge.node))) ctx.at(file, edge.node, "Load the Feishu SDK lazily inside the runtime loader");
+      if (!edge.typeOnly && /^@larksuiteoapi\/node-sdk(?:\/|$)/.test(edge.spec) && (file !== location || !deferred(edge.node))) ctx.at(file, edge.node, "Use import type / export type for types; load SDK values lazily inside the runtime loader");
     }
   }
 }

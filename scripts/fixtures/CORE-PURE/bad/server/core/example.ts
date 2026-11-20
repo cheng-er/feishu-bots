@@ -1,0 +1,12 @@
+void Date.now;
+void new Date();
+void Math.random;
+void setTimeout;
+void setInterval;
+void setImmediate;
+void queueMicrotask;
+void fetch;
+void process;
+void globalThis;
+void require;
+void import("./other.ts");

@@ -29,19 +29,15 @@ function imports(source) {
     let specifier, typeOnly = false;
     if (ts.isImportDeclaration(node)) {
       specifier = node.moduleSpecifier;
-      const clause = node.importClause;
-      const names = clause?.namedBindings;
-      typeOnly = !!clause?.isTypeOnly || (!clause?.name && names && ts.isNamedImports(names) && names.elements.length > 0 && names.elements.every(item => item.isTypeOnly));
+      typeOnly = !!node.importClause?.isTypeOnly;
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
       specifier = node.moduleSpecifier;
-      const names = node.exportClause;
-      typeOnly = node.isTypeOnly || (names && ts.isNamedExports(names) && names.elements.length > 0 && names.elements.every(item => item.isTypeOnly));
+      typeOnly = node.isTypeOnly;
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
       specifier = node.moduleReference.expression;
       typeOnly = node.isTypeOnly;
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       specifier = node.argument.literal;
-      typeOnly = true;
     } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
       specifier = node.arguments[0];
       if (!specifier) { edges.push({ node, typeOnly: false }); return; }

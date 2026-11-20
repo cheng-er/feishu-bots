@@ -10,7 +10,8 @@ import dirname from "./rules/NO-DIRNAME.mjs";
 import diag from "./rules/DIAG.mjs";
 import fsWrite from "./rules/FS-WRITE.mjs";
 import i18n from "./rules/I18N.mjs";
-import personal from "./rules/PERSONAL.mjs";
+import corePure from "./rules/CORE-PURE.mjs";
+import personal, { localPatterns } from "./rules/PERSONAL.mjs";
 import packaging from "./rules/PACKAGE.mjs";
 import windows from "./rules/WINDOWS.mjs";
 import { keyOf, readLedger, reconcile } from "./rules/ALLOW.mjs";
@@ -18,7 +19,7 @@ import { keyOf, readLedger, reconcile } from "./rules/ALLOW.mjs";
 const rules = {
   LAYOUT: layout, IMPORT: imports, "SDK-PUBLIC": sdkPublic, "LARK-LOADER": larkLoader,
   "NO-DIRNAME": dirname, DIAG: diag, "FS-WRITE": fsWrite, I18N: i18n,
-  PERSONAL: personal, PACKAGE: packaging, WINDOWS: windows,
+  PERSONAL: personal, PACKAGE: packaging, WINDOWS: windows, "CORE-PURE": corePure,
 };
 const ids = [...Object.keys(rules), "ALLOW"];
 const emit = record => console.log(JSON.stringify(record));
@@ -45,8 +46,20 @@ export function run() {
   const { values } = parseArgs({ options: { root: { type: "string" }, rule: { type: "string" } } });
   if (values.rule !== undefined && !ids.includes(values.rule)) throw new Error("Unknown rule: " + values.rule);
   const root = values.root === undefined ? fileURLToPath(new URL("../", import.meta.url)) : path.resolve(values.root);
-  const model = project(root);
-  const selected = new Set(values.rule ? [values.rule] : ids);
+  const local = localPatterns(root);
+  function redact(value) {
+    for (const [name, regex] of local ?? []) value = value.replace(new RegExp(regex, "gu"), () => "[personal:" + name + "]");
+    return value;
+  }
+  try {
+    return checkRules({ ...project(root), local }, values.rule, redact);
+  } catch (error) {
+    throw new Error(redact(error.message));
+  }
+}
+
+function checkRules(model, selectedRule, redact) {
+  const selected = new Set(selectedRule ? [selectedRule] : ids);
   const required = new Set(selected);
   const allow = diagnostics(model, "ALLOW");
   const ledger = readLedger(allow, ids);
@@ -71,7 +84,7 @@ export function run() {
   let failed = false, empty = false;
   for (const [rule, ctx] of results) {
     if (!selected.has(rule)) continue;
-    for (const row of [...ctx.notices, ...ctx.hits]) emit(row);
+    for (const row of [...ctx.notices, ...ctx.hits]) emit(row.file ? { ...row, file: redact(row.file), reason: redact(row.reason) } : row);
     emit({ rule, covered: ctx.covered.size, violations: ctx.hits.length });
     if (!ctx.covered.size) { emit({ error: rule + ": zero covered files" }); empty = true; }
     if (ctx.hits.length) failed = true;
