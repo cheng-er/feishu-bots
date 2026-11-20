@@ -10,6 +10,7 @@ export const errorCodes = [
   "PASEO_UNAVAILABLE",
   "AGENT_GONE",
   "SEND_UNCERTAIN",
+  "PAIRING_LIMIT",
 ] as const;
 
 export type ErrorCode = (typeof errorCodes)[number];

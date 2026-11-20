@@ -84,7 +84,7 @@ test("A4-concurrent-update-and-reload", async t => {
   await store.load();
   assert.deepEqual(store.get(), emptyState());
   const writes = Array.from({ length: 11 }, (_, index) => store.update(draft => {
-    draft.bindings.push({ chatId: String(index), agentId: "agent", ownerOpenId: "owner", boundAt: "now" });
+    draft.bindings.push({ chatId: String(index), agentId: "agent-" + index, ownerOpenId: "owner", boundAt: "now" });
     if (index === 5) throw Error("mutator failed");
   }));
   const settled = await Promise.allSettled(writes);

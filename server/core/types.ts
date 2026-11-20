@@ -21,3 +21,11 @@ export type SendResult =
   | { kind: "rate_limited"; retryAfterMs: number | null }
   | { kind: "rejected"; code: string }
   | { kind: "unknown" };
+
+// F1: the bot joined or left a chat (im.chat.member.bot.added_v1 / deleted_v1).
+export type MembershipEvent = {
+  eventId: string;
+  kind: "bot_added" | "bot_removed";
+  chatId: string;
+  operatorOpenId: string | null;
+};
