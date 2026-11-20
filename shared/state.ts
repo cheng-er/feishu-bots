@@ -17,6 +17,7 @@ export const ReplySchema = z
     text: z.string().max(60000),
     state: z.enum(["pending", "sent", "failed"]),
     attempts: z.number().int().min(0).max(1000),
+    cardsSent: z.number().int().min(0).max(100),
     nextAt: isoTime,
     code: z.string().max(64).nullable(),
     messageId: id.nullable(),
