@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { JobSchema, emptyState } from "../../shared/state.ts";
+import { JobSchema, ReplySchema, emptyState } from "../../shared/state.ts";
+import * as core from "../../server/core/index.ts";
 import { createJob, markSending, markSent, markDispatchFailed, queueReply,
   applySendResult, dueReplies, resumable } from "../../server/core/jobs.ts";
 
@@ -84,4 +85,63 @@ test("B5-three-consecutive-unknown", () => {
   assert.equal(j.reply.code, "SEND_UNCERTAIN");
   assert.deepEqual(dueReplies(state(j), later), []);
   assert.deepEqual(resumable(state(j)), []);
+});
+
+const limited = { kind: "rate_limited", retryAfterMs: 60000 };
+const results = [limited, { kind: "unknown" }, { kind: "sent", messageId: "out" },
+  { kind: "rejected", code: "FEISHU_42" }];
+
+test("B5-rate-limit-cap", () => {
+  let j = queued();
+  for (let i = 1; i < 50; i++) {
+    j = receive(j, limited, j.reply.nextAt);
+    assert.equal(j.reply.state, "pending");
+    assert.equal(j.reply.attempts, i);
+  }
+  const last = receive(j, limited, j.reply.nextAt);
+  assert.equal(last.reply.state, "failed");
+  assert.equal(last.reply.code, "FEISHU_RATE_LIMIT");
+  assert.equal(core.MAX_REPLY_ATTEMPTS, 50);
+  assert.equal(last.reply.attempts, core.MAX_REPLY_ATTEMPTS);
+  assert.equal(last.reply.nextAt, j.reply.nextAt);
+  assert.deepEqual(ReplySchema.parse(last.reply), last.reply);
+  assert.deepEqual(dueReplies(state(last), "2030-01-01T00:00:00Z"), []);
+});
+
+test("B5-unknown-at-total-cap", () => {
+  const j = queued();
+  for (const [code, expected] of [[null, "FEISHU_RATE_LIMIT"], ["UNKNOWN_1", "FEISHU_RATE_LIMIT"],
+    ["UNKNOWN_2", "SEND_UNCERTAIN"]]) {
+    const next = receive({ ...j, reply: { ...j.reply, attempts: 49, code } }, { kind: "unknown" });
+    assert.equal(next.reply.attempts, 50);
+    assert.equal(next.reply.state, "failed");
+    assert.equal(next.reply.code, expected);
+    assert.equal(next.reply.nextAt, j.reply.nextAt);
+  }
+});
+
+test("B5-terminal-reply-unchanged", () => {
+  for (const outcome of [{ kind: "sent", messageId: "original" }, { kind: "rejected", code: "FEISHU_1" }]) {
+    const terminal = receive(receive(queued(), limited), outcome);
+    for (const result of results) assert.equal(receive(terminal, result), terminal);
+  }
+});
+
+test("B5-transitions-preserve-job-schema", () => {
+  for (const j of [job(), sending(), sent(), markDispatchFailed(sending()), queued()]) JobSchema.parse(j);
+  const base = queued();
+  // Include pending snapshots written before the retry ceiling was introduced.
+  for (let attempts = 0; attempts <= 1000; attempts++) {
+    for (const code of [null, "UNKNOWN_1", "UNKNOWN_2"]) {
+      const pending = JobSchema.parse({ ...base, reply: { ...base.reply, attempts, code } });
+      for (const result of results) {
+        const next = JobSchema.parse(receive(pending, result));
+        if (attempts >= core.MAX_REPLY_ATTEMPTS && (result.kind === "rate_limited" || result.kind === "unknown")) {
+          assert.equal(next.reply.attempts, attempts);
+          assert.equal(next.reply.state, "failed");
+          assert.equal(next.reply.code, "FEISHU_RATE_LIMIT");
+        }
+      }
+    }
+  }
 });

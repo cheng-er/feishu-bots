@@ -5,7 +5,7 @@ export function readStatus() {
 export { stripMentions } from "./mentions.ts";
 export { route } from "./route.ts";
 export { isSeen, remember } from "./dedupe.ts";
-export { createJob, markSending, markSent, markDispatchFailed, queueReply,
+export { MAX_REPLY_ATTEMPTS, createJob, markSending, markSent, markDispatchFailed, queueReply,
   applySendResult, dueReplies, resumable } from "./jobs.ts";
 export { backoff } from "./backoff.ts";
 export { renderReply } from "./render.ts";
