@@ -1,9 +1,16 @@
 import { chmod, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, parse } from "node:path";
+import { logDiagnostic } from "../diag/log.ts";
 
 export function dataRoot(env = process.env): string {
-  return join(env.PASEO_HOME || join(homedir(), ".paseo"), "plugin-data", "feishu-bots");
+  const home = env.PASEO_HOME?.trim();
+  // A single leading separator on Windows still depends on the current drive.
+  if (home && isAbsolute(home) && (process.platform !== "win32" || parse(home).root.length > 1)) {
+    return join(home, "plugin-data", "feishu-bots");
+  }
+  if (home) logDiagnostic("INTERNAL", { reason: "PASEO_HOME requires an absolute path" });
+  return join(homedir(), ".paseo", "plugin-data", "feishu-bots");
 }
 
 export async function ensureDir(path: string): Promise<void> {

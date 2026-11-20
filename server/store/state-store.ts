@@ -40,7 +40,12 @@ export class StateStore {
     return this.chain.run(async () => {
       if (!this.state) await this.reload();
       const draft = this.get();
-      mutator(draft);
+      const result: unknown = mutator(draft);
+      if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
+        // Observe a later rejection while reporting the invalid mutator to the caller now.
+        void Promise.resolve(result).catch(() => {});
+        throw new Error("State mutators must be synchronous");
+      }
       const next = PluginStateSchema.parse(draft);
       await ensureDir(this.root);
       await atomicWrite(this.path, JSON.stringify(next));

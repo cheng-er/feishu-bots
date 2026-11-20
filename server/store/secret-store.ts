@@ -3,7 +3,7 @@ import { z } from "zod";
 import { atomicWrite, readJsonStrict } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 
-const credentials = z.object({ appId: z.string(), appSecret: z.string() }).strict();
+const credentials = z.object({ appId: z.string().min(1), appSecret: z.string().min(1) }).strict();
 type Credentials = z.infer<typeof credentials>;
 
 export function readAppSecret(root: string): Promise<Credentials | null> {

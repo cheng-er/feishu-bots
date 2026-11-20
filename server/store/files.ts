@@ -1,7 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { open, readFile, rename, rm } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ZodType } from "zod";
 import { UserFacingError } from "../../shared/errors.ts";
+
+async function renameWithRetry(temporary: string, destination: string): Promise<void> {
+  const delays = [50, 100, 200];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, destination);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (attempt >= delays.length || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      await delay(delays[attempt]);
+    }
+  }
+}
 
 export async function atomicWrite(destination: string, contents: string) {
   const temporary = destination + "." + randomUUID() + ".tmp";
@@ -9,10 +24,11 @@ export async function atomicWrite(destination: string, contents: string) {
   try {
     try {
       await handle.writeFile(contents);
+      await handle.sync();
     } finally {
       await handle.close();
     }
-    await rename(temporary, destination);
+    await renameWithRetry(temporary, destination);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;

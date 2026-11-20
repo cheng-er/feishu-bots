@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,4 +69,26 @@ test("A5-A9-secret-store-to-rpc-corruption", async t => {
   assert.deepEqual(await callback({}), { ok: false, code: "STORE_CORRUPT" });
   assert.equal(await readFile(file, "utf8"), value.appSecret);
   assert.ok(!JSON.stringify(warn.mock.calls.map(c => c.arguments)).includes(value.appSecret));
+});
+
+test("A9-foreign-thenable", async t => {
+  const server = fakeServer();
+  t.mock.method(console, "warn", () => {});
+  registerRpc(server, status, () => runInNewContext('Promise.reject(new Error("foreign"))'));
+  const [{ callback }] = server.registrations;
+  assert.deepEqual(await callback({}), { ok: false, code: "INTERNAL" });
+});
+
+test("A9-internal-diagnostic-context", async t => {
+  const server = fakeServer();
+  const warn = t.mock.method(console, "warn", () => {});
+  registerRpc(server, status, () => { throw new TypeError("private marker"); });
+  registerRpc(server, status, async () => { throw "private marker"; });
+  for (const { callback } of server.registrations) {
+    assert.deepEqual(await callback({}), { ok: false, code: "INTERNAL" });
+  }
+  assert.deepEqual(warn.mock.calls.map(c => c.arguments), [
+    ["[feishu-bots]", "INTERNAL", { rpc: status.name, error: "TypeError" }],
+    ["[feishu-bots]", "INTERNAL", { rpc: status.name, error: "string" }],
+  ]);
 });

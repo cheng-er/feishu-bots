@@ -1,6 +1,9 @@
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import timers from "node:timers/promises";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { emptyState, PluginStateSchema } from "../../shared/state.ts";
@@ -141,4 +144,164 @@ test("A5-private-secret-roundtrip-and-safe-errors", async t => {
   const calls = JSON.stringify(warnings.mock.calls.map(c => c.arguments));
   assert.ok(calls.includes("STORE_CORRUPT"));
   assert.ok(!calls.includes(value.appSecret));
+});
+
+test("A1-normalize-home", async t => {
+  const home = await scratch(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const fallback = join(homedir(), ".paseo", "plugin-data", "feishu-bots");
+  assert.equal(dataRoot({ PASEO_HOME: "  " + home + " " }), join(home, "plugin-data", "feishu-bots"));
+  assert.equal(dataRoot({ PASEO_HOME: "  " }), fallback);
+  assert.equal(warn.mock.callCount(), 0);
+  const invalid = ["nested/folder", "~", "~/folder"];
+  if (process.platform === "win32") invalid.push("C:relative", "\\drive-relative");
+  for (const relative of invalid) {
+    assert.equal(dataRoot({ PASEO_HOME: relative }), fallback);
+  }
+  assert.equal(warn.mock.callCount(), invalid.length);
+});
+
+test("A3-drain-waits-for-late-enqueue", async () => {
+  const chain = new WriteChain();
+  const first = Promise.withResolvers<void>();
+  const last = Promise.withResolvers<void>();
+  const events: string[] = [];
+  const initial = chain.run(() => first.promise);
+  const drained = chain.drain().then(() => events.push("drained"));
+  const late = chain.run(async () => { await last.promise; events.push("late"); });
+  first.resolve();
+  await initial;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  last.resolve();
+  await Promise.all([drained, late]);
+  assert.deepEqual(events, ["late", "drained"]);
+});
+
+test("A4-reject-thenable-mutator", async t => {
+  const root = await scratch(t);
+  const store = new StateStore({ root });
+  await store.load();
+  const update = store.update(async draft => {
+    draft.seen.push("before");
+    await Promise.resolve();
+    draft.seen.push("after");
+    throw Error("late rejection");
+  });
+  await assert.rejects(update, /synchronous/);
+  await assert.rejects(store.update(() => ({ then(resolve: () => void) { resolve(); } })), /synchronous/);
+  assert.deepEqual(store.get(), emptyState());
+  assert.deepEqual(await readdir(root), []);
+});
+
+test("A4-failed-mutator-disk-before-next-write", async t => {
+  const root = await scratch(t);
+  const store = new StateStore({ root });
+  await store.update(draft => draft.seen.push("committed"));
+  const file = join(root, "state.json");
+  const before = await readFile(file);
+  await assert.rejects(store.update(draft => {
+    draft.seen.push("broken");
+    throw Error("abort");
+  }), /abort/);
+  assert.deepEqual(await readFile(file), before);
+  assert.deepEqual((await store.update(draft => draft.seen.push("later"))).seen, ["committed", "later"]);
+});
+
+test("A4-publish-after-commit", async t => {
+  const root = await scratch(t);
+  const store = new StateStore({ root });
+  await store.load();
+  const mutated = Promise.withResolvers<void>();
+  const pending = store.update(draft => { draft.seen.push("new"); mutated.resolve(); });
+  await mutated.promise;
+  assert.deepEqual(store.get().seen, []);
+  await pending;
+  assert.deepEqual(store.get().seen, ["new"]);
+  assert.deepEqual(JSON.parse(await readFile(join(root, "state.json"), "utf8")), store.get());
+});
+
+test("A5-empty-credentials", async t => {
+  const root = await scratch(t);
+  const value = { appId: "sample", appSecret: "private marker" };
+  await writeAppSecret(root, value);
+  const file = join(root, "secrets", "app.json");
+  for (const key of ["appId", "appSecret"]) {
+    const invalid = { ...value, [key]: "" };
+    await assert.rejects(writeAppSecret(root, invalid), /Invalid app credentials/);
+    assert.deepEqual(await readAppSecret(root), value);
+    await writeFile(file, JSON.stringify(invalid));
+    await assert.rejects(readAppSecret(root), StoreCorruptError);
+    await writeAppSecret(root, value);
+  }
+});
+
+// Node's named builtin exports are snapshots. Refresh them after installing and restoring spies.
+function activateFsMocks(t: TestContext) {
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
+
+test("A2-sync-before-close-and-rename", async t => {
+  const root = await scratch(t);
+  const file = join(root, "state.json");
+  await writeFile(file, "old");
+  const open = fs.open.bind(fs);
+  const rename = fs.rename.bind(fs);
+  const events: string[] = [];
+  let syncFails = true;
+  t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+    const handle = await open(...args);
+    const close = handle.close.bind(handle);
+    t.mock.method(handle, "close", async () => { events.push("close"); await close(); });
+    const sync = handle.sync.bind(handle);
+    t.mock.method(handle, "sync", async () => {
+      events.push("sync");
+      if (syncFails) throw Error("fsync failed");
+      await sync();
+    });
+    return handle;
+  });
+  t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+    events.push("rename");
+    await rename(...args);
+  });
+  activateFsMocks(t);
+  await assert.rejects(atomicWrite(file, "new"), /fsync failed/);
+  assert.deepEqual(await readFile(file, "utf8"), "old");
+  assert.deepEqual(await readdir(root), ["state.json"]);
+  syncFails = false;
+  await atomicWrite(file, "new");
+  assert.deepEqual(events, ["sync", "close", "sync", "close", "rename"]);
+  assert.equal(await readFile(file, "utf8"), "new");
+});
+
+test("A2-transient-rename-retries", async t => {
+  const root = await scratch(t);
+  const file = join(root, "state.json");
+  const rename = fs.rename.bind(fs);
+  let codes = ["EPERM", "EBUSY", "EACCES"];
+  const attempts = t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+    const code = codes.shift();
+    if (code) throw Object.assign(Error(code), { code });
+    await rename(...args);
+  });
+  const delays: number[] = [];
+  t.mock.method(timers, "setTimeout", async (ms: number) => { delays.push(ms); });
+  activateFsMocks(t);
+  await atomicWrite(file, "committed");
+  assert.deepEqual(delays, [50, 100, 200]);
+  assert.equal(attempts.mock.callCount(), 4);
+  for (const [code, count] of [["EBUSY", 4], ["ENOENT", 1]] as const) {
+    codes = Array(count).fill(code);
+    delays.length = 0;
+    attempts.mock.resetCalls();
+    await assert.rejects(atomicWrite(file, "discard"), { code });
+    assert.equal(attempts.mock.callCount(), count);
+    assert.deepEqual(delays, count === 1 ? [] : [50, 100, 200]);
+    assert.equal(await readFile(file, "utf8"), "committed");
+    assert.deepEqual(await readdir(root), ["state.json"]);
+  }
 });

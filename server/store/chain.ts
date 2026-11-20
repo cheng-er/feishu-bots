@@ -8,7 +8,11 @@ export class WriteChain {
     return result;
   }
 
-  drain(): Promise<void> {
-    return this.tail;
+  async drain(): Promise<void> {
+    let pending: Promise<void>;
+    do {
+      pending = this.tail;
+      await pending;
+    } while (pending !== this.tail);
   }
 }
