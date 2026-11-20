@@ -9,6 +9,8 @@ import { status } from "../../shared/contracts.ts";
 import { UserFacingError } from "../../shared/errors.ts";
 import { registerRpc, registerStatus } from "../../server/rpc/register.ts";
 
+const running = { state: "running", code: null, bindings: 1, pendingJobs: 0 } as const;
+
 function fakeServer() {
   const registrations: { contract: unknown; callback: Function }[] = [];
   return { registrations, handle(contract: unknown, callback: Function) {
@@ -25,7 +27,7 @@ test("A9-rpc-forwards-arguments-and-maps-sync-and-async-errors", async t => {
   registerRpc(server, status, (received, ctx) => {
     assert.equal(received, input);
     assert.equal(ctx, context);
-    return { ok: true, connected: true };
+    return { ok: true, ...running };
   });
   registerRpc(server, status, () => { throw new UserFacingError("FEISHU_AUTH", privateText); });
   registerRpc(server, status, async () => { throw Error(privateText); });
@@ -36,7 +38,7 @@ test("A9-rpc-forwards-arguments-and-maps-sync-and-async-errors", async t => {
     responses.push(status.output.parse(await callback(input, context)));
   }
   assert.deepEqual(responses, [
-    { ok: true, connected: true }, { ok: false, code: "FEISHU_AUTH" },
+    { ok: true, ...running }, { ok: false, code: "FEISHU_AUTH" },
     { ok: false, code: "INTERNAL" }, { ok: false, code: "STOPPED" },
   ]);
   const warnings = JSON.stringify(warn.mock.calls.map(c => c.arguments));
@@ -46,10 +48,10 @@ test("A9-rpc-forwards-arguments-and-maps-sync-and-async-errors", async t => {
 
 test("A9-register-status-synchronous-cleanup", () => {
   const server = fakeServer();
-  const cleanup = registerStatus(server);
+  const cleanup = registerStatus(server, () => running);
   const [{ contract, callback }] = server.registrations;
   assert.equal(contract, status);
-  assert.deepEqual(callback({}), { ok: true, connected: false });
+  assert.deepEqual(callback({}), { ok: true, ...running });
   cleanup();
   assert.deepEqual(callback({}), { ok: false, code: "STOPPED" });
 });
@@ -61,9 +63,9 @@ test("A5-A9-secret-store-to-rpc-corruption", async t => {
   const value = { appId: "example", appSecret: "synthetic RPC marker" };
   await writeAppSecret(root, value);
   const server = fakeServer();
-  registerRpc(server, status, async () => ({ ok: true, connected: !!await readAppSecret(root) }));
+  registerRpc(server, status, async () => { await readAppSecret(root); return { ok: true, ...running }; });
   const [{ callback }] = server.registrations;
-  assert.deepEqual(await callback({}), { ok: true, connected: true });
+  assert.deepEqual(await callback({}), { ok: true, ...running });
   const file = join(root, "secrets", "app.json");
   await writeFile(file, value.appSecret);
   assert.deepEqual(await callback({}), { ok: false, code: "STORE_CORRUPT" });

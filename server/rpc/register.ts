@@ -2,7 +2,7 @@ import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { status } from "../../shared/contracts.ts";
 import { UserFacingError, type ErrorCode } from "../../shared/errors.ts";
-import { readStatus } from "../core/index.ts";
+import type { RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
 type Failure = { ok: false; code: ErrorCode };
@@ -34,7 +34,7 @@ export function registerRpc<C extends PluginRpcContract>(
   });
 }
 
-export function registerStatus(server: Pick<PluginServerContext, "handle">) {
+export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus) {
   let active = true;
   registerRpc(server, status, () => {
     if (!active) throw new UserFacingError("STOPPED");

@@ -31,7 +31,7 @@ test("B5-create-dispatch-transitions", () => {
     text: "in", dispatch: "pending", reply: null, after: null });
   assert.deepEqual(sending(), { ...initial, dispatch: "sending", after });
   assert.deepEqual(sent(), { ...sending(), dispatch: "sent" });
-  assert.deepEqual(markDispatchFailed(sending()), { ...sending(), dispatch: "failed" });
+  assert.deepEqual(markDispatchFailed(sending()), { ...sending(), dispatch: "failed", after: null });
 });
 
 test("B5-queue-send-reject", () => {
@@ -69,10 +69,10 @@ test("B5-third-unknown-after-reload", () => {
   assert.deepEqual(dueReplies(state(j), "2030-01-01T00:00:00Z"), []);
 });
 
-test("B5-resumable-three-sources", () => {
+test("B5-resumable-dispatch-and-reply-states", () => {
   const jobs = [job(), sending(), queued(), sent(), markDispatchFailed(sending()),
     receive(queued(), { kind: "sent", messageId: "remote" })].map((j, i) => ({ ...j, id: String(i) }));
-  assert.deepEqual(resumable(state(...jobs)), jobs.slice(0, 3));
+  assert.deepEqual(resumable(state(...jobs)), jobs.slice(0, 4));
 });
 
 test("B5-three-consecutive-unknown", () => {
@@ -203,9 +203,9 @@ test("B5-U5-U6-illegal-transitions", () => {
   for (const j of [sending(), sent(), failed]) assert.throws(() => markSending(j, after), invalid);
   for (const j of [job(), sent(), failed]) {
     assert.throws(() => markSent(j), invalid);
-    assert.throws(() => markDispatchFailed(j), invalid);
+    if (j.dispatch !== "pending") assert.throws(() => markDispatchFailed(j), invalid);
   }
-  for (const j of [job(), sending(), failed, queued(), receive(queued(), results[2]), receive(queued(), results[3])]) {
+  for (const j of [job(), sending(), queued(), receive(queued(), results[2]), receive(queued(), results[3])]) {
     assert.throws(() => queueReply(j, "replacement", now), invalid);
   }
   assert.throws(() => applySendResult(sent(), limited, now), invalid);
@@ -226,5 +226,19 @@ test("B5-N2-retry-duration-and-invalid-time", () => {
   for (const call of [() => createJob(message, "a", bad), () => queueReply(sent(), "out", bad),
     () => dueReplies(state(), bad), () => receive(queued(), results[2], bad)]) {
     assert.throws(call, { message: "INVALID_TIME" });
+  }
+});
+
+test("B5-K1d-resumable-sent-without-reply", () => {
+  assert.deepEqual(resumable(state(sent())), [sent()]);
+});
+
+test("B5-K1d-failed-dispatch-reply", () => {
+  for (const source of [job(), sending()]) {
+    const failed = markDispatchFailed(source);
+    assert.equal(failed.after, null);
+    const errorCard = queueReply(failed, "Unavailable", now);
+    assert.deepEqual(dueReplies(state(errorCard), now), [errorCard]);
+    assert.equal(receive(errorCard, limited).reply.attempts, 1);
   }
 });

@@ -45,12 +45,12 @@ export function markSent(job: Job): Job {
 }
 
 export function markDispatchFailed(job: Job): Job {
-  if (job.dispatch !== "sending") throw new Error("ILLEGAL_TRANSITION");
-  return { ...job, dispatch: "failed" };
+  if (job.dispatch !== "pending" && job.dispatch !== "sending") throw new Error("ILLEGAL_TRANSITION");
+  return { ...job, dispatch: "failed", after: null };
 }
 
 export function queueReply(job: Job, text: string, now: string): Job {
-  if (job.dispatch !== "sent" || job.reply !== null) throw new Error("ILLEGAL_TRANSITION");
+  if ((job.dispatch !== "sent" && job.dispatch !== "failed") || job.reply !== null) throw new Error("ILLEGAL_TRANSITION");
   timestamp(now);
   const content = truncate(text, 60000);
   if (isBlank(content)) throw new Error("EMPTY_REPLY");
@@ -112,5 +112,6 @@ export function dueReplies(state: PluginState, now: string): Job[] {
 
 export function resumable(state: PluginState): Job[] {
   return state.jobs.filter(job =>
-    job.dispatch === "pending" || job.dispatch === "sending" || job.reply?.state === "pending");
+    job.dispatch === "pending" || job.dispatch === "sending" ||
+    (job.dispatch === "sent" && job.reply === null) || job.reply?.state === "pending");
 }

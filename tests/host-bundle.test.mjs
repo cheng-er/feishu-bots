@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { setImmediate as tick } from "node:timers/promises";
+import { FakePaseo } from "./fakes/fake-paseo.ts";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -8,14 +11,14 @@ import * as plugin from "@getpaseo/plugin";
 import * as zod from "zod";
 import { build } from "esbuild";
 
-test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
+async function bundleEntry(probeLoader) {
   // Paseo 0.16.2 compiler-build.js:210-212,294-319. The test entry exposes
   // the loader alongside the unchanged server contribution in the same bundle.
   const result = await build({
-    stdin: {
+    ...(probeLoader ? { stdin: {
       contents: 'export { default } from "./index.server.ts"; export { loadLark } from "./server/channel/feishu/runtime-loader.ts";',
       resolveDir: fileURLToPath(new URL("../", import.meta.url)),
-    },
+    } } : { entryPoints: [fileURLToPath(new URL("../index.server.ts", import.meta.url))] }),
     bundle: true,
     format: "cjs",
     platform: "node",
@@ -48,6 +51,21 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
     assert.notEqual(name, "@larksuiteoapi/node-sdk", "The host does not supply Lark");
     return hostRequire(name);
   });
+  return { entry, probes };
+}
+async function isolate(t) {
+  const temp = await mkdtemp(join(tmpdir(), "feishu-host-"));
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = temp;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+    await rm(temp,{recursive:true,force:true});
+  });
+}
+test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
+  await isolate(t);
+  const { entry, probes } = await bundleEntry(true);
   let registered = false;
   const cleanup = entry.default({ handle() { registered = true; } });
   assert.equal(registered, true);
@@ -66,4 +84,21 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
   } finally {
     await cleanup();
   }
+});
+
+test("D6-host-default-only-status-cleanup", async t => {
+  await isolate(t);
+  const { entry } = await bundleEntry(false);
+  assert.deepEqual(Object.keys(entry), ["default"]);
+  const { api } = new FakePaseo();
+  let status;
+  const start = performance.now();
+  const cleanup = entry.default({ paseo: api, handle(contract, handler) {
+    status = () => contract.output.parse(handler({}, { paseo: api }));
+  } });
+  try {
+    while (status().state === "starting" && performance.now()-start < 2000) await tick();
+    assert.deepEqual(status(), {ok:true,state:"not_configured",code:null,bindings:0,pendingJobs:0});
+  } finally { await cleanup(); }
+  assert.ok(performance.now()-start < 2000);
 });

@@ -20,6 +20,7 @@
     "check": "npm run typecheck && npm test && npm run check:rules"
   },
   "dependencies": {
+    "@getpaseo/client": "0.16.2",
     "@larksuiteoapi/node-sdk": "1.76.0"
   },
   "devDependencies": {

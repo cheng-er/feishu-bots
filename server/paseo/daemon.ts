@@ -1,0 +1,49 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createPaseoApi } from "@getpaseo/client";
+import { createHostClient } from "@getpaseo/client/node";
+import { UserFacingError } from "../../shared/errors.ts";
+import { within } from "./deadline.ts";
+
+function localTarget(listen: string) {
+  const path = listen.replace(/^(pipe|unix):\/\//, "");
+  if (/^\\\\\.\\pipe\\[^\\/][^/]*$/i.test(path)) return "pipe://" + path;
+  if (path.startsWith("/") && !path.startsWith("//") && !path.includes("\\") && !listen.startsWith("pipe://")) return "unix://" + path;
+  const tcp = /^(?:tcp:\/\/)?(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{1,5})$/.exec(listen);
+  if (!tcp || Number(tcp[2]) < 1 || Number(tcp[2]) > 65535) throw new UserFacingError("PASEO_UNAVAILABLE");
+  const host = tcp[1] === "0.0.0.0" ? "127.0.0.1" : tcp[1] === "[::]" ? "[::1]" : tcp[1];
+  return "tcp://" + host + ":" + tcp[2];
+}
+
+export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs?: number }) {
+  let client: ReturnType<typeof createHostClient> | undefined;
+  try {
+    const lock = async () => JSON.parse(await readFile(join(home, "paseo.pid"), "utf8"));
+    const first = await lock();
+    if (!Number.isSafeInteger(first.pid) || first.pid <= 0) throw new UserFacingError("PASEO_UNAVAILABLE");
+    const address = localTarget(first.listen);
+    async function localCredential() {
+      try {
+        const current = await lock();
+        if (current.pid === first.pid && current.listen === first.listen) {
+          const value = (await readFile(join(home, "local-credential"), "utf8")).trim();
+          if (/^[A-Za-z0-9_-]{43}$/.test(value)) return value;
+        }
+      } catch { /* Return a closed error below for all discovery failures. */ }
+      throw new UserFacingError("PASEO_UNAVAILABLE");
+    }
+    await localCredential();
+    const timeout = opts?.connectTimeoutMs ?? 8000;
+    const active = createHostClient(address, {
+      clientId: "feishu-bots", clientType: "cli", localCredential, connectTimeoutMs: timeout,
+      reconnect: { enabled: true }, logger: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    client = active;
+    await within(active.connect(), timeout);
+    const api = createPaseoApi(active);
+    return { api, receiptsSupported: () => active.getLastServerInfoMessage()?.features?.agentRequestReceipts === true,
+      async close() { try { await api.dispose(); } finally { await active.close(); } } };
+  } catch {
+    try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }
+  }
+}

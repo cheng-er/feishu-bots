@@ -2,7 +2,10 @@ import { entries } from "../project.mjs";
 import { clientSdk, serverSdk, sharedSdk, forbiddenPath } from "../sdk-policy.mjs";
 import { checkModuleAccess } from "../node-bindings.mjs";
 
+import { publicClient } from "./SDK-PUBLIC.mjs";
+
 function permits(file, { spec, local }) {
+  if (publicClient(file, spec)) return true;
   if (forbiddenPath(spec)) return false;
   const shared = local?.startsWith("shared/");
   if (file === entries[1] || file.startsWith("client/")) return local ? shared || local.startsWith("client/") : ["react", "react-native", "zod"].includes(spec) || clientSdk.has(spec);
