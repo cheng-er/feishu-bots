@@ -13,3 +13,12 @@
 | 重启后已派发的回复消失 | sent 且 reply 为空的任务未被 resumable 选中 | 恢复这一状态，仅从原游标继续取回复 | D5-3 在这个断点重启，验证 send 只调用一次 |
 | 多客户端并用时拿到别的回复 | 边界之后最后一条消息可能属于另一个请求 | 按请求标识定位 turnId，再取该回合的最后一段连续助手文本；静默窗口结束仍无法关联时发提示 | D1-canonical-paged-interleaved 和 D1-canonical-no-message-id |
 | 同一回合的飞书回卡只有最后几个字 | provider 把助手正文拆成连续的 canonical 条目，逐条覆盖会丢失前文 | 按回合拼接最后一段连续助手文本，工具调用分隔正文，累计全文取最长段，跨页保留进度 | D1-S1 三项测试分别覆盖增量、工具调用和累计全文，D5-1 核对实际回群卡片 |
+| 粘贴出来的有效码无法识别 | NFKC 保留部分零宽字符和分隔符 | 在候选码识别时去零宽并统一连字符 | U1-P4 逐字符用例和 F1-V17 |
+| 第 501 个绑定在写盘时出错 | 配对转换与存档上限需同步 | 新增前返回 BINDING_LIMIT，换群与换人沿用已有名额 | P9-binding-limit 三例和 R1-binding-limit-notifies-and-preserves-code |
+| 500 条锁记录满额后新群的首个失败消失 | 从含新群的集合淘汰会选中新群 | 加入新记录前从旧集合淘汰，优先最久未失败的未锁群，全锁时选最早解锁的群 | P9-evict 两例 |
+| 退群事件丢失，绑定残留 | 可选 operator 格式异常使整个事件校验失败 | 单独解析 operator，异常或空串转 null | F1-V18 走 SDK 解绑；M1-R3 核对 null |
+| 关闭连接后无法验证迟到投递 | FakeLark.close 清空了活动 dispatcher | 测试在关闭前捕获 dispatcher，关闭后再 invoke | M2-acks-without-handler-and-rejects-late-delivery-after-stop |
+| 修改装配文件后范本行号失效 | 范本以精确行号定位示例 | 在原引用处保留真实入口，新增行为放入对应模块或函数 | D7-nine-sections-point-to-existing-code-and-checks |
+| 锁期内绑定人发有效码可能进入任务正文 | P9 对锁期内绑定人返回 pass | 路由到建任务前识别仍有效的摘要，保留配对码，普通消息照常派发 | R0-R1-locked-owner-live-code-stays-out-of-jobs |
+| Date.toString() 可解析，配对状态却未通过校验 | 核心会原样保留创建时间，长日期字符串超过存档限制 | 装配层使用注入 clock 的 ISO 字符串 | F1-V19 核对签发与到期时间，F1-V1 核对绑定时间 |
+| 日志首行与提交号逐字比较失败 | 写日志时加了 UTF-8 BOM | 以无 BOM UTF-8 写入提交号和检查输出 | 读取日志原始字节并与 git rev-parse HEAD 核对 |

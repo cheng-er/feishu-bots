@@ -2,5 +2,12 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   inbound: "Untrusted text from a Feishu user:",
   unavailable: "Agent unavailable.", replyFailed: "Failed to fetch reply. Check Paseo.",
   interrupted: "Turn interrupted without a reply.",
-  empty: "(No text reply)", attention: "Action required in Paseo", unmatched: "Reply could not be identified. Check Paseo.", gone: "Agent unavailable or archived."
+  empty: "(No text reply)", attention: "Action required in Paseo", unmatched: "Reply could not be identified. Check Paseo.", gone: "Agent unavailable or archived.",
+  pairSuccess: "Connected. Your messages in this chat will go to the Paseo agent.",
+  pairMoved: "This agent was moved to another chat. Messages here are no longer forwarded.",
+  pairInvalid: "Pairing code is invalid or expired.",
+  pairLocked: "Too many wrong codes. Try again in 10 minutes.",
+  chatTaken: "This chat is already connected to another agent. Remove that binding in Paseo first.",
+  bindingLimit: "Binding limit reached (500). Remove an unused binding in Paseo first.",
+  unboundHint: "This chat is not connected to a Paseo agent yet. Create a pairing code in Paseo and send it here.",
 } as const;

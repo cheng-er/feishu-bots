@@ -1,8 +1,8 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { status } from "../../shared/contracts.ts";
+import { bindingsList, bindingsRemove, pairingCreate, pairingCancel, status } from "../../shared/contracts.ts";
 import { UserFacingError, type ErrorCode } from "../../shared/errors.ts";
-import type { RuntimeStatus } from "../runtime.ts";
+import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
 type Failure = { ok: false; code: ErrorCode };
@@ -39,6 +39,30 @@ export function registerStatus(server: Pick<PluginServerContext, "handle">, read
   registerRpc(server, status, () => {
     if (!active) throw new UserFacingError("STOPPED");
     return { ok: true, ...readStatus() };
+  });
+  return () => { active = false; };
+}
+
+export function registerPairing(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["pairing"]) {
+  let active = true;
+  function guard() {
+    if (!active) throw new UserFacingError("STOPPED");
+  }
+  registerRpc<typeof pairingCreate>(server, pairingCreate, async ({ agentId }) => {
+    guard();
+    return { ok: true, ...await api.create(agentId) };
+  });
+  registerRpc<typeof pairingCancel>(server, pairingCancel, async ({ agentId }) => {
+    guard();
+    return { ok: true, ...await api.cancel(agentId) };
+  });
+  registerRpc<typeof bindingsList>(server, bindingsList, () => {
+    guard();
+    return { ok: true, ...api.list() };
+  });
+  registerRpc<typeof bindingsRemove>(server, bindingsRemove, async ({ chatId }) => {
+    guard();
+    return { ok: true, ...await api.remove(chatId) };
   });
   return () => { active = false; };
 }

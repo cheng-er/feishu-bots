@@ -24,7 +24,7 @@ const membershipHeader = z.object({
 });
 const membershipBody = z.object({
   chat_id: z.string().min(1),
-  operator_id: z.object({ open_id: z.string().nullish() }).nullish(),
+  operator_id: z.unknown().optional(),
 });
 
 export function normalizeMembership(raw: unknown): MembershipEvent | null {
@@ -36,7 +36,7 @@ export function normalizeMembership(raw: unknown): MembershipEvent | null {
     eventId: header.event_id,
     kind: header.event_type === "im.chat.member.bot.added_v1" ? "bot_added" : "bot_removed",
     chatId: body.chat_id,
-    operatorOpenId: body.operator_id?.open_id ?? null,
+    operatorOpenId: z.object({ open_id: z.string().min(1) }).safeParse(body.operator_id).data?.open_id ?? null,
   };
 }
 

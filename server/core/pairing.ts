@@ -26,7 +26,8 @@ export function formatPairCode(raw: string): string {
 }
 
 export function pairCandidate(text: string): string | null {
-  let raw = text.normalize("NFKC").replace(/\s/g, "").toUpperCase();
+  let raw = text.normalize("NFKC").replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .replace(/[\u2010-\u2015\u2212\u30FC\uFE58\uFE63]/g, "-").replace(/\s/g, "").toUpperCase();
   if (raw.length === 9 && raw[4] === "-") raw = raw.slice(0, 4) + raw.slice(5);
   return isPairCode(raw) ? raw : null;
 }
@@ -62,8 +63,8 @@ export function removeBinding(state: PluginState, chatId: string): { state: Plug
   return { state: { ...state, bindings: state.bindings.filter(b => b.chatId !== chatId) }, removed };
 }
 
-type PairInput = Pick<NormalizedMessage, "chatId" | "senderOpenId" | "senderType"> & { candidateHash: string | null };
-type Outcome = { kind: "pass" }
+export type PairInput = Pick<NormalizedMessage, "chatId" | "senderOpenId" | "senderType"> & { candidateHash: string | null };
+export type Outcome = { kind: "pass" }
   | { kind: "rejected"; reason: "LOCKED" | "CHAT_TAKEN" | "BINDING_LIMIT" | "LOCKED_NOW" | "INVALID" }
   | { kind: "paired"; agentId: string; chatId: string; previous: Binding | null };
 

@@ -230,3 +230,16 @@ for (const [label, chatId] of [["move-chat", "new-chat"], ["change-owner", "chat
     ] });
   });
 }
+
+// Before U1, embedded zero-width characters (except BOM) and non-ASCII dashes
+// surviving NFKC returned null. BOM and the compatibility small hyphen already worked.
+for (const point of [0x200b, 0x200c, 0x200d, 0x2060, 0xfeff]) {
+  test("U1-P4-zero-width-" + point.toString(16), () => {
+    assert.equal(core.pairCandidate("ABC" + String.fromCodePoint(point) + "D2345"), "ABCD2345");
+  });
+}
+for (const point of [0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0x30fc, 0xfe58, 0xfe63, 0xff0d]) {
+  test("U1-P4-hyphen-" + point.toString(16), () => {
+    assert.equal(core.pairCandidate("ABCD" + String.fromCodePoint(point) + "2345"), "ABCD2345");
+  });
+}

@@ -1,0 +1,50 @@
+import * as core from "../core/index.ts";
+import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
+import { logDiagnostic } from "../diag/log.ts";
+import { wait, type TimerClock } from "../paseo/deadline.ts";
+import { zhCN } from "../../shared/i18n/zh-CN.ts";
+
+export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: TimerClock & { now(): string }, live: () => boolean) {
+  const session = new AbortController();
+  const hints = new Map<string, number>();
+  const inflight = new Set<Promise<void>>();
+
+  async function send(chatId: string, text: string, key: string) {
+    const card = core.renderReply(text)[0];
+    const uuid = core.cardUuid(key, 0);
+    for (let attempt = 0; attempt < 3 && live(); attempt++) {
+      const result = await source.sendCard(chatId, card, uuid);
+      if (!live() || result.kind === "sent") return;
+      if (result.kind === "rejected") {
+        logDiagnostic("FEISHU_REJECTED", { operation: "notice" });
+        return;
+      }
+      const limited = result.kind === "rate_limited";
+      if (attempt === 2) {
+        logDiagnostic(limited ? "FEISHU_RATE_LIMIT" : "SEND_UNCERTAIN", { operation: "notice" });
+        return;
+      }
+      const delay = core.backoff(attempt);
+      await wait(limited ? Math.min(10_000, result.retryAfterMs ?? delay) : delay, session.signal, clock);
+    }
+  }
+  function notify(chatId: string, text: string, key: string) {
+    const task = send(chatId, text, key).catch(() => {
+      if (live()) logDiagnostic("INTERNAL", { operation: "notice" });
+    });
+    inflight.add(task);
+    void task.then(() => inflight.delete(task));
+  }
+  function hint(chatId: string, key: string) {
+    const now = Date.parse(clock.now());
+    if (now - (hints.get(chatId) ?? -Infinity) < core.HINT_INTERVAL_MS) return;
+    hints.set(chatId, now);
+    if (hints.size > 500) hints.delete(hints.keys().next().value!);
+    notify(chatId, zhCN.unboundHint, key);
+  }
+  return { notify, hint, stop() {
+    session.abort();
+    hints.clear();
+    return Promise.all(inflight);
+  } };
+}

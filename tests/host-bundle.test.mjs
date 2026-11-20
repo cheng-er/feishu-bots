@@ -86,19 +86,23 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
   }
 });
 
-test("D6-host-default-only-status-cleanup", async t => {
+test("D6-R4-host-default-status-pairing-cleanup", async t => {
   await isolate(t);
   const { entry } = await bundleEntry(false);
   assert.deepEqual(Object.keys(entry), ["default"]);
   const { api } = new FakePaseo();
   let status;
+  const handlers = new Map();
   const start = performance.now();
   const cleanup = entry.default({ paseo: api, handle(contract, handler) {
-    status = () => contract.output.parse(handler({}, { paseo: api }));
+    handlers.set(contract.name, handler);
+    if (contract.name === "status") status = () => contract.output.parse(handler({}, { paseo: api }));
   } });
   try {
     while (status().state === "starting" && performance.now()-start < 2000) await tick();
     assert.deepEqual(status(), {ok:true,state:"not_configured",code:null,bindings:0,pendingJobs:0});
   } finally { await cleanup(); }
+  assert.deepEqual([...handlers.keys()].sort(), ["bindings.list", "bindings.remove", "pairing.cancel", "pairing.create", "status"]);
+  for (const handler of handlers.values()) assert.deepEqual(await handler({}, {}), { ok: false, code: "STOPPED" });
   assert.ok(performance.now()-start < 2000);
 });

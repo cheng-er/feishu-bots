@@ -17,8 +17,7 @@ test("D3-status registers a strict contract and cleanup stops the handler", asyn
   });
   let handler: () => unknown;
   const cleanup = contribute({ handle(contract, callback) {
-    assert.equal(contract, status);
-    handler = callback;
+    if (contract === status) handler = callback;
   } } as Parameters<typeof contribute>[0]);
   assert.equal(status.input.safeParse({ extra: true }).success, false);
   assert.deepEqual(status.output.parse(handler!()), { ok: true, state: "starting", code: null, bindings: 0, pendingJobs: 0 });

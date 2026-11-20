@@ -7,16 +7,16 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { NormalizedMessage } from "./core/types.ts";
+import type { MembershipEvent, NormalizedMessage } from "./core/types.ts";
 import type { Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "../shared/errors.ts";
 import { zhCN } from "../shared/i18n/zh-CN.ts";
 import { logDiagnostic } from "./diag/log.ts";
 
-export type RuntimeStatus = {
-  state: "stopped" | "not_configured" | "starting" | "running" | "error";
-  code: ErrorCode | null; bindings: number; pendingJobs: number;
-};
+import { generatePairCode, hashPairCode } from "./pairing/code.ts";
+import { createNotices } from "./pairing/notices.ts";
+import type { Outcome } from "./core/pairing.ts";
+
 type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
 type Clock = TimerClock & { now(): string };
 interface Dependencies {
@@ -180,12 +180,29 @@ export function createRuntime(deps: Dependencies) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
     if (core.isSeen(store.get().seen, m.messageId)) return;
     const message = { ...m, text: core.stripMentions(m.text, m.mentions, source.botOpenId()) };
+    const candidate = core.pairCandidate(message.text);
+    const candidateHash = candidate === null ? null : hashPairCode(candidate);
+    const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
     let agent: string | undefined;
+    let outcome: Outcome | undefined;
+    let hint = false;
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
-      const route = core.route(message, draft.bindings);
       draft.seen = core.remember(draft.seen, m.messageId);
+      const result = core.attemptPairing(draft, {
+        chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
+      }, clock.now());
+      Object.assign(draft, result.state);
+      outcome = result.outcome;
+      if (outcome.kind !== "pass") {
+        hint = wantsHint && !draft.bindings.some(b => b.chatId === message.chatId);
+        return;
+      }
+      const route = core.route(message, draft.bindings);
+      hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT";
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
+      // A locked owner passes P9 even for a live code. Keep that credential out of job text.
+      if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
       agent = route.agentId;
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
@@ -194,7 +211,119 @@ export function createRuntime(deps: Dependencies) {
       draft.jobs.push(core.createJob(message, agent, clock.now()));
     });
     if (agent && token === generation) schedule(agent);
+    if (outcome) announce(outcome, hint, message, token);
   }
+  let notices: ReturnType<typeof createNotices> | undefined;
+  function whenLive(token: number, action: (active: NonNullable<typeof notices>) => void) {
+    const deliver = () => {
+      if (live && generation === token && notices) action(notices);
+    };
+    // The socket can deliver an event before start() resolves.
+    if (accepting && !live && generation === token) void startup?.then(deliver);
+    else deliver();
+  }
+  function announce(outcome: Outcome, hint: boolean, message: NormalizedMessage, token: number) {
+    const { chatId, messageId } = message;
+    const key = "notice:" + messageId;
+    whenLive(token, active => {
+      if (outcome.kind === "paired") {
+        active.notify(chatId, zhCN.pairSuccess, key);
+        if (outcome.previous && outcome.previous.chatId !== chatId) {
+          active.notify(outcome.previous.chatId, zhCN.pairMoved, key + ":moved");
+        }
+      } else if (outcome.kind === "pass") {
+        if (hint) active.hint(chatId, "hint:" + messageId);
+      } else {
+        switch (outcome.reason) {
+          case "CHAT_TAKEN": active.notify(chatId, zhCN.chatTaken, key); break;
+          case "BINDING_LIMIT": active.notify(chatId, zhCN.bindingLimit, key); break;
+          case "INVALID": if (hint) active.notify(chatId, zhCN.pairInvalid, key); break;
+          case "LOCKED_NOW": if (hint) active.notify(chatId, zhCN.pairLocked, key); break;
+          case "LOCKED": break;
+        }
+      }
+    });
+  }
+  async function membership(event: MembershipEvent, token: number) {
+    if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
+    const key = "event:" + event.eventId;
+    if (key.length > 128) {
+      logDiagnostic("FEISHU_REJECTED", { reason: "event_shape" });
+      return;
+    }
+    let hint = false;
+    await store.update(draft => {
+      if (core.isSeen(draft.seen, key)) return;
+      draft.seen = core.remember(draft.seen, key);
+      if (event.kind === "bot_removed") Object.assign(draft, core.removeBinding(draft, event.chatId).state);
+      else hint = !draft.bindings.some(binding => binding.chatId === event.chatId);
+    });
+    if (hint) whenLive(token, active => active.hint(event.chatId, "hint:" + key));
+  }
+  function requireLoaded() {
+    if (!loaded || stopping || state === "stopped") throw new UserFacingError("STOPPED");
+  }
+  const pairing = {
+    async create(agentId: string) {
+      if (stopping) throw new UserFacingError("STOPPED");
+      if (state !== "running" || !port) {
+        throw new UserFacingError(state === "not_configured" ? "NOT_CONFIGURED" : code ?? "STOPPED");
+      }
+      if (port.connected?.() === false) throw new UserFacingError("PASEO_UNAVAILABLE");
+      const signal = session.signal;
+      const token = generation;
+      let snapshot;
+      try {
+        snapshot = await port.snapshot(agentId, signal);
+      } catch (error) {
+        if (!live || generation !== token) throw new UserFacingError("STOPPED");
+        if (isConnectionError(error)) throw new UserFacingError("PASEO_UNAVAILABLE");
+        throw error;
+      }
+      if (!live || generation !== token) throw new UserFacingError("STOPPED");
+      if (!snapshot || snapshot.archived) throw new UserFacingError("AGENT_GONE");
+      let raw = "";
+      const saved = await store.update(draft => {
+        const now = clock.now();
+        for (let attempt = 0; attempt < 5; attempt++) {
+          raw = generatePairCode();
+          try {
+            Object.assign(draft, core.addPairing(draft, { agentId, codeHash: hashPairCode(raw) }, now));
+            return;
+          } catch (error) {
+            if (!(error instanceof Error && error.message === "DUPLICATE_CODE")) throw error;
+          }
+        }
+        throw new UserFacingError("INTERNAL");
+      });
+      return { pairCode: core.formatPairCode(raw), expiresAt: saved.pairings.find(p => p.agentId === agentId)!.expiresAt };
+    },
+    async cancel(agentId: string) {
+      requireLoaded();
+      let removed = false;
+      await store.update(draft => {
+        const result = core.cancelPairing(draft, agentId, clock.now());
+        Object.assign(draft, result.state);
+        removed = result.removed;
+      });
+      return { removed };
+    },
+    list() {
+      requireLoaded();
+      const data = store.get();
+      return { bindings: data.bindings, pairings: core.pairingsView(data, clock.now()) };
+    },
+    async remove(chatId: string) {
+      requireLoaded();
+      let removed = false;
+      await store.update(draft => {
+        const result = core.removeBinding(draft, chatId);
+        Object.assign(draft, result.state);
+        removed = result.removed !== null;
+      });
+      return { removed };
+    },
+  };
   async function connect(signal: AbortSignal): Promise<Port> {
     if (deps.connect) return deps.connect(signal);
     const conn = await connectLocalDaemon(deps.home, { signal });
@@ -236,7 +365,8 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       channel = source;
       accepting = true;
-      await source.start(m => receive(m, token, source));
+      notices = createNotices(source, clock, () => live && token === generation);
+      await source.start(m => receive(m, token, source), event => membership(event, token));
       if (generation !== token) return;
       live = true;
       state = "running";
@@ -287,10 +417,12 @@ export function createRuntime(deps: Dependencies) {
     }
     live = false;
     accepting = false;
+    const pendingNotices = notices?.stop();
+    notices = undefined;
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.resolve(closed), "channel.stop");
-    await settle(Promise.all([...workers.values(), startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingNotices, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -307,8 +439,13 @@ export function createRuntime(deps: Dependencies) {
     state = "stopped";
     code = null;
   }
-  return { status, start, stop() {
+  return { status, pairing, start, stop() {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   } };
 }
+
+export type RuntimeStatus = {
+  state: "stopped" | "not_configured" | "starting" | "running" | "error";
+  code: ErrorCode | null; bindings: number; pendingJobs: number;
+};

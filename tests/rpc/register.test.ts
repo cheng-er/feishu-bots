@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { readAppSecret, writeAppSecret } from "../../server/store/secret-store.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { status } from "../../shared/contracts.ts";
+import { pairingCreate, pairingCancel, bindingsList, bindingsRemove, status } from "../../shared/contracts.ts";
 import { UserFacingError } from "../../shared/errors.ts";
-import { registerRpc, registerStatus } from "../../server/rpc/register.ts";
+import { registerRpc, registerPairing, registerStatus } from "../../server/rpc/register.ts";
 
 const running = { state: "running", code: null, bindings: 1, pendingJobs: 0 } as const;
 
@@ -93,4 +93,33 @@ test("A9-internal-diagnostic-context", async t => {
     ["[feishu-bots]", "INTERNAL", { rpc: status.name, error: "TypeError" }],
     ["[feishu-bots]", "INTERNAL", { rpc: status.name, error: "string" }],
   ]);
+});
+
+test("R4-F1-V13-four-contracts-register-validate-and-revoke", async () => {
+  const server = fakeServer();
+  const calls: string[] = [];
+  const issued = { pairCode: "ABCD-2345", expiresAt: "2026-01-01T00:10:00.000Z" };
+  const list = { bindings: [], pairings: [] };
+  const cleanup = registerPairing(server, {
+    async create(id) { calls.push(id); return issued; },
+    async cancel(id) { calls.push(id); throw new UserFacingError("STORE_CORRUPT"); },
+    list() { calls.push("list"); return list; },
+    async remove(id) { calls.push(id); return { removed: true }; },
+  });
+  const cases = [
+    [pairingCreate, { agentId: "a" }, { ok: true, ...issued }],
+    [pairingCancel, { agentId: "a" }, { ok: false, code: "STORE_CORRUPT" }],
+    [bindingsList, {}, { ok: true, ...list }],
+    [bindingsRemove, { chatId: "c" }, { ok: true, removed: true }],
+  ] as const;
+  assert.equal(server.registrations.length, 4);
+  for (const [contract, input, expected] of cases) {
+    const registration = server.registrations.find(r => r.contract === contract)!;
+    assert.ok(contract.input.safeParse(input).success);
+    assert.equal(contract.input.safeParse({ ...input, extra: true }).success, false);
+    assert.deepEqual(contract.output.parse(await registration.callback(input)), expected);
+  }
+  cleanup();
+  for (const { callback } of server.registrations) assert.deepEqual(await callback({}), { ok: false, code: "STOPPED" });
+  assert.deepEqual(calls, ["a", "a", "list", "c"]);
 });

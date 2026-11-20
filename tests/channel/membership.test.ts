@@ -114,3 +114,11 @@ test("M2-acks-without-handler-and-rejects-late-delivery-after-stop", async () =>
   }
   await assert.rejects(deliverLate(wireMembership(added, "id-3", "chat")), /Feishu channel stopped/);
 });
+
+test("M1-R3-malformed-optional-operator-becomes-null", () => {
+  const wire = wireMembership(deleted, "id", "chat");
+  for (const operator_id of ["str", { open_id: "" }, { open_id: 42 }]) {
+    const event = normalizeMembership({ ...wire.header, ...wire.event, operator_id });
+    assert.deepEqual(event, { kind: "bot_removed", eventId: "id", chatId: "chat", operatorOpenId: null });
+  }
+});
