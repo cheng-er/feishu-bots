@@ -1,0 +1,22 @@
+{
+  "id": "feishu-bots",
+  "name": "Feishu Bots",
+  "description": "Connect Feishu groups to Paseo bots.",
+  "translations": {
+    "zh-CN": {
+      "name": "飞书机器人",
+      "description": "将飞书群组连接到 Paseo 机器人。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.16.2 <0.18.0"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

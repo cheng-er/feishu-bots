@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "patterns": [
+    {
+      "name": "fixture-identity",
+      "regex": "sample_marker_for_checker"
+    }
+  ]
+}

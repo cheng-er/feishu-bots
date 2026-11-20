@@ -1,0 +1,46 @@
+# 插件检查手册
+
+在插件根运行 `npm run check`，按双端类型检查 → Node 测试 → 独立规则检查执行，任何一步失败都会中止。单项复查：
+
+```sh
+node scripts/check.mjs --root . --rule IMPORT
+```
+
+不传 `--root` 时检查脚本所属的插件；不传 `--rule` 时执行所有规则。输出为逐行 JSON：违规含 `rule/file/line/reason`，路径相对插件根、分隔符为正斜杠、行号从 1 开始；汇总含 `rule/covered/violations`，覆盖数按不同文件计。最后一行是 `result`：`pass`（退出 0）、`fail`（退出 1）、`error`（退出 2）。缺入口或 tsconfig、源码语法错误、选中规则零覆盖、npm 或 git 工具出错不代表检查通过。JSON/包元数据的文件级诊断定位第 1 行。
+
+## 规则
+
+下表中的“登记”均指下一节的同一台账。检查器用 TypeScript AST 分析源文件，不会执行插件代码，也不以注释或字符串里的示例作为依赖。
+
+| ID | 检查内容与原因 | 违规时怎么改 | 例外 |
+| --- | --- | --- | --- |
+| LAYOUT | 根代码仅两个入口，产品代码仅在 server、client、shared。tests、scripts、docs 不得从入口可达，以免开发代码进入宿主包。 | 将实现移到对应层，从入口移除开发依赖。 | 按违规文件登记 |
+| IMPORT | 遍历两个入口的本地导入、再导出、字面量动态导入和 require；也检查尚未装配的产品源码。避免服务端依赖污染客户端或纯逻辑。 | client 仅用 client/shared、react、react-native、zod、SDK client 公开入口；shared 仅用 shared、zod、SDK 根；server/core 仅用 core、shared、zod；其他 server 不导入 client。拆分公共契约或向 core 注入值。使用可解析的字面量模块路径。 | 按导入方登记 |
+| SDK-PUBLIC | Paseo 导入来自已安装插件 SDK 的公开 exports；internal、dist、daemon-client、DaemonClient 和 invokePluginRpc 不是插件公共接口。 | 使用公共 SDK 上下文、RPC 契约与公开子路径。 | 按调用方登记 |
+| LARK-LOADER | SDK 值依赖会加载运行时代码；只有 server/channel/feishu/runtime-loader.ts 可在函数内装载它。类型依赖不触发装载，但仍须遵守 IMPORT。 | 在 loadLark() 中动态导入；其他模块用 import type 或接收适配器。 | 按导入方登记 |
+| NO-DIRNAME | 产品代码不可使用 __dirname、__filename、import.meta；宿主 eval 的模块没有可靠的模块位置。 | 由装配层传入宿主提供的位置。 | 按使用方登记 |
+| DIAG | console、标准输出/错误的诊断集中在 server/diag/ 以便脱敏；RPC 的 .handle() 只在 server/rpc/ 注册以统一错误。 | 调用诊断接口或注册函数，而不是直接输出或注册。 | 按使用方登记 |
+| FS-WRITE | 写文件、追加、重命名、建目录、删除、写模式 open 或创建写流，仅在 server/store/；同步形式同样受限。避免绕过原子写。 | 委托 store；只读 open 明确使用只读标志，不能证明只读的标志按写处理。 | 按调用方登记 |
+| I18N | 中日韩字符的字符串、模板或 JSX 文本只许在 shared/i18n/zh-CN.ts、tests、docs、scripts/fixtures；避免默认界面混入硬编码译文。 | 在 en 和 zh-CN 建立同一键，从 UI 引用。清单的本地化元数据不是 TS/JS 字面量。 | 按使用方登记 |
+| PERSONAL | 检查 Git 跟踪文件的工作树内容，防止本机路径、身份或凭据进入交付。无 Git 的独立 fixture 检查目录里的文件。 | 用中性示例、移除凭据并按需轮换；真实身份匹配模式只放本地。 | 按命中文件登记，理由不要写原文 |
+| PACKAGE | 检查清单、Paseo 版本范围、构建命令、公开文件白名单、运行时精确依赖、锁文件 npmjs 来源与 integrity；运行 npm pack --dry-run --json --ignore-scripts，把真实清单与白名单、本地导入和素材交叉核对。上架 OVERVIEW 不写安装命令。 | 修正元数据、更新 shrinkwrap；补发依赖文件或删掉多发内容，把开发安装步骤移到 README。 | 按输出中的文件登记 |
+| WINDOWS | scripts、tests 不从 new URL(...).pathname 取路径，包括先存入变量的 URL；避免盘符、空格与非 ASCII 路径出错。 | 用 fileURLToPath(url)，再调用 node:path。 | 按调用方登记 |
+| ALLOW | 校验唯一例外台账；匹配已消失的登记输出 STALE_ALLOW 并算违规，避免永久放宽同一文件。 | 删除失效或重复登记，修正路径，补充具体理由。 | ALLOW 自身不能豁免 |
+
+## 登记和清除例外
+
+唯一位置是 `scripts/check-allow.json`，初始为 `{"version":1,"items":[]}`。每项必须有 `rule`、`file`、`reason`，例如：
+
+```json
+{"rule":"DIAG","file":"server/legacy.ts","reason":"Temporary legacy logging pending adapter removal."}
+```
+
+以规则和文件精确配对，不使用目录或通配符；例外会消除该配对的所有违规，不是单行豁免。优先修复而不是登记。选查业务规则只对账该规则；单查 ALLOW 会执行台账引用的规则以核实登记是否仍然有效。工具错误不能豁免。
+
+## 本地去个人化模式
+
+`.local/personal-patterns.json` 不进 Git。格式：`{"version":1,"patterns":[{"name":"local-marker","regex":"synthetic-example-only"}]}`。name 用中性标识，regex 使用 JavaScript 正则语法。内置检查覆盖 Windows/macOS/Linux 用户目录、常见 API 密钥、Bearer、GitHub 令牌及 App Secret 赋值形态。没有本地文件时仍检查内置模式，并输出 `{"rule":"PERSONAL","notice":"NO_LOCAL_PATTERNS"}`；格式或正则错误则退出 2。命中原因只输出模式名称，不打印匹配文本。
+
+## 测试与边界
+
+`tests/checks/<ID>.test.mjs` 各自对 `scripts/fixtures/<ID>/{bad,good}` 运行真实 CLI。fixture 是规则的输入，不是检查器或插件运行代码；父插件的 PERSONAL 仍检查已跟踪的 fixture 内容。负例只用合成数据。开发树的节点、发布文件清单和 Git 跟踪集合用途不同；这些静态约束不是运行时沙箱。

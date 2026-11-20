@@ -1,0 +1,17 @@
+{
+  "name": "feishu-bots",
+  "version": "0.1.0",
+  "files": [
+    "paseo-plugin.json",
+    "npm-shrinkwrap.json",
+    "README.md",
+    "index.server.ts",
+    "index.client.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.76.0"
+  }
+}
