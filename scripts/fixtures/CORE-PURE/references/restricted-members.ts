@@ -1,0 +1,12 @@
+void Math["random"];
+const { random: sample } = Math;
+let draw;
+({ random: draw } = Math);
+void Date.now;
+void new Date();
+void Date();
+const { parse } = Date;
+void Date.prototype;
+void Date;
+const arithmetic = (Math satisfies typeof Math);
+void arithmetic.random;

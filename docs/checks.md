@@ -25,8 +25,19 @@ node scripts/check.mjs --root . --rule IMPORT
 | PERSONAL | 检查 Git 已跟踪及未被忽略的新文件路径和内容，防止本机路径、身份或凭据进入交付。无 Git 的独立 fixture 检查目录里的文件。 | 用中性示例、移除凭据并按需轮换；真实身份匹配模式只放本地；所有规则输出 file 和 reason 前均应用本地模式脱敏。 | 按命中文件登记，理由不要写原文 |
 | PACKAGE | 检查清单、Paseo 版本范围、构建命令、公开文件白名单、运行时精确依赖、锁文件 npmjs 来源与 integrity；运行 npm pack --dry-run --json --ignore-scripts，把真实清单与白名单、本地导入和素材交叉核对。上架 OVERVIEW 不写安装命令。 | 修正元数据、更新 shrinkwrap；补发依赖文件或删掉多发内容，把开发安装步骤移到 README。 | 按输出中的文件登记 |
 | WINDOWS | scripts、tests 不从 new URL(...).pathname 取路径，包括先存入变量的 URL；避免盘符、空格与非 ASCII 路径出错。 | 用 fileURLToPath(url)，再调用 node:path。 | 按调用方登记 |
-| CORE-PURE | server/core 不依赖当前时间、随机数、调度器、网络、进程全局或动态模块加载，确保逻辑可重放。 | 通过参数传入时间、随机值及依赖。 | 按使用方登记 |
+| CORE-PURE | server/core 只可引用下列白名单中的全局值，禁止动态 import()，以保持逻辑可重放。 | 按诊断中的标识符定位，改用参数传入时间、随机值或其他外部依赖。 | 按使用方登记 |
 | ALLOW | 校验唯一例外台账；匹配已消失的登记输出 STALE_ALLOW 并算违规，避免永久放宽同一文件。 | 删除失效或重复登记，修正路径，补充具体理由。 | ALLOW 自身不能豁免 |
+
+### CORE-PURE 的全局值白名单
+
+这条规则检查自由标识符，不按名字误禁本文件的声明、导入或参数；类型位置、普通属性名不算全局值引用。例如，局部变量可以叫 `process`，但未绑定的 `performance`、`crypto`、`navigator` 或 `Buffer` 均不可用。允许的全局值仅有：
+
+- `Math`、`JSON`、`Object`、`Array`、`String`、`Number`、`Boolean`、`BigInt`、`Symbol`、`Date`
+- `Map`、`Set`、`WeakMap`、`WeakSet`、`Promise`、`RegExp`、`Error`、`TypeError`、`RangeError`、`SyntaxError`
+- `Intl`、`TextEncoder`、`TextDecoder`、`Uint8Array`、`ArrayBuffer`、`DataView`
+- `encodeURIComponent`、`decodeURIComponent`、`encodeURI`、`decodeURI`、`isFinite`、`isNaN`、`parseInt`、`parseFloat`、`structuredClone`、`undefined`、`NaN`、`Infinity`
+
+不要从 `Math` 取 `random`（包括方括号、解构）；用静态可辨的成员名，例如 `Math.floor`。全局 `Date` 只允许带明确参数的 `new Date(x)`、`Date.parse` 和 `Date.UTC`，不允许取当前时间、解构或传递构造器。需要新全局时，加进白名单要在报告里说明理由。
 
 ## 登记和清除例外
 
