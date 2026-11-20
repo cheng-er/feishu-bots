@@ -23,7 +23,7 @@ node scripts/check.mjs --root . --rule IMPORT
 | FS-WRITE | 写文件、追加、重命名、建目录、删除、写模式 open 或创建写流，仅在 server/store/；复制、链接、截断、属性和时间修改、向量写等同步与 promises 形式同样受限，store 外不得导入或转导出写 API。避免绕过原子写。 | 委托 store；只读 open 明确使用只读标志，不能证明只读的标志按写处理。 | 按调用方登记 |
 | I18N | 中日韩字符的字符串、模板、正则或 JSX 文本只许在 shared/i18n/zh-CN.ts、tests、docs、scripts/fixtures；避免默认界面混入硬编码译文。 | 在 en 和 zh-CN 建立同一键，从 UI 引用。产品目录的 JSON 键值也检查（i18n 目录除外）。 | 按使用方登记 |
 | PERSONAL | 检查 Git 已跟踪及未被忽略的新文件路径和内容，防止本机路径、身份或凭据进入交付。无 Git 的独立 fixture 检查目录里的文件。 | 用中性示例、移除凭据并按需轮换；真实身份匹配模式只放本地；所有规则输出 file 和 reason 前均应用本地模式脱敏。 | 按命中文件登记，理由不要写原文 |
-| PACKAGE | 检查清单、Paseo 版本范围、构建命令、公开文件白名单、运行时精确依赖、锁文件 npmjs 来源与 integrity；运行 npm pack --dry-run --json --ignore-scripts，把真实清单与白名单、本地导入和素材交叉核对。上架 OVERVIEW 不写安装命令。 | 修正元数据、更新 shrinkwrap；补发依赖文件或删掉多发内容，把开发安装步骤移到 README。 | 按输出中的文件登记 |
+| PACKAGE | 检查清单、Paseo 版本范围、构建命令、公开文件白名单、锁文件 npmjs 来源与 integrity。运行时 dependencies 必须恰含 `@larksuiteoapi/node-sdk` 和 `@getpaseo/client`，两者均须为精确版本；运行 npm pack --dry-run --json --ignore-scripts，把真实清单与白名单、本地导入和素材交叉核对。上架 OVERVIEW 不写安装命令。 | 修正元数据、更新 shrinkwrap；补发依赖文件或删掉多发内容，把开发安装步骤移到 README。 | 按输出中的文件登记 |
 | WINDOWS | scripts、tests 不从 new URL(...).pathname 取路径，包括先存入变量的 URL；避免盘符、空格与非 ASCII 路径出错。 | 用 fileURLToPath(url)，再调用 node:path。 | 按调用方登记 |
 | CORE-PURE | server/core 只可引用下列白名单中的全局值，禁止动态 import()，以保持逻辑可重放。 | 按诊断中的标识符定位，改用参数传入时间、随机值或其他外部依赖。 | 按使用方登记 |
 | ALLOW | 校验唯一例外台账；匹配已消失的登记输出 STALE_ALLOW 并算违规，避免永久放宽同一文件。 | 删除失效或重复登记，修正路径，补充具体理由。 | ALLOW 自身不能豁免 |

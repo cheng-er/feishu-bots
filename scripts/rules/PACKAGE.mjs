@@ -6,6 +6,7 @@ import { entries, readJson, textAt } from "../project.mjs";
 
 const automatic = /^(?:package\.json|readme(?:\.[^/]*)?|licen[cs]e(?:\.[^/]*)?)$/i;
 const allowedRoot = new Set([...entries, "paseo-plugin.json", "npm-shrinkwrap.json", "OVERVIEW.md", "OVERVIEW.zh-CN.md"]);
+const runtimeDependencies = new Set(["@larksuiteoapi/node-sdk", "@getpaseo/client"]);
 function publicFile(file) {
   const hidden = file.split("/").some(part => part.startsWith("."));
   if (file.includes("\\") || hidden) return false;
@@ -60,7 +61,10 @@ export default function packaging(ctx) {
   if (!whitelist.length || whitelist.some(file => !nonempty(file) || !publicFile(file))) issue(required[1], "Expected a public files whitelist");
   const deps = pkg.dependencies ?? {};
   const extraDeps = [pkg.optionalDependencies, pkg.peerDependencies].some(group => Object.keys(group ?? {}).length > 0);
-  if (extraDeps || Object.keys(deps).join() !== "@larksuiteoapi/node-sdk") issue(required[1], "Unexpected runtime dependency set");
+  const names = Object.keys(deps);
+  if (extraDeps || names.length !== runtimeDependencies.size || names.some(name => !runtimeDependencies.has(name))) {
+    issue(required[1], "Unexpected runtime dependency set");
+  }
   for (const [name, version] of Object.entries(deps)) {
     if (typeof version !== "string" || semver.valid(version) !== version) issue(required[1], "Runtime dependency is not pinned: " + name);
     if (lock.packages?.["node_modules/" + name]?.version !== version) issue(required[2], "Dependency pin mismatch: " + name);

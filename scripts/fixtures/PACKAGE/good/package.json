@@ -12,6 +12,7 @@
     "shared/"
   ],
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "1.76.0"
+    "@larksuiteoapi/node-sdk": "1.76.0",
+    "@getpaseo/client": "0.16.2"
   }
 }

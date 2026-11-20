@@ -1,0 +1,10 @@
+{
+  "extra": {
+    "@larksuiteoapi/node-sdk": "1.76.0",
+    "@getpaseo/client": "0.16.2",
+    "ws": "8.23.0"
+  },
+  "missing-client": {
+    "@larksuiteoapi/node-sdk": "1.76.0"
+  }
+}
