@@ -64,7 +64,7 @@ export function removeBinding(state: PluginState, chatId: string): { state: Plug
 
 type PairInput = Pick<NormalizedMessage, "chatId" | "senderOpenId" | "senderType"> & { candidateHash: string | null };
 type Outcome = { kind: "pass" }
-  | { kind: "rejected"; reason: "LOCKED" | "CHAT_TAKEN" | "LOCKED_NOW" | "INVALID" }
+  | { kind: "rejected"; reason: "LOCKED" | "CHAT_TAKEN" | "BINDING_LIMIT" | "LOCKED_NOW" | "INVALID" }
   | { kind: "paired"; agentId: string; chatId: string; previous: Binding | null };
 
 // Select among the existing entries so the newly attempted chat retains its first failure.
@@ -93,6 +93,9 @@ export function attemptPairing(state: PluginState, input: PairInput, now: string
     const { agentId } = match;
     if (binding && binding.agentId !== agentId) return { state: next, outcome: { kind: "rejected", reason: "CHAT_TAKEN" } };
     const previous = next.bindings.find(b => b.agentId === agentId) ?? null;
+    if (!previous && !binding && next.bindings.length >= 500) {
+      return { state: next, outcome: { kind: "rejected", reason: "BINDING_LIMIT" } };
+    }
     const bindings = next.bindings.filter(b => b.agentId !== agentId && b.chatId !== chatId);
     bindings.push({ agentId, chatId, ownerOpenId: senderOpenId, boundAt: now });
     return {

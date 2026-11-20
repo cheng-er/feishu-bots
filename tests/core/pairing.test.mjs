@@ -207,3 +207,26 @@ test("P3-P4-P6-P9-P12-code-to-binding-and-replay", () => {
   assert.deepEqual(core.pairingsView(freeze(result.state), now), []);
   assert.deepEqual(attempt(result.state, { chatId: "elsewhere" }).outcome, rejected("INVALID"));
 });
+
+const fullBindings = Array.from({ length: 500 }, (_, i) => binding("chat-" + i, "agent-" + i));
+
+test("P9-binding-limit-keeps-code", () => {
+  const activeCode = pairing(500);
+  const before = state({ bindings: fullBindings, pairings: [activeCode, pairing(501, now)],
+    pairLocks: [lock("chat", [at(-600000), at(-1)])] });
+  const result = attempt(before, { candidateHash: activeCode.codeHash });
+  assert.deepEqual(result.outcome, rejected("BINDING_LIMIT"));
+  assert.deepEqual(result.state, { ...before, pairings: [activeCode], pairLocks: [lock("chat", [at(-1)])] });
+});
+
+for (const [label, chatId] of [["move-chat", "new-chat"], ["change-owner", "chat-1"]]) {
+  test("P9-binding-limit-allows-" + label, () => {
+    const before = state({ bindings: fullBindings, pairings: [pairing()] });
+    const previous = fullBindings[1];
+    const result = attempt(before, { chatId });
+    assert.deepEqual(result.outcome, { kind: "paired", agentId: "agent-1", chatId, previous });
+    assert.deepEqual(result.state, { ...before, pairings: [], bindings: [
+      ...fullBindings.filter(b => b !== previous), { agentId: "agent-1", chatId, ownerOpenId: "sender", boundAt: now },
+    ] });
+  });
+}
