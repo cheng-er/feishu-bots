@@ -1,4 +1,5 @@
 import type { NormalizedMessage, SendResult } from "../../core/types.ts";
+import { UserFacingError } from "../../../shared/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import { normalizeEvent } from "./normalize.ts";
 import type { LarkModule } from "./runtime-loader.ts";
@@ -27,7 +28,22 @@ export interface FeishuDeps {
   now?(): number;
 }
 
-export function createFeishuDeps(lark: LarkModule): FeishuDeps {
+export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDeps {
+  // Delegate through the SDK's own interceptors, including token requests
+  // and its $return_headers response mode. Leave shared Axios defaults alone.
+  type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
+  // Its response interceptor unwraps AxiosResponse before returning to Client.
+  const http = lark.defaultHttpInstance as HttpInstance;
+  const httpInstance: HttpInstance = {
+    request: opts => http.request({ ...opts, timeout: timeoutMs }),
+    get: (url, opts) => http.get(url, { ...opts, timeout: timeoutMs }),
+    delete: (url, opts) => http.delete(url, { ...opts, timeout: timeoutMs }),
+    head: (url, opts) => http.head(url, { ...opts, timeout: timeoutMs }),
+    options: (url, opts) => http.options(url, { ...opts, timeout: timeoutMs }),
+    post: (url, data, opts) => http.post(url, data, { ...opts, timeout: timeoutMs }),
+    put: (url, data, opts) => http.put(url, data, { ...opts, timeout: timeoutMs }),
+    patch: (url, data, opts) => http.patch(url, data, { ...opts, timeout: timeoutMs }),
+  };
   // SDK error logging can include request bodies. Route only a fixed code.
   const options = {
     loggerLevel: lark.LoggerLevel.error,
@@ -37,7 +53,7 @@ export function createFeishuDeps(lark: LarkModule): FeishuDeps {
     },
   };
   return {
-    createClient: cred => new lark.Client({ ...cred, ...options }),
+    createClient: cred => new lark.Client({ ...cred, ...options, httpInstance }),
     createWSClient: cred => new lark.WSClient({ ...cred, ...options }),
     createDispatcher: () => new lark.EventDispatcher(options),
   };
@@ -111,7 +127,7 @@ export class FeishuChannel {
   }
 
   async start(onMessage: (m: NormalizedMessage) => Promise<void>): Promise<void> {
-    if (this.#session) throw new Error("Feishu channel already started");
+    if (this.#session) throw new UserFacingError("INTERNAL");
     const session = { dispatcher: this.#deps.createDispatcher(), retries: 0 };
     this.#session = session;
     try {
@@ -160,9 +176,7 @@ export class FeishuChannel {
     const delay = delays[Math.min(session.retries++, delays.length - 1)];
     session.timer = setTimeout(async () => {
       try {
-        // Only replace a socket after its close completes. The stop deadline
-        // is for shutdown, not permission to open a second connection.
-        if (session.socket) await session.socket.close({ force: true });
+        if (session.socket) await closeSocket(session.socket);
         if (this.#session !== session) return;
         session.timer = undefined;
         await this.#connect();

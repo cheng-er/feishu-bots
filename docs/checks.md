@@ -18,7 +18,7 @@ node scripts/check.mjs --root . --rule IMPORT
 | IMPORT | 遍历两个入口的本地导入、再导出、字面量动态导入和 require；也检查尚未装配的产品源码。避免服务端依赖污染客户端或纯逻辑。 | client 仅用 client/shared、react、react-native、zod、SDK 根及 client、client/ui、client/react-native；shared 仅用 shared、zod、SDK 根；server/core 仅用 core、shared、zod；其他 server 不导入 client，SDK 仅限根、server、server/provider、server/usage、server/acp。拆分公共契约或向 core 注入值。使用可解析的字面量模块路径。 | 按导入方登记 |
 | SDK-PUBLIC | Paseo 导入必须命中显式插件允许清单（见 IMPORT），不自动信任 SDK 的 exports；client/host、internal、dist、daemon-client、DaemonClient 和 invokePluginRpc 不是插件公共接口。 | 使用公共 SDK 上下文、RPC 契约与公开子路径。 | 按调用方登记 |
 | LARK-LOADER | SDK 值依赖会加载运行时代码；只有 server/channel/feishu/runtime-loader.ts 可在函数内装载它。类型依赖不触发装载，但仍须遵守 IMPORT。 | 在 loadLark() 中动态导入；类型只用声明级 import type / export type，不用行内 type；其他模块用 import type 或接收适配器。 | 按导入方登记 |
-| NO-DIRNAME | 产品代码不可使用 __dirname、__filename、import.meta；宿主 eval 的模块没有可靠的模块位置。 | 由装配层传入宿主提供的位置。 | 按使用方登记 |
+| NO-DIRNAME | 宿主 eval 缺少模块位置。检查产品代码中的 __dirname、__filename 标识符、同值字符串字面量和 import.meta。 | 由装配层传入宿主提供的位置。 | 按使用方登记。飞书加载器有一项 SDK 1.76.0 同步初始化占位例外。 |
 | DIAG | console、标准输出/错误的诊断集中在 server/diag/ 以便脱敏；process.emitWarning 也只在诊断层使用；RPC 的 handle 属性 只在 server/rpc/ 注册以统一错误。 | 调用诊断接口或注册函数，而不是直接输出或注册。 | 按使用方登记 |
 | FS-WRITE | 写文件、追加、重命名、建目录、删除、写模式 open 或创建写流，仅在 server/store/；复制、链接、截断、属性和时间修改、向量写等同步与 promises 形式同样受限，store 外不得导入或转导出写 API。避免绕过原子写。 | 委托 store；只读 open 明确使用只读标志，不能证明只读的标志按写处理。 | 按调用方登记 |
 | I18N | 中日韩字符的字符串、模板、正则或 JSX 文本只许在 shared/i18n/zh-CN.ts、tests、docs、scripts/fixtures；避免默认界面混入硬编码译文。 | 在 en 和 zh-CN 建立同一键，从 UI 引用。产品目录的 JSON 键值也检查（i18n 目录除外）。 | 按使用方登记 |

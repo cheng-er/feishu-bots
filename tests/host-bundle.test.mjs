@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import * as plugin from "@getpaseo/plugin";
 import * as zod from "zod";
 import { build } from "esbuild";
 
-test("C6-C1-host-bundle-contribute-load-and-construct", async () => {
+test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
   // Paseo 0.16.2 compiler-build.js:210-212,294-319. The test entry exposes
   // the loader alongside the unchanged server contribution in the same bundle.
   const result = await build({
@@ -34,9 +34,17 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async () => {
     ${result.outputFiles[0].text}
     return module.exports;
   })`);
+  const probes = [];
   const entry = factory(name => {
     if (name === "@getpaseo/plugin") return plugin;
     if (name === "zod") return zod;
+    if (name === "fs" || name === "node:fs") {
+      const fs = hostRequire(name);
+      return { ...fs, readFileSync(path, ...args) {
+        if (typeof path === "string" && path.endsWith("package.json")) probes.push(path);
+        return fs.readFileSync(path, ...args);
+      } };
+    }
     assert.notEqual(name, "@larksuiteoapi/node-sdk", "The host does not supply Lark");
     return hostRequire(name);
   });
@@ -48,6 +56,13 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async () => {
     const lark = await entry.loadLark();
     assert.equal("__dirname" in globalThis, false);
     assert.ok(new lark.Client({ appId: "test", appSecret: "test", loggerLevel: lark.LoggerLevel.error }));
+    await t.test("C1-G4-sdk-version-probes-unusable-absolute-paths", () => {
+      assert.equal(probes.length, 2);
+      for (const path of probes) {
+        assert.ok(isAbsolute(path));
+        assert.ok(path.includes("feishu-bots\0"));
+      }
+    });
   } finally {
     await cleanup();
   }

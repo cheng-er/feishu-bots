@@ -1,7 +1,12 @@
 import type { FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 
-type Dispatcher = ReturnType<FeishuDeps["createDispatcher"]>;
-type Handlers = Parameters<Dispatcher["register"]>[0];
+const lark = await loadLark();
+type Dispatcher = InstanceType<typeof lark.EventDispatcher>;
+
+export function wireEvent<T extends object>(event: T, eventType = "im.message.receive_v1") {
+  return { schema: "2.0", header: { event_id: "event-1", event_type: eventType }, event };
+}
 
 export class FakeLark {
   readonly sent: { chatId: string; card: object; uuid: string }[] = [];
@@ -10,7 +15,6 @@ export class FakeLark {
   closeResult?: Promise<void>;
   closed = 0;
   started = 0;
-  #handlers = new WeakMap<Dispatcher, Handlers>();
   #active?: Dispatcher;
   onError?: (error: Error) => void;
 
@@ -32,16 +36,12 @@ export class FakeLark {
         return result;
       } } } },
     }),
-    createDispatcher: () => {
-      const dispatcher: Dispatcher = {
-        register: handlers => this.#handlers.set(dispatcher, handlers),
-      };
-      return dispatcher;
-    },
+    createDispatcher: () => new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error }),
     createWSClient: ({ onReady, onError }) => {
       let dispatcher: Dispatcher;
       return {
         start: async ({ eventDispatcher }) => {
+          if (!(eventDispatcher instanceof lark.EventDispatcher)) throw new Error("Expected SDK EventDispatcher");
           dispatcher = eventDispatcher;
           this.#active = dispatcher;
           this.onError = onError;
@@ -58,11 +58,14 @@ export class FakeLark {
     },
   };
 
-  async emit(rawEvent: unknown): Promise<{ acked: boolean }> {
-    const handler = this.#active && this.#handlers.get(this.#active)?.["im.message.receive_v1"];
-    if (!handler) return { acked: false };
+  async invoke(rawEvent: ReturnType<typeof wireEvent>): Promise<unknown> {
+    if (!this.#active) throw new Error("No active dispatcher");
+    return this.#active.invoke(rawEvent, { needCheck: false });
+  }
+
+  async emit(rawEvent: ReturnType<typeof wireEvent>): Promise<{ acked: boolean }> {
     try {
-      await handler(rawEvent);
+      await this.invoke(rawEvent);
       return { acked: true };
     } catch {
       return { acked: false };

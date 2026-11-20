@@ -1,1 +1,1 @@
-export const label = "__dirname";
+export const label = "module directory";

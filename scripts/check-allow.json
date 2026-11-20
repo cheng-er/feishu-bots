@@ -1,4 +1,10 @@
 {
   "version": 1,
-  "items": []
+  "items": [
+    {
+      "rule": "NO-DIRNAME",
+      "file": "server/channel/feishu/runtime-loader.ts",
+      "reason": "Lark SDK 1.76.0 reads bare __dirname during initialization. Host CJS eval does not provide it. The loader temporarily sets a placeholder immediately before loading the SDK and never reads its value."
+    }
+  ]
 }

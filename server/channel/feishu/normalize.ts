@@ -1,7 +1,23 @@
 import { z } from "zod";
 import type { Mention, NormalizedMessage } from "../../core/types.ts";
+import { logDiagnostic } from "../../diag/log.ts";
 
-const record = z.record(z.string(), z.unknown());
+const record = z.looseObject({});
+let ignored = 0;
+
+export function ignoredEventCount(): number {
+  return ignored;
+}
+
+function ignore() {
+  ignored++;
+  return null;
+}
+
+function reject(reason: "event_shape" | "chat_type" | "message_content") {
+  logDiagnostic("FEISHU_REJECTED", { reason });
+  return null;
+}
 const receive = z.object({
   sender: z.object({
     sender_id: z.object({ open_id: z.string().min(1) }),
@@ -14,7 +30,7 @@ const receive = z.object({
     create_time: z.string(),
     message_type: z.enum(["text", "post"]),
     content: z.string(),
-    mentions: z.array(z.unknown()).optional(),
+    mentions: z.array(z.unknown()).nullish(),
   }),
 });
 
@@ -35,11 +51,12 @@ function normalizeMention(raw: unknown): Mention[] {
   }];
 }
 
+const postNode = z.object({
+  tag: z.string(), text: z.string().optional(), user_id: z.string().optional(),
+});
 const post = z.object({
   title: z.string().optional(),
-  content: z.array(z.array(z.object({
-    tag: z.string(), text: z.string().optional(), user_id: z.string().optional(),
-  }))),
+  content: z.array(z.array(z.unknown())),
 });
 
 function readText(type: "text" | "post", raw: string): string | null {
@@ -56,7 +73,9 @@ function readText(type: "text" | "post", raw: string): string | null {
   const body = post.safeParse(content).data ?? Object.values(localized ?? {})
     .map(value => post.safeParse(value).data).find(value => value !== undefined);
   if (!body) return null;
-  const lines = body.content.map(row => row.map(node => {
+  const lines = body.content.map(row => row.map(value => {
+    const node = postNode.safeParse(value).data;
+    if (!node) return "";
     if (node.tag === "at") return node.user_id ?? "";
     return node.text ?? "";
   }).join(""));
@@ -66,15 +85,22 @@ function readText(type: "text" | "post", raw: string): string | null {
 
 export function normalizeEvent(raw: unknown, botOpenId: string | null): NormalizedMessage | null {
   const envelope = record.safeParse(raw).data;
-  if (!envelope) return null;
+  if (!envelope) return reject("event_shape");
   const header = record.safeParse(envelope.header).data;
   const type = header?.event_type ?? envelope.event_type;
-  if (type !== undefined && type !== "im.message.receive_v1") return null;
-  const event = receive.safeParse(envelope.event ?? envelope).data;
-  if (!event) return null;
+  if (typeof type === "string" && type !== "im.message.receive_v1") return ignore();
+  const payload = envelope.event ?? envelope;
+  const parsed = receive.safeParse(payload);
+  if (!parsed.success) {
+    const message = record.safeParse(record.safeParse(payload).data?.message).data;
+    if (typeof message?.message_type === "string" && !["text", "post"].includes(message.message_type)) return ignore();
+    if (parsed.error.issues.some(issue => issue.path[1] === "chat_type")) return reject("chat_type");
+    return reject("event_shape");
+  }
+  const event = parsed.data;
   const { message, sender } = event;
   const text = readText(message.message_type, message.content);
-  if (text === null) return null;
+  if (text === null) return reject("message_content");
   return {
     messageId: message.message_id, chatId: message.chat_id, chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,
