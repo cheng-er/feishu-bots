@@ -2,6 +2,7 @@ import { StateStore } from "./store/state-store.ts";
 import { readAppSecret } from "./store/secret-store.ts";
 import { createFeishuDeps, FeishuChannel } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
+import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
 import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
@@ -16,18 +17,17 @@ export type RuntimeStatus = {
   state: "stopped" | "not_configured" | "starting" | "running" | "error";
   code: ErrorCode | null; bindings: number; pendingJobs: number;
 };
-type Port = AgentPort & { close(): Promise<void> };
-type Clock = { now(): string; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(h: unknown): void };
+type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
+type Clock = TimerClock & { now(): string };
 interface Dependencies {
-  home: string; root: string; connect?: () => Promise<Port>;
+  home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
   channel?: (cred: NonNullable<Awaited<ReturnType<typeof readAppSecret>>>) => FeishuChannel;
   clock?: Clock;
 }
 
 export function createRuntime(deps: Dependencies) {
   const store = new StateStore({ root: deps.root });
-  const clock: Clock = deps.clock ?? { now: () => new Date().toISOString(), setTimeout,
-    clearTimeout: h => clearTimeout(h as ReturnType<typeof setTimeout>) };
+  const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
   let state: RuntimeStatus["state"] = "stopped";
   let code: ErrorCode | null = null;
   let loaded = false;
@@ -39,13 +39,25 @@ export function createRuntime(deps: Dependencies) {
   let channel: FeishuChannel | undefined;
   let port: Port | undefined;
   let generation = 0;
+  let session = new AbortController();
+  let lastConnectDiagnostic = -Infinity;
+  function reportConnectionFailure() {
+    const now = Date.parse(clock.now());
+    if (now - lastConnectDiagnostic >= 300_000) {
+      logDiagnostic("PASEO_UNAVAILABLE");
+      lastConnectDiagnostic = now;
+    }
+  }
+  const replyFailures = new Map<string, number>();
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
 
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
-    return { state, code, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
+    const currentCode = state === "running" && port?.connected
+      ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
+    return { state, code: currentCode, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
     if (!live) { waitingAgents.add(agent); return; }
@@ -68,7 +80,14 @@ export function createRuntime(deps: Dependencies) {
         if (delay > 0) break;
       }
     } catch (error) {
-      logDiagnostic(error instanceof UserFacingError ? error.code : "INTERNAL");
+      if (live && token === generation) {
+        const disconnected = error instanceof Error && (error.message === "DAEMON_CONNECTION_LOST" ||
+          (error as NodeJS.ErrnoException).code === "DAEMON_CONNECTION_LOST");
+        if (disconnected) {
+          code = "PASEO_UNAVAILABLE";
+          reportConnectionFailure();
+        } else logDiagnostic(error instanceof UserFacingError ? error.code : "INTERNAL");
+      }
       delay = 2000;
     } finally {
       if (generation === token) {
@@ -79,6 +98,7 @@ export function createRuntime(deps: Dependencies) {
   }
   async function step(job: Job, token: number): Promise<number> {
     const agent = port!;
+    const signal = session.signal;
     const update = async (next: Job) => {
       if (generation !== token) return;
       await store.update(draft => { draft.jobs[draft.jobs.findIndex(j => j.id === job.id)] = next; });
@@ -98,18 +118,19 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
-      const snapshot = await agent.snapshot(job.agentId);
+      const snapshot = await agent.snapshot(job.agentId, signal);
       if (generation !== token || !live) return 0;
+      code = null;
       if (!snapshot || snapshot.archived) {
         retries.delete(job.id);
         await update(core.queueReply(core.markDispatchFailed(job), zhCN.gone, clock.now()));
         return 0;
       }
       if (job.dispatch === "pending") {
-        await update(core.markSending(job, await agent.tail(job.agentId)));
+        await update(core.markSending(job, await agent.tail(job.agentId, signal)));
         return 0;
       }
-      const result = await agent.send(job.agentId, zhCN.inbound + "\n" + job.text, job.id);
+      const result = await agent.send(job.agentId, zhCN.inbound + "\n" + job.text, job.id, signal);
       if (generation !== token) return 0;
       if (result === "uncertain") return retry(false);
       retries.delete(job.id);
@@ -117,12 +138,37 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (!job.after) throw new UserFacingError("STORE_CORRUPT");
-    const reply = await agent.finalReply(job.agentId, job.after, job.id, 1000);
+    let reply: Awaited<ReturnType<AgentPort["finalReply"]>>;
+    try {
+      reply = await agent.finalReply(job.agentId, job.after, job.id, 1000, signal);
+    } catch {
+      if (!live || generation !== token) return 0;
+      let unavailable = false;
+      try {
+        const snapshot = await agent.snapshot(job.agentId, signal);
+        unavailable = !snapshot || snapshot.archived;
+      } catch {
+        // A failed refresh cannot establish whether the agent still exists.
+      }
+      if (!live || generation !== token) return 0;
+      const failures = (replyFailures.get(job.id) ?? 0) + 1;
+      if (!unavailable && failures < 10) {
+        replyFailures.set(job.id, failures);
+        return core.backoff(failures - 1);
+      }
+      await update(core.queueReply(job, unavailable ? zhCN.unavailable : zhCN.replyFailed, clock.now()));
+      replyFailures.delete(job.id);
+      retries.delete(job.id);
+      return 0;
+    }
     if (generation !== token) return 0;
+    code = null;
+    replyFailures.delete(job.id);
     if (reply.kind === "pending") return retry(true);
     retries.delete(job.id);
     const text = reply.kind === "reply" ? (isBlank(reply.text) ? zhCN.empty : reply.text)
-      : reply.reason === "unmatched" ? zhCN.unmatched : zhCN.attention;
+      : reply.reason === "unmatched" ? zhCN.unmatched
+      : reply.reason === "interrupted" ? zhCN.interrupted : zhCN.attention;
     await update(core.queueReply(job, text, clock.now()));
     return 0;
   }
@@ -145,10 +191,25 @@ export function createRuntime(deps: Dependencies) {
     });
     if (agent && token === generation) schedule(agent);
   }
-  async function connect(): Promise<Port> {
-    if (deps.connect) return deps.connect();
-    const conn = await connectLocalDaemon(deps.home);
-    return { ...createAgentPort(conn), close: conn.close };
+  async function connect(signal: AbortSignal): Promise<Port> {
+    if (deps.connect) return deps.connect(signal);
+    const conn = await connectLocalDaemon(deps.home, { signal });
+    return { ...createAgentPort(conn, { clock }), connected: conn.connected, close: conn.close };
+  }
+  async function connectWithRetry(signal: AbortSignal): Promise<Port> {
+    let delay = 5000;
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        return await connect(signal);
+      } catch {
+        signal.throwIfAborted();
+        code = "PASEO_UNAVAILABLE";
+        reportConnectionFailure();
+        await wait(delay, signal, clock);
+        delay = Math.min(60_000, delay * 2);
+      }
+    }
   }
   async function startSession(token: number) {
     let failure: ErrorCode = "INTERNAL";
@@ -161,7 +222,7 @@ export function createRuntime(deps: Dependencies) {
       if (!cred) { state = "not_configured"; return; }
       for (const job of core.resumable(store.get())) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
-      const connection = await connect();
+      const connection = await connectWithRetry(session.signal);
       if (generation !== token) { await connection.close(); return; }
       port = connection;
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
@@ -175,22 +236,28 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       live = true;
       state = "running";
+      code = null;
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
-      state = "error";
       code = error instanceof UserFacingError ? error.code : failure;
-      logDiagnostic(code);
+      if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
+      else logDiagnostic(code);
       const active = port;
       port = undefined;
-      await active?.close();
+      try { await active?.close(); } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "port.close" });
+      } finally {
+        if (generation === token) state = "error";
+      }
     }
   }
   function start(): Promise<void> {
     if (stopping) return stopping.then(start);
-    if (!startup) {
+    if (!startup || state === "error") {
+      session = new AbortController();
       loaded = false;
       state = "starting";
       code = null;
@@ -199,33 +266,39 @@ export function createRuntime(deps: Dependencies) {
     return startup;
   }
   async function shutdown() {
+    // Leave headroom for timer resolution and synchronous cleanup under the host deadline.
+    const deadline = performance.now() + 1700;
+    async function settle(operation: Promise<unknown>, name: string, limit = Infinity) {
+      try {
+        await within(operation, Math.max(0, Math.min(limit, deadline - performance.now())));
+      } catch {
+        logDiagnostic("INTERNAL", { operation: name });
+      }
+    }
     const closed = channel?.stop();
-    if (!live) generation++;
+    if (!live) {
+      generation++;
+      session.abort();
+    }
     live = false;
     accepting = false;
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
-    // Allow the in-flight step to persist its result, then fence late completions.
-    const active = port;
-    const work = Promise.allSettled([closed, active?.close(), ...workers.values(), startup]).then(results => {
-      if (results.some(result => result.status === "rejected")) logDiagnostic("INTERNAL", { operation: "stop" });
-    });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([work, new Promise<void>(resolve => { timer = setTimeout(resolve, 1400); })]);
-    } finally {
-      clearTimeout(timer);
-      generation++;
-      workers.clear();
-      retries.clear();
-      waitingAgents.clear();
-      channel = undefined;
-      port = undefined;
-      await store.drain();
-      state = "stopped";
-      code = null;
-      startup = undefined;
-    }
+    await settle(Promise.resolve(closed), "channel.stop");
+    await settle(Promise.all([...workers.values(), startup]), "inflight", 1000);
+    generation++;
+    session.abort();
+    await settle(Promise.resolve(port?.close()), "port.close");
+    await settle(store.drain(), "store.drain");
+    workers.clear();
+    retries.clear();
+    replyFailures.clear();
+    waitingAgents.clear();
+    channel = undefined;
+    port = undefined;
+    startup = undefined;
+    state = "stopped";
+    code = null;
   }
   return { status, start, stop() {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });

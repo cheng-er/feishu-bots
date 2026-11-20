@@ -1,7 +1,10 @@
 import { createAgentPort, type AgentPort } from "../../server/paseo/agents.ts";
 
-type Item = { type: "user_message" | "assistant_message"; text: string; messageId?: string; clientMessageId?: string };
-type Entry = { item: Item; turnId: string; seqStart: number; seqEnd: number };
+import { wait, type TimerClock } from "../../server/paseo/deadline.ts";
+
+type Item = { type: "user_message" | "assistant_message"; text: string; messageId?: string; clientMessageId?: string }
+  | { type: "tool_call"; callId: string; name: string; detail: { type: "search"; query: string }; error: null; status: "completed" };
+type Entry = { item: Item; turnId?: string; seqStart: number; seqEnd: number };
 // Protocol 0.16.2 messages.d.ts:13977–14005, agent-types.d.ts:320–329.
 export class FakePaseo implements AgentPort {
   receipts = true;
@@ -9,6 +12,29 @@ export class FakePaseo implements AgentPort {
   archived = false;
   finish: "timeout" | "permission" | "error" | "idle" = "idle";
   response = "reply";
+  responseItems?: Item[];
+  online = true;
+  connected = () => this.online;
+  waitGate?: Promise<void>;
+  refreshGate?: Promise<void>;
+  waitErrors: Error[] = [];
+  closeError?: Error;
+  private waiters = new Set<(reason: Error) => void>();
+  private async awaitGate(gate: Promise<void>, timeoutMs?: number): Promise<"ready" | "timeout"> {
+    const closed = Promise.withResolvers<never>();
+    const timer = new AbortController();
+    this.waiters.add(closed.reject);
+    try {
+      const alternatives: Promise<"ready" | "timeout">[] = [closed.promise, gate.then(() => "ready")];
+      if (timeoutMs !== undefined) {
+        alternatives.push(wait(timeoutMs, timer.signal, this.clock).then(() => "timeout"));
+      }
+      return await Promise.race(alternatives);
+    } finally {
+      this.waiters.delete(closed.reject);
+      timer.abort();
+    }
+  }
   omitId = false;
   pageSize = 100;
   sendGate?: Promise<void>;
@@ -19,19 +45,23 @@ export class FakePaseo implements AgentPort {
   waits = 0;
   closes = 0;
 
-  append(id: string, turnId: string, item: Item) {
+  append(id: string, turnId: string | undefined, item: Item) {
     const entries = this.history.get(id) ?? [];
     const seq = entries.length + 1;
     entries.push({ seqStart: seq, seqEnd: seq, turnId, item });
     this.history.set(id, entries);
   }
   readonly api = { agents: { ref: (id: string) => ({
-    refresh: async () => this.missing ? null : { agent: { archivedAt: this.archived ? "date" : null,
-      status: this.finish === "timeout" ? "running" : "idle" } },
+    refresh: async () => {
+      if (this.refreshGate) await this.awaitGate(this.refreshGate);
+      if (!this.online) throw Error("DAEMON_CONNECTION_LOST");
+      return this.missing ? null : { agent: { archivedAt: this.archived ? "date" : null,
+        status: this.finish === "timeout" ? "running" : "idle" } };
+    },
     send: async (text: string, options: {messageId: string; activeTurnBehavior: string}) => {
       const key = options.messageId;
       this.calls.push({ id, text, ...options });
-      await this.sendGate;
+      if (this.sendGate) await this.awaitGate(this.sendGate);
       if (this.errors.length) throw this.errors.shift();
       const prior = this.received.get(key);
       if (prior !== undefined) {
@@ -40,9 +70,17 @@ export class FakePaseo implements AgentPort {
       }
       this.received.set(key, text);
       this.append(id, key, { type: "user_message", text, ...(this.omitId ? {} : { clientMessageId: key }) });
-      this.append(id, key, { type: "assistant_message", text: this.response });
+      for (const item of this.responseItems ?? [{ type: "assistant_message", text: this.response }]) {
+        this.append(id, key, item);
+      }
     },
-    waitForFinish: async () => { this.waits++; return { status: this.finish }; },
+    waitForFinish: async (ms: number) => {
+      this.waits++;
+      if (this.waitErrors.length) throw this.waitErrors.shift();
+      if (!this.waitGate) return { status: this.finish };
+      const result = await this.awaitGate(this.waitGate, ms);
+      return { status: result === "timeout" ? "timeout" : this.finish };
+    },
     timeline: { refetch: async ({ direction, cursor, limit, projection }: {
       direction: string; cursor?: { seq: number }; limit: number; projection: string;
     }) => {
@@ -51,15 +89,28 @@ export class FakePaseo implements AgentPort {
       const entries = direction === "tail" ? history.slice(-limit)
         : history.slice(cursor!.seq, cursor!.seq + Math.min(this.pageSize, limit));
       const seq = entries.at(-1)?.seqEnd ?? 0;
-      return { entries, epoch: "e", window: { maxSeq: history.length }, hasNewer: seq < history.length,
-        endCursor: { epoch: "e", seq }, reset: false, staleCursor: false, gap: false };
+      return { entries, epoch: "e", window: { maxSeq: history.length }, hasNewer: entries.length > 0 && seq < history.length,
+        endCursor: entries.length ? { epoch: "e", seq } : null, reset: false, staleCursor: false, gap: false };
     } },
   }) } } as unknown as Parameters<typeof createAgentPort>[0]["api"];
-  private port = createAgentPort({ api: this.api, receiptsSupported: () => this.receipts });
-  receiptsSupported = this.port.receiptsSupported;
-  snapshot = this.port.snapshot;
-  tail = this.port.tail;
-  send = this.port.send;
-  finalReply = this.port.finalReply;
-  async close() { this.closes++; }
+  private clock?: TimerClock;
+  readonly snapshot: AgentPort["snapshot"];
+  readonly tail: AgentPort["tail"];
+  readonly send: AgentPort["send"];
+  readonly finalReply: AgentPort["finalReply"];
+  readonly receiptsSupported: AgentPort["receiptsSupported"];
+  constructor(clock?: TimerClock) {
+    this.clock = clock;
+    const port = createAgentPort({ api: this.api, receiptsSupported: () => this.receipts }, { clock });
+    this.snapshot = port.snapshot;
+    this.tail = port.tail;
+    this.send = port.send;
+    this.finalReply = port.finalReply;
+    this.receiptsSupported = port.receiptsSupported;
+  }
+  async close() {
+    this.closes++;
+    for (const reject of this.waiters) reject(Error("Daemon client closed"));
+    if (this.closeError) throw this.closeError;
+  }
 }

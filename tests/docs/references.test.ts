@@ -18,3 +18,16 @@ test("D7-nine-sections-point-to-existing-code-and-checks", async () => {
     }
   }
 });
+
+test("D7-G8-feature-checklist-and-U1-U5-U6-U7-limits", async () => {
+  const template = await readFile(new URL("docs/范本.md",root),"utf8");
+  const checklist = template.split("### 新功能检查清单")[1];
+  for (const term of ["shared/contracts.ts","主会话","shared/errors.ts","en.ts","zh-CN.ts","registerRpc",
+    "编号","真实解析","scripts/check-allow.json","理由","npm ci --ignore-scripts","npm run check"]) {
+    assert.ok(checklist.includes(term),term);
+  }
+  const status = await readFile(new URL("docs/status.md",root),"utf8");
+  for (const term of ["3 秒确认","重推","16 MB","9.7 MB","F9","最早已结束","key 冲突","相同内容"]) {
+    assert.ok(status.includes(term),term);
+  }
+});

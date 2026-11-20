@@ -11,4 +11,5 @@
 | 限频累计次数越界或第一次退避过长 | 未在上限终止，或用自增后的次数查退避表 | 先按旧 attempts 算延时，到 50 次进入终态 | B5-rate-limit-cap 与 B5-U1-backoff-before-increment-and-due |
 | Windows rename 偶发 EPERM | 文件被其他进程短暂占用，直接替换会失败 | 在写盘层有限次重试可恢复的 rename 错误，最终失败向上传递 | 运行 tests/store 的 Windows rename 重试及失败保留原件用例 |
 | 重启后已派发的回复消失 | sent 且 reply 为空的任务未被 resumable 选中 | 恢复这一状态，仅从原游标继续取回复 | D5-3 在这个断点重启，验证 send 只调用一次 |
-| 多客户端并用时拿到别的回复 | 边界之后最后一条消息可能属于另一个请求 | 按用户条目的请求标识定位 turnId，无法关联就发提示 | D1-canonical-paged-interleaved 和 D1-canonical-no-message-id |
+| 多客户端并用时拿到别的回复 | 边界之后最后一条消息可能属于另一个请求 | 按请求标识定位 turnId，再取该回合的最后一段连续助手文本；静默窗口结束仍无法关联时发提示 | D1-canonical-paged-interleaved 和 D1-canonical-no-message-id |
+| 同一回合的飞书回卡只有最后几个字 | provider 把助手正文拆成连续的 canonical 条目，逐条覆盖会丢失前文 | 按回合拼接最后一段连续助手文本，工具调用分隔正文，累计全文取最长段，跨页保留进度 | D1-S1 三项测试分别覆盖增量、工具调用和累计全文，D5-1 核对实际回群卡片 |

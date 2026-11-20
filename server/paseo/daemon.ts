@@ -15,7 +15,7 @@ function localTarget(listen: string) {
   return "tcp://" + host + ":" + tcp[2];
 }
 
-export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs?: number }) {
+export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs?: number; signal?: AbortSignal }) {
   let client: ReturnType<typeof createHostClient> | undefined;
   try {
     const lock = async () => JSON.parse(await readFile(join(home, "paseo.pid"), "utf8"));
@@ -39,9 +39,10 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
       reconnect: { enabled: true }, logger: { debug() {}, info() {}, warn() {}, error() {} },
     });
     client = active;
-    await within(active.connect(), timeout);
+    opts?.signal?.throwIfAborted();
+    await within(active.connect(), timeout, opts?.signal);
     const api = createPaseoApi(active);
-    return { api, receiptsSupported: () => active.getLastServerInfoMessage()?.features?.agentRequestReceipts === true,
+    return { api, connected: () => active.isConnected, receiptsSupported: () => active.getLastServerInfoMessage()?.features?.agentRequestReceipts === true,
       async close() { try { await api.dispose(); } finally { await active.close(); } } };
   } catch {
     try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }

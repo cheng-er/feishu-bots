@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,11 +20,11 @@ function event(id = "in", chat = "chat", owner = "owner", text = "@_bot hello", 
     message: { message_id:id, chat_id:chat, chat_type:"group", message_type:"text", create_time:"1700000000000",
       content:JSON.stringify({text}), mentions:[{key:"@_bot",id:{open_id:"bot"},mentioned_type:"bot"}] } });
 }
-async function fixture(t: TestContext, options: { secret?: boolean; corrupt?: boolean; receipts?: boolean } = {}) {
+async function fixture(t: TestContext, options: { secret?: boolean; corrupt?: boolean; receipts?: boolean; connectFailures?: number; deferStart?: boolean } = {}) {
   const home = await mkdtemp(join(tmpdir(),"feishu-flow-"));
   const root = join(home,"plugin-data","feishu-bots");
   const store = new StateStore({root});
-  const lark = new FakeLark(), paseo = new FakePaseo(), clock = new FakeClock();
+  const clock = new FakeClock(), lark = new FakeLark(), paseo = new FakePaseo(clock);
   await store.load();
   await store.update(draft => { for (const [chatId,agentId] of [["chat","agent"],["other","agent-b"]]) {
     draft.bindings.push({chatId,agentId,ownerOpenId:"owner",boundAt:clock.now()});
@@ -32,11 +34,14 @@ async function fixture(t: TestContext, options: { secret?: boolean; corrupt?: bo
   if (options.secret !== false) await writeAppSecret(root,{appId:"synthetic",appSecret:"example"});
   paseo.receipts = options.receipts ?? true;
   let connects = 0;
-  const make = () => createRuntime({home,root,clock,connect:async () => { connects++; return paseo; },
+  const make = () => createRuntime({home,root,clock,connect:async () => {
+      if (++connects <= (options.connectFailures ?? 0)) throw Error("DAEMON_CONNECTION_LOST");
+      return paseo;
+    },
     channel: cred => new FeishuChannel(cred,lark.deps) });
   let runtime = make();
   t.after(async () => { await runtime.stop(); await rm(home,{recursive:true,force:true}); });
-  await runtime.start();
+  if (!options.deferStart) await runtime.start();
   async function until(condition: () => boolean) {
     const end = performance.now() + 3000;
     while (!condition() && performance.now() < end) { clock.advance(0); await tick(); }
@@ -50,11 +55,13 @@ async function fixture(t: TestContext, options: { secret?: boolean; corrupt?: bo
 
 test("D5-1-owner-text-to-agent-to-group-card", async t => {
   const f = await fixture(t);
+  f.paseo.responseItems = ["Hello, ", "group", "!"].map(text => ({ type: "assistant_message", text }));
   await f.emit(); await f.done();
   assert.deepEqual(f.paseo.calls,[{id:"agent",text:zhCN.inbound + "\nhello",messageId:"in",activeTurnBehavior:"steer"}]);
   assert.equal(f.lark.sent.length,1);
   assert.equal(f.lark.sent[0].chatId,"chat");
-  assert.match(JSON.stringify(f.lark.sent[0].card),/reply/);
+  assert.deepEqual(f.lark.sent[0].card, {schema:"2.0",config:{update_multi:true},
+    body:{elements:[{tag:"markdown",content:"Hello, group!"}]}});
 });
 test("D5-2-concurrent-redelivery", async t => {
   const f = await fixture(t);
@@ -136,7 +143,12 @@ test("D2-uncertain-same-key-backoff-and-attention-cards", async t => {
   f.paseo.errors.push(Error("agent_request_outcome_unknown"));
   f.paseo.omitId = true;
   await f.emit(); await f.until(() => f.paseo.calls.length === 1 && f.clock.pending > 0);
-  f.clock.advance(1000); await f.done();
+  f.clock.advance(1000);
+  for (let i = 0; i < 3; i++) {
+    await f.until(() => f.paseo.waits > 0 && f.clock.pending > 0);
+    f.clock.advance(2000);
+  }
+  await f.done();
   assert.deepEqual(f.paseo.calls.map(c=>c.messageId),["in","in"]);
   assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.unmatched));
   f.paseo.missing = true;
@@ -183,4 +195,156 @@ test("D2-stop-bounds-hung-step-and-fences-late-result", async t => {
   await f.restart(); await f.done();
   assert.equal(f.paseo.received.size,1);
   assert.equal(f.lark.sent.length,1);
+});
+
+for (const field of ["archived","missing"] as const) {
+  test("D2-G1-reply-agent-" + field, async t => {
+    const f = await fixture(t);
+    f.paseo.finish = "timeout";
+    await f.emit();
+    await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0);
+    f.paseo[field] = true;
+    f.paseo.waitErrors.push(Error("agent unavailable"));
+    f.clock.advance(2000);
+    await f.done();
+    assert.equal(f.paseo.calls.length,1);
+    assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.unavailable));
+  });
+}
+test("D2-G1-ten-consecutive-reply-failures-release-agent", async t => {
+  const f = await fixture(t);
+  f.paseo.finish = "timeout";
+  f.paseo.waitErrors.push(Error("first isolated failure"));
+  await f.emit(); await f.emit(event("second"));
+  await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0);
+  f.clock.advance(1000);
+  await f.until(() => f.paseo.waits === 2 && f.clock.pending > 0);
+  f.paseo.finish = "idle";
+  f.paseo.waitErrors = Array.from({length:10}, () => Error("timeline unavailable"));
+  f.clock.advance(2000);
+  for (const [i,delay] of [1000,3000,5000,10000,30000,30000,30000,30000,30000].entries()) {
+    await f.until(() => f.paseo.waits === 3+i && f.clock.pending > 0);
+    f.clock.advance(delay-1);
+    assert.equal(f.paseo.waits,3+i);
+    f.clock.advance(1);
+  }
+  await f.done();
+  assert.deepEqual(f.paseo.calls.map(c => c.messageId),["in","second"]);
+  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.replyFailed));
+  assert.match(JSON.stringify(f.lark.sent[1].card),/reply/);
+});
+test("D2-G2-stop-persists-inflight-send-before-close", async t => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  f.paseo.sendGate = gate.promise;
+  await f.emit(); await f.until(() => f.paseo.calls.length === 1);
+  let atClose;
+  const close = f.paseo.close.bind(f.paseo);
+  t.mock.method(f.paseo,"close",async () => {
+    atClose = JSON.parse(await readFile(f.file,"utf8")).jobs[0].dispatch;
+    await close();
+  });
+  const stop = f.runtime.stop();
+  await tick(); assert.equal(f.paseo.closes,0);
+  gate.resolve();
+  await stop;
+  assert.equal(atClose,"sent");
+  assert.equal(f.paseo.waits,0);
+});
+test("D2-G3-stop-deadline-includes-slow-atomic-write", async t => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const rename = fs.rename.bind(fs);
+  const spy = t.mock.method(fs,"rename",async (...args: Parameters<typeof fs.rename>) => {
+    entered.resolve(); await gate.promise; return rename(...args);
+  });
+  syncBuiltinESMExports();
+  const warnings = t.mock.method(console,"warn",() => {});
+  const event = f.emit();
+  try {
+    await entered.promise;
+    const start = performance.now();
+    await f.runtime.stop();
+    assert.ok(performance.now()-start <= 1800);
+    assert.ok(warnings.mock.calls.some(c => c.arguments[2]?.operation === "store.drain"));
+    assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs.length,0);
+  } finally {
+    gate.resolve();
+    await event;
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs[0].dispatch,"pending");
+});
+test("D2-G4-stop-cancels-deadlines-and-silences-late-errors", async t => {
+  const f = await fixture(t);
+  await tick();
+  const before = process.getActiveResourcesInfo().sort();
+  const warnings = t.mock.method(console,"warn",() => {});
+  const gate = Promise.withResolvers<void>();
+  f.paseo.refreshGate = gate.promise;
+  t.mock.method(f.paseo,"close",async () => {}); // A broken transport leaves the underlying operation pending.
+  const snapshot = t.mock.method(f.paseo,"snapshot");
+  await f.emit(); await f.until(() => snapshot.mock.callCount() === 1);
+  await f.runtime.stop();
+  const count = warnings.mock.callCount();
+  await tick();
+  assert.deepEqual(process.getActiveResourcesInfo().sort(),before);
+  gate.reject(Error("late failure"));
+  await tick();
+  assert.deepEqual(process.getActiveResourcesInfo().sort(),before);
+  assert.equal(warnings.mock.callCount(),count);
+});
+test("D2-G5-interrupted-turn-card", async t => {
+  const f = await fixture(t);
+  f.paseo.finish = "timeout"; f.paseo.responseItems = [];
+  await f.emit();
+  await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0);
+  await f.paseo.send("agent","interrupt","external");
+  f.paseo.finish = "idle"; f.clock.advance(2000);
+  await f.done();
+  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.interrupted));
+});
+test("D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
+  const f = await fixture(t,{connectFailures:10,deferStart:true});
+  const warnings = t.mock.method(console,"warn",() => {});
+  const start = f.runtime.start();
+  let elapsed = 0;
+  for (const [i,delay] of [5000,10000,20000,40000,60000,60000,60000,60000,60000,60000].entries()) {
+    await f.until(() => f.connects === i+1 && f.clock.pending > 0);
+    assert.equal(f.runtime.status().state,"starting");
+    assert.equal(f.runtime.status().code,"PASEO_UNAVAILABLE");
+    assert.equal(warnings.mock.callCount(),elapsed < 300000 ? 1 : 2);
+    f.clock.advance(delay-1); assert.equal(f.connects,i+1);
+    f.clock.advance(1); elapsed += delay;
+  }
+  await start;
+  assert.equal(f.lark.started,1); assert.equal(f.runtime.status().state,"running");
+  assert.equal(f.runtime.status().code,null);
+});
+test("D2-G6-stop-during-retry-and-restart-from-error", async t => {
+  const f = await fixture(t,{connectFailures:1,deferStart:true,receipts:false});
+  const start = f.runtime.start();
+  await f.until(() => f.clock.pending > 0);
+  await f.runtime.stop(); await start;
+  assert.equal(f.clock.pending,0);
+  await f.runtime.start();
+  assert.equal(f.runtime.status().state,"error");
+  f.paseo.receipts = true;
+  await f.runtime.start();
+  assert.equal(f.runtime.status().state,"running"); assert.equal(f.connects,3);
+});
+test("D2-F7-status-tracks-running-daemon-availability", async t => {
+  const f = await fixture(t);
+  f.paseo.online = false;
+  assert.equal(f.runtime.status().state,"running");
+  assert.equal(f.runtime.status().code,"PASEO_UNAVAILABLE");
+  const refresh = t.mock.method(f.paseo,"snapshot");
+  await f.emit(); await f.until(() => refresh.mock.callCount() > 0 && f.clock.pending > 0);
+  assert.equal(f.paseo.received.size,0);
+  f.paseo.online = true;
+  f.clock.advance(2000);
+  await f.done();
+  assert.equal(f.runtime.status().state,"running"); assert.equal(f.runtime.status().code,null);
 });
