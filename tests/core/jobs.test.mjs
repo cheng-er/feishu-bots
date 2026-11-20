@@ -37,15 +37,15 @@ test("B5-create-dispatch-transitions", () => {
 test("B5-queue-send-reject", () => {
   const j = queued();
   assert.deepEqual(j, { ...sent(), reply: { text: "out", state: "pending", attempts: 0,
-    nextAt: now, code: null, messageId: null } });
+    nextAt: now, code: null, messageId: null, cardsSent: 0 } });
   const delivered = receive(j, { kind: "sent", messageId: "remote" });
-  assert.deepEqual(delivered.reply, { ...j.reply, state: "sent", messageId: "remote" });
+  assert.deepEqual(delivered.reply, { ...j.reply, state: "sent", messageId: "remote", cardsSent: 1 });
   const rejected = receive(j, { kind: "rejected", code: "FEISHU_42" });
   assert.deepEqual(rejected.reply, { ...j.reply, state: "failed", code: "FEISHU_42" });
   assert.deepEqual(dueReplies(state(sent(), delivered, rejected), later), []);
 });
 
-test("B5-rate-limited-and-due", () => {
+test("B5-U1-backoff-before-increment-and-due", () => {
   for (const [wait, expected] of [[null, 1000], [200, 1000], [2400, 2400]]) {
     const j = receive(queued(), { kind: "rate_limited", retryAfterMs: wait });
     assert.equal(j.reply.state, "pending");
@@ -108,7 +108,7 @@ test("B5-rate-limit-cap", () => {
   assert.deepEqual(dueReplies(state(last), "2030-01-01T00:00:00Z"), []);
 });
 
-test("B5-unknown-at-total-cap", () => {
+test("B5-U2-third-unknown-at-total-cap-is-uncertain", () => {
   const j = queued();
   for (const [code, expected] of [[null, "FEISHU_RATE_LIMIT"], ["UNKNOWN_1", "FEISHU_RATE_LIMIT"],
     ["UNKNOWN_2", "SEND_UNCERTAIN"]]) {
@@ -143,5 +143,88 @@ test("B5-transitions-preserve-job-schema", () => {
         }
       }
     }
+  }
+});
+
+test("B5-U3-multicard-resume", () => {
+  const cards = core.renderReply("x".repeat(40000));
+  assert.equal(cards.length, 3);
+  let j = freeze(queueReply(sent(), "x".repeat(40000), now));
+  const indices = [];
+  const send = (result, time) => {
+    const index = j.reply.cardsSent;
+    indices.push(index);
+    j = freeze(JobSchema.parse(core.applyCardResult(j, index, cards.length, freeze(result), time)));
+  };
+  send({ kind: "sent", messageId: "first" }, later);
+  assert.equal(j.reply.nextAt, later);
+  assert.equal(j.reply.state, "pending");
+  send(limited, later);
+  assert.equal(j.reply.cardsSent, 1);
+  assert.deepEqual(dueReplies(state(j), later), []);
+  const retry = j.reply.nextAt;
+  [j] = dueReplies(state(JobSchema.parse(JSON.parse(JSON.stringify(j)))), retry);
+  assert.throws(() => core.applyCardResult(j, 0, 3, limited, retry), { message: "ILLEGAL_TRANSITION" });
+  send({ kind: "sent", messageId: "second" }, retry);
+  assert.equal(j.reply.attempts, 1);
+  send({ kind: "sent", messageId: "third" }, retry);
+  assert.deepEqual(indices, [0, 1, 1, 2]);
+  assert.equal(j.reply.messageId, "first");
+  assert.equal(j.reply.cardsSent, 3);
+  assert.equal(j.reply.state, "sent");
+  assert.deepEqual(dueReplies(state(j), retry), []);
+  assert.throws(() => core.applyCardResult(j, 2, 3, limited, retry), { message: "ILLEGAL_TRANSITION" });
+});
+
+test("B5-U3-card-uuid", () => {
+  assert.equal(core.cardUuid("message", 2), "message:2");
+  assert.equal(core.cardUuid("a".repeat(48), 0), "a".repeat(48) + ":0");
+  const id = "long".repeat(32);
+  const keys = [core.cardUuid(id, 0), core.cardUuid(id, 1), core.cardUuid(id + "b", 0)];
+  assert.equal(keys[0], core.cardUuid(id, 0));
+  assert.equal(new Set(keys).size, 3);
+  assert.ok(keys.every(key => key.length <= 50));
+});
+
+test("B5-U4-utf16-truncation", () => {
+  for (const [limit, build] of [[12000, text => createJob({ ...message, text }, "a", now)],
+    [60000, text => queueReply(sent(), text, now)]]) {
+    for (const [input, expected] of [["a".repeat(limit - 1) + "😀", "a".repeat(limit - 1)],
+      ["a".repeat(limit - 2) + "😀b", "a".repeat(limit - 2) + "😀"]]) {
+      const j = JobSchema.parse(build(input));
+      assert.equal((j.reply ?? j).text, expected);
+    }
+  }
+});
+
+test("B5-U5-U6-illegal-transitions", () => {
+  const failed = markDispatchFailed(sending());
+  const invalid = { message: "ILLEGAL_TRANSITION" };
+  for (const j of [sending(), sent(), failed]) assert.throws(() => markSending(j, after), invalid);
+  for (const j of [job(), sent(), failed]) {
+    assert.throws(() => markSent(j), invalid);
+    assert.throws(() => markDispatchFailed(j), invalid);
+  }
+  for (const j of [job(), sending(), failed, queued(), receive(queued(), results[2]), receive(queued(), results[3])]) {
+    assert.throws(() => queueReply(j, "replacement", now), invalid);
+  }
+  assert.throws(() => applySendResult(sent(), limited, now), invalid);
+});
+
+test("B5-W1-empty-reply", () => {
+  for (const text of ["", " \t\n ", "\u200B\u2060", " ".repeat(60000) + "x"]) {
+    assert.throws(() => queueReply(sent(), text, now), { message: "EMPTY_REPLY" });
+  }
+});
+
+test("B5-N2-retry-duration-and-invalid-time", () => {
+  for (const [wait, expected] of [[NaN, 1000], [Infinity, 1000], [-1, 1000], [1e20, 3600000]]) {
+    const next = receive(queued(), { kind: "rate_limited", retryAfterMs: wait });
+    assert.equal(Date.parse(next.reply.nextAt) - Date.parse(now), expected);
+  }
+  const bad = "invalid";
+  for (const call of [() => createJob(message, "a", bad), () => queueReply(sent(), "out", bad),
+    () => dueReplies(state(), bad), () => receive(queued(), results[2], bad)]) {
+    assert.throws(call, { message: "INVALID_TIME" });
   }
 });

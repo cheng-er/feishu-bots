@@ -33,6 +33,23 @@ test("B6-backoff-table", () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 100].map(core.backoff), [1000, 3000, 5000, 10000, 30000, 30000, 30000]);
 });
 
+test("B3-N6-invisible-only", () => {
+  assert.deepEqual(core.route({ ...msg, text: "\u200B\u200C\u200D\u2060\uFEFF \n" }, [owner]),
+    { kind: "ignore", reason: "EMPTY" });
+});
+
+test("B4-N8-empty-id-copy", () => {
+  const input = Object.freeze(["kept"]);
+  const output = core.remember(input, "", 0);
+  assert.deepEqual(output, input);
+  assert.notEqual(output, input);
+});
+
+test("B6-N3-backoff-index", () => {
+  assert.deepEqual([NaN, -Infinity, -1, 0.5, 1.9, Infinity].map(core.backoff),
+    [1000, 1000, 1000, 1000, 3000, 30000]);
+});
+
 test("B5-core-message-to-delivery", () => {
   const state = emptyState();
   state.bindings.push(owner);
