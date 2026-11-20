@@ -68,6 +68,8 @@ const toolCall = {type:"tool_call" as const, callId:"tool", name:"search", statu
   detail:{type:"search" as const, query:"test"}, error:null};
 for (const [name, items, expected] of [
   ["D1-S1-chunked-reply", [chunk("Hello, "),chunk("this is "),chunk("the answer.")], "Hello, this is the answer."],
+  ["D1-N4-repeated-ha", [chunk("ha"),chunk("ha"),chunk("!")], "haha!"],
+  ["D1-N4-repeated-digit", [chunk("1"),chunk("1"),chunk("0")], "110"],
   ["D1-S1-tool-call-between", [chunk("draft"), toolCall, chunk("final "),chunk("answer")], "final answer"],
   ["D1-S1-cumulative-chunks", [chunk("H"),chunk("Hello"),chunk("Hello, group!")], "Hello, group!"],
   ["D1-S1-cumulative-per-message", [

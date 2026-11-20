@@ -13,6 +13,7 @@ import { StateStore } from "../../server/store/state-store.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
+import { UserFacingError } from "../../shared/errors.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
 
 function event(id = "in", chat = "chat", owner = "owner", text = "@_bot hello", sender = "user") {
@@ -251,17 +252,18 @@ test("D2-G2-stop-persists-inflight-send-before-close", async t => {
   assert.equal(atClose,"sent");
   assert.equal(f.paseo.waits,0);
 });
-test("D2-G3-stop-deadline-includes-slow-atomic-write", async t => {
+test("D2-G3-stop-deadline-includes-slow-atomic-write", { timeout: 5000 }, async t => {
   const f = await fixture(t);
   const gate = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
+  t.signal.addEventListener("abort", () => gate.resolve(), {once:true});
   const rename = fs.rename.bind(fs);
   const spy = t.mock.method(fs,"rename",async (...args: Parameters<typeof fs.rename>) => {
     entered.resolve(); await gate.promise; return rename(...args);
   });
   syncBuiltinESMExports();
   const warnings = t.mock.method(console,"warn",() => {});
-  const event = f.emit();
+  const delayedEvent = f.lark.emit(event());
   try {
     await entered.promise;
     const start = performance.now();
@@ -271,11 +273,12 @@ test("D2-G3-stop-deadline-includes-slow-atomic-write", async t => {
     assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs.length,0);
   } finally {
     gate.resolve();
-    await event;
+    await delayedEvent;
     spy.mock.restore();
     syncBuiltinESMExports();
   }
-  assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs[0].dispatch,"pending");
+  assert.deepEqual(await delayedEvent,{acked:false});
+  assert.deepEqual(JSON.parse(await readFile(f.file,"utf8")).jobs,[]);
 });
 test("D2-G4-stop-cancels-deadlines-and-silences-late-errors", async t => {
   const f = await fixture(t);
@@ -347,4 +350,96 @@ test("D2-F7-status-tracks-running-daemon-availability", async t => {
   f.clock.advance(2000);
   await f.done();
   assert.equal(f.runtime.status().state,"running"); assert.equal(f.runtime.status().code,null);
+});
+
+test("D2-N1-late-markSent-cannot-overwrite-restarted-runtime", {timeout:5000}, async t => {
+  const f = await fixture(t);
+  const release = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<void>();
+  t.signal.addEventListener("abort", () => release.resolve(), {once:true});
+  let blocked = false;
+  let deleting = false;
+  const remove = fs.rm.bind(fs);
+  const slowRemoval = t.mock.method(fs, "rm", async (...args: Parameters<typeof fs.rm>) => {
+    if (blocked && !deleting && String(args[0]).endsWith(".tmp")) {
+      deleting = true;
+      await release.promise;
+    }
+    return remove(...args);
+  });
+  const rename = fs.rename.bind(fs);
+  const spy = t.mock.method(fs,"rename",async (src: string,dst: string) => {
+    if (dst === f.file && !blocked) {
+      const job = JSON.parse(await readFile(src,"utf8")).jobs[0];
+      if (job?.dispatch === "sent" && job.reply === null) {
+        blocked = true;
+        await release.promise;
+        try { return await rename(src,dst); } finally { settled.resolve(); }
+      }
+    }
+    return rename(src,dst);
+  });
+  syncBuiltinESMExports();
+  try {
+    await f.emit();
+    await f.until(() => blocked);
+    await f.restart();
+    assert.equal(deleting,true);
+    assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs[0].dispatch,"sending");
+    await f.done();
+    const newer = await readFile(f.file,"utf8");
+    assert.equal(JSON.parse(newer).jobs[0].reply.state,"sent");
+    release.resolve();
+    await settled.promise;
+    await tick();
+    assert.equal(await readFile(f.file,"utf8"),newer);
+    await f.restart();
+    await f.done();
+    assert.equal(f.paseo.received.size,1);
+    assert.deepEqual(f.lark.sent.map(card => card.uuid),["in:0"]);
+  } finally {
+    release.resolve();
+    slowRemoval.mock.restore();
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const mode of ["offline","transport-errors"] as const) {
+  test("D2-N2-three-minutes-" + mode, async t => {
+    const f = await fixture(t);
+    const errors = [
+      Object.assign(Error("lost"),{code:"DAEMON_CONNECTION_LOST"}),
+      Object.assign(Error("timed out"),{code:"DAEMON_REQUEST_TIMEOUT"}),
+      Error("Timeout waiting for message (timeline)"),
+      new UserFacingError("PASEO_UNAVAILABLE"),
+    ];
+    let unavailable = true, attempts = 0;
+    const reply = f.paseo.finalReply;
+    t.mock.method(f.paseo,"finalReply", (...args: Parameters<typeof reply>) => {
+      if (unavailable) throw errors[attempts++ % errors.length];
+      return reply(...args);
+    });
+    t.mock.method(f.paseo,"connected", () => mode !== "offline" || !unavailable || f.paseo.received.size === 0);
+    await f.emit();
+    await f.until(() => f.paseo.received.size === 1 && f.clock.pending > 0);
+    for (let seconds = 0; seconds < 180; seconds++) {
+      f.clock.advance(1000);
+      await f.until(() => f.clock.pending > 0 || f.runtime.status().pendingJobs === 0);
+      assert.equal(f.runtime.status().pendingJobs,1);
+      assert.equal(f.lark.sent.length,0);
+    }
+    if (mode === "transport-errors") assert.ok(attempts >= 10);
+    else assert.equal(attempts,0);
+    unavailable = false; f.paseo.online = true; f.paseo.finish = "idle";
+    f.clock.advance(30000); await f.done();
+    assert.equal(f.paseo.calls.length,1);
+    assert.equal(f.lark.sent.length,1);
+    assert.match(JSON.stringify(f.lark.sent[0].card),/reply/);
+  });
+}
+
+test("D2-N3-test-runner-uses-sixty-second-deadline", async () => {
+  const pkg = JSON.parse(await readFile(new URL("../../package.json",import.meta.url),"utf8"));
+  assert.ok(pkg.scripts.test.split(" ").includes("--test-timeout=60000"));
 });

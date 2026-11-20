@@ -5,6 +5,17 @@ type Cursor = { epoch: string; seq: number };
 type Outcome = { kind: "reply"; text: string } | { kind: "pending" }
   | { kind: "attention"; reason: "permission" | "error" | "unmatched" | "interrupted" };
 
+const connectionCodes = new Set(["PASEO_UNAVAILABLE", "DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT",
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE"]);
+
+export function isConnectionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return connectionCodes.has(code ?? "") || connectionCodes.has(error.message) ||
+    error.message.startsWith("Timeout waiting for message") || error.message.startsWith("Transport not connected") ||
+    error.message === "Daemon client closed";
+}
+
 export interface AgentPort {
   receiptsSupported(): Promise<boolean>;
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
@@ -49,7 +60,8 @@ export function createAgentPort(conn: { api: PaseoApi; receiptsSupported(): bool
         }
         // Cumulative providers repeat the already emitted prefix for a message.
         const previous = messageText.get(item.messageId) ?? "";
-        const delta = item.text.startsWith(previous) ? item.text.slice(previous.length) : item.text;
+        const cumulative = item.text.length > previous.length && item.text.startsWith(previous);
+        const delta = cumulative ? item.text.slice(previous.length) : item.text;
         messageText.set(item.messageId, previous + delta);
         text += delta;
       }

@@ -4,7 +4,7 @@ import { createFeishuDeps, FeishuChannel } from "./channel/feishu/feishu-channel
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
 import { connectLocalDaemon } from "./paseo/daemon.ts";
-import { createAgentPort, type AgentPort } from "./paseo/agents.ts";
+import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
 import type { NormalizedMessage } from "./core/types.ts";
@@ -26,7 +26,7 @@ interface Dependencies {
 }
 
 export function createRuntime(deps: Dependencies) {
-  const store = new StateStore({ root: deps.root });
+  let store = new StateStore({ root: deps.root });
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
   let state: RuntimeStatus["state"] = "stopped";
   let code: ErrorCode | null = null;
@@ -81,9 +81,7 @@ export function createRuntime(deps: Dependencies) {
       }
     } catch (error) {
       if (live && token === generation) {
-        const disconnected = error instanceof Error && (error.message === "DAEMON_CONNECTION_LOST" ||
-          (error as NodeJS.ErrnoException).code === "DAEMON_CONNECTION_LOST");
-        if (disconnected) {
+        if (isConnectionError(error)) {
           code = "PASEO_UNAVAILABLE";
           reportConnectionFailure();
         } else logDiagnostic(error instanceof UserFacingError ? error.code : "INTERNAL");
@@ -138,17 +136,23 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (!job.after) throw new UserFacingError("STORE_CORRUPT");
+    if (agent.connected?.() === false) return retry(false);
     let reply: Awaited<ReturnType<AgentPort["finalReply"]>>;
     try {
       reply = await agent.finalReply(job.agentId, job.after, job.id, 1000, signal);
-    } catch {
+    } catch (error) {
       if (!live || generation !== token) return 0;
+      if (agent.connected?.() === false || isConnectionError(error)) {
+        code = "PASEO_UNAVAILABLE";
+        return retry(false);
+      }
       let unavailable = false;
       try {
         const snapshot = await agent.snapshot(job.agentId, signal);
         unavailable = !snapshot || snapshot.archived;
-      } catch {
-        // A failed refresh cannot establish whether the agent still exists.
+      } catch (error) {
+        if (!live || generation !== token) return 0;
+        if (agent.connected?.() === false || isConnectionError(error)) return retry(false);
       }
       if (!live || generation !== token) return 0;
       const failures = (replyFailures.get(job.id) ?? 0) + 1;
@@ -257,6 +261,7 @@ export function createRuntime(deps: Dependencies) {
   function start(): Promise<void> {
     if (stopping) return stopping.then(start);
     if (!startup || state === "error") {
+      if (session.signal.aborted) store = new StateStore({ root: deps.root });
       session = new AbortController();
       loaded = false;
       state = "starting";
@@ -289,7 +294,9 @@ export function createRuntime(deps: Dependencies) {
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
-    await settle(store.drain(), "store.drain");
+    // Keep a short part of the total budget for revoking any rename still in flight.
+    await settle(store.drain(), "store.drain", Math.max(0, deadline - performance.now() - 100));
+    await settle(store.close(), "store.close");
     workers.clear();
     retries.clear();
     replyFailures.clear();

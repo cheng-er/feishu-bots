@@ -305,3 +305,35 @@ test("A2-transient-rename-retries", async t => {
     assert.deepEqual(await readdir(root), ["state.json"]);
   }
 });
+
+test("A4-N1-close-during-fsync-discards-temp-and-queued-updates", {timeout:5000}, async t => {
+  const root = await scratch(t);
+  const store = new StateStore({root});
+  await store.update(draft => { draft.seen.push("base"); });
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  t.signal.addEventListener("abort", () => release.resolve(), {once:true});
+  const open = fs.open.bind(fs);
+  t.mock.method(fs,"open", async (...args: Parameters<typeof fs.open>) => {
+    const file = await open(...args);
+    const sync = file.sync.bind(file);
+    t.mock.method(file,"sync", async () => {
+      entered.resolve(); await release.promise; await sync();
+    });
+    return file;
+  });
+  const rename = t.mock.method(fs,"rename");
+  activateFsMocks(t);
+  const stopped = {code:"STOPPED"};
+  const first = assert.rejects(store.update(draft => {draft.seen.push("late");}),stopped);
+  const second = assert.rejects(store.update(() => assert.fail("closed mutator ran")),stopped);
+  try {
+    await entered.promise;
+    await store.close();
+  } finally { release.resolve(); }
+  await Promise.all([first,second,store.drain()]);
+  assert.equal(rename.mock.callCount(),0);
+  assert.deepEqual(await readdir(root),["state.json"]);
+  assert.deepEqual(JSON.parse(await readFile(join(root,"state.json"),"utf8")).seen,["base"]);
+  assert.deepEqual(store.get().seen,["base"]);
+});
