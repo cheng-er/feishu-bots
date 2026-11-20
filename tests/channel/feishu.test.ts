@@ -133,7 +133,7 @@ test("C2-stop-bounded-when-close-hangs", { timeout: 1500 }, async t => {
   assert.equal(fake.closed, 1);
 });
 
-test("C2-terminal-reconnect-and-stop-cancels-retry", async t => {
+test("C2-terminal-reconnect-and-stop-cancels-retry-M5", async t => {
   t.mock.method(console, "warn", () => {});
   const { fake, channel } = setup();
   fake.deps.reconnectDelaysMs = [1];
@@ -307,7 +307,7 @@ const cases = [
 ] as const;
 
 for (const [name, response, expected] of cases) {
-  test(`C4-send-${name}`, async () => {
+  test(`C4-send-${name}-M5`, async () => {
     const { fake, channel } = setup();
     fake.deps.now = () => 1000;
     fake.sendResults.push(response);

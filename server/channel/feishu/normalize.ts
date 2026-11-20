@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Mention, NormalizedMessage } from "../../core/types.ts";
+import type { MembershipEvent, Mention, NormalizedMessage } from "../../core/types.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 
 const record = z.looseObject({});
@@ -18,6 +18,28 @@ function reject(reason: "event_shape" | "chat_type" | "message_content") {
   logDiagnostic("FEISHU_REJECTED", { reason });
   return null;
 }
+const membershipHeader = z.object({
+  event_id: z.string().min(1),
+  event_type: z.enum(["im.chat.member.bot.added_v1", "im.chat.member.bot.deleted_v1"]),
+});
+const membershipBody = z.object({
+  chat_id: z.string().min(1),
+  operator_id: z.object({ open_id: z.string().nullish() }).nullish(),
+});
+
+export function normalizeMembership(raw: unknown): MembershipEvent | null {
+  const envelope = record.safeParse(raw).data;
+  const header = membershipHeader.safeParse(envelope?.header ?? raw).data;
+  const body = membershipBody.safeParse(envelope?.event ?? raw).data;
+  if (!header || !body) return reject("event_shape");
+  return {
+    eventId: header.event_id,
+    kind: header.event_type === "im.chat.member.bot.added_v1" ? "bot_added" : "bot_removed",
+    chatId: body.chat_id,
+    operatorOpenId: body.operator_id?.open_id ?? null,
+  };
+}
+
 const receive = z.object({
   sender: z.object({
     sender_id: z.object({ open_id: z.string().min(1) }),

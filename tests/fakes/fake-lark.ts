@@ -58,9 +58,18 @@ export class FakeLark {
     },
   };
 
+  captureDelivery() {
+    const dispatcher = this.#active;
+    if (!dispatcher) throw new Error("No active dispatcher");
+    return (raw: ReturnType<typeof wireEvent>) => dispatcher.invoke(raw, { needCheck: false });
+  }
+
   async invoke(rawEvent: ReturnType<typeof wireEvent>): Promise<unknown> {
-    if (!this.#active) throw new Error("No active dispatcher");
-    return this.#active.invoke(rawEvent, { needCheck: false });
+    return this.captureDelivery()(rawEvent);
+  }
+
+  invokeMembership(type: MembershipType, eventId: string, chatId: string): Promise<unknown> {
+    return this.invoke(wireMembership(type, eventId, chatId));
   }
 
   async emit(rawEvent: ReturnType<typeof wireEvent>): Promise<{ acked: boolean }> {
@@ -71,4 +80,20 @@ export class FakeLark {
       return { acked: false };
     }
   }
+}
+
+type MembershipType = "im.chat.member.bot.added_v1" | "im.chat.member.bot.deleted_v1";
+
+export function wireMembership(eventType: MembershipType, eventId: string, chatId: string) {
+  return {
+    schema: "2.0",
+    header: {
+      event_id: eventId, event_type: eventType, create_time: "1700000000000",
+      token: "test-token", app_id: "test-app", tenant_key: "test-tenant",
+    },
+    event: {
+      chat_id: chatId, operator_id: { open_id: "operator", union_id: "union", user_id: "user" },
+      external: false, operator_tenant_key: "test-tenant", name: "Example group",
+    },
+  };
 }

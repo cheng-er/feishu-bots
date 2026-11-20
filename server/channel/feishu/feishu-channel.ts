@@ -1,13 +1,17 @@
-import type { NormalizedMessage, SendResult } from "../../core/types.ts";
+import type { MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
 import { UserFacingError } from "../../../shared/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
-import { normalizeEvent } from "./normalize.ts";
+import { normalizeEvent, normalizeMembership } from "./normalize.ts";
 import type { LarkModule } from "./runtime-loader.ts";
 
 type Credentials = { appId: string; appSecret: string };
 type Handler = (raw: unknown) => Promise<void>;
 interface DispatcherLike {
-  register(handlers: { "im.message.receive_v1": Handler }): unknown;
+  register(handlers: {
+    "im.message.receive_v1": Handler;
+    "im.chat.member.bot.added_v1": Handler;
+    "im.chat.member.bot.deleted_v1": Handler;
+  }): unknown;
 }
 interface WSClientLike {
   start(options: { eventDispatcher: DispatcherLike }): Promise<void>;
@@ -126,7 +130,10 @@ export class FeishuChannel {
     return this.#openId;
   }
 
-  async start(onMessage: (m: NormalizedMessage) => Promise<void>): Promise<void> {
+  async start(
+    onMessage: (m: NormalizedMessage) => Promise<void>,
+    onMembership?: (event: MembershipEvent) => Promise<void>,
+  ): Promise<void> {
     if (this.#session) throw new UserFacingError("INTERNAL");
     const session = { dispatcher: this.#deps.createDispatcher(), retries: 0 };
     this.#session = session;
@@ -141,11 +148,20 @@ export class FeishuChannel {
       if (this.#session !== session) return;
       this.#openId = typeof id === "string" && id ? id : null;
       if (!this.#openId) logDiagnostic("FEISHU_UNAVAILABLE");
-      session.dispatcher.register({ "im.message.receive_v1": async raw => {
+      const handleMembership: Handler = async raw => {
         if (this.#session !== session) throw new Error("Feishu channel stopped");
-        const message = normalizeEvent(raw, this.#openId);
-        if (message) await onMessage(message);
-      } });
+        const event = normalizeMembership(raw);
+        if (event) await onMembership?.(event);
+      };
+      session.dispatcher.register({
+        "im.message.receive_v1": async raw => {
+          if (this.#session !== session) throw new Error("Feishu channel stopped");
+          const message = normalizeEvent(raw, this.#openId);
+          if (message) await onMessage(message);
+        },
+        "im.chat.member.bot.added_v1": handleMembership,
+        "im.chat.member.bot.deleted_v1": handleMembership,
+      });
       await this.#connect();
     } catch (error) {
       if (this.#session === session) await this.stop();
