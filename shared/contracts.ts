@@ -38,11 +38,15 @@ export const pairingCancel = defineRpc({
   ]),
 });
 
+// F2: chatName is the Feishu chat name when known (cached lookup), otherwise null.
+export const BindingRowSchema = z.object({ ...BindingSchema.shape,
+  chatName: z.string().max(200).nullable().default(null) }).strict();
+
 export const bindingsList = defineRpc({
   name: "bindings.list",
   input: z.object({}).strict(),
   output: z.discriminatedUnion("ok", [
-    z.object({ ok: z.literal(true), bindings: z.array(BindingSchema).max(500),
+    z.object({ ok: z.literal(true), bindings: z.array(BindingRowSchema).max(500),
       pairings: z.array(z.object({ agentId: id, expiresAt: isoTime }).strict()).max(50) }).strict(),
     failure,
   ]),
@@ -55,4 +59,45 @@ export const bindingsRemove = defineRpc({
     z.object({ ok: z.literal(true), removed: z.boolean() }).strict(),
     failure,
   ]),
+});
+
+// F2: app credentials. The secret goes in and never comes back; reads expose only its last 4 characters.
+export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
+export const AppSecretSchema = z.string().min(1).max(128).regex(/^\S+$/);
+const credentialsInput = z.object({ appId: AppIdSchema, appSecret: AppSecretSchema.optional() }).strict();
+const botName = z.string().max(100).nullable();
+
+export const credentialsGet = defineRpc({
+  name: "credentials.get",
+  input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), configured: z.boolean(), appId: AppIdSchema.nullable(),
+      secretHint: z.string().regex(/^\S{4}$/).nullable(), botName }).strict(),
+    failure,
+  ]),
+});
+
+// Omitted appSecret means "use the stored secret", allowed only when appId equals the stored appId.
+export const credentialsTest = defineRpc({
+  name: "credentials.test",
+  input: credentialsInput,
+  output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true), botName }).strict(), failure]),
+});
+
+export const credentialsSave = defineRpc({
+  name: "credentials.save",
+  input: credentialsInput,
+  output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true), botName }).strict(), failure]),
+});
+
+export const credentialsClear = defineRpc({
+  name: "credentials.clear",
+  input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true), removed: z.boolean() }).strict(), failure]),
+});
+
+export const connectionRestart = defineRpc({
+  name: "connection.restart",
+  input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true) }).strict(), failure]),
 });

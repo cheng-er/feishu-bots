@@ -11,6 +11,7 @@ export const errorCodes = [
   "AGENT_GONE",
   "SEND_UNCERTAIN",
   "PAIRING_LIMIT",
+  "SECRET_REQUIRED",
 ] as const;
 
 export type ErrorCode = (typeof errorCodes)[number];

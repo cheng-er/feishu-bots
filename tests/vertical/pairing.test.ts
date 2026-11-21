@@ -83,7 +83,7 @@ test("F1-V1-R0-R1-R4-R5-owner-pairs-then-talks", async t => {
   const code = await f.create();
   await Promise.all([1, 2].map(() => f.message(code, { mention: true, id: "pair" })));
   const list = await f.list();
-  assert.deepEqual(list.bindings, [{ chatId: "A", ownerOpenId: "owner", boundAt: f.clock.now(), agentId: "agent" }]);
+  assert.deepEqual(list.bindings, [{ chatId: "A", ownerOpenId: "owner", boundAt: f.clock.now(), agentId: "agent", chatName: null }]);
   assert.deepEqual(list.pairings, []);
   assert.deepEqual((await f.saved()).jobs, []);
   f.card(0, "A", zhCN.pairSuccess, "notice:pair:0");
