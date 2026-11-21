@@ -30,6 +30,9 @@ export function agentOptions(rows: readonly { agentId: string; title: string | n
 }
 export const newestFirst = <Row extends { boundAt: string }>(rows: readonly Row[]) =>
   [...rows].sort((left, right) => Date.parse(right.boundAt) - Date.parse(left.boundAt));
+export function bindingTime(timestamp: string, locale: string) {
+  return new Intl.DateTimeFormat(locale, {year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit"}).format(new Date(timestamp));
+}
 export const canPair = (agentId: string, busy: boolean, remaining: number) => !!agentId && !busy && remaining === 0;
 export function credentialInput(appId: string, secret: string, savedId?: string | null) {
   if (!AppIdSchema.safeParse(appId).success) return null;

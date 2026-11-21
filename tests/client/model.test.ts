@@ -47,7 +47,7 @@ test("F2-B-7-retains-success-on-failure-ignores-stale-and-unmounted-reads", asyn
   const reader = createReader(() => new Promise<Result>((resolve, reject) => pending.push({ resolve, reject })), result => {
     if (result.ok) last = result.id; else errors.push(result.code);
   });
-  const old = reader.refresh(), fresh = reader.refresh(); pending[1].resolve({ ok: true, id: 2 }); await fresh;
+  const old = reader.refresh(); reader.invalidate(); const fresh = reader.refresh(); pending[1].resolve({ ok: true, id: 2 }); await fresh;
   pending[0].resolve({ ok: true, id: 1 }); await old;
   const failed = reader.refresh(); pending[2].resolve({ ok: false, code: "STOPPED" }); await failed;
   const thrown = reader.refresh(); pending[3].reject(new Error("private upstream detail")); await thrown;

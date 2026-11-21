@@ -1,18 +1,19 @@
 import { useEffect, useState } from "react";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { copyText, Loading, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import { bindingsRemove, pairingCancel, pairingCreate } from "../shared/contracts.ts";
 import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
 import { type Dashboard, useAction } from "./hooks.ts";
-import { useMessages } from "./messages.ts";
-import { agentOptions, canPair, countdown, errorKey, newestFirst, secondsLeft, shortId } from "./model.ts";
+import { messages } from "./messages.ts";
+import { agentOptions, bindingTime, canPair, countdown, errorKey, newestFirst, secondsLeft, shortId } from "./model.ts";
 
 type List = NonNullable<Dashboard["list"]["value"]>;
 type Code = { agentId: string; pairCode: string; expiresAt: string; previous?: List };
 
 export function Bindings({ data, colors, compact }: { data: Dashboard; colors: Colors; compact: boolean }) {
-  const t = useMessages(), toast = useToast();
+  const { t, locale } = useTranslation(messages), toast = useToast();
+  const connected = data.connection.value?.state === "running";
   const groups = agentOptions(data.agents.value?.agents ?? []);
   const names = new Map(groups.map(group => [group.key, group.title ?? shortId(group.key)]));
   const [choice, setChoice] = useState("");
@@ -22,7 +23,7 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
   const [target, setTarget] = useState<List["bindings"][number] | null>(null);
   const list = data.list.value, rows = newestFirst(list?.bindings ?? []);
   const create = useRpc(pairingCreate), cancel = useRpc(pairingCancel), remove = useRpc(bindingsRemove);
-  const { busy, error, run } = useAction(data.refresh);
+  const { busy, error, run } = useAction(data);
   const ticking = !!code || !!list?.pairings.length;
   useEffect(() => {
     if (!ticking) return;
@@ -43,10 +44,10 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
   const problem = error ?? data.agents.error ?? data.list.error;
   return <><SettingsSection title={t("pairSection")}><SettingsCard>
     {data.agents.value?.truncated && <Notice color={colors.statusWarning}>{t("agentLimit")}</Notice>}
-    <SettingsSelect label={t("agentLabel")} hint={data.agents.value && !groups.length ? t("noAgents") : bindingByAgent.has(selected) ? t("moveHint") : undefined}
+    {groups.length ? <SettingsSelect label={t("agentLabel")} hint={bindingByAgent.has(selected) ? t("moveHint") : undefined}
       value={selected} options={groups.map(group => { const bound = bindingByAgent.get(group.key); return { value: group.key, label: names.get(group.key) + (bound ? " · " + chat(bound) : "") }; })}
-      onValueChange={setChoice} disabled={!groups.length || !!busy} />
-    <View style={{ padding: 14, gap: 12 }}>
+      onValueChange={setChoice} disabled={!!busy} /> : data.agents.value ? <SettingsRow label={t("noAgents")} /> : !data.agents.error && <Loading />}
+    <View style={{ width: "100%", padding: 14, gap: 12 }}>
       {current && <View style={{ gap: 6, padding: 14, borderRadius: 8, backgroundColor: colors.surface2 }}>
         <Notice color={colors.foregroundMuted}>{t("codeLabel")}</Notice>
         <Text selectable style={{ fontFamily: "monospace", fontSize: 28, fontWeight: "700", letterSpacing: 2, color: remaining ? colors.foreground : colors.foregroundMuted }}>{current.pairCode}</Text>
@@ -56,23 +57,25 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
       <Actions compact={compact}>{current && remaining > 0 ? <>
         <Button colors={colors} label={t("copy")} onPress={() => void copyText(current.pairCode).then(() => toast.show(t("copied")), () => toast.error(t("errINTERNAL")))} />
         <Button colors={colors} label={t("revoke")} disabled={!!busy} onPress={() => revoke(selected)} /></> :
-        <Button colors={colors} kind="primary" label={t(busy === "generate" ? "working" : current ? "newCode" : "generate")} disabled={!canPair(selected, !!busy, remaining)}
+        <Button colors={colors} kind="primary" label={t(busy === "generate" ? "working" : current ? "newCode" : "generate")} disabled={!connected || !canPair(selected, !!busy, remaining)}
           onPress={() => void run("generate", () => create({ agentId: selected }), result => {
             setNow(Date.now()); setCode({ agentId: selected, pairCode: result.pairCode, expiresAt: result.expiresAt, previous: list });
           })} />}</Actions>
+      {!connected && <Notice color={colors.foregroundMuted}>{t("connectFirst")}</Notice>}
       {problem && <Notice color={colors.statusDanger}>{t(errorKey(problem))}</Notice>}
     </View></SettingsCard></SettingsSection>
     <SettingsSection title={t("bindingsTitle", { total: list ? rows.length : "—" })}><SettingsCard>
       {!list && !data.list.error && <Loading />}
       {list && !rows.length && !pending.length && <SettingsRow label={t("emptyTitle")} hint={t("emptyGuide")} />}
-      {rows.map(row => <View key={row.chatId} style={{ padding: 14, gap: 10, flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", borderBottomWidth: 1, borderColor: colors.border }}>
+      {rows.map(row => <View key={row.chatId} style={{ width: "100%", padding: 14, gap: 10, flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center" }}>
         <View style={{ flex: compact ? undefined : 1, minWidth: 0, gap: 4 }}><Text style={{ fontWeight: "600", color: colors.foreground }}>{chat(row)}</Text>
-          <Notice color={names.has(row.agentId) ? colors.foregroundMuted : colors.statusWarning}>{names.get(row.agentId) ?? t("agentGone")} · {new Date(row.boundAt).toLocaleString()}</Notice></View>
+          <Notice color={names.has(row.agentId) ? colors.foregroundMuted : colors.statusWarning}>{names.get(row.agentId) ?? t("agentGone")} · {bindingTime(row.boundAt, locale)}</Notice></View>
         <Button colors={colors} kind="danger" label={t("unbind")} disabled={!!busy} onPress={() => setTarget(row)} /></View>)}
-      {pending.length > 0 && <SettingsRow label={t("pending")} />}
+    </SettingsCard></SettingsSection>
+    {pending.length > 0 && <SettingsSection title={t("pending")}><SettingsCard>
       {pending.map(row => <SettingsRow key={row.agentId} label={names.get(row.agentId) ?? t("agentGone")} hint={t("expires", { time: countdown(secondsLeft(row.expiresAt, now)) })}>
         <Button colors={colors} label={t("revoke")} disabled={!!busy} onPress={() => revoke(row.agentId)} /></SettingsRow>)}
-    </SettingsCard></SettingsSection>
+    </SettingsCard></SettingsSection>}
     {target && <Confirmation colors={colors} compact={compact} title={t("unbindQuestion", { chat: chat(target) })} body={t("unbindBody")} confirm={t("unbind")} onClose={() => setTarget(null)}
       onConfirm={() => { setTarget(null); void run("unbind", () => remove({ chatId: target.chatId }), () => toast.show(t("unbound"))); }} />}
   </>;

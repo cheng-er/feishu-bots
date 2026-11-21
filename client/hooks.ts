@@ -20,21 +20,24 @@ export function useDashboard() {
   const credentials = useReader(useRpc(credentialsGet));
   const agents = useReader(useRpc(agentsList));
   const list = useReader(useRpc(bindingsList));
-  const refresh = useCallback(() => {
-    void connection.refresh(); void credentials.refresh(); void list.refresh(); void agents.refresh();
+  const [revision, setRevision] = useState(0);
+  const readAll = useCallback((afterAction = false) => {
+    void connection.refresh(afterAction); void credentials.refresh(afterAction); void list.refresh(afterAction); void agents.refresh(afterAction);
   }, [connection.refresh, credentials.refresh, list.refresh, agents.refresh]);
   useEffect(() => {
-    refresh();
-    const interval = setInterval(refresh, 5000);
+    readAll();
+    const interval = setInterval(readAll, 5000);
     return () => clearInterval(interval);
-  }, [refresh]);
-  return { connection, credentials, list, agents, refresh };
+  }, [readAll]);
+  const refresh = useCallback(() => { setRevision(value => value + 1); readAll(true); }, [readAll]);
+  return { connection, credentials, list, agents, revision, refresh };
 }
 export type Dashboard = ReturnType<typeof useDashboard>;
 
-export function useAction(refresh: () => void) {
+export function useAction({ refresh, connection, revision }: Dashboard) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<ErrorCode | null>(null);
+  useEffect(() => setError(null), [connection.value?.state, revision]);
   const locked = useRef(false);
   const live = useRef(true);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
