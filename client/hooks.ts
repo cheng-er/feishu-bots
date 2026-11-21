@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
-import { bindingsList, credentialsGet, status } from "../shared/contracts.ts";
+import { agentsList, bindingsList, credentialsGet, status } from "../shared/contracts.ts";
 import type { ErrorCode } from "../shared/errors.ts";
 import { createReader } from "./refresh.ts";
 
@@ -18,16 +18,17 @@ function useReader<Value extends { ok: true }>(call: (input: {}) => Promise<Repl
 export function useDashboard() {
   const connection = useReader(useRpc(status));
   const credentials = useReader(useRpc(credentialsGet));
+  const agents = useReader(useRpc(agentsList));
   const list = useReader(useRpc(bindingsList));
   const refresh = useCallback(() => {
-    void connection.refresh(); void credentials.refresh(); void list.refresh();
-  }, [connection.refresh, credentials.refresh, list.refresh]);
+    void connection.refresh(); void credentials.refresh(); void list.refresh(); void agents.refresh();
+  }, [connection.refresh, credentials.refresh, list.refresh, agents.refresh]);
   useEffect(() => {
     refresh();
     const interval = setInterval(refresh, 5000);
     return () => clearInterval(interval);
   }, [refresh]);
-  return { connection, credentials, list, refresh };
+  return { connection, credentials, list, agents, refresh };
 }
 export type Dashboard = ReturnType<typeof useDashboard>;
 

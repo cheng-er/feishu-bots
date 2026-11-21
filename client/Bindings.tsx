@@ -1,23 +1,23 @@
 import { useEffect, useState } from "react";
-import { useAgent, useAgents, useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "@getpaseo/plugin/client";
 import { copyText, Loading, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import { bindingsRemove, pairingCancel, pairingCreate } from "../shared/contracts.ts";
 import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
 import { type Dashboard, useAction } from "./hooks.ts";
 import { useMessages } from "./messages.ts";
-import { agentName, canPair, countdown, errorKey, newestFirst, secondsLeft, shortId } from "./model.ts";
+import { agentOptions, canPair, countdown, errorKey, newestFirst, secondsLeft, shortId } from "./model.ts";
 
 type List = NonNullable<Dashboard["list"]["value"]>;
 type Code = { agentId: string; pairCode: string; expiresAt: string; previous?: List };
 
-export function Bindings({ data, hostId, colors, compact }: { data: Dashboard; hostId: string; colors: Colors; compact: boolean }) {
+export function Bindings({ data, colors, compact }: { data: Dashboard; colors: Colors; compact: boolean }) {
   const t = useMessages(), toast = useToast();
-  const groups = useAgents({ hosts: [hostId], orderBy: "title", groupBy: agent => ({ key: agent.id, title: agentName(agent.id, agent.title) }) });
+  const groups = agentOptions(data.agents.value?.agents ?? []);
   const names = new Map(groups.map(group => [group.key, group.title ?? shortId(group.key)]));
   const [choice, setChoice] = useState("");
   const selected = names.has(choice) ? choice : groups[0]?.key ?? "";
-  const agent = useAgent(groups.find(group => group.key === selected)?.items[0] ?? "");
+
   const [code, setCode] = useState<Code | null>(null), [now, setNow] = useState(Date.now);
   const [target, setTarget] = useState<List["bindings"][number] | null>(null);
   const list = data.list.value, rows = newestFirst(list?.bindings ?? []);
@@ -40,9 +40,10 @@ export function Bindings({ data, hostId, colors, compact }: { data: Dashboard; h
   const revoke = (agentId: string) => void run("revoke", () => cancel({ agentId }), () => {
     setCode(old => old?.agentId === agentId ? null : old); toast.show(t("revoked"));
   });
-  const problem = error ?? data.list.error;
+  const problem = error ?? data.agents.error ?? data.list.error;
   return <><SettingsSection title={t("pairSection")}><SettingsCard>
-    <SettingsSelect label={t("agentLabel")} hint={!groups.length ? t("noAgents") : bindingByAgent.has(selected) ? t("moveHint") : undefined}
+    {data.agents.value?.truncated && <Notice color={colors.statusWarning}>{t("agentLimit")}</Notice>}
+    <SettingsSelect label={t("agentLabel")} hint={data.agents.value && !groups.length ? t("noAgents") : bindingByAgent.has(selected) ? t("moveHint") : undefined}
       value={selected} options={groups.map(group => { const bound = bindingByAgent.get(group.key); return { value: group.key, label: names.get(group.key) + (bound ? " · " + chat(bound) : "") }; })}
       onValueChange={setChoice} disabled={!groups.length || !!busy} />
     <View style={{ padding: 14, gap: 12 }}>
@@ -55,7 +56,7 @@ export function Bindings({ data, hostId, colors, compact }: { data: Dashboard; h
       <Actions compact={compact}>{current && remaining > 0 ? <>
         <Button colors={colors} label={t("copy")} onPress={() => void copyText(current.pairCode).then(() => toast.show(t("copied")), () => toast.error(t("errINTERNAL")))} />
         <Button colors={colors} label={t("revoke")} disabled={!!busy} onPress={() => revoke(selected)} /></> :
-        <Button colors={colors} kind="primary" label={t(busy === "generate" ? "working" : current ? "newCode" : "generate")} disabled={!canPair(agent?.id ?? "", !!busy, remaining)}
+        <Button colors={colors} kind="primary" label={t(busy === "generate" ? "working" : current ? "newCode" : "generate")} disabled={!canPair(selected, !!busy, remaining)}
           onPress={() => void run("generate", () => create({ agentId: selected }), result => {
             setNow(Date.now()); setCode({ agentId: selected, pairCode: result.pairCode, expiresAt: result.expiresAt, previous: list });
           })} />}</Actions>

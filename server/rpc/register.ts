@@ -1,6 +1,7 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { bindingsList, bindingsRemove, pairingCreate, pairingCancel, credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status } from "../../shared/contracts.ts";
+import { agentsList, bindingsList, bindingsRemove, pairingCreate, pairingCancel, credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status } from "../../shared/contracts.ts";
+import { listAgents } from "../paseo/list-agents.ts";
 import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -32,6 +33,15 @@ export function registerRpc<C extends PluginRpcContract>(
       return failure(contract.name, error);
     }
   });
+}
+
+export function registerAgents(server: Pick<PluginServerContext, "handle">) {
+  const lifetime = new AbortController();
+  registerRpc(server, agentsList, (_input, context) => {
+    if (lifetime.signal.aborted) throw new UserFacingError("STOPPED");
+    return listAgents(context.paseo, lifetime.signal);
+  });
+  return () => lifetime.abort();
 }
 
 export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus) {

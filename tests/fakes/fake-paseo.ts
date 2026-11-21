@@ -51,7 +51,19 @@ export class FakePaseo implements AgentPort {
     entries.push({ seqStart: seq, seqEnd: seq, turnId, item });
     this.history.set(id, entries);
   }
-  readonly api = { agents: { ref: (id: string) => ({
+  agentRows: { id: string; title: string | null; cwd: string; updatedAt: string; archivedAt: string | null }[] = [];
+  agentPages: (string | undefined)[] = [];
+  agentListGate?: Promise<void>;
+  listAgents = async ({ page }: { page: { cursor?: string } }) => {
+    this.agentPages.push(page.cursor);
+    if (this.agentListGate) await this.agentListGate;
+    if (!this.online) throw Error("offline");
+    const start = Number(page.cursor ?? 0);
+    const end = start + 2;
+    const hasMore = end < this.agentRows.length;
+    return { entries: this.agentRows.slice(start, end).map(agent => ({ agent })), pageInfo: { hasMore, nextCursor: hasMore ? String(end) : null } };
+  };
+  readonly api = { agents: { list: this.listAgents, ref: (id: string) => ({
     refresh: async () => {
       if (this.refreshGate) await this.awaitGate(this.refreshGate);
       if (!this.online) throw Error("DAEMON_CONNECTION_LOST");

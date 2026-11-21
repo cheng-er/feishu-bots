@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentName, canPair, countdown, credentialInput, errorKey, newestFirst, secondsLeft, shortId, states } from "../../client/model.ts";
+import { agentOptions, agentName, canPair, countdown, credentialInput, errorKey, newestFirst, secondsLeft, shortId, states } from "../../client/model.ts";
 import { createReader } from "../../client/refresh.ts";
 import { errorCodes } from "../../shared/errors.ts";
 import { en } from "../../shared/i18n/en.ts";
@@ -29,6 +29,10 @@ test("F2-B-4-B9-countdown-minute-zero-and-regenerate", () => {
   assert.equal(canPair("", false, 0), false);
   assert.equal(canPair("agent", true, 0), false);
   assert.equal(canPair("agent", false, secondsLeft(new Date(661000).toISOString(), 61000)), false);
+});
+test("F2-B-4-agents-list-labels-preserve-server-order", () => {
+  const rows = ["z", "a", "n"].map((agentId, index) => ({agentId, title: index < 2 ? "Agent" : null, cwd: index ? "/alpha/" : "C:\\omega"}));
+  assert.deepEqual(agentOptions(rows).map(option => option.title), ["Agent · omega", "Agent · alpha", "n"]);
 });
 test("F2-B-5-B9-binding-order-id-and-agent-labels", () => {
   const rows = [{ boundAt: "2026-01-01T00:00:00Z" }, { boundAt: "2026-01-02T00:00:00Z" }];

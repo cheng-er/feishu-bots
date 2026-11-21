@@ -16,6 +16,18 @@ export function countdown(seconds: number) {
 }
 export const shortId = (id: string) => id.length > 12 ? id.slice(0, 7) + "…" + id.slice(-4) : id;
 export const agentName = (id: string, title?: string | null) => title?.trim() || shortId(id);
+export function agentOptions(rows: readonly { agentId: string; title: string | null; cwd: string | null }[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const name = agentName(row.agentId, row.title);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return rows.map(row => {
+    const name = agentName(row.agentId, row.title);
+    const folder = row.cwd?.split(/[\\/]/).filter(Boolean).at(-1);
+    return { key: row.agentId, title: counts.get(name)! > 1 ? name + " · " + (folder || shortId(row.agentId)) : name };
+  });
+}
 export const newestFirst = <Row extends { boundAt: string }>(rows: readonly Row[]) =>
   [...rows].sort((left, right) => Date.parse(right.boundAt) - Date.parse(left.boundAt));
 export const canPair = (agentId: string, busy: boolean, remaining: number) => !!agentId && !busy && remaining === 0;
