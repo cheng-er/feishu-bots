@@ -1,11 +1,10 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { agentsList, bindingsList, bindingsRemove, pairingCreate, pairingCancel, credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status } from "../../shared/contracts.ts";
-import { listAgents } from "../paseo/list-agents.ts";
 import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
-
+import { listAgents } from "../paseo/list-agents.ts";
 type Failure = { ok: false; code: ErrorCode };
 type Handler<C extends PluginRpcContract, R> =
   (input: RpcInput<C>, context: PluginHandlerContext) => R | Promise<R>;

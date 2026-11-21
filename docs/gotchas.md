@@ -32,4 +32,4 @@
 | 飞书成功返回空群名，一分钟后列表又发起查询 | 以名字是否为空判断请求成功 | 按请求结果选择缓存时长，成功空名也缓存十分钟 | F2-A-G4-empty-success-cached-for-ten-minutes |
 
 - Hermes 检查只走客户端本地导入图。占位页只引文案，未接 RPC 时不会触达共享错误类；设置页接入契约后该类会被检出。错误类放在 server/core，确保纯配对逻辑也能引用，具体文案仍由客户端按错误码选择。
-- Paseo 0.16.2 中服务端显示 running，不代表设置页可以渲染。addSettingsScreen 的安装级上下文含 RPC、Paseo API、翻译，但在实际 WebUI 中没有 agent 状态源，useAgents 报 “Plugin state hooks must run inside a plugin host”。仅编译客户端、验证注册或替身测试无法发现；必须在真实插件详情页挂载验证。
+- Paseo 0.16.2 中服务端显示 running，不代表设置页可以渲染。addSettingsScreen 的安装级上下文含 RPC、Paseo API、翻译，但在实际 WebUI 中没有 agent 状态源，useAgents 报 “Plugin state hooks must run inside a plugin host”。仅编译客户端、验证注册或替身测试无法发现；必须在真实插件详情页挂载验证。 解决：通过服务端 handler 的 context.paseo.agents.list 分页查询，以普通 RPC 提供给设置页；合成 agent 已在真实选择器出现。

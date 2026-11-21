@@ -18,8 +18,6 @@ node scripts/check.mjs --root . --rule IMPORT
 | HERMES | 从客户端入口沿本地依赖图检查，禁止 class 声明、class 表达式和正则字面量的 v 标志。 | 将仅服务端使用的类移到 server，或改用函数及 Hermes 支持的正则。 | 按违规文件登记 |
 | IMPORT | 遍历两个入口的本地导入、再导出、字面量动态导入和 require；也检查尚未装配的产品源码。避免服务端依赖污染客户端或纯逻辑。 | client 仅用 client/shared、react、react-native、zod、SDK 根及 client、client/ui、client/react-native；shared 仅用 shared、zod、SDK 根；server/core 仅用 core、shared、zod；其他 server 不导入 client，SDK 仅限根、server、server/provider、server/usage、server/acp。仅 server/paseo/ 还可导入 @getpaseo/client 根入口和 /node。拆分公共契约或向 core 注入值。使用可解析的字面量模块路径。 | 按导入方登记 |
 
-客户端可达文件不得使用 usePaseo 或 agent、workspace、project、terminal 的单数和复数状态 hook；设置页没有这些上下文，见 F2 裁定 2。请改用已注册的 RPC。
-
 | SDK-PUBLIC | Paseo 导入必须命中显式插件允许清单（见 IMPORT），server/paseo/ 允许 @getpaseo/client 和 @getpaseo/client/node，内部子路径一律禁止；不自动信任 SDK 的 exports；client/host、internal、dist、daemon-client、DaemonClient 和 invokePluginRpc 不是插件公共接口。 | 使用公共 SDK 上下文、RPC 契约与公开子路径。 | 按调用方登记 |
 | LARK-LOADER | SDK 值依赖会加载运行时代码；只有 server/channel/feishu/runtime-loader.ts 可在函数内装载它。类型依赖不触发装载，但仍须遵守 IMPORT。 | 在 loadLark() 中动态导入；类型只用声明级 import type / export type，不用行内 type；其他模块用 import type 或接收适配器。 | 按导入方登记 |
 | NO-DIRNAME | 宿主 eval 缺少模块位置。检查产品代码中的 __dirname、__filename 标识符、同值字符串字面量和 import.meta。 | 由装配层传入宿主提供的位置。 | 按使用方登记。飞书加载器有一项 SDK 1.76.0 同步初始化占位例外。 |
@@ -31,6 +29,8 @@ node scripts/check.mjs --root . --rule IMPORT
 | WINDOWS | scripts、tests 不从 new URL(...).pathname 取路径，包括先存入变量的 URL；避免盘符、空格与非 ASCII 路径出错。 | 用 fileURLToPath(url)，再调用 node:path。 | 按调用方登记 |
 | CORE-PURE | server/core 只可引用下列白名单中的全局值，禁止动态 import()，以保持逻辑可重放。 | 按诊断中的标识符定位，改用参数传入时间、随机值或其他外部依赖。 | 按使用方登记 |
 | ALLOW | 校验唯一例外台账；匹配已消失的登记输出 STALE_ALLOW 并算违规，避免永久放宽同一文件。 | 删除失效或重复登记，修正路径，补充具体理由。 | ALLOW 自身不能豁免 |
+
+客户端可达文件不得使用 usePaseo 或 agent、workspace、project、terminal 的单数和复数状态 hook；设置页没有这些上下文，见 F2 裁定 2。请改用已注册的 RPC。
 
 ### CORE-PURE 的全局值白名单
 
