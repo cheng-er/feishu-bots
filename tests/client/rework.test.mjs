@@ -6,12 +6,55 @@ import {build} from "esbuild";
 import {createReader} from "../../client/refresh.ts";
 import * as model from "../../client/model.ts";
 
-test("F2-B-R1-G6-interface-locale-minute", () => {
+test("F2-C-C4-interface-locale-minute", () => {
   const date = "2026-01-02T11:35:47Z";
-  for (const locale of ["en", "zh-CN"]) {
-    const expected = new Intl.DateTimeFormat(locale, {year:"numeric", month:"numeric", day:"numeric", hour:"numeric", minute:"2-digit"}).format(new Date(date));
-    assert.equal(model.bindingTime(date, locale), expected);
-  }
+  const format = locale => model.bindingTime(date, locale, "Asia/Tokyo").replace(/[\u202f\u00a0]/g, " ");
+  assert.equal(format("en"), "1/2/2026, 8:35 PM");
+  assert.equal(format("zh-CN"), "2026/1/2 20:35");
+});
+
+test("F2-C-C5-timeout-recovery-late-result-and-invalidate", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const requests = [], results = [];
+  const reader = createReader(() => {
+    const request = Promise.withResolvers();
+    requests.push(request);
+    return request.promise;
+  }, value => results.push(value));
+  const expired = reader.refresh();
+  t.mock.timers.tick(9999);
+  assert.deepEqual(results, []);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(results, [{ok:false,code:"PASEO_UNAVAILABLE"}]);
+  await expired;
+  const fresh = reader.refresh();
+  requests[1].resolve({ok:true, id:2});
+  await fresh;
+  requests[0].resolve({ok:true, id:1});
+  const cancelled = reader.refresh();
+  reader.invalidate();
+  await cancelled;
+  t.mock.timers.tick(10000);
+  requests[2].resolve({ok:true, id:3});
+  assert.deepEqual(results, [{ok:false,code:"PASEO_UNAVAILABLE"},{ok:true,id:2}]);
+});
+test("F2-C-C5-invalidate-clears-live-timer", async () => {
+  const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length;
+  const before = timers();
+  const reader = createReader(() => new Promise(() => {}), () => assert.fail("published after invalidate"));
+  const pending = reader.refresh();
+  assert.equal(timers(), before + 1);
+  reader.invalidate();
+  assert.equal(timers(), before);
+  await pending;
+});
+test("F2-C-C6-host-palettes", () => {
+  const light = {statusDanger:"#9d433b",accentForeground:"#ffffff",surface0:"#ffffff",foreground:"#1a1a1e"};
+  const dark = {statusDanger:"#d8847b",accentForeground:"#ffffff",surface0:"#181B1A",foreground:"#fafafa"};
+  assert.equal(model.destructiveText(light), light.accentForeground);
+  assert.equal(model.destructiveText(dark), dark.surface0);
+  assert.equal(model.destructiveText({...dark, foreground:"#000000"}), "#000000");
 });
 test("F2-B-R1-G8-skip-busy-poll", async () => {
   let calls = 0;

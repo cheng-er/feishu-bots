@@ -37,7 +37,9 @@ export class FakeLark {
       } } } },
     }),
     createDispatcher: () => new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error }),
-    createWSClient: ({ onReady, onError }) => {
+    createWSClient: options => {
+      const { onReady, onError } = options;
+      this.sockets.push(options);
       let dispatcher: Dispatcher;
       return {
         start: async ({ eventDispatcher }) => {
@@ -46,7 +48,7 @@ export class FakeLark {
           this.#active = dispatcher;
           this.onError = onError;
           this.started++;
-          onReady?.();
+          if (this.autoReady) onReady?.();
         },
         close: ({ force }) => {
           if (!force) throw new Error("Expected forced close");
@@ -57,6 +59,9 @@ export class FakeLark {
       };
     },
   };
+
+  autoReady = true;
+  readonly sockets: Parameters<FeishuDeps["createWSClient"]>[0][] = [];
 
   captureDelivery() {
     const dispatcher = this.#active;

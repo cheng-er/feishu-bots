@@ -1,6 +1,6 @@
 import { StateStore } from "./store/state-store.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
-import { createFeishuDeps, FeishuChannel, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
+import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
 import { connectLocalDaemon } from "./paseo/daemon.ts";
@@ -267,6 +267,7 @@ export function createRuntime(deps: Dependencies) {
     async create(agentId: string) {
       if (stopping) throw new UserFacingError("STOPPED");
       if (state !== "running" || !port) {
+        if (state === "starting" && channel) throw new UserFacingError("FEISHU_UNAVAILABLE");
         throw new UserFacingError(state === "not_configured" ? "NOT_CONFIGURED" : code ?? "STOPPED");
       }
       if (port.connected?.() === false) throw new UserFacingError("PASEO_UNAVAILABLE");
@@ -349,6 +350,11 @@ export function createRuntime(deps: Dependencies) {
       }
     }
   }
+  let readyDeadline: unknown;
+  function clearReadyDeadline() {
+    if (readyDeadline !== undefined) clock.clearTimeout(readyDeadline);
+    readyDeadline = undefined;
+  }
   async function startSession(token: number) {
     let failure: ErrorCode = "INTERNAL";
     try {
@@ -368,18 +374,37 @@ export function createRuntime(deps: Dependencies) {
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
       if (generation !== token) return;
       failure = "FEISHU_UNAVAILABLE";
+      code = null;
       const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps());
       if (generation !== token) return;
       channel = source;
       groups = chatNames(source, clock);
       accepting = true;
       notices = createNotices(source, clock, () => live && token === generation, texts);
-      await source.start(m => receive(m, token, source), event => membership(event, token));
+      let ready = false;
+      function connectionChanged(next: ConnectionState) {
+        if (!accepting || generation !== token) return;
+        ready = next === "ready";
+        if (ready) {
+          clearReadyDeadline();
+          code = null;
+        } else if (next === "lost" || next === "failed") {
+          clearReadyDeadline();
+          code = "FEISHU_UNAVAILABLE";
+        }
+        if (live) state = ready ? "running" : "starting";
+      }
+      await source.start(m => receive(m, token, source), event => membership(event, token), connectionChanged);
       if (generation !== token) return;
       bot = source.botName() ?? bot;
       live = true;
-      state = "running";
-      code = null;
+      state = ready ? "running" : "starting";
+      if (!ready && code === null) {
+        readyDeadline = clock.setTimeout(() => {
+          if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
+          readyDeadline = undefined;
+        }, 15_000);
+      }
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
     } catch (error) {
@@ -419,6 +444,7 @@ export function createRuntime(deps: Dependencies) {
         logDiagnostic("INTERNAL", { operation: name });
       }
     }
+    clearReadyDeadline();
     groups?.stop();
     groups = undefined;
     const closed = channel?.stop();
@@ -466,6 +492,7 @@ export function createRuntime(deps: Dependencies) {
     return mutations.run(() => { active(); return operation(); });
   }
   async function verify(input: ProbeInput) {
+    validateAppId(input.appId);
     const saved = input.appSecret === undefined ? await readAppSecret(deps.root) : null;
     const appSecret = input.appSecret ?? (saved?.appId === input.appId ? saved.appSecret : undefined);
     if (!appSecret) throw new UserFacingError("SECRET_REQUIRED");

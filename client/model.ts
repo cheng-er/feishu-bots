@@ -30,8 +30,24 @@ export function agentOptions(rows: readonly { agentId: string; title: string | n
 }
 export const newestFirst = <Row extends { boundAt: string }>(rows: readonly Row[]) =>
   [...rows].sort((left, right) => Date.parse(right.boundAt) - Date.parse(left.boundAt));
-export function bindingTime(timestamp: string, locale: string) {
-  return new Intl.DateTimeFormat(locale, {year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit"}).format(new Date(timestamp));
+export function bindingTime(timestamp: string, locale: string, timeZone?: string) {
+  return new Intl.DateTimeFormat(locale, {timeZone, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit"}).format(new Date(timestamp));
+}
+function luminance(hex: string) {
+  const linear = (offset: number) => {
+    const srgb = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(1) + 0.7152 * linear(3) + 0.0722 * linear(5);
+}
+export function destructiveText(colors: {statusDanger: string; accentForeground: string; surface0: string; foreground: string}) {
+  const background = luminance(colors.statusDanger);
+  const contrast = (color: string) => {
+    const text = luminance(color);
+    return (Math.max(background, text) + 0.05) / (Math.min(background, text) + 0.05);
+  };
+  return [colors.accentForeground, colors.surface0, colors.foreground]
+    .reduce((best, color) => contrast(color) > contrast(best) ? color : best);
 }
 export const canPair = (agentId: string, busy: boolean, remaining: number) => !!agentId && !busy && remaining === 0;
 export function credentialInput(appId: string, secret: string, savedId?: string | null) {

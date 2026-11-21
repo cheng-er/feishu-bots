@@ -33,3 +33,8 @@
 
 - Hermes 检查只走客户端本地导入图。占位页只引文案，未接 RPC 时不会触达共享错误类；设置页接入契约后该类会被检出。错误类放在 server/core，确保纯配对逻辑也能引用，具体文案仍由客户端按错误码选择。
 - Paseo 0.16.2 中服务端显示 running，不代表设置页可以渲染。addSettingsScreen 的安装级上下文含 RPC、Paseo API、翻译，但在实际 WebUI 中没有 agent 状态源，useAgents 报 “Plugin state hooks must run inside a plugin host”。仅编译客户端、验证注册或替身测试无法发现；必须在真实插件详情页挂载验证。 解决：通过服务端 handler 的 context.paseo.agents.list 分页查询，以普通 RPC 提供给设置页；合成 agent 已在真实选择器出现。
+
+| 现象 | 根因 | 修复 | 验证 |
+|---|---|---|---|
+| 飞书网络被阻断，设置页却显示运行中 | SDK 的 start 发起异步握手后返回。网络错和端点返回 1000040343 都由 SDK 重试，首连时没有 ready 回调 | 监听当前 socket 的就绪、断线和失败回调，首连等待 15 秒再显示网络提示 | F2-C-C1-C3-real-sdk-blocked、internal-error 和 terminal 使用真实 WSClient 与本地 HTTP 桩 |
+| App ID 格式错误，点击重新连接也没有报错 | SDK 检查 App ID 时静默返回，没有连接回调 | 启动、测试和保存前检查长连接格式，旧文件仍可显示和移除 | F2-C-C2-invalid-id-start-test-save 检查 FEISHU_AUTH、请求次数和磁盘内容 |

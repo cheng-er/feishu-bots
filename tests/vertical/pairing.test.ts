@@ -22,7 +22,7 @@ const added = "im.chat.member.bot.added_v1", deleted = "im.chat.member.bot.delet
 async function fixture(t: TestContext, options: { secret?: boolean; full?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "feishu-pair-"));
   const clock = new FakeClock(), lark = new FakeLark(), paseo = new FakePaseo(clock);
-  if (options.secret !== false) await writeAppSecret(root, { appId: "test", appSecret: "example" });
+  if (options.secret !== false) await writeAppSecret(root, { appId: "cli_0000000000000001", appSecret: "example" });
   if (options.full) {
     const store = new StateStore({ root });
     await store.load();

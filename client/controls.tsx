@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
+import { destructiveText } from "./model.ts";
 import { useMessages } from "./messages.ts";
 
 export type Colors = PluginHostProps["theme"]["colors"];
@@ -15,7 +16,7 @@ export function Button({ colors, label, onPress, onWidth, disabled, kind = "seco
     style={({ pressed }) => ({ minHeight: 36, justifyContent: "center", alignItems: "center", borderRadius: 8, paddingHorizontal: 14,
       paddingVertical: 7, borderWidth: 1, borderColor: kind === "primary" ? colors.accent : kind === "destructive" ? colors.statusDanger : colors.border,
       backgroundColor: kind === "primary" ? colors.accent : kind === "destructive" ? colors.statusDanger : colors.surface1, opacity: disabled ? 0.48 : pressed ? 0.75 : 1 })}>
-    <Text style={{ fontSize: 14, fontWeight: "600", color: kind === "primary" || kind === "destructive" ? colors.accentForeground : kind === "danger" ? colors.statusDanger : colors.foreground }}>{label}</Text>
+    <Text style={{ fontSize: 14, fontWeight: "600", color: kind === "destructive" ? destructiveText(colors) : kind === "primary" ? colors.accentForeground : kind === "danger" ? colors.statusDanger : colors.foreground }}>{label}</Text>
   </Pressable>;
 }
 export function Notice({ children, color }: { children: ReactNode; color: string }) {

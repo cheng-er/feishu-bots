@@ -9,7 +9,7 @@ import { UserFacingError } from "../../server/core/errors.ts";
 import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 
-const credentials = { appId: "test", appSecret: "test" };
+const credentials = { appId: "cli_0000000000000001", appSecret: "test" };
 const text = "  @_user_1 Hello\n@_user_2! ";
 function event(type = "text", content: object = { text }) {
   return {

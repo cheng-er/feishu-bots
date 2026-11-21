@@ -5,6 +5,12 @@ import { normalizeEvent, normalizeMembership } from "./normalize.ts";
 import type { LarkModule } from "./runtime-loader.ts";
 
 type Credentials = { appId: string; appSecret: string };
+export type ConnectionState = "connecting" | "ready" | "lost" | "failed";
+
+export function validateAppId(appId: string) {
+  if (!/^cli_[0-9a-fA-F]{16}$/.test(appId)) throw new UserFacingError("FEISHU_AUTH");
+}
+
 type Handler = (raw: unknown) => Promise<void>;
 interface DispatcherLike {
   register(handlers: {
@@ -26,7 +32,7 @@ interface ClientLike {
 }
 export interface FeishuDeps {
   createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName"): ClientLike;
-  createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void }): WSClientLike;
+  createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void; onReconnecting?(): void; onReconnected?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
   reconnectDelaysMs?: number[];
   now?(): number;
@@ -130,7 +136,7 @@ export class FeishuChannel {
   readonly #deps: FeishuDeps;
   #client: ClientLike;
   #chatClient?: ClientLike;
-  #session?: { dispatcher: DispatcherLike; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
+  #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
   #openId: string | null = null;
@@ -158,14 +164,16 @@ export class FeishuChannel {
   async start(
     onMessage: (m: NormalizedMessage) => Promise<void>,
     onMembership?: (event: MembershipEvent) => Promise<void>,
+    onConnection?: (state: ConnectionState) => void,
   ): Promise<void> {
+    validateAppId(this.#cred.appId);
     if (this.#session) throw new UserFacingError("INTERNAL");
     if (this.#requests.signal.aborted) {
       this.#requests = new AbortController();
       this.#client = this.#deps.createClient(this.#cred, this.#requests.signal);
     }
     this.#name = null;
-    const session = { dispatcher: this.#deps.createDispatcher(), retries: 0 };
+    const session = { dispatcher: this.#deps.createDispatcher(), onConnection, retries: 0 };
     this.#session = session;
     try {
       let id: unknown;
@@ -205,14 +213,27 @@ export class FeishuChannel {
   async #connect(): Promise<void> {
     const session = this.#session;
     if (!session) return;
-    const socket = this.#deps.createWSClient({
+    let terminal = false;
+    const current = () => this.#session === session && session.socket === socket && !terminal;
+    const ready = () => {
+      if (!current()) return;
+      session.retries = 0;
+      session.onConnection?.("ready");
+    };
+    const socket: WSClientLike = this.#deps.createWSClient({
       ...this.#cred,
-      onReady: () => { if (session.socket === socket) session.retries = 0; },
+      onReady: ready,
+      onReconnected: ready,
+      onReconnecting: () => { if (current()) session.onConnection?.("lost"); },
       onError: () => {
-        if (this.#session === session && session.socket === socket) this.#retry();
+        if (!current()) return;
+        terminal = true;
+        session.onConnection?.("failed");
+        this.#retry();
       },
     });
     session.socket = socket;
+    session.onConnection?.("connecting");
     await socket.start({ eventDispatcher: session.dispatcher });
   }
 

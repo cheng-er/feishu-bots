@@ -8,7 +8,7 @@ import { FakeLark, wireMembership } from "../fakes/fake-lark.ts";
 
 const added = "im.chat.member.bot.added_v1";
 const deleted = "im.chat.member.bot.deleted_v1";
-const credentials = { appId: "test", appSecret: "test" };
+const credentials = { appId: "cli_0000000000000001", appSecret: "test" };
 const unexpectedMessage = async () => assert.fail("membership delivered as message");
 
 test("M1-real-sdk-flattens-v2-membership", async () => {

@@ -32,7 +32,7 @@ async function fixture(t: TestContext, options: { secret?: boolean; corrupt?: bo
   } });
   const file = join(root,"state.json");
   if (options.corrupt) await writeFile(file,"{!");
-  if (options.secret !== false) await writeAppSecret(root,{appId:"synthetic",appSecret:"example"});
+  if (options.secret !== false) await writeAppSecret(root,{appId: "cli_0000000000000002",appSecret:"example"});
   paseo.receipts = options.receipts ?? true;
   let connects = 0;
   const make = () => createRuntime({home,root,clock,connect:async () => {

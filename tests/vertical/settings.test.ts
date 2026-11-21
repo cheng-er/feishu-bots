@@ -19,7 +19,7 @@ import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
 import { wireEvent } from "../fakes/fake-lark.ts";
 
-const appId = "cli_example";
+const appId = "cli_0000000000000003";
 const success = { ok: true, botName: "Test bot" };
 const failure = (code: string) => ({ ok: false, code });
 async function until(check: () => boolean) {
@@ -92,7 +92,7 @@ test("F2-A-V1-A1-A2-A3-A4-A5-A8-secret-lifecycle", async t => {
   await f.ready();
   assert.deepEqual(await f.rpc("credentials.get"), { ...success, configured: true, appId, secretHint: secret.slice(-4) });
   assert.deepEqual(await f.rpc("credentials.test", { appId }), success);
-  assert.deepEqual(await f.rpc("credentials.test", { appId: "cli_other" }), failure("SECRET_REQUIRED"));
+  assert.deepEqual(await f.rpc("credentials.test", { appId: "cli_0000000000000004" }), failure("SECRET_REQUIRED"));
   const file = await readFile(f.secretFile, "utf8");
   assert.equal(JSON.parse(file).appSecret, secret);
   assert.ok(f.lark.requests.some(req => req.data.app_secret === secret));
@@ -180,7 +180,7 @@ test("F2-A-V1-A3-A5-three-saves-ordered", async t => {
   const f = await setup(t);
   const completions: number[] = [];
   const first = { appId, appSecret: "first" };
-  const last = { appId: "cli_last", appSecret: "last" };
+  const last = { appId: "cli_0000000000000005", appSecret: "last" };
   const results = await Promise.all([first, { appId }, last].map(async (input, i) => {
     const result = await f.rpc("credentials.save", input);
     completions.push(i);
@@ -199,9 +199,9 @@ test("F2-A-V1-A1-A4-A5-mixed-mutations-see-previous-disk-state", async t => {
     f.rpc("credentials.save", { appId })]);
   assert.deepEqual(results, [{ ok: true, removed: true }, { ok: true }, failure("SECRET_REQUIRED")]);
   f.lark.info = () => ({ body: { code: 0, bot: { open_id: "other" } } });
-  assert.deepEqual(await f.rpc("credentials.save", { appId: "cli_new", appSecret: "another" }), { ok: true, botName: null });
+  assert.deepEqual(await f.rpc("credentials.save", { appId: "cli_0000000000000006", appSecret: "another" }), { ok: true, botName: null });
   await f.ready();
-  assert.deepEqual(await f.rpc("credentials.get"), { ok: true, configured: true, appId: "cli_new", secretHint: null, botName: null });
+  assert.deepEqual(await f.rpc("credentials.get"), { ok: true, configured: true, appId: "cli_0000000000000006", secretHint: null, botName: null });
   assert.equal((await f.rpc("status")).bindings, 1);
 });
 
@@ -340,7 +340,7 @@ test("F2-A-V1-A7-D2-same-key-same-body-after-host-reload", async t => {
 
 test("F2-A-G1-test-name-belongs-to-saved-application", async t => {
   const f = await setup(t, { configured: true });
-  const other = { appId: "cli_other", appSecret: "other" };
+  const other = { appId: "cli_0000000000000004", appSecret: "other" };
   f.lark.info = () => ({ body: { code: 0, bot: { app_name: "Other", open_id: "bot" } } });
   assert.deepEqual(await f.rpc("credentials.test", other), { ok: true, botName: "Other" });
   assert.deepEqual(await f.rpc("credentials.get"), { ...success, configured: true, appId, secretHint: null });
