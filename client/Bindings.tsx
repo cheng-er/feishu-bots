@@ -6,7 +6,7 @@ import { bindingsRemove, pairingCancel, pairingCreate } from "../shared/contract
 import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
 import { type Dashboard, useAction } from "./hooks.ts";
 import { messages } from "./messages.ts";
-import { agentOptions, bindingTime, canPair, countdown, errorKey, newestFirst, secondsLeft, shortId } from "./model.ts";
+import { agentOptions, bindingTime, canPair, countdown, errorKey, newestFirst, pairingHint, secondsLeft, shortId } from "./model.ts";
 
 type List = NonNullable<Dashboard["list"]["value"]>;
 type Code = { agentId: string; pairCode: string; expiresAt: string; previous?: List };
@@ -14,6 +14,7 @@ type Code = { agentId: string; pairCode: string; expiresAt: string; previous?: L
 export function Bindings({ data, colors, compact }: { data: Dashboard; colors: Colors; compact: boolean }) {
   const { t, locale } = useTranslation(messages), toast = useToast();
   const connected = data.connection.value?.state === "running";
+  const hint = pairingHint(connected, data.credentials.value?.configured === true);
   const groups = agentOptions(data.agents.value?.agents ?? []);
   const names = new Map(groups.map(group => [group.key, group.title ?? shortId(group.key)]));
   const [choice, setChoice] = useState("");
@@ -61,7 +62,7 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
           onPress={() => void run("generate", () => create({ agentId: selected }), result => {
             setNow(Date.now()); setCode({ agentId: selected, pairCode: result.pairCode, expiresAt: result.expiresAt, previous: list });
           })} />}</Actions>
-      {!connected && <Notice color={colors.foregroundMuted}>{t("connectFirst")}</Notice>}
+      {hint && <Notice color={colors.foregroundMuted}>{t(hint)}</Notice>}
       {problem && <Notice color={colors.statusDanger}>{t(errorKey(problem))}</Notice>}
     </View></SettingsCard></SettingsSection>
     <SettingsSection title={t("bindingsTitle", { total: list ? rows.length : "—" })}><SettingsCard>

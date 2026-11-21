@@ -52,11 +52,11 @@ export function createRuntime(deps: Dependencies) {
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
+
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
-    let currentCode = code;
-    if (state === "starting" && code === "PASEO_UNAVAILABLE") currentCode = null;
-    if (state === "running" && port?.connected) currentCode = port.connected() ? null : "PASEO_UNAVAILABLE";
+    const currentCode = state === "running" && port?.connected
+      ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
     return { state, code: currentCode, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
@@ -371,10 +371,10 @@ export function createRuntime(deps: Dependencies) {
       const connection = await connectWithRetry(session.signal);
       if (generation !== token) { await connection.close(); return; }
       port = connection;
+      code = null;
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
       if (generation !== token) return;
       failure = "FEISHU_UNAVAILABLE";
-      code = null;
       const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps());
       if (generation !== token) return;
       channel = source;

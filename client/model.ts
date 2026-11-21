@@ -49,6 +49,10 @@ export function destructiveText(colors: {statusDanger: string; accentForeground:
   return [colors.accentForeground, colors.surface0, colors.foreground]
     .reduce((best, color) => contrast(color) > contrast(best) ? color : best);
 }
+export function pairingHint(connected: boolean, configured: boolean) {
+  if (connected) return null;
+  return configured ? "pairWhenConnected" : "connectFirst";
+}
 export const canPair = (agentId: string, busy: boolean, remaining: number) => !!agentId && !busy && remaining === 0;
 export function credentialInput(appId: string, secret: string, savedId?: string | null) {
   if (!AppIdSchema.safeParse(appId).success) return null;

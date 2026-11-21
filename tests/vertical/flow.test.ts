@@ -317,7 +317,7 @@ test("F2-C-C3-D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
   for (const [i,delay] of [5000,10000,20000,40000,60000,60000,60000,60000,60000,60000].entries()) {
     await f.until(() => f.connects === i+1 && f.clock.pending > 0);
     assert.equal(f.runtime.status().state,"starting");
-    assert.equal(f.runtime.status().code,null);
+    assert.equal(f.runtime.status().code,"PASEO_UNAVAILABLE");
     await assert.rejects(f.runtime.pairing.create("agent"), {code:"PASEO_UNAVAILABLE"});
     assert.equal(warnings.mock.callCount(),elapsed < 300000 ? 1 : 2);
     f.clock.advance(delay-1); assert.equal(f.connects,i+1);
@@ -326,6 +326,28 @@ test("F2-C-C3-D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
   await start;
   assert.equal(f.lark.started,1); assert.equal(f.runtime.status().state,"running");
   assert.equal(f.runtime.status().code,null);
+});
+test("F2-C-G1-Paseo-recovers-before-Feishu-ready", async t => {
+  const f = await fixture(t, {connectFailures:1, deferStart:true});
+  f.lark.autoReady = false;
+  const receipts = Promise.withResolvers<boolean>();
+  const check = t.mock.method(f.paseo, "receiptsSupported", () => receipts.promise);
+  const start = f.runtime.start();
+  try {
+    await f.until(() => f.connects === 1 && f.clock.pending > 0);
+    assert.equal(f.runtime.status().code, "PASEO_UNAVAILABLE");
+    f.clock.advance(5000);
+    await f.until(() => check.mock.callCount() === 1);
+    assert.equal(f.runtime.status().code, null);
+  } finally {
+    receipts.resolve(true);
+  }
+  await start;
+  f.clock.advance(14999);
+  assert.equal(f.runtime.status().state, "starting");
+  assert.equal(f.runtime.status().code, null);
+  f.clock.advance(1);
+  assert.equal(f.runtime.status().code, "FEISHU_UNAVAILABLE");
 });
 test("D2-G6-stop-during-retry-and-restart-from-error", async t => {
   const f = await fixture(t,{connectFailures:1,deferStart:true,receipts:false});

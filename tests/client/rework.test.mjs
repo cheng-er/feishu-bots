@@ -49,6 +49,24 @@ test("F2-C-C5-invalidate-clears-live-timer", async () => {
   assert.equal(timers(), before);
   await pending;
 });
+test("F2-C-G2-successful-read-clears-live-timer", async () => {
+  const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length;
+  const before = timers();
+  const read = Promise.withResolvers();
+  const results = [];
+  const reader = createReader(() => read.promise, value => results.push(value));
+  const pending = reader.refresh();
+  assert.equal(timers(), before + 1);
+  read.resolve({ok:true});
+  await pending;
+  assert.deepEqual(results, [{ok:true}]);
+  assert.equal(timers(), before);
+});
+test("F2-C-U2-pairing-hint-by-connection-and-credentials", () => {
+  assert.equal(model.pairingHint(false, true), "pairWhenConnected");
+  assert.equal(model.pairingHint(false, false), "connectFirst");
+  assert.equal(model.pairingHint(true, true), null);
+});
 test("F2-C-C6-host-palettes", () => {
   const light = {statusDanger:"#9d433b",accentForeground:"#ffffff",surface0:"#ffffff",foreground:"#1a1a1e"};
   const dark = {statusDanger:"#d8847b",accentForeground:"#ffffff",surface0:"#181B1A",foreground:"#fafafa"};
@@ -99,6 +117,17 @@ test("F2-B-R1-G3-generate-requires-connection", () => {
   const {render,data} = surface();
   const generate = () => render("Bindings").find(props=>props.label === "generate");
   assert.equal(generate().disabled,true); data.connection.value.state="running"; assert.equal(generate().disabled,false);
+});
+test("F2-C-U2-bindings-show-saved-credentials-hint", () => {
+  const {render, data} = surface();
+  const hints = () => render("Bindings").map(props => props.children)
+    .filter(text => text === "connectFirst" || text === "pairWhenConnected");
+  assert.deepEqual(hints(), ["connectFirst"]);
+  data.credentials.value.configured = true;
+  data.connection.value.state = "starting";
+  assert.deepEqual(hints(), ["pairWhenConnected"]);
+  data.connection.value.state = "running";
+  assert.deepEqual(hints(), []);
 });
 test("F2-B-R1-G9-truncation-notice", () => {
   const {render,data} = surface(); const shown = () => render("Bindings").some(props=>props.children==="agentLimit");
