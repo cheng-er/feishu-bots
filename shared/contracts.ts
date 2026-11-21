@@ -101,3 +101,17 @@ export const connectionRestart = defineRpc({
   input: z.object({}).strict(),
   output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true) }).strict(), failure]),
 });
+
+// F2 ruling 2: the settings surface has no client state-hook context, so the agent picker
+// reads agents through the server. Unarchived agents of this host, most recently updated first.
+export const AgentRowSchema = z.object({ agentId: id, title: z.string().max(200).nullable(),
+  cwd: z.string().max(500).nullable() }).strict();
+
+export const agentsList = defineRpc({
+  name: "agents.list",
+  input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), agents: z.array(AgentRowSchema).max(500), truncated: z.boolean() }).strict(),
+    failure,
+  ]),
+});
