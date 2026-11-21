@@ -26,3 +26,7 @@
 | token 业务拒绝被当成网络故障 | 缺 tenant_access_token 时 SDK 将 code 写进普通 Error 的固定前缀；HTTP 失败则保留 Axios 错误 | 按阶段及状态分类，仅将封闭错误码交给 RPC | F2-A-V1-A2-token 系列与 info 系列使用真实 SDK 解析 JSON |
 | 群名查询在列表返回后仍在占用连接 | 列表等待截止和后台请求取消属于两个生命周期 | 每次列表单独限时；会话停止时撤销 HTTP 请求、排队任务和列表等待 | F2-A-V1-A6-cache-ttl-partial-deadline-concurrency-and-abort |
 | 派发结果不确定时，切换语言并重载后，同一 messageId 的重试正文发生变化 | 每次派发都按当前群消息语言重新拼接 inbound 前缀 | 首发和重试统一使用 en.inbound | F2-A-V1-A7-D2-same-key-same-body-after-host-reload 比对两次发送的 messageId 和完整正文；F2-A-V1-A7-language-applies-to-next-notice-and-fixed-reply 核对两种语言下的群内文案和英文前缀 |
+| 测试另一应用后，连接页显示原应用 ID 和另一机器人的名字 | 测试成功就改写了共享的 botName | 仅为当前已保存的 App ID 更新名字，其他名字随本次测试返回 | F2-A-G1-test-name-belongs-to-saved-application |
+| 宿主读取语言偏好一直未返回，连接停在 starting | 启动在建连前无限期等待读取结果 | 用会话时钟限时两秒，超时回退英文并保留订阅，stop 取消等待 | F2-A-G2-initial-read-deadline-updates-and-stop |
+| 多个群名查询失败或被 stop 中止时，每个请求都输出诊断 | SDK 在 chat.get 的异常路径调用普通 client 的 logger | 群名查询复用本会话专用的静默 client | F2-A-G3-chat-errors-and-stop-aborts-are-quiet |
+| 飞书成功返回空群名，一分钟后列表又发起查询 | 以名字是否为空判断请求成功 | 按请求结果选择缓存时长，成功空名也缓存十分钟 | F2-A-G4-empty-success-cached-for-ten-minutes |

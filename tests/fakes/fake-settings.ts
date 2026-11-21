@@ -6,6 +6,7 @@ type State = Awaited<ReturnType<PreferenceSource["read"]>>;
 export class FakeSettings {
   state: State;
   readError?: Error;
+  readGate?: Promise<State>;
   listeners = new Set<(state: State) => void>();
   constructor(locale: Locale = "en") {
     this.state = { status: "ready", revision: "1", values: { locale } };
@@ -16,7 +17,7 @@ export class FakeSettings {
     return {
       read: async () => {
         if (this.readError) throw this.readError;
-        return this.state;
+        return this.readGate ?? this.state;
       },
       subscribe: listener => {
         this.listeners.add(listener);

@@ -245,7 +245,7 @@ test("F2-A-V1-A6-cache-ttl-partial-deadline-concurrency-and-abort", async t => {
         gates.set(id, () => { req.signal.removeEventListener("abort", abort); resolve(); });
         req.signal.addEventListener("abort", abort, { once: true });
       });
-      return { body: { code: 0, data: { name: id === "group1" ? "" : "name " + id } } };
+      return { body: id === "group1" ? { code: 42 } : { code: 0, data: { name: "name " + id } } };
     } finally { active--; }
   };
   const list = () => f.rpc("bindings.list");
@@ -336,4 +336,95 @@ test("F2-A-V1-A7-D2-same-key-same-body-after-host-reload", async t => {
   } finally {
     await reloaded.dispose();
   }
+});
+
+test("F2-A-G1-test-name-belongs-to-saved-application", async t => {
+  const f = await setup(t, { configured: true });
+  const other = { appId: "cli_other", appSecret: "other" };
+  f.lark.info = () => ({ body: { code: 0, bot: { app_name: "Other", open_id: "bot" } } });
+  assert.deepEqual(await f.rpc("credentials.test", other), { ok: true, botName: "Other" });
+  assert.deepEqual(await f.rpc("credentials.get"), { ...success, configured: true, appId, secretHint: null });
+  f.lark.info = () => ({ body: { code: 0, bot: { app_name: "Renamed", open_id: "bot" } } });
+  assert.deepEqual(await f.rpc("credentials.test", { ...other, appId }), { ok: true, botName: "Renamed" });
+  assert.equal((await f.rpc("credentials.get")).botName, "Renamed");
+  f.lark.info = () => ({ body: { code: 0, bot: { app_name: "Other", open_id: "bot" } } });
+  assert.deepEqual(await f.rpc("credentials.save", other), { ok: true, botName: "Other" });
+  await f.ready();
+  assert.equal((await f.rpc("credentials.get")).botName, "Other");
+  await f.rpc("credentials.clear");
+  await f.runtime.start();
+  await f.rpc("credentials.test", other);
+  assert.equal((await f.rpc("credentials.get")).botName, null);
+});
+
+test("F2-A-G2-initial-read-deadline-updates-and-stop", async t => {
+  const settings = new FakeSettings("zh-CN");
+  const f = await setup(t, { settings, configured: true });
+  await f.runtime.stop();
+  const gate = Promise.withResolvers<typeof settings.state>();
+  settings.readGate = gate.promise;
+  const warn = t.mock.method(console, "warn", () => {});
+  const startup = f.runtime.start();
+  f.clock.advance(1999);
+  await tick();
+  assert.equal(f.runtime.status().state, "starting");
+  assert.equal(warn.mock.callCount(), 0);
+  f.clock.advance(1);
+  await tick();
+  assert.equal(warn.mock.callCount(), 1, "hung initial read must time out at 2000ms");
+  await startup;
+  assert.equal(f.runtime.status().state, "running");
+  f.paseo.response = " ";
+  await f.message("fallback");
+  assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, en.empty);
+  settings.change({ status: "ready", revision: "2", values: { locale: "zh-CN" } });
+  gate.resolve({ status: "ready", revision: "1", values: { locale: "en" } });
+  await f.message("subscribed");
+  assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, zhCN.empty);
+  await f.runtime.stop();
+  settings.readGate = new Promise(() => {});
+  const next = f.runtime.start();
+  await f.runtime.stop();
+  await next;
+  f.clock.advance(2000);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(f.clock.pending, 0);
+  assert.equal(settings.listeners.size, 0);
+});
+
+test("F2-A-G3-chat-errors-and-stop-aborts-are-quiet", async t => {
+  const f = await setup(t, { configured: true, chats: 3 });
+  const warn = t.mock.method(console, "warn", () => {});
+  f.lark.chat = () => ({ status: 503, body: { code: 1 } });
+  const rows = (await f.rpc("bindings.list")).bindings;
+  assert.deepEqual(rows.map(row => row.chatName), [null, null, null]);
+  const failures = warn.mock.callCount();
+  f.clock.advance(60_000);
+  let inflight = 0;
+  f.lark.chat = req => new Promise((_, reject) => {
+    inflight++;
+    req.signal.addEventListener("abort", () => reject(Error("cancelled")), { once: true });
+  });
+  const list = f.rpc("bindings.list");
+  await until(() => inflight === 3);
+  await f.runtime.stop();
+  await list;
+  await tick();
+  assert.deepEqual({ failures, aborted: warn.mock.callCount() - failures }, { failures: 0, aborted: 0 });
+});
+
+test("F2-A-G4-empty-success-cached-for-ten-minutes", async t => {
+  const f = await setup(t, { configured: true });
+  let calls = 0;
+  f.lark.chat = () => ({ body: { code: 0, data: { name: ++calls === 1 ? "" : "Group" } } });
+  const name = async () => (await f.rpc("bindings.list")).bindings[0].chatName;
+  assert.equal(await name(), null);
+  f.clock.advance(60_000);
+  assert.equal(await name(), null);
+  f.clock.advance(539_999);
+  assert.equal(await name(), null);
+  assert.equal(calls, 1);
+  f.clock.advance(1);
+  assert.equal(await name(), "Group");
+  assert.equal(calls, 2);
 });

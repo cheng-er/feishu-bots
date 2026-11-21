@@ -12,8 +12,11 @@ export function chatNames(source: FeishuChannel, clock: TimerClock & { now(): st
       const [id, done] = queue.entries().next().value!;
       queue.delete(id);
       active++;
-      void source.chatName(id).catch(() => null).then(name => {
-        if (!stopped.signal.aborted) cache.set(id, { name, expires: Date.parse(clock.now()) + (name ? 600_000 : 60_000) });
+      void source.chatName(id).then(
+        name => ({ name, ttl: 600_000 }),
+        () => ({ name: null, ttl: 60_000 }),
+      ).then(({ name, ttl }) => {
+        if (!stopped.signal.aborted) cache.set(id, { name, expires: Date.parse(clock.now()) + ttl });
         pending.delete(id);
         active--;
         done();

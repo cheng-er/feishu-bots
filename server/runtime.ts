@@ -352,7 +352,7 @@ export function createRuntime(deps: Dependencies) {
   async function startSession(token: number) {
     let failure: ErrorCode = "INTERNAL";
     try {
-      await prefs.start();
+      await prefs.start(session.signal, clock);
       if (generation !== token) return;
       await store.load();
       if (generation !== token) return;
@@ -492,7 +492,17 @@ export function createRuntime(deps: Dependencies) {
     async test(input: ProbeInput) {
       const version = credentialVersion;
       const { name } = await verify(input);
-      if (version === credentialVersion) bot = name;
+      // An explicit probe can succeed even when the local credentials need repair.
+      let matchesSavedApp = input.appSecret === undefined; // verify already matched the stored ID in this case.
+      if (!matchesSavedApp) {
+        try {
+          matchesSavedApp = (await readAppSecret(deps.root))?.appId === input.appId;
+        } catch (error) {
+          if (!(error instanceof UserFacingError && error.code === "STORE_CORRUPT")) throw error;
+        }
+      }
+      active();
+      if (matchesSavedApp && version === credentialVersion) bot = name;
       return { botName: name };
     },
     save: (input: ProbeInput) => enqueue(async () => {

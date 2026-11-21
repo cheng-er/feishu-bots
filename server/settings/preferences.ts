@@ -1,6 +1,7 @@
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import { PreferencesSchema, type Locale } from "../../shared/settings.ts";
 import { logDiagnostic } from "../diag/log.ts";
+import { wait, type TimerClock } from "../paseo/deadline.ts";
 
 export type PreferenceSource = PluginSettings<typeof PreferencesSchema>;
 
@@ -22,15 +23,20 @@ export function watchPreferences(source?: PreferenceSource) {
   }
   return {
     locale: () => locale,
-    async start() {
+    async start(signal: AbortSignal, clock: TimerClock) {
       if (!source || subscription) return;
       const initial = ++version;
       subscription = source.subscribe(state => { version++; apply(state); });
+      const deadline = new AbortController();
       try {
-        const state = await source.read();
+        const read = source.read();
+        const timeout = wait(2000, AbortSignal.any([signal, deadline.signal]), clock).then(() => undefined);
+        const state = await Promise.race([read, timeout]);
         if (version === initial) apply(state);
       } catch {
         if (version === initial) apply();
+      } finally {
+        deadline.abort();
       }
     },
     async stop() {

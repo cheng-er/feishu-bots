@@ -25,7 +25,7 @@ interface ClientLike {
   }): Promise<unknown> } } };
 }
 export interface FeishuDeps {
-  createClient(cred: Credentials, signal?: AbortSignal): ClientLike;
+  createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName"): ClientLike;
   createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
   reconnectDelaysMs?: number[];
@@ -60,7 +60,11 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
   };
   return {
-    createClient: (cred, signal) => new lark.Client({ ...cred, ...options, cache: new lark.DefaultCache(), httpInstance: transport(signal) }),
+    createClient: (cred, signal, purpose) => new lark.Client({
+      ...cred, ...options,
+      logger: purpose === "chatName" ? { ...options.logger, error: () => {} } : options.logger,
+      cache: new lark.DefaultCache(), httpInstance: transport(signal),
+    }),
     createWSClient: cred => new lark.WSClient({ ...cred, ...options }),
     createDispatcher: () => new lark.EventDispatcher(options),
   };
@@ -125,6 +129,7 @@ export class FeishuChannel {
   readonly #cred: Credentials;
   readonly #deps: FeishuDeps;
   #client: ClientLike;
+  #chatClient?: ClientLike;
   #session?: { dispatcher: DispatcherLike; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
@@ -139,9 +144,11 @@ export class FeishuChannel {
   botName() { return this.#name; }
 
   async chatName(chatId: string) {
-    const result = fields(await this.#client.im.v1.chat?.get({ path: { chat_id: chatId } }));
+    this.#chatClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "chatName");
+    const result = fields(await this.#chatClient.im.v1.chat?.get({ path: { chat_id: chatId } }));
+    if (result.code !== 0) throw new UserFacingError("FEISHU_REJECTED");
     const name = fields(result.data).name;
-    return result.code === 0 && typeof name === "string" && name.trim() ? name.slice(0, 200) : null;
+    return typeof name === "string" && name.trim() ? name.slice(0, 200) : null;
   }
 
   botOpenId(): string | null {
@@ -235,6 +242,7 @@ export class FeishuChannel {
   async stop(): Promise<void> {
     const session = this.#session;
     this.#requests.abort();
+    this.#chatClient = undefined;
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
