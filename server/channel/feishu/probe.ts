@@ -1,4 +1,4 @@
-import { UserFacingError } from "../../../shared/errors.ts";
+import { UserFacingError } from "../../core/errors.ts";
 import type { Credentials } from "../../store/secret-store.ts";
 import type { TimerClock } from "../../paseo/deadline.ts";
 import { botName, fields, type FeishuDeps } from "./feishu-channel.ts";

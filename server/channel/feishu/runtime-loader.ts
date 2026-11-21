@@ -1,5 +1,5 @@
 import type * as Lark from "@larksuiteoapi/node-sdk";
-import { UserFacingError } from "../../../shared/errors.ts";
+import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 
 export type LarkModule = typeof Lark;

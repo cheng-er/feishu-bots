@@ -1,4 +1,4 @@
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../core/errors.ts";
 
 export interface TimerClock {
   setTimeout(fn: () => void, ms: number): unknown;

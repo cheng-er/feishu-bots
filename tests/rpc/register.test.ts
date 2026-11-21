@@ -6,7 +6,7 @@ import { readAppSecret, writeAppSecret } from "../../server/store/secret-store.t
 import assert from "node:assert/strict";
 import test from "node:test";
 import { pairingCreate, pairingCancel, bindingsList, bindingsRemove, status } from "../../shared/contracts.ts";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../../server/core/errors.ts";
 import { registerRpc, registerPairing, registerStatus } from "../../server/rpc/register.ts";
 
 const running = { state: "running", code: null, bindings: 1, pendingJobs: 0 } as const;

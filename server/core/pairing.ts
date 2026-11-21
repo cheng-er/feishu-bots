@@ -1,4 +1,4 @@
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "./errors.ts";
 import type { Binding, Pairing, PairLock, PluginState } from "../../shared/state.ts";
 import type { Mention, NormalizedMessage } from "./types.ts";
 

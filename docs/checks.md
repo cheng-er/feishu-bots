@@ -15,6 +15,7 @@ node scripts/check.mjs --root . --rule IMPORT
 | ID | 检查内容与原因 | 违规时怎么改 | 例外 |
 | --- | --- | --- | --- |
 | LAYOUT | 根代码仅两个入口，产品代码仅在 server、client、shared。tests、scripts、docs 不得从入口可达，以免开发代码进入宿主包。 | 将实现移到对应层，从入口移除开发依赖。 | 按违规文件登记 |
+| HERMES | 从客户端入口沿本地依赖图检查，禁止 class 声明、class 表达式和正则字面量的 v 标志。 | 将仅服务端使用的类移到 server，或改用函数及 Hermes 支持的正则。 | 按违规文件登记 |
 | IMPORT | 遍历两个入口的本地导入、再导出、字面量动态导入和 require；也检查尚未装配的产品源码。避免服务端依赖污染客户端或纯逻辑。 | client 仅用 client/shared、react、react-native、zod、SDK 根及 client、client/ui、client/react-native；shared 仅用 shared、zod、SDK 根；server/core 仅用 core、shared、zod；其他 server 不导入 client，SDK 仅限根、server、server/provider、server/usage、server/acp。仅 server/paseo/ 还可导入 @getpaseo/client 根入口和 /node。拆分公共契约或向 core 注入值。使用可解析的字面量模块路径。 | 按导入方登记 |
 | SDK-PUBLIC | Paseo 导入必须命中显式插件允许清单（见 IMPORT），server/paseo/ 允许 @getpaseo/client 和 @getpaseo/client/node，内部子路径一律禁止；不自动信任 SDK 的 exports；client/host、internal、dist、daemon-client、DaemonClient 和 invokePluginRpc 不是插件公共接口。 | 使用公共 SDK 上下文、RPC 契约与公开子路径。 | 按调用方登记 |
 | LARK-LOADER | SDK 值依赖会加载运行时代码；只有 server/channel/feishu/runtime-loader.ts 可在函数内装载它。类型依赖不触发装载，但仍须遵守 IMPORT。 | 在 loadLark() 中动态导入；类型只用声明级 import type / export type，不用行内 type；其他模块用 import type 或接收适配器。 | 按导入方登记 |
@@ -59,4 +60,4 @@ node scripts/check.mjs --root . --rule IMPORT
 
 产品代码不使用 process.getBuiltinModule、process.binding、module.require 或 createRequire；仅 server/channel/feishu/runtime-loader.ts 可用 createRequire。
 
-client/native.d.ts 是临时类型桩：宿主提供 React Native，本插件仅为 View/Text 声明最小类型以保持客户端依赖隔离。采用正式 RN 类型时移除该桩。
+客户端类型使用精确版本的 React Native 开发依赖；运行时组件由宿主提供，不打入插件。

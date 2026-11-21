@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import type { Socket } from "node:net";
 import { createFeishuDeps, FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { ignoredEventCount, normalizeEvent } from "../../server/channel/feishu/normalize.ts";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../../server/core/errors.ts";
 import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 

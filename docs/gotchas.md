@@ -30,3 +30,5 @@
 | 宿主读取语言偏好一直未返回，连接停在 starting | 启动在建连前无限期等待读取结果 | 用会话时钟限时两秒，超时回退英文并保留订阅，stop 取消等待 | F2-A-G2-initial-read-deadline-updates-and-stop |
 | 多个群名查询失败或被 stop 中止时，每个请求都输出诊断 | SDK 在 chat.get 的异常路径调用普通 client 的 logger | 群名查询复用本会话专用的静默 client | F2-A-G3-chat-errors-and-stop-aborts-are-quiet |
 | 飞书成功返回空群名，一分钟后列表又发起查询 | 以名字是否为空判断请求成功 | 按请求结果选择缓存时长，成功空名也缓存十分钟 | F2-A-G4-empty-success-cached-for-ten-minutes |
+
+- Hermes 检查只走客户端本地导入图。占位页只引文案，未接 RPC 时不会触达共享错误类；设置页接入契约后该类会被检出。错误类放在 server/core，确保纯配对逻辑也能引用，具体文案仍由客户端按错误码选择。

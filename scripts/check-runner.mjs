@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { project, walk } from "./project.mjs";
 import layout from "./rules/LAYOUT.mjs";
+import hermes from "./rules/HERMES.mjs";
 import imports from "./rules/IMPORT.mjs";
 import sdkPublic from "./rules/SDK-PUBLIC.mjs";
 import larkLoader from "./rules/LARK-LOADER.mjs";
@@ -17,7 +18,7 @@ import windows from "./rules/WINDOWS.mjs";
 import { keyOf, readLedger, reconcile } from "./rules/ALLOW.mjs";
 
 const rules = {
-  LAYOUT: layout, IMPORT: imports, "SDK-PUBLIC": sdkPublic, "LARK-LOADER": larkLoader,
+  LAYOUT: layout, HERMES: hermes, IMPORT: imports, "SDK-PUBLIC": sdkPublic, "LARK-LOADER": larkLoader,
   "NO-DIRNAME": dirname, DIAG: diag, "FS-WRITE": fsWrite, I18N: i18n,
   PERSONAL: personal, PACKAGE: packaging, WINDOWS: windows, "CORE-PURE": corePure,
 };

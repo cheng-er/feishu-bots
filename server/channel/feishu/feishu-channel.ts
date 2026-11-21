@@ -1,5 +1,5 @@
 import type { MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
-import { UserFacingError } from "../../../shared/errors.ts";
+import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import { normalizeEvent, normalizeMembership } from "./normalize.ts";
 import type { LarkModule } from "./runtime-loader.ts";

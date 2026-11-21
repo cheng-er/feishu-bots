@@ -9,7 +9,7 @@ import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
 import type { MembershipEvent, NormalizedMessage } from "./core/types.ts";
 import type { Job } from "../shared/state.ts";
-import { type ErrorCode, UserFacingError } from "../shared/errors.ts";
+import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
 import { generatePairCode, hashPairCode } from "./pairing/code.ts";

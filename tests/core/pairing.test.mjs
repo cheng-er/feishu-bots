@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as core from "../../server/core/index.ts";
 import { PluginStateSchema, emptyState } from "../../shared/state.ts";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../../server/core/errors.ts";
 
 test("P1-pairing-constants", () => {
   assert.equal(core.PAIR_CODE_ALPHABET, "23456789ABCDEFGHJKLMNPQRSTUVWXYZ");

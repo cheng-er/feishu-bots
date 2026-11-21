@@ -15,13 +15,3 @@ export const errorCodes = [
 ] as const;
 
 export type ErrorCode = (typeof errorCodes)[number];
-
-export class UserFacingError extends Error {
-  readonly code: ErrorCode;
-
-  constructor(code: ErrorCode, message?: string) {
-    super(message ?? code);
-    this.name = "UserFacingError";
-    this.code = code;
-  }
-}

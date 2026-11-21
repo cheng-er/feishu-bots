@@ -107,3 +107,32 @@ test("F2-A-V1-A9-D6-R4-host-default-status-pairing-cleanup", async t => {
   for (const handler of handlers.values()) assert.deepEqual(await handler({}, {}), { ok: false, code: "STOPPED" });
   assert.ok(performance.now()-start < 2000);
 });
+
+test("F2-B-1-B2-B6-B8-B11-client-contributions-and-preferences", async () => {
+  const { outputFiles } = await build({ stdin: { contents: 'export { default } from "./index.client.tsx"; export { Preferences } from "./client/Preferences.tsx";',
+    resolveDir: fileURLToPath(new URL("../", import.meta.url)) }, bundle: true, format: "cjs", jsx: "automatic", platform: "browser",
+    external: ["@getpaseo/plugin", "@getpaseo/plugin/*", "react", "react/*", "react-native", "zod"], write: false });
+  const require = createRequire(import.meta.url), calls = [];
+  let settings;
+  const modules = { "@getpaseo/plugin": plugin, zod, "react-native": {}, "@getpaseo/plugin/client/ui": {
+    SettingsSelect: "select", Loading: "loading", SettingsAction: "action", SettingsCard: "card", SettingsSection: "section",
+  }, "@getpaseo/plugin/client": { defineTranslations: ({resources}) => ({message: key => resources.en[key]}),
+    useTranslation: () => ({ t: key => key }), useSettings: () => settings } };
+  const entry = Function("require", "const module={exports:{}};" + outputFiles[0].text + "; return module.exports;")(name => modules[name] ?? require(name));
+  let screen, command;
+  const dispose = entry.default({ addSettingsScreen: value => { screen = value; return () => calls.push("screen"); },
+    addCommandCenterItem: value => { command = value; return () => calls.push("command"); } });
+  assert.equal(screen.icon, "MessagesSquare"); assert.equal(screen.id, "settings"); assert.equal(screen.title, "Feishu Bots");
+  assert.equal(command.context, "global"); command.onSelect({ openSettings: id => calls.push(id) });
+  await dispose(); assert.deepEqual(calls, ["settings", "command", "screen"]);
+  const prefs = () => entry.Preferences({ refresh: () => calls.push("refresh") }).props.children.props.children;
+  settings = { status: "loading" }; assert.equal(prefs().type, "loading");
+  settings = { status: "error", error: "sensitive", reload: () => calls.push("reload") };
+  assert.equal(prefs().props.label, "loadPrefs"); prefs().props.onPress();
+  settings = { status: "invalid", reset: async () => { calls.push("reset"); return true; } };
+  assert.equal(prefs().props.actionLabel, "reset"); prefs().props.onPress(); await tick();
+  settings = { status: "ready", values: { locale: "en" }, revision: "observed", saveError: "private upstream detail",
+    save: async (...args) => { calls.push(args); return true; } };
+  assert.equal(prefs().props.error, "savePrefs"); prefs().props.onValueChange("zh-CN"); await tick();
+  assert.deepEqual(calls.slice(3), ["reload", "reset", "refresh", [{locale: "zh-CN"}, "observed"], "refresh"]);
+});

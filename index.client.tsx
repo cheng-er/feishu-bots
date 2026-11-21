@@ -1,17 +1,10 @@
-import { type PluginClientContext, defineTranslations, useTranslation } from "@getpaseo/plugin/client";
-import { Text, View } from "react-native";
-import { en } from "./shared/i18n/en.ts";
-import { zhCN } from "./shared/i18n/zh-CN.ts";
-
-const messages = defineTranslations({ resources: { en, "zh-CN": zhCN } });
-
-function SettingsScreen() {
-  const { t } = useTranslation(messages);
-  return <View><Text>{t("status")}</Text></View>;
-}
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { messages } from "./client/messages.ts";
+import { SettingsScreen } from "./client/SettingsScreen.tsx";
 
 export default function contribute(client: PluginClientContext) {
-  return client.addSettingsScreen({
-    id: "settings", title: messages.message("title"), icon: "MessagesSquare", Component: SettingsScreen,
-  });
+  const label = { title: messages.message("title"), icon: "MessagesSquare" } as const;
+  const screen = client.addSettingsScreen({ ...label, id: "settings", Component: SettingsScreen });
+  const command = client.addCommandCenterItem({ ...label, id: "settings", context: "global", onSelect: context => context.openSettings("settings") });
+  return async () => { await command(); await screen(); };
 }

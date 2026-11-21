@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../../server/core/errors.ts";
 
 test("C1-G3-loader-rejects-with-closed-code", async t => {
   const warn = t.mock.method(console, "warn", () => {});

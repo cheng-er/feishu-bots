@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { open, readFile, rename, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ZodType } from "zod";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../core/errors.ts";
 
 // Host reloads evaluate a fresh bundle in the same realm. Keep just the sources
 // of already-submitted, retired renames until the syscall settles or unlink succeeds.

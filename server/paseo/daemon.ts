@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../core/errors.ts";
 import { within } from "./deadline.ts";
 
 function localTarget(listen: string) {

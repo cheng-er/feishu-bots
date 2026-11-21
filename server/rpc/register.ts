@@ -1,7 +1,7 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { bindingsList, bindingsRemove, pairingCreate, pairingCancel, credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status } from "../../shared/contracts.ts";
-import { UserFacingError, type ErrorCode } from "../../shared/errors.ts";
+import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
 

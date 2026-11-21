@@ -13,7 +13,7 @@ import { StateStore } from "../../server/store/state-store.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
-import { UserFacingError } from "../../shared/errors.ts";
+import { UserFacingError } from "../../server/core/errors.ts";
 import { en } from "../../shared/i18n/en.ts";
 
 function event(id = "in", chat = "chat", owner = "owner", text = "@_bot hello", sender = "user") {

@@ -28,6 +28,7 @@
     "@types/node": "24.0.0",
     "@types/react": "19.2.0",
     "esbuild": "0.27.0",
+    "react-native": "0.86.3",
     "typescript": "5.9.3",
     "zod": "4.6.7"
   }
