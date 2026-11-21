@@ -52,11 +52,11 @@ export function createRuntime(deps: Dependencies) {
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
-
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
-    const currentCode = state === "running" && port?.connected
-      ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
+    let currentCode = code;
+    if (state === "starting" && code === "PASEO_UNAVAILABLE") currentCode = null;
+    if (state === "running" && port?.connected) currentCode = port.connected() ? null : "PASEO_UNAVAILABLE";
     return { state, code: currentCode, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
   }
   function schedule(agent: string, ms = 0) {

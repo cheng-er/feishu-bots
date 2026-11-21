@@ -309,7 +309,7 @@ test("D2-G5-interrupted-turn-card", async t => {
   await f.done();
   assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.interrupted));
 });
-test("D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
+test("F2-C-C3-D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
   const f = await fixture(t,{connectFailures:10,deferStart:true});
   const warnings = t.mock.method(console,"warn",() => {});
   const start = f.runtime.start();
@@ -317,7 +317,8 @@ test("D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
   for (const [i,delay] of [5000,10000,20000,40000,60000,60000,60000,60000,60000,60000].entries()) {
     await f.until(() => f.connects === i+1 && f.clock.pending > 0);
     assert.equal(f.runtime.status().state,"starting");
-    assert.equal(f.runtime.status().code,"PASEO_UNAVAILABLE");
+    assert.equal(f.runtime.status().code,null);
+    await assert.rejects(f.runtime.pairing.create("agent"), {code:"PASEO_UNAVAILABLE"});
     assert.equal(warnings.mock.callCount(),elapsed < 300000 ? 1 : 2);
     f.clock.advance(delay-1); assert.equal(f.connects,i+1);
     f.clock.advance(1); elapsed += delay;
