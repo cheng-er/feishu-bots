@@ -2,9 +2,9 @@ import * as core from "../core/index.ts";
 import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
-import { zhCN } from "../../shared/i18n/zh-CN.ts";
+import { messages } from "../i18n.ts";
 
-export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: TimerClock & { now(): string }, live: () => boolean) {
+export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: TimerClock & { now(): string }, live: () => boolean, texts: () => ReturnType<typeof messages> = messages) {
   const session = new AbortController();
   const hints = new Map<string, number>();
   const inflight = new Set<Promise<void>>();
@@ -40,7 +40,7 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
     if (now - (hints.get(chatId) ?? -Infinity) < core.HINT_INTERVAL_MS) return;
     hints.set(chatId, now);
     if (hints.size > 500) hints.delete(hints.keys().next().value!);
-    notify(chatId, zhCN.unboundHint, key);
+    notify(chatId, texts().unboundHint, key);
   }
   return { notify, hint, stop() {
     session.abort();

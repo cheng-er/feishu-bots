@@ -1,6 +1,6 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { bindingsList, bindingsRemove, pairingCreate, pairingCancel, status } from "../../shared/contracts.ts";
+import { bindingsList, bindingsRemove, pairingCreate, pairingCancel, credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status } from "../../shared/contracts.ts";
 import { UserFacingError, type ErrorCode } from "../../shared/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -56,13 +56,42 @@ export function registerPairing(server: Pick<PluginServerContext, "handle">, api
     guard();
     return { ok: true, ...await api.cancel(agentId) };
   });
-  registerRpc<typeof bindingsList>(server, bindingsList, () => {
+  registerRpc<typeof bindingsList>(server, bindingsList, async () => {
     guard();
-    return { ok: true, ...api.list() };
+    return { ok: true, ...await api.list() };
   });
   registerRpc<typeof bindingsRemove>(server, bindingsRemove, async ({ chatId }) => {
     guard();
     return { ok: true, ...await api.remove(chatId) };
+  });
+  return () => { active = false; };
+}
+
+export function registerCredentials(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["credentials"]) {
+  let active = true;
+  function guard() {
+    if (!active) throw new UserFacingError("STOPPED");
+  }
+  registerRpc<typeof credentialsGet>(server, credentialsGet, async () => {
+    guard();
+    return { ok: true, ...await api.get() };
+  });
+  registerRpc<typeof credentialsTest>(server, credentialsTest, async input => {
+    guard();
+    return { ok: true, ...await api.test(input) };
+  });
+  registerRpc<typeof credentialsSave>(server, credentialsSave, async input => {
+    guard();
+    return { ok: true, ...await api.save(input) };
+  });
+  registerRpc<typeof credentialsClear>(server, credentialsClear, async () => {
+    guard();
+    return { ok: true, ...await api.clear() };
+  });
+  registerRpc<typeof connectionRestart>(server, connectionRestart, async () => {
+    guard();
+    await api.restart();
+    return { ok: true };
   });
   return () => { active = false; };
 }

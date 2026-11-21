@@ -14,7 +14,7 @@ import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 import { UserFacingError } from "../../shared/errors.ts";
-import { zhCN } from "../../shared/i18n/zh-CN.ts";
+import { en } from "../../shared/i18n/en.ts";
 
 function event(id = "in", chat = "chat", owner = "owner", text = "@_bot hello", sender = "user") {
   return wireEvent({ sender: { sender_id:{open_id:owner}, sender_type:sender },
@@ -58,7 +58,7 @@ test("D5-1-owner-text-to-agent-to-group-card", async t => {
   const f = await fixture(t);
   f.paseo.responseItems = ["Hello, ", "group", "!"].map(text => ({ type: "assistant_message", text }));
   await f.emit(); await f.done();
-  assert.deepEqual(f.paseo.calls,[{id:"agent",text:zhCN.inbound + "\nhello",messageId:"in",activeTurnBehavior:"steer"}]);
+  assert.deepEqual(f.paseo.calls,[{id:"agent",text:en.inbound + "\nhello",messageId:"in",activeTurnBehavior:"steer"}]);
   assert.equal(f.lark.sent.length,1);
   assert.equal(f.lark.sent[0].chatId,"chat");
   assert.deepEqual(f.lark.sent[0].card, {schema:"2.0",config:{update_multi:true},
@@ -151,16 +151,16 @@ test("D2-uncertain-same-key-backoff-and-attention-cards", async t => {
   }
   await f.done();
   assert.deepEqual(f.paseo.calls.map(c=>c.messageId),["in","in"]);
-  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.unmatched));
+  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.unmatched));
   f.paseo.missing = true;
   await f.emit(event("gone")); await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[1].card).includes(zhCN.gone));
+  assert.ok(JSON.stringify(f.lark.sent[1].card).includes(en.gone));
   f.paseo.missing = false; f.paseo.omitId = false; f.paseo.response = " ";
   await f.emit(event("empty")); await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[2].card).includes(zhCN.empty));
+  assert.ok(JSON.stringify(f.lark.sent[2].card).includes(en.empty));
   f.paseo.finish = "permission";
   await f.emit(event("perm")); await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[3].card).includes(zhCN.attention));
+  assert.ok(JSON.stringify(f.lark.sent[3].card).includes(en.attention));
 });
 
 test("D2-independent-agents-progress-in-parallel", async t => {
@@ -209,7 +209,7 @@ for (const field of ["archived","missing"] as const) {
     f.clock.advance(2000);
     await f.done();
     assert.equal(f.paseo.calls.length,1);
-    assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.unavailable));
+    assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.unavailable));
   });
 }
 test("D2-G1-ten-consecutive-reply-failures-release-agent", async t => {
@@ -231,7 +231,7 @@ test("D2-G1-ten-consecutive-reply-failures-release-agent", async t => {
   }
   await f.done();
   assert.deepEqual(f.paseo.calls.map(c => c.messageId),["in","second"]);
-  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.replyFailed));
+  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.replyFailed));
   assert.match(JSON.stringify(f.lark.sent[1].card),/reply/);
 });
 test("D2-G2-stop-persists-inflight-send-before-close", async t => {
@@ -307,7 +307,7 @@ test("D2-G5-interrupted-turn-card", async t => {
   await f.paseo.send("agent","interrupt","external");
   f.paseo.finish = "idle"; f.clock.advance(2000);
   await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.interrupted));
+  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.interrupted));
 });
 test("D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
   const f = await fixture(t,{connectFailures:10,deferStart:true});

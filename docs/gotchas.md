@@ -22,3 +22,6 @@
 | 锁期内绑定人发有效码可能进入任务正文 | P9 对锁期内绑定人返回 pass | 路由到建任务前识别仍有效的摘要，保留配对码，普通消息照常派发 | R0-R1-locked-owner-live-code-stays-out-of-jobs |
 | Date.toString() 可解析，配对状态却未通过校验 | 核心会原样保留创建时间，长日期字符串超过存档限制 | 装配层使用注入 clock 的 ISO 字符串 | F1-V19 核对签发与到期时间，F1-V1 核对绑定时间 |
 | 日志首行与提交号逐字比较失败 | 写日志时加了 UTF-8 BOM | 以无 BOM UTF-8 写入提交号和检查输出 | 读取日志原始字节并与 git rev-parse HEAD 核对 |
+| 同一 App ID 换错 Secret 仍可通过验证 | SDK 默认 token 缓存只按 App ID 分区，多个 client 共享 | 为每个 client 建独立 DefaultCache，使用 SDK 获取新 token | F2-A-V1-A1-A2-A3-A4-A5-A8-secret-lifecycle 用已验证的同一 ID 触发 token 请求失败 |
+| token 业务拒绝被当成网络故障 | 缺 tenant_access_token 时 SDK 将 code 写进普通 Error 的固定前缀；HTTP 失败则保留 Axios 错误 | 按阶段及状态分类，仅将封闭错误码交给 RPC | F2-A-V1-A2-token 系列与 info 系列使用真实 SDK 解析 JSON |
+| 群名查询在列表返回后仍在占用连接 | 列表等待截止和后台请求取消属于两个生命周期 | 每次列表单独限时；会话停止时撤销 HTTP 请求、排队任务和列表等待 | F2-A-V1-A6-cache-ttl-partial-deadline-concurrency-and-abort |

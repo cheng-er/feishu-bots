@@ -1,6 +1,6 @@
 import { StateStore } from "./store/state-store.ts";
-import { readAppSecret } from "./store/secret-store.ts";
-import { createFeishuDeps, FeishuChannel } from "./channel/feishu/feishu-channel.ts";
+import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
+import { createFeishuDeps, FeishuChannel, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
 import { connectLocalDaemon } from "./paseo/daemon.ts";
@@ -10,20 +10,20 @@ import * as core from "./core/index.ts";
 import type { MembershipEvent, NormalizedMessage } from "./core/types.ts";
 import type { Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "../shared/errors.ts";
-import { zhCN } from "../shared/i18n/zh-CN.ts";
+import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
-
 import { generatePairCode, hashPairCode } from "./pairing/code.ts";
 import { createNotices } from "./pairing/notices.ts";
 import type { Outcome } from "./core/pairing.ts";
+import { WriteChain } from "./store/chain.ts";
+import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
+import { chatNames } from "./channel/feishu/chat-names.ts";
+import { probe } from "./channel/feishu/probe.ts";
+import type { RpcInput } from "@getpaseo/plugin";
+import { credentialsTest } from "../shared/contracts.ts";
 
 type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
 type Clock = TimerClock & { now(): string };
-interface Dependencies {
-  home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
-  channel?: (cred: NonNullable<Awaited<ReturnType<typeof readAppSecret>>>) => FeishuChannel;
-  clock?: Clock;
-}
 
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
@@ -121,14 +121,14 @@ export function createRuntime(deps: Dependencies) {
       code = null;
       if (!snapshot || snapshot.archived) {
         retries.delete(job.id);
-        await update(core.queueReply(core.markDispatchFailed(job), zhCN.gone, clock.now()));
+        await update(core.queueReply(core.markDispatchFailed(job), texts().gone, clock.now()));
         return 0;
       }
       if (job.dispatch === "pending") {
         await update(core.markSending(job, await agent.tail(job.agentId, signal)));
         return 0;
       }
-      const result = await agent.send(job.agentId, zhCN.inbound + "\n" + job.text, job.id, signal);
+      const result = await agent.send(job.agentId, texts().inbound + "\n" + job.text, job.id, signal);
       if (generation !== token) return 0;
       if (result === "uncertain") return retry(false);
       retries.delete(job.id);
@@ -160,7 +160,7 @@ export function createRuntime(deps: Dependencies) {
         replyFailures.set(job.id, failures);
         return core.backoff(failures - 1);
       }
-      await update(core.queueReply(job, unavailable ? zhCN.unavailable : zhCN.replyFailed, clock.now()));
+      await update(core.queueReply(job, unavailable ? texts().unavailable : texts().replyFailed, clock.now()));
       replyFailures.delete(job.id);
       retries.delete(job.id);
       return 0;
@@ -170,9 +170,9 @@ export function createRuntime(deps: Dependencies) {
     replyFailures.delete(job.id);
     if (reply.kind === "pending") return retry(true);
     retries.delete(job.id);
-    const text = reply.kind === "reply" ? (isBlank(reply.text) ? zhCN.empty : reply.text)
-      : reply.reason === "unmatched" ? zhCN.unmatched
-      : reply.reason === "interrupted" ? zhCN.interrupted : zhCN.attention;
+    const text = reply.kind === "reply" ? (isBlank(reply.text) ? texts().empty : reply.text)
+      : reply.reason === "unmatched" ? texts().unmatched
+      : reply.reason === "interrupted" ? texts().interrupted : texts().attention;
     await update(core.queueReply(job, text, clock.now()));
     return 0;
   }
@@ -227,18 +227,18 @@ export function createRuntime(deps: Dependencies) {
     const key = "notice:" + messageId;
     whenLive(token, active => {
       if (outcome.kind === "paired") {
-        active.notify(chatId, zhCN.pairSuccess, key);
+        active.notify(chatId, texts().pairSuccess, key);
         if (outcome.previous && outcome.previous.chatId !== chatId) {
-          active.notify(outcome.previous.chatId, zhCN.pairMoved, key + ":moved");
+          active.notify(outcome.previous.chatId, texts().pairMoved, key + ":moved");
         }
       } else if (outcome.kind === "pass") {
         if (hint) active.hint(chatId, "hint:" + messageId);
       } else {
         switch (outcome.reason) {
-          case "CHAT_TAKEN": active.notify(chatId, zhCN.chatTaken, key); break;
-          case "BINDING_LIMIT": active.notify(chatId, zhCN.bindingLimit, key); break;
-          case "INVALID": if (hint) active.notify(chatId, zhCN.pairInvalid, key); break;
-          case "LOCKED_NOW": if (hint) active.notify(chatId, zhCN.pairLocked, key); break;
+          case "CHAT_TAKEN": active.notify(chatId, texts().chatTaken, key); break;
+          case "BINDING_LIMIT": active.notify(chatId, texts().bindingLimit, key); break;
+          case "INVALID": if (hint) active.notify(chatId, texts().pairInvalid, key); break;
+          case "LOCKED_NOW": if (hint) active.notify(chatId, texts().pairLocked, key); break;
           case "LOCKED": break;
         }
       }
@@ -308,10 +308,15 @@ export function createRuntime(deps: Dependencies) {
       });
       return { removed };
     },
-    list() {
+    async list() {
       requireLoaded();
+      const current = store;
       const data = store.get();
-      return { bindings: data.bindings, pairings: core.pairingsView(data, clock.now()) };
+      const names = live ? await groups?.lookup(data.bindings.map(row => row.chatId)) : undefined;
+      requireLoaded();
+      if (store !== current) throw new UserFacingError("STOPPED");
+      return { bindings: data.bindings.map((row, i) => ({ ...row, chatName: names?.[i] ?? null })),
+        pairings: core.pairingsView(data, clock.now()) };
     },
     async remove(chatId: string) {
       requireLoaded();
@@ -347,6 +352,8 @@ export function createRuntime(deps: Dependencies) {
   async function startSession(token: number) {
     let failure: ErrorCode = "INTERNAL";
     try {
+      await prefs.start();
+      if (generation !== token) return;
       await store.load();
       if (generation !== token) return;
       loaded = true;
@@ -361,13 +368,15 @@ export function createRuntime(deps: Dependencies) {
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
       if (generation !== token) return;
       failure = "FEISHU_UNAVAILABLE";
-      const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, createFeishuDeps(await loadLark()));
+      const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps());
       if (generation !== token) return;
       channel = source;
+      groups = chatNames(source, clock);
       accepting = true;
-      notices = createNotices(source, clock, () => live && token === generation);
+      notices = createNotices(source, clock, () => live && token === generation, texts);
       await source.start(m => receive(m, token, source), event => membership(event, token));
       if (generation !== token) return;
+      bot = source.botName() ?? bot;
       live = true;
       state = "running";
       code = null;
@@ -410,7 +419,10 @@ export function createRuntime(deps: Dependencies) {
         logDiagnostic("INTERNAL", { operation: name });
       }
     }
+    groups?.stop();
+    groups = undefined;
     const closed = channel?.stop();
+    const unsubscribed = prefs.stop();
     if (!live) {
       generation++;
       session.abort();
@@ -421,7 +433,7 @@ export function createRuntime(deps: Dependencies) {
     notices = undefined;
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
-    await settle(Promise.resolve(closed), "channel.stop");
+    await settle(Promise.all([closed, unsubscribed]), "channel.stop");
     await settle(Promise.all([...workers.values(), pendingNotices, startup]), "inflight", 1000);
     generation++;
     session.abort();
@@ -439,10 +451,85 @@ export function createRuntime(deps: Dependencies) {
     state = "stopped";
     code = null;
   }
-  return { status, pairing, start, stop() {
+  const prefs = watchPreferences(deps.preferences);
+  const texts = () => messages(prefs.locale());
+  let groups: ReturnType<typeof chatNames> | undefined;
+  let bot: string | null = null;
+  let credentialVersion = 0;
+  const lifetime = new AbortController();
+  async function feishuDeps() { return deps.feishu ?? createFeishuDeps(await loadLark()); }
+  const mutations = new WriteChain();
+  function active() {
+    if (lifetime.signal.aborted) throw new UserFacingError("STOPPED");
+  }
+  function enqueue<T>(operation: () => Promise<T>) {
+    return mutations.run(() => { active(); return operation(); });
+  }
+  async function verify(input: ProbeInput) {
+    const saved = input.appSecret === undefined ? await readAppSecret(deps.root) : null;
+    const appSecret = input.appSecret ?? (saved?.appId === input.appId ? saved.appSecret : undefined);
+    if (!appSecret) throw new UserFacingError("SECRET_REQUIRED");
+    const cred = { appId: input.appId, appSecret };
+    const adapter = await feishuDeps();
+    active();
+    const name = await probe(cred, adapter, clock, lifetime.signal);
+    active();
+    return { cred, name };
+  }
+  async function restart(afterStop?: () => void | Promise<void>) {
+    active();
+    await stop();
+    active();
+    try { await afterStop?.(); }
+    finally { if (!lifetime.signal.aborted) void start(); }
+  }
+  const credentials = {
+    async get() {
+      const saved = await readAppSecret(deps.root);
+      if (saved && !credentialsTest.input.safeParse(saved).success) throw new UserFacingError("STORE_CORRUPT");
+      return { configured: !!saved, appId: saved?.appId ?? null, secretHint: secretHint(saved), botName: bot };
+    },
+    async test(input: ProbeInput) {
+      const version = credentialVersion;
+      const { name } = await verify(input);
+      if (version === credentialVersion) bot = name;
+      return { botName: name };
+    },
+    save: (input: ProbeInput) => enqueue(async () => {
+      const { cred, name } = await verify(input);
+      await writeAppSecret(deps.root, cred);
+      await restart(() => { credentialVersion++; bot = name; });
+      return { botName: name };
+    }),
+    clear: () => enqueue(async () => {
+      let removed = false;
+      await restart(async () => {
+        removed = await deleteAppSecret(deps.root);
+        credentialVersion++;
+        bot = null;
+      });
+      return { removed };
+    }),
+    restart: () => enqueue(() => restart()),
+  };
+  async function dispose() {
+    lifetime.abort();
+    await Promise.all([mutations.drain(), stop()]);
+  }
+  function stop() {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
-  } };
+  }
+  return { status, pairing, credentials, start, stop, dispose };
+}
+
+type ProbeInput = RpcInput<typeof credentialsTest>;
+interface Dependencies {
+  home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
+  channel?: (cred: Credentials) => FeishuChannel;
+  clock?: Clock;
+  preferences?: PreferenceSource;
+  feishu?: FeishuDeps;
 }
 
 export type RuntimeStatus = {

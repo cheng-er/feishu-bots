@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { registerPairing, registerStatus } from "./server/rpc/register.ts";
+import { preferences } from "./shared/settings.ts";
+import { registerCredentials, registerPairing, registerStatus } from "./server/rpc/register.ts";
 
 import { dirname } from "node:path";
 import { createRuntime } from "./server/runtime.ts";
@@ -8,9 +9,10 @@ import { logDiagnostic } from "./server/diag/log.ts";
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
-  const runtime = createRuntime({ root, home: dirname(dirname(root)) });
+  const runtime = createRuntime({ root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)) });
   const unregister = registerStatus(server, runtime.status);
   const unregisterPairing = registerPairing(server, runtime.pairing);
+  const unregisterCredentials = registerCredentials(server, runtime.credentials);
   void runtime.start().catch(() => logDiagnostic("INTERNAL"));
-  return () => { unregister(); unregisterPairing(); return runtime.stop(); };
+  return () => { unregister(); unregisterPairing(); unregisterCredentials(); return runtime.dispose(); };
 }

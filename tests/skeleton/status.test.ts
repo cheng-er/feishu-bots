@@ -1,3 +1,4 @@
+import { FakeSettings } from "../fakes/fake-settings.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ test("D3-status registers a strict contract and cleanup stops the handler", asyn
     await rm(temp, {recursive:true,force:true});
   });
   let handler: () => unknown;
-  const cleanup = contribute({ handle(contract, callback) {
+  const cleanup = contribute({ registerSettings: new FakeSettings().registerSettings, handle(contract, callback) {
     if (contract === status) handler = callback;
   } } as Parameters<typeof contribute>[0]);
   assert.equal(status.input.safeParse({ extra: true }).success, false);

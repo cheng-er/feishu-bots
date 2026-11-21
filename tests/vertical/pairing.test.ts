@@ -12,7 +12,7 @@ import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { PluginStateSchema } from "../../shared/state.ts";
-import { zhCN } from "../../shared/i18n/zh-CN.ts";
+import { en } from "../../shared/i18n/en.ts";
 import { renderReply } from "../../server/core/index.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark, wireEvent, wireMembership } from "../fakes/fake-lark.ts";
@@ -86,9 +86,9 @@ test("F1-V1-R0-R1-R4-R5-owner-pairs-then-talks", async t => {
   assert.deepEqual(list.bindings, [{ chatId: "A", ownerOpenId: "owner", boundAt: f.clock.now(), agentId: "agent", chatName: null }]);
   assert.deepEqual(list.pairings, []);
   assert.deepEqual((await f.saved()).jobs, []);
-  f.card(0, "A", zhCN.pairSuccess, "notice:pair:0");
+  f.card(0, "A", en.pairSuccess, "notice:pair:0");
   await f.message("hello", { id: "text" }); await f.done();
-  assert.deepEqual(f.paseo.calls, [{ id: "agent", text: zhCN.inbound + "\nhello", messageId: "text", activeTurnBehavior: "steer" }]);
+  assert.deepEqual(f.paseo.calls, [{ id: "agent", text: en.inbound + "\nhello", messageId: "text", activeTurnBehavior: "steer" }]);
   f.card(1, "A", "reply", "text:0");
   assert.equal(f.lark.sent.length, 2);
 });
@@ -108,8 +108,8 @@ test("F1-V3-R1-move-preserves-inflight-destination", async t => {
   await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0);
   await f.message(await f.create(), { chat: "B", id: "move" });
   assert.deepEqual((await f.list()).bindings.map(b => b.chatId), ["B"]);
-  f.card(1, "B", zhCN.pairSuccess, "notice:move:0");
-  f.card(2, "A", zhCN.pairMoved, "notice:move:moved:0");
+  f.card(1, "B", en.pairSuccess, "notice:move:0");
+  f.card(2, "A", en.pairMoved, "notice:move:moved:0");
   await f.message("after");
   f.paseo.finish = "idle"; f.clock.advance(2000); await f.done();
   f.card(3, "A", "reply", "before:0");
@@ -129,7 +129,7 @@ test("F1-V5-R1-occupied-chat-keeps-code", async t => {
   const f = await fixture(t);
   await f.message(await f.create());
   const other = await f.create("other");
-  await f.message(other, { id: "taken" }); f.card(1, "A", zhCN.chatTaken, "notice:taken:0");
+  await f.message(other, { id: "taken" }); f.card(1, "A", en.chatTaken, "notice:taken:0");
   await f.message(other, { chat: "B" });
   assert.deepEqual((await f.list()).bindings.map(b => [b.chatId, b.agentId]), [["A","agent"], ["B","other"]]);
 });
@@ -139,7 +139,7 @@ test("F1-V6-R1-expiry-inclusive", async t => {
   const code = await f.create();
   f.clock.advance(Date.parse((await f.list()).pairings[0].expiresAt) - Date.parse(f.clock.now()));
   await f.message(code, { mention: true, id: "expired" });
-  f.card(0, "A", zhCN.pairInvalid, "notice:expired:0");
+  f.card(0, "A", en.pairInvalid, "notice:expired:0");
   assert.deepEqual((await f.list()).bindings, []);
 });
 
@@ -147,7 +147,7 @@ test("F1-V7-R1-lock-and-silent-failures", async t => {
   const f = await fixture(t);
   for (let i = 0; i < 5; i++) {
     const id = await f.message("ABCD2345", { mention: true });
-    f.card(i, "A", i === 4 ? zhCN.pairLocked : zhCN.pairInvalid, "notice:" + id + ":0");
+    f.card(i, "A", i === 4 ? en.pairLocked : en.pairInvalid, "notice:" + id + ":0");
   }
   f.clock.advance(1);
   const code = await f.create();
@@ -164,7 +164,7 @@ test("F1-V7-R1-lock-and-silent-failures", async t => {
 test("F1-V8-R1-owner-code-shaped-text-dispatches", async t => {
   const f = await fixture(t);
   await f.message(await f.create()); await f.message("ABCD2345"); await f.done();
-  assert.equal(f.paseo.calls[0].text, zhCN.inbound + "\nABCD2345");
+  assert.equal(f.paseo.calls[0].text, en.inbound + "\nABCD2345");
   assert.deepEqual((await f.saved()).pairLocks, []);
 });
 
@@ -179,19 +179,19 @@ test("F1-V10-R2a-group-and-p2p-hints", async t => {
   const f = await fixture(t);
   await f.message("hello"); assert.equal(f.lark.sent.length, 0);
   await f.message("hello", { mention: true, id: "hint" });
-  f.card(0, "A", zhCN.unboundHint, "hint:hint:0");
+  f.card(0, "A", en.unboundHint, "hint:hint:0");
   f.clock.advance(599999); await f.message("again", { mention: true });
   assert.equal(f.lark.sent.length, 1);
   f.clock.advance(1); await f.message("again", { mention: true, id: "next" });
   await f.message("p2p", { p2p: true, chat: "private", id: "private" });
-  f.card(1, "A", zhCN.unboundHint, "hint:next:0");
-  f.card(2, "private", zhCN.unboundHint, "hint:private:0");
+  f.card(1, "A", en.unboundHint, "hint:next:0");
+  f.card(2, "private", en.unboundHint, "hint:private:0");
 });
 
 test("F1-V11-R2a-R3-membership-dedupe-and-shared-throttle", async t => {
   const f = await fixture(t);
   await f.lark.invokeMembership(added, "join", "A");
-  f.card(0, "A", zhCN.unboundHint, "hint:event:join:0");
+  f.card(0, "A", en.unboundHint, "hint:event:join:0");
   await f.message("hello", { mention: true });
   f.clock.advance(600000); await f.lark.invokeMembership(added, "join", "A");
   assert.equal(f.lark.sent.length, 1);
@@ -213,7 +213,7 @@ test("F1-V12-R3-remove-preserves-jobs-and-pairings", async t => {
   const after = await f.saved();
   assert.deepEqual(after.jobs, before.jobs); assert.deepEqual(after.pairings, before.pairings);
   await f.message(next, { chat: "B", id: "bind" });
-  f.card(1, "B", zhCN.pairSuccess, "notice:bind:0");
+  f.card(1, "B", en.pairSuccess, "notice:bind:0");
   assert.equal(f.lark.sent.length, 2); assert.equal((await f.list()).bindings[0].chatId, "B");
 });
 
@@ -323,7 +323,7 @@ test("R1-binding-limit-notifies-and-preserves-code", async t => {
   const f = await fixture(t, { full: true });
   const code = await f.create();
   await f.message(code, { id: "full" });
-  f.card(0, "A", zhCN.bindingLimit, "notice:full:0");
+  f.card(0, "A", en.bindingLimit, "notice:full:0");
   const state = await f.saved();
   assert.equal(state.bindings.length, 500); assert.equal(state.pairings.length, 1); assert.deepEqual(state.pairLocks, []);
 });

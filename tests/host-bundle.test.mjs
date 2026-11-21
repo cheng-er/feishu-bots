@@ -1,3 +1,4 @@
+import { FakeSettings } from "./fakes/fake-settings.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { setImmediate as tick } from "node:timers/promises";
@@ -67,7 +68,7 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
   await isolate(t);
   const { entry, probes } = await bundleEntry(true);
   let registered = false;
-  const cleanup = entry.default({ handle() { registered = true; } });
+  const cleanup = entry.default({ registerSettings: new FakeSettings().registerSettings, handle() { registered = true; } });
   assert.equal(registered, true);
   try {
     assert.equal("__dirname" in globalThis, false);
@@ -86,7 +87,7 @@ test("C6-C1-host-bundle-contribute-load-and-construct", async t => {
   }
 });
 
-test("D6-R4-host-default-status-pairing-cleanup", async t => {
+test("F2-A-V1-A9-D6-R4-host-default-status-pairing-cleanup", async t => {
   await isolate(t);
   const { entry } = await bundleEntry(false);
   assert.deepEqual(Object.keys(entry), ["default"]);
@@ -94,7 +95,7 @@ test("D6-R4-host-default-status-pairing-cleanup", async t => {
   let status;
   const handlers = new Map();
   const start = performance.now();
-  const cleanup = entry.default({ paseo: api, handle(contract, handler) {
+  const cleanup = entry.default({ registerSettings: new FakeSettings().registerSettings, paseo: api, handle(contract, handler) {
     handlers.set(contract.name, handler);
     if (contract.name === "status") status = () => contract.output.parse(handler({}, { paseo: api }));
   } });
@@ -102,7 +103,7 @@ test("D6-R4-host-default-status-pairing-cleanup", async t => {
     while (status().state === "starting" && performance.now()-start < 2000) await tick();
     assert.deepEqual(status(), {ok:true,state:"not_configured",code:null,bindings:0,pendingJobs:0});
   } finally { await cleanup(); }
-  assert.deepEqual([...handlers.keys()].sort(), ["bindings.list", "bindings.remove", "pairing.cancel", "pairing.create", "status"]);
+  assert.deepEqual([...handlers.keys()].sort(), ["bindings.list", "bindings.remove", "connection.restart", "credentials.clear", "credentials.get", "credentials.save", "credentials.test", "pairing.cancel", "pairing.create", "status"]);
   for (const handler of handlers.values()) assert.deepEqual(await handler({}, {}), { ok: false, code: "STOPPED" });
   assert.ok(performance.now()-start < 2000);
 });

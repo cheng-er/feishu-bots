@@ -19,13 +19,13 @@ interface WSClientLike {
 }
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
-  im: { v1: { message: { create(options: {
+  im: { v1: { chat?: { get(options: { path: { chat_id: string } }): Promise<unknown> }; message: { create(options: {
     params: { receive_id_type: "chat_id" };
     data: { receive_id: string; msg_type: "interactive"; content: string; uuid: string };
   }): Promise<unknown> } } };
 }
 export interface FeishuDeps {
-  createClient(cred: Credentials): ClientLike;
+  createClient(cred: Credentials, signal?: AbortSignal): ClientLike;
   createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
   reconnectDelaysMs?: number[];
@@ -38,15 +38,18 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  const httpInstance: HttpInstance = {
-    request: opts => http.request({ ...opts, timeout: timeoutMs }),
-    get: (url, opts) => http.get(url, { ...opts, timeout: timeoutMs }),
-    delete: (url, opts) => http.delete(url, { ...opts, timeout: timeoutMs }),
-    head: (url, opts) => http.head(url, { ...opts, timeout: timeoutMs }),
-    options: (url, opts) => http.options(url, { ...opts, timeout: timeoutMs }),
-    post: (url, data, opts) => http.post(url, data, { ...opts, timeout: timeoutMs }),
-    put: (url, data, opts) => http.put(url, data, { ...opts, timeout: timeoutMs }),
-    patch: (url, data, opts) => http.patch(url, data, { ...opts, timeout: timeoutMs }),
+  const transport = (signal?: AbortSignal): HttpInstance => {
+    const limits = { signal, timeout: timeoutMs };
+    return {
+      request: opts => http.request({ ...opts, ...limits }),
+      get: (url, opts) => http.get(url, { ...opts, ...limits }),
+      delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
+      head: (url, opts) => http.head(url, { ...opts, ...limits }),
+      options: (url, opts) => http.options(url, { ...opts, ...limits }),
+      post: (url, data, opts) => http.post(url, data, { ...opts, ...limits }),
+      put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
+      patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
+    };
   };
   // SDK error logging can include request bodies. Route only a fixed code.
   const options = {
@@ -57,14 +60,19 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
   };
   return {
-    createClient: cred => new lark.Client({ ...cred, ...options, httpInstance }),
+    createClient: (cred, signal) => new lark.Client({ ...cred, ...options, cache: new lark.DefaultCache(), httpInstance: transport(signal) }),
     createWSClient: cred => new lark.WSClient({ ...cred, ...options }),
     createDispatcher: () => new lark.EventDispatcher(options),
   };
 }
 
-function fields(value: unknown): Record<string, unknown> {
+export function fields(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+}
+
+export function botName(info: Record<string, unknown>) {
+  const name = fields(info.bot).app_name;
+  return typeof name === "string" && name ? name.slice(0, 100) : null;
 }
 
 function retryDelay(headers: unknown, now: () => number): number | null {
@@ -116,14 +124,24 @@ async function closeSocket(socket: WSClientLike) {
 export class FeishuChannel {
   readonly #cred: Credentials;
   readonly #deps: FeishuDeps;
-  readonly #client: ClientLike;
+  #client: ClientLike;
   #session?: { dispatcher: DispatcherLike; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
+  #name: string | null = null;
+  #requests = new AbortController();
   #openId: string | null = null;
 
   constructor(cred: Credentials, deps: FeishuDeps) {
     this.#cred = cred;
     this.#deps = deps;
-    this.#client = deps.createClient(cred);
+    this.#client = deps.createClient(cred, this.#requests.signal);
+  }
+
+  botName() { return this.#name; }
+
+  async chatName(chatId: string) {
+    const result = fields(await this.#client.im.v1.chat?.get({ path: { chat_id: chatId } }));
+    const name = fields(result.data).name;
+    return result.code === 0 && typeof name === "string" && name.trim() ? name.slice(0, 200) : null;
   }
 
   botOpenId(): string | null {
@@ -135,13 +153,21 @@ export class FeishuChannel {
     onMembership?: (event: MembershipEvent) => Promise<void>,
   ): Promise<void> {
     if (this.#session) throw new UserFacingError("INTERNAL");
+    if (this.#requests.signal.aborted) {
+      this.#requests = new AbortController();
+      this.#client = this.#deps.createClient(this.#cred, this.#requests.signal);
+    }
+    this.#name = null;
     const session = { dispatcher: this.#deps.createDispatcher(), retries: 0 };
     this.#session = session;
     try {
       let id: unknown;
       try {
         const info = fields(await this.#client.request({ method: "GET", url: "/open-apis/bot/v3/info" }));
-        if (info.code === 0) id = fields(info.bot).open_id;
+        if (info.code === 0) {
+          id = fields(info.bot).open_id;
+          this.#name = botName(info);
+        }
       } catch {
         // The connection can receive messages even when bot info is unavailable.
       }
@@ -208,6 +234,7 @@ export class FeishuChannel {
 
   async stop(): Promise<void> {
     const session = this.#session;
+    this.#requests.abort();
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
