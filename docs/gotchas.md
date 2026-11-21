@@ -25,3 +25,4 @@
 | 同一 App ID 换错 Secret 仍可通过验证 | SDK 默认 token 缓存只按 App ID 分区，多个 client 共享 | 为每个 client 建独立 DefaultCache，使用 SDK 获取新 token | F2-A-V1-A1-A2-A3-A4-A5-A8-secret-lifecycle 用已验证的同一 ID 触发 token 请求失败 |
 | token 业务拒绝被当成网络故障 | 缺 tenant_access_token 时 SDK 将 code 写进普通 Error 的固定前缀；HTTP 失败则保留 Axios 错误 | 按阶段及状态分类，仅将封闭错误码交给 RPC | F2-A-V1-A2-token 系列与 info 系列使用真实 SDK 解析 JSON |
 | 群名查询在列表返回后仍在占用连接 | 列表等待截止和后台请求取消属于两个生命周期 | 每次列表单独限时；会话停止时撤销 HTTP 请求、排队任务和列表等待 | F2-A-V1-A6-cache-ttl-partial-deadline-concurrency-and-abort |
+| 派发结果不确定时，切换语言并重载后，同一 messageId 的重试正文发生变化 | 每次派发都按当前群消息语言重新拼接 inbound 前缀 | 首发和重试统一使用 en.inbound | F2-A-V1-A7-D2-same-key-same-body-after-host-reload 比对两次发送的 messageId 和完整正文；F2-A-V1-A7-language-applies-to-next-notice-and-fixed-reply 核对两种语言下的群内文案和英文前缀 |

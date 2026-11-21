@@ -21,7 +21,7 @@ import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
-
+import { en } from "../shared/i18n/en.ts";
 type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
 type Clock = TimerClock & { now(): string };
 
@@ -128,7 +128,7 @@ export function createRuntime(deps: Dependencies) {
         await update(core.markSending(job, await agent.tail(job.agentId, signal)));
         return 0;
       }
-      const result = await agent.send(job.agentId, texts().inbound + "\n" + job.text, job.id, signal);
+      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal);
       if (generation !== token) return 0;
       if (result === "uncertain") return retry(false);
       retries.delete(job.id);

@@ -274,7 +274,7 @@ test("F2-A-V1-A6-cache-ttl-partial-deadline-concurrency-and-abort", async t => {
   assert.equal(f.clock.pending, 0);
 });
 
-test("F2-A-V1-A7-language-applies-to-next-notice-inbound-and-fixed-reply", async t => {
+test("F2-A-V1-A7-language-applies-to-next-notice-and-fixed-reply", async t => {
   const f = await setup(t, { configured: true });
   f.paseo.response = " ";
   for (const [locale, strings] of [["en", en], ["zh-CN", zhCN]] as const) {
@@ -283,7 +283,7 @@ test("F2-A-V1-A7-language-applies-to-next-notice-inbound-and-fixed-reply", async
     await until(() => f.lark.sent.at(-1)?.uuid === "hint:event:" + locale + ":0");
     assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, strings.unboundHint);
     await f.message(locale);
-    assert.equal(f.paseo.calls.at(-1)!.text, strings.inbound + "\n" + locale);
+    assert.equal(f.paseo.calls.at(-1)!.text, en.inbound + "\n" + locale);
     assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, strings.empty);
   }
 });
@@ -306,8 +306,9 @@ test("F2-A-V1-A7-invalid-and-read-failure-use-en-once", async t => {
   const warn = t.mock.method(console, "warn", () => {});
   const f = await setup(t, { configured: true, settings });
   settings.change({ status: "invalid", revision: "bad", error: "bad settings" });
+  f.paseo.response = " ";
   await f.message("fallback");
-  assert.equal(f.paseo.calls[0].text, en.inbound + "\nfallback");
+  assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, en.empty);
   assert.equal(warn.mock.callCount(), 1);
 });
 
