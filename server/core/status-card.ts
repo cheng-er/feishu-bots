@@ -77,8 +77,8 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
     const { label, detail, color } = activeParts(view.kind, opts.texts);
     const tag = { tag: "markdown", text_size: "notation",
       content: "<text_tag color='" + color + "'>" + label + "</text_tag> " + detail };
-    const spinnerKey = opts.spinnerKey ?? null;
-    const body = spinnerKey !== null && view.kind !== "queued"
+    const spinnerKey = opts.spinnerKey ?? "";
+    const body = spinnerKey !== "" && view.kind !== "queued"
       ? { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
         { tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] },
         { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [tag] },
@@ -89,8 +89,8 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
   if (view.endedAt === null) throw new Error("INVALID_VIEW");
   const label = view.kind === "done" ? opts.texts.cardDone : view.kind === "stopped" ? opts.texts.cardStopped : opts.texts.cardFailed;
   const icon = view.kind === "done" ? "✓" : view.kind === "stopped" ? "■" : "✕";
-  const badgeKey = opts.badgeKey ?? null;
-  const iconElement = badgeKey !== null ? img(badgeKey, label) : plain(icon);
+  const badgeKey = opts.badgeKey ?? "";
+  const iconElement = badgeKey !== "" ? img(badgeKey, label) : plain(icon);
   const body = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
     horizontal_spacing: "8px", columns: [
       { tag: "column", width: "28px", vertical_align: "center", elements: [iconElement] },
@@ -165,7 +165,8 @@ export function applyCardStep(card: StatusCard | null, step: "create" | "patch" 
     return next;
   }
   if (result.kind === "rate_limited") {
-    const hint = result.retryAfterMs ?? 0;
+    const raw = result.retryAfterMs ?? 0;
+    const hint = Number.isFinite(raw) || raw === Infinity ? raw : 0;
     return { ...base, nextAt: at(time, Math.min(3_600_000, Math.max(hint, CARD_RATE_LIMIT_MIN_MS))) };
   }
   const attempts = Math.min(10, base.attempts + 1);

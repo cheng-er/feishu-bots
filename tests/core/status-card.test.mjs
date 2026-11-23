@@ -97,11 +97,12 @@ test("F3-A1-10 phase drives the active view", () => {
 });
 
 test("F3-A1-11 sent reply follows now until a final view is shown", () => {
-  const mid = jobOf({ dispatch: "sent", card: null, reply: replyOf({ state: "sent", outcome: "reply" }) });
-  assert.deepEqual(desiredView(mid, beside(false, null, "2026-11-23T06:05:01.000Z")), viewOf("done", "2026-11-23T06:05:01.000Z"));
-  assert.deepEqual(desiredView(mid, beside(false, null, "2026-11-23T06:05:02.000Z")), viewOf("done", "2026-11-23T06:05:02.000Z"));
-  const shown = { ...mid, card: cardOf({ shown: viewOf("done", "T1") }) };
-  assert.deepEqual(desiredView(shown, beside(false, null, "2026-11-23T06:05:03.000Z")), viewOf("done", "T1"));
+  const active = jobOf({ dispatch: "sent", card: cardOf({ messageId: "mid", shown: viewOf("writing") }),
+    reply: replyOf({ state: "sent", outcome: "reply" }) });
+  assert.deepEqual(desiredView(active, beside(false, null, "2026-11-23T06:05:01.000Z")), viewOf("done", "2026-11-23T06:05:01.000Z"));
+  assert.deepEqual(desiredView(active, beside(false, null, "2026-11-23T06:05:02.000Z")), viewOf("done", "2026-11-23T06:05:02.000Z"));
+  const final = { ...active, card: cardOf({ messageId: "mid", shown: viewOf("done", "2026-11-23T01:00:00.000Z") }) };
+  assert.deepEqual(desiredView(final, beside(false, null, "2026-11-23T06:05:03.000Z")), viewOf("done", "2026-11-23T01:00:00.000Z"));
 });
 
 test("F3-A2-01 active and final cards with images (en)", () => {
@@ -148,9 +149,20 @@ test("F3-A2-01 active and final cards with images (en)", () => {
       ] }] },
   });
   const failed = renderStatusCard(viewOf("failed", NOW), opts);
-  assert.deepEqual(failed.body.elements[0].columns[0].elements[0], image("img_b", "Failed"));
-  assert.equal(failed.body.elements[0].columns[1].elements[0].columns[0].elements[0].content, "**Failed**");
-  assert.deepEqual(failed.body.elements[0].columns[1].elements[0].columns[1].elements[0], plain("14:05"));
+  assert.deepEqual(failed, {
+    schema: "2.0", config: config(),
+    body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
+      horizontal_spacing: "8px", columns: [
+        { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_b", "Failed")] },
+        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
+          { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
+            { tag: "column", width: "weighted", weight: 1, elements: [
+              { tag: "markdown", text_size: "normal", content: "**Failed**" }] },
+            { tag: "column", width: "auto", elements: [plain("14:05")] },
+          ] },
+        ] },
+      ] }] },
+  });
   const tool = renderStatusCard(viewOf("tool"), opts);
   assert.equal(tool.body.elements[0].columns[1].elements[0].content,
     "<text_tag color='blue'>Working</text_tag> Using tools");
@@ -158,6 +170,7 @@ test("F3-A2-01 active and final cards with images (en)", () => {
   const writing = renderStatusCard(viewOf("writing"), opts);
   assert.equal(writing.body.elements[0].columns[1].elements[0].content,
     "<text_tag color='blue'>Working</text_tag> Writing reply");
+  assert.deepEqual(writing.body.elements[0].columns[0].elements[0], image("img_s", "Working"));
   const stopped = renderStatusCard(viewOf("stopped", NOW), opts);
   assert.deepEqual(stopped.body.elements[0].columns[0].elements[0], image("img_b", "Interrupted"));
   assert.equal(stopped.body.elements[0].columns[1].elements[0].columns[0].elements[0].content, "**Interrupted**");
@@ -189,6 +202,47 @@ test("F3-A2-02 active and final cards with images (zh-CN)", () => {
         ] },
       ] }] },
   });
+  assert.deepEqual(renderStatusCard(viewOf("queued"), opts), {
+    schema: "2.0", config: config(),
+    body: { elements: [{ tag: "markdown", text_size: "notation",
+      content: "<text_tag color='neutral'>排队中</text_tag> 等前面的消息处理完" }] },
+  });
+  assert.deepEqual(renderStatusCard(viewOf("waiting"), opts), {
+    schema: "2.0", config: config(),
+    body: { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
+      { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", "处理中")] },
+      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
+        { tag: "markdown", text_size: "notation",
+          content: "<text_tag color='orange'>等你确认</text_tag> 请在 Paseo 里处理" },
+      ] },
+    ] }] },
+  });
+  assert.deepEqual(renderStatusCard(viewOf("failed", NOW), opts), {
+    schema: "2.0", config: config(),
+    body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
+      horizontal_spacing: "8px", columns: [
+        { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_b", "出错了")] },
+        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
+          { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
+            { tag: "column", width: "weighted", weight: 1, elements: [
+              { tag: "markdown", text_size: "normal", content: "**出错了**" }] },
+            { tag: "column", width: "auto", elements: [plain("14:05")] },
+          ] },
+        ] },
+      ] }] },
+  });
+  const tool = renderStatusCard(viewOf("tool"), opts);
+  assert.equal(tool.body.elements[0].columns[1].elements[0].content,
+    "<text_tag color='blue'>处理中</text_tag> 动手处理中");
+  assert.deepEqual(tool.body.elements[0].columns[0].elements[0], image("img_s", "处理中"));
+  const writing = renderStatusCard(viewOf("writing"), opts);
+  assert.equal(writing.body.elements[0].columns[1].elements[0].content,
+    "<text_tag color='blue'>处理中</text_tag> 整理回复中");
+  assert.deepEqual(writing.body.elements[0].columns[0].elements[0], image("img_s", "处理中"));
+  const stopped = renderStatusCard(viewOf("stopped", NOW), opts);
+  assert.equal(stopped.body.elements[0].columns[1].elements[0].columns[0].elements[0].content, "**已中断**");
+  assert.deepEqual(stopped.body.elements[0].columns[0].elements[0], image("img_b", "已中断"));
+  assert.deepEqual(stopped.body.elements[0].columns[1].elements[0].columns[1].elements[0], plain("14:05"));
 });
 
 test("F3-A2-03 cards without images use text icons", () => {
@@ -238,11 +292,15 @@ test("F3-A2-07 cardTime formats with h23 and rejects bad input", () => {
 });
 
 test("F3-A2-08 cards never contain the job text", () => {
-  const job = jobOf({ text: "SECRET-BODY-123", dispatch: "sent", card: null, reply: null });
-  const view = desiredView(job, beside());
-  for (const texts of [en, zhCN]) {
-    for (const endedAt of [NOW, null]) {
-      const card = renderStatusCard({ kind: view.kind, endedAt }, { texts, timeZone: "Asia/Shanghai" });
+  const jobs = [
+    jobOf({ text: "SECRET-BODY-123", dispatch: "pending" }),
+    jobOf({ text: "SECRET-BODY-123", dispatch: "sent", card: null, reply: null }),
+    jobOf({ text: "SECRET-BODY-123", dispatch: "sent", card: null, reply: replyOf({ state: "sent" }) }),
+  ];
+  for (const job of jobs) {
+    const view = desiredView(job, beside());
+    for (const texts of [en, zhCN]) {
+      const card = renderStatusCard(view, { texts, timeZone: "Asia/Shanghai" });
       assert.ok(!JSON.stringify(card).includes("SECRET-BODY-123"));
     }
   }
@@ -255,6 +313,21 @@ test("F3-A2-09 badgeFor maps final kinds only", () => {
   for (const kind of ["queued", "thinking", "tool", "writing", "waiting"]) {
     assert.equal(badgeFor(kind), null);
   }
+});
+
+test("F3-A2-10 empty image keys render the no-image layout", () => {
+  const expectedThinking = {
+    schema: "2.0", config: config(),
+    body: { elements: [{ tag: "markdown", text_size: "notation",
+      content: "<text_tag color='blue'>Working</text_tag> Thinking" }] },
+  };
+  for (const spinnerKey of ["", null, undefined]) {
+    assert.deepEqual(renderStatusCard(viewOf("thinking"), { texts: en, spinnerKey }), expectedThinking);
+  }
+  const iconOf = kind => renderStatusCard(viewOf(kind, NOW), { texts: en, badgeKey: "" }).body.elements[0].columns[0].elements[0];
+  assert.deepEqual(iconOf("done"), plain("✓"));
+  assert.deepEqual(iconOf("stopped"), plain("■"));
+  assert.deepEqual(iconOf("failed"), plain("✕"));
 });
 
 test("F3-A3-01 short ids pass through with the status prefix", () => {
@@ -287,6 +360,8 @@ test("F3-A3-03 hashed ids match an independent FNV-1a computation", () => {
 test("F3-A4-01 a missing card creates early and abandons after the window", () => {
   const job = jobOf({ card: null });
   assert.deepEqual(nextCardStep(job, viewOf("thinking"), minutes(10)), { kind: "create" });
+  assert.deepEqual(nextCardStep(job, viewOf("thinking"), plus(3_600_000)), { kind: "create" });
+  assert.deepEqual(nextCardStep(job, viewOf("thinking"), plus(3_600_001)), { kind: "abandon" });
   assert.deepEqual(nextCardStep(job, viewOf("thinking"), minutes(61)), { kind: "abandon" });
   assert.equal(CARD_CREATE_WINDOW_MS, 3_600_000);
 });
@@ -294,6 +369,8 @@ test("F3-A4-01 a missing card creates early and abandons after the window", () =
 test("F3-A4-02 an uncreated card keeps the creation window", () => {
   const job = jobOf({ card: cardOf() });
   assert.deepEqual(nextCardStep(job, viewOf("thinking"), minutes(30)), { kind: "create" });
+  assert.deepEqual(nextCardStep(job, viewOf("thinking"), plus(3_600_000)), { kind: "create" });
+  assert.deepEqual(nextCardStep(job, viewOf("thinking"), plus(3_600_001)), { kind: "abandon" });
   assert.deepEqual(nextCardStep(job, viewOf("thinking"), minutes(61)), { kind: "abandon" });
 });
 
@@ -321,6 +398,10 @@ test("F3-A4-06 a sent create records the message and the shown view", () => {
   assert.deepEqual(created, { messageId: "mid", shown: view, attempts: 0, nextAt: plus(CARD_GAP_MS), closed: false });
   const final = applyCardStep(null, "create", { kind: "sent", messageId: "mid" }, viewOf("done", "T1"), NOW);
   assert.equal(final.closed, true);
+  const patched = applyCardStep(cardOf({ messageId: "mid", shown: viewOf("thinking") }), "patch",
+    { kind: "sent", messageId: "mid" }, viewOf("done", "T1"), NOW);
+  assert.equal(patched.closed, true);
+  assert.equal(patched.messageId, "mid");
   assert.equal(CARD_GAP_MS, 2000);
 });
 
@@ -340,6 +421,15 @@ test("F3-A4-08 rate limits wait between five seconds and one hour without counti
     assert.equal(next.nextAt, plus(wait));
   }
   assert.equal(CARD_RATE_LIMIT_MIN_MS, 5000);
+});
+
+test("F3-A4-16 rate limit hints of NaN, negative numbers and Infinity", () => {
+  const card = cardOf({ messageId: "mid", shown: viewOf("thinking"), attempts: 2, nextAt: NOW });
+  for (const [retryAfterMs, wait] of [[NaN, 5000], [-1, 5000], [-999999, 5000], [Infinity, 3600000]]) {
+    const next = applyCardStep(card, "patch", { kind: "rate_limited", retryAfterMs }, viewOf("thinking"), NOW);
+    assert.equal(next.attempts, 2);
+    assert.equal(next.nextAt, plus(wait));
+  }
 });
 
 test("F3-A4-09 repeated failures on create close after three attempts", () => {
@@ -411,11 +501,24 @@ test("F3-A4-15 produced cards pass StatusCardSchema", () => {
   let failed = null;
   for (let count = 0; count < 3; count++) failed = applyCardStep(failed, "create", { kind: "unknown" }, view, NOW);
   assert.deepEqual(StatusCardSchema.parse(failed), failed);
-  const cooled = applyCardStep(cardOf({ messageId: "mid" }), "patch", { kind: "unknown" }, view, NOW);
+  let cooled = cardOf({ messageId: "mid", shown: viewOf("queued") });
+  for (let count = 0; count < 3; count++) cooled = applyCardStep(cooled, "patch", { kind: "unknown" }, view, NOW);
+  assert.equal(cooled.attempts, 0);
+  assert.equal(cooled.nextAt, plus(CARD_COOLDOWN_MS));
   assert.deepEqual(StatusCardSchema.parse(cooled), cooled);
   const abandoned = applyCardStep(cardOf({ messageId: "mid" }), "abandon", null, view, NOW);
   assert.deepEqual(StatusCardSchema.parse(abandoned), abandoned);
   assert.deepEqual(StatusCardSchema.parse(newStatusCard(NOW)), newStatusCard(NOW));
+});
+
+test("F3-A4-17 attempts stay capped at 10", () => {
+  let card = cardOf({ attempts: 10 });
+  const view = viewOf("thinking");
+  for (let count = 0; count < 3; count++) {
+    card = applyCardStep(card, "create", { kind: "unknown" }, view, NOW);
+    assert.ok(card.attempts <= 10);
+  }
+  assert.deepEqual(StatusCardSchema.parse(card), card);
 });
 
 test("F3-A5-01 both locales carry the eleven card strings", () => {
