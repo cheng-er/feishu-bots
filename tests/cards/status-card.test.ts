@@ -1,0 +1,786 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
+import { createRuntime } from "../../server/runtime.ts";
+import { statusAssets } from "../../server/channel/feishu/status-assets.ts";
+import { createStatusImages } from "../../server/cards/status-images.ts";
+import { renderStatusCard, statusCardUuid } from "../../server/core/status-card.ts";
+import { writeAppSecret } from "../../server/store/secret-store.ts";
+import { StateStore } from "../../server/store/state-store.ts";
+import { en } from "../../shared/i18n/en.ts";
+import { zhCN } from "../../shared/i18n/zh-CN.ts";
+import { preferences } from "../../shared/settings.ts";
+import type { Job } from "../../shared/state.ts";
+import { FakeClock } from "../fakes/fake-clock.ts";
+import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
+import { wireEvent } from "../fakes/fake-lark.ts";
+import { FakePaseo } from "../fakes/fake-paseo.ts";
+import { FakeSettings } from "../fakes/fake-settings.ts";
+
+const appId = "cli_0000000000000001";
+const tz = "Asia/Shanghai";
+
+function msgEvent(id: string, chatId = "chat", text = "hello") {
+  return wireEvent({
+    sender: { sender_id: { open_id: "owner" }, sender_type: "user" },
+    message: {
+      message_id: id, chat_id: chatId, chat_type: "group",
+      message_type: "text", create_time: "1700000000000",
+      content: JSON.stringify({ text }),
+    },
+  });
+}
+
+function isStatusUuid(uuid: string) {
+  return uuid.startsWith("st:") || uuid.startsWith("fs-");
+}
+
+async function setup(t: TestContext, opts: { bindings?: [string, string][]; locale?: "en" | "zh-CN"; deferStart?: boolean } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "feishu-card-lane-"));
+  const clock = new FakeClock();
+  const paseo = new FakePaseo(clock);
+  const lark = new FakeLarkHttp();
+  const feishu = await lark.install(t);
+  const settings = new FakeSettings(opts.locale ?? "en");
+  const store = new StateStore({ root });
+  await store.load();
+  await store.update(draft => {
+    for (const [chatId, agentId] of opts.bindings ?? [["chat", "agent"]]) {
+      draft.bindings.push({ chatId, agentId, ownerOpenId: "owner", boundAt: clock.now() });
+    }
+  });
+  await store.close();
+  await writeAppSecret(root, { appId, appSecret: "fixture" });
+
+  const make = () => createRuntime({
+    home: root, root, clock, connect: async () => paseo, feishu,
+    preferences: settings.registerSettings(preferences), timeZone: tz,
+  });
+  let runtime = make();
+  t.after(async () => {
+    await runtime.stop();
+    await rm(root, { recursive: true, force: true });
+  });
+  if (!opts.deferStart) await runtime.start();
+
+  async function until(condition: () => boolean | Promise<boolean>) {
+    const end = performance.now() + 5000;
+    while (!(await condition()) && performance.now() < end) { clock.advance(0); await tick(); }
+    assert.ok(await condition(), "condition timed out");
+  }
+  const saved = async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")) as { jobs: Job[] };
+  async function untilSaved(pred: (jobs: Job[]) => boolean) {
+    const end = performance.now() + 5000;
+    while (performance.now() < end) {
+      if (pred((await saved()).jobs)) return;
+      await delay(25);
+    }
+    assert.ok(pred((await saved()).jobs), "saved condition timed out");
+  }
+  const statusSent = () => lark.sent.filter(c => isStatusUuid(c.uuid));
+  const replySent = () => lark.sent.filter(c => !isStatusUuid(c.uuid));
+  return {
+    root, clock, paseo, lark, settings, until, untilSaved, saved, statusSent, replySent,
+    get runtime() { return runtime; },
+    async restart() { await runtime.stop(); runtime = make(); await runtime.start(); },
+    async emit(id: string, chatId = "chat", text = "hello") {
+      assert.deepEqual(await lark.invoke(msgEvent(id, chatId, text)), undefined);
+    },
+  };
+}
+
+test("F3-B01 normal round-trip from thinking to tool to writing to done", async t => {
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  f.lark.send = req => req.data.uuid === statusCardUuid("m1")
+    ? { body: { code: 0, data: { message_id: "card_msg_1" } } }
+    : { body: { code: 0, data: { message_id: "reply_msg_1" } } };
+
+  await f.emit("m1", "chat", "please help");
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+  assert.equal(f.statusSent()[0].uuid, statusCardUuid("m1"));
+  assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, spinnerKey: "img_1" }));
+
+  // Append tool_call in same turn -> next poll updates progress -> patch to tool.
+  f.paseo.append("agent", "m1", { type: "tool_call", callId: "c1", name: "search",
+    detail: { type: "search", query: "q" }, error: null, status: "completed" });
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 1);
+  assert.equal(f.lark.patched[0].messageId, "card_msg_1");
+  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1" }));
+
+  // Append assistant_message -> next poll sees writing -> patch to writing.
+  f.paseo.append("agent", "m1", { type: "assistant_message", text: "final answer" });
+  f.clock.advance(4000);
+  await f.until(() => f.lark.patched.length === 2);
+  assert.equal(f.lark.patched[1].messageId, "card_msg_1");
+  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "writing", endedAt: null }, { texts: en, spinnerKey: "img_1" }));
+
+  // Turn completes -> formal reply sent -> card patched to done with endedAt.
+  f.paseo.finish = "idle";
+  f.clock.advance(5000);
+  await f.until(() => f.replySent().length === 1);
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 3);
+  const doneTime = f.clock.now();
+  assert.equal(f.lark.patched[2].messageId, "card_msg_1");
+  assert.deepEqual(f.lark.patched[2].card, renderStatusCard({ kind: "done", endedAt: doneTime }, { texts: en, timeZone: tz, badgeKey: "img_2" }));
+  assert.equal(f.statusSent().length, 1);
+  assert.deepEqual(f.replySent()[0].card, { schema: "2.0", config: { update_multi: true },
+    body: { elements: [{ tag: "markdown", content: "final answer" }] } });
+});
+
+test("F3-B02 queued second job has no spinner then switches to thinking", async t => {
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  await f.emit("m1");
+  await f.emit("m2");
+  await f.until(() => f.statusSent().length === 2 && f.paseo.waits === 1);
+
+  const secondCreate = f.statusSent().find(c => c.uuid === statusCardUuid("m2"))!;
+  assert.deepEqual(secondCreate.card, renderStatusCard({ kind: "queued", endedAt: null }, { texts: en }));
+  assert.ok(!JSON.stringify(secondCreate.card).includes("img_"));
+
+  // Hold m2 dispatch via sendGate once m1 finishes so m2 cleanly transitions to thinking before finishing.
+  const m2Gate = Promise.withResolvers<void>();
+  f.paseo.sendGate = m2Gate.promise;
+  f.paseo.finish = "idle";
+  f.clock.advance(2000);
+  await f.until(() => f.replySent().length === 1);
+  await f.until(() => f.lark.patched.some(p => p.messageId === "out_2" && JSON.stringify(p.card).includes(en.cardThinking)));
+
+  m2Gate.resolve();
+  await f.until(() => f.replySent().length === 2);
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.some(p => p.messageId === "out_2" && JSON.stringify(p.card).includes(en.cardDone)));
+});
+
+test("F3-B03 pendingPermissions shows waiting then returns to active phase", async t => {
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  await f.emit("m1");
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+
+  f.paseo.pendingPermissions = [{ id: "p1" }];
+  f.paseo.append("agent", "m1", { type: "tool_call", callId: "c1", name: "search",
+    detail: { type: "search", query: "q" }, error: null, status: "completed" });
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 1);
+  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "waiting", endedAt: null }, { texts: en, spinnerKey: "img_1" }));
+
+  f.paseo.pendingPermissions = [];
+  f.clock.advance(4000);
+  await f.until(() => f.lark.patched.length === 2);
+  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1" }));
+});
+
+test("F3-B04 three final views: interrupted, archived agent, rejected reply", async t => {
+  const f = await setup(t);
+
+  // 1. Interrupted
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  await f.emit("m-stop");
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+  await f.paseo.send("agent", "interrupt", "ext");
+  f.paseo.finish = "idle";
+  f.clock.advance(2000);
+  await f.until(() => f.replySent().length === 1);
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 1);
+  assert.ok(JSON.stringify(f.lark.patched[0].card).includes(en.cardStopped));
+
+  // 2. Archived
+  f.paseo.finish = "timeout";
+  await f.emit("m-arch");
+  await f.until(() => f.statusSent().length === 2 && f.paseo.waits >= 2);
+  f.paseo.archived = true;
+  f.paseo.waitErrors.push(Error("gone"));
+  f.clock.advance(2000);
+  await f.until(() => f.replySent().length === 2);
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 2);
+  assert.ok(JSON.stringify(f.lark.patched[1].card).includes(en.cardFailed));
+
+  // 3. Reply rejected
+  f.paseo.archived = false;
+  f.paseo.responseItems = [{ type: "assistant_message", text: "ok" }];
+  f.lark.send = async req => {
+    if (req.data.uuid === "m-rej:0") return { body: { code: 99991672 } };
+    if (req.data.uuid === statusCardUuid("m-rej")) {
+      return { body: { code: 0, data: { message_id: "card_rej" } } };
+    }
+    return { body: { code: 0, data: { message_id: "x" } } };
+  };
+  f.paseo.finish = "timeout";
+  await f.emit("m-rej");
+  await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-rej")) && f.paseo.waits >= 3);
+  f.paseo.finish = "idle";
+  f.clock.advance(2000);
+  await f.until(() => f.replySent().some(c => c.uuid === "m-rej:0"));
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.some(p => p.messageId === "card_rej"));
+  const rejPatch = f.lark.patched.find(p => p.messageId === "card_rej")!;
+  assert.ok(JSON.stringify(rejPatch.card).includes(en.cardFailed));
+});
+
+test("F3-B05 create failures (rejected, 429, error) do not affect dispatch or reply", async t => {
+  t.mock.method(console, "warn", () => {});
+  async function runScenario(st: TestContext, injectCreateError: (() => unknown) | null) {
+    const f = await setup(st);
+    f.paseo.response = "identical reply";
+    f.lark.send = req => {
+      if (isStatusUuid(req.data.uuid) && injectCreateError) {
+        const res = injectCreateError();
+        if (res instanceof Error) throw res;
+        return res as { body: unknown; status?: number };
+      }
+      return { body: { code: 0, data: { message_id: "ok" } } };
+    };
+    await f.emit("m1", "chat", "same input");
+    await f.until(() => f.replySent().length === 1 && f.runtime.status().pendingJobs === 0);
+    return { calls: f.paseo.calls, replies: f.replySent() };
+  }
+
+  let baseline!: Awaited<ReturnType<typeof runScenario>>;
+  await t.test("baseline", async st => { baseline = await runScenario(st, null); });
+  for (const [name, mode] of [
+    ["rejected", () => ({ body: { code: 99991672 } })],
+    ["429", () => ({ status: 429, headers: { "retry-after": "5" }, body: {} })],
+    ["timeout", () => Object.assign(Error("timeout"), { code: "ETIMEDOUT" })],
+  ] as const) {
+    await t.test(name, async st => {
+      const actual = await runScenario(st, mode);
+      assert.deepEqual(actual, baseline);
+    });
+  }
+});
+
+test("F3-B06 unknown create retries same uuid, closes after 3 failures, abandons > 1h", async t => {
+  t.mock.method(console, "warn", () => {});
+  await t.test("unknown-retries", async st => {
+    const f = await setup(st);
+    f.paseo.finish = "timeout";
+    f.lark.send = req => {
+      if (isStatusUuid(req.data.uuid)) throw Object.assign(Error("network"), { code: "ECONNRESET" });
+      return { body: { code: 0, data: { message_id: "r" } } };
+    };
+
+    await f.emit("m1");
+    await f.until(() => f.statusSent().length === 1 && f.clock.pending >= 2);
+    await f.untilSaved(jobs => jobs[0]?.card?.attempts === 1);
+    f.clock.advance(1000);
+    await f.until(() => f.statusSent().length === 2 && f.clock.pending >= 2);
+    await f.untilSaved(jobs => jobs[0]?.card?.attempts === 2);
+    f.clock.advance(3000);
+    await f.until(() => f.statusSent().length === 3);
+    await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
+    assert.deepEqual(f.statusSent().map(c => c.uuid), Array(3).fill(statusCardUuid("m1")));
+
+    f.clock.advance(60_000);
+    await tick();
+    assert.equal(f.statusSent().length, 3);
+  });
+
+  await t.test("over-one-hour-abandons", async st => {
+    const fOld = await setup(st, { deferStart: true });
+    const oldCreated = new Date(Date.parse(fOld.clock.now()) - 3_600_001).toISOString();
+    const store = new StateStore({ root: fOld.root });
+    await store.load();
+    await store.update(d => {
+      d.jobs.push({
+        id: "old-1", chatId: "chat", agentId: "agent", text: "hi",
+        createdAt: oldCreated, dispatch: "sending", after: { epoch: "e", seq: 0 }, reply: null, card: null,
+      });
+    });
+    await store.close();
+    fOld.paseo.finish = "timeout";
+    await fOld.runtime.start();
+    await fOld.until(() => fOld.paseo.waits >= 1 && fOld.clock.pending >= 1);
+    await fOld.untilSaved(jobs => jobs[0]?.card?.closed === true);
+    assert.equal(fOld.statusSent().length, 0);
+  });
+});
+
+test("F3-B07 active patch cools down 60s after 3 failures; final patch closes after 3 failures", async t => {
+  t.mock.method(console, "warn", () => {});
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  let patchFailsLeft = 3;
+  f.lark.patch = () => {
+    if (patchFailsLeft-- > 0) return { body: { code: 42 } };
+    return { body: { code: 0 } };
+  };
+
+  await f.emit("m1");
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+  f.paseo.append("agent", "m1", { type: "tool_call", callId: "c1", name: "s",
+    detail: { type: "search", query: "q" }, error: null, status: "completed" });
+
+  // 2s card gap -> patch attempt 1 fails -> +1s attempt 2 fails -> +3s attempt 3 fails -> 60s cooldown.
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 1);
+  f.clock.advance(1000);
+  await f.until(() => f.lark.patched.length === 2);
+  f.clock.advance(3000);
+  await f.until(() => f.lark.patched.length === 3);
+
+  f.clock.advance(59_999);
+  await tick();
+  assert.equal(f.lark.patched.length, 3);
+  f.clock.advance(1);
+  await f.until(() => f.lark.patched.length === 4);
+
+  // Now fail 3 final patches -> closed and no 4th attempt.
+  patchFailsLeft = 10;
+  f.paseo.append("agent", "m1", { type: "assistant_message", text: "done" });
+  f.paseo.finish = "idle";
+  f.clock.advance(5000);
+  await f.until(() => f.replySent().length === 1);
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 5);
+  f.clock.advance(1000);
+  await f.until(() => f.lark.patched.length === 6);
+  f.clock.advance(3000);
+  await f.until(() => f.lark.patched.length === 7);
+  await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
+  f.clock.advance(120_000);
+  await tick();
+  assert.equal(f.lark.patched.length, 7);
+});
+
+test("F3-B08 plugin-wide rate limit max 5 Feishu calls in any 1000ms window", async t => {
+  const bindings: [string, string][] = Array.from({ length: 10 }, (_, i) => [`chat-${i}`, `agent-${i}`]);
+  const f = await setup(t, { bindings });
+  f.paseo.finish = "timeout";
+
+  const callTimestamps: number[] = [];
+  f.lark.send = () => {
+    callTimestamps.push(Date.parse(f.clock.now()));
+    return { body: { code: 0, data: { message_id: "m_" + callTimestamps.length } } };
+  };
+  f.lark.upload = () => {
+    callTimestamps.push(Date.parse(f.clock.now()));
+    return { body: { code: 0, data: { image_key: "img_shared" } } };
+  };
+
+  await Promise.all(bindings.map(([chatId], i) => f.emit(`job-${i}`, chatId, `msg-${i}`)));
+  // Window 0 (t=0): 1 image upload + 4 creates = 5 calls.
+  await f.until(() => f.statusSent().length === 4 && f.clock.pending > 0);
+  // Window 1 (t=1000): 5 more creates = 5 calls.
+  f.clock.advance(1000);
+  await f.until(() => f.statusSent().length === 9 && f.clock.pending > 0);
+  // Window 2 (t=2000): remaining 1 create = 1 call.
+  f.clock.advance(1000);
+  await f.until(() => f.statusSent().length === 10);
+
+  assert.equal(f.lark.uploaded.length, 1);
+  assert.equal(callTimestamps.length, 11);
+  for (let i = 0; i < callTimestamps.length; i++) {
+    const inWindow = callTimestamps.filter(ts => ts >= callTimestamps[i] && ts < callTimestamps[i] + 1000);
+    assert.ok(inWindow.length <= 5, `More than 5 calls in 1000ms window at ${callTimestamps[i]}: ${inWindow.length}`);
+  }
+});
+
+test("F3-B09 minimum 2000ms gap between any two calls for the same card", async t => {
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [{ type: "tool_call", callId: "c1", name: "s",
+    detail: { type: "search", query: "q" }, error: null, status: "completed" }];
+  const cardCallTimes: number[] = [];
+  f.lark.send = req => {
+    if (isStatusUuid(req.data.uuid)) cardCallTimes.push(Date.parse(f.clock.now()));
+    return { body: { code: 0, data: { message_id: "c_gap" } } };
+  };
+  f.lark.patch = () => {
+    cardCallTimes.push(Date.parse(f.clock.now()));
+    return { body: { code: 0 } };
+  };
+
+  await f.emit("m1");
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+  f.clock.advance(1999);
+  await tick();
+  assert.equal(f.lark.patched.length, 0);
+
+  // At t=2000, both the 1st patch (tool) fires AND worker sees idle -> sends reply -> next view becomes done.
+  f.paseo.append("agent", "m1", { type: "assistant_message", text: "done" });
+  f.paseo.finish = "idle";
+  f.clock.advance(1);
+  await f.until(() => f.lark.patched.length === 1 && f.replySent().length === 1);
+
+  f.clock.advance(1999);
+  await tick();
+  assert.equal(f.lark.patched.length, 1);
+  f.clock.advance(1);
+  await f.until(() => f.lark.patched.length === 2);
+
+  assert.equal(cardCallTimes.length, 3);
+  for (let i = 1; i < cardCallTimes.length; i++) {
+    assert.ok(cardCallTimes[i] - cardCallTimes[i - 1] >= 2000);
+  }
+});
+
+test("F3-B10 image upload webp fallback to gif, 1h cooldown, badge cooldown, concurrency, multipart bytes", async t => {
+  t.mock.method(console, "warn", () => {});
+
+  await t.test("webp-to-gif-and-badge-cooldown", async st => {
+    const f = await setup(st);
+    f.paseo.finish = "timeout";
+    f.lark.uploadResults.push({ body: { code: 230001 } }, { body: { code: 0, data: { image_key: "img_gif" } } });
+    await f.emit("m1");
+    await f.until(() => f.statusSent().length === 1);
+
+    assert.equal(f.lark.uploaded.length, 2);
+    assert.equal(f.lark.uploaded[0].imageType, "message");
+    assert.deepEqual(f.lark.uploaded[0].bytes, new Uint8Array(Buffer.from(statusAssets.spinnerWebp.base64, "base64")));
+    assert.equal(f.lark.uploaded[1].imageType, "message");
+    assert.deepEqual(f.lark.uploaded[1].bytes, new Uint8Array(Buffer.from(statusAssets.spinnerGif.base64, "base64")));
+    assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, spinnerKey: "img_gif" }));
+
+    // Badge failure -> plain text final card, then 1h cooldown blocks retry until +1h.
+    f.lark.uploadResults.push({ status: 500, body: { msg: "fail" } });
+    f.paseo.finish = "idle";
+    f.clock.advance(2000);
+    await f.until(() => f.lark.patched.length === 1);
+    assert.equal(f.lark.uploaded.length, 3);
+    assert.deepEqual(f.lark.uploaded[2].bytes, new Uint8Array(Buffer.from(statusAssets.badgeDone.base64, "base64")));
+    assert.ok(!JSON.stringify(f.lark.patched[0].card).includes("img_"));
+
+    f.paseo.finish = "timeout";
+    await f.emit("m2");
+    await f.until(() => f.statusSent().length === 2);
+    f.paseo.finish = "idle";
+    f.clock.advance(2000);
+    await f.until(() => f.lark.patched.length === 2);
+    assert.equal(f.lark.uploaded.length, 3);
+
+    f.clock.advance(3_600_000);
+    f.lark.uploadResults.push({ body: { code: 0, data: { image_key: "img_done_ok" } } });
+    f.paseo.finish = "timeout";
+    await f.emit("m3");
+    await f.until(() => f.statusSent().length === 3);
+    f.paseo.finish = "idle";
+    f.clock.advance(2000);
+    await f.until(() => f.lark.patched.length === 3);
+    assert.equal(f.lark.uploaded.length, 4);
+    assert.ok(JSON.stringify(f.lark.patched[2].card).includes("img_done_ok"));
+  });
+
+  await t.test("spinner-both-fail-1h-cooldown-and-concurrent-dedupe", async st => {
+    const f2 = await setup(st, { bindings: [["c1", "a1"], ["c2", "a2"], ["c3", "a3"]] });
+    f2.paseo.finish = "timeout";
+    f2.lark.uploadResults.push({ body: { code: 1 } }, { body: { code: 1 } });
+    await f2.emit("m-a1", "c1");
+    await f2.until(() => f2.statusSent().length === 1);
+    assert.equal(f2.lark.uploaded.length, 2);
+    assert.ok(!JSON.stringify(f2.statusSent()[0].card).includes("img_"));
+
+    f2.clock.advance(1_800_000);
+    await f2.emit("m-a2", "c2");
+    await f2.until(() => f2.statusSent().length === 2);
+    assert.equal(f2.lark.uploaded.length, 2);
+
+    f2.clock.advance(1_800_000);
+    f2.lark.uploadResults.push({ body: { code: 0, data: { image_key: "img_webp_recovered" } } });
+    await f2.emit("m-a3", "c3");
+    await f2.until(() => f2.statusSent().length === 3);
+    assert.equal(f2.lark.uploaded.length, 3);
+    assert.ok(JSON.stringify(f2.statusSent()[2].card).includes("img_webp_recovered"));
+
+    let uploadCalls = 0;
+    const gate = Promise.withResolvers<string | null>();
+    const images = createStatusImages({
+      upload: () => { uploadCalls++; return gate.promise; },
+      now: () => 0,
+      isActive: () => true,
+    });
+    const p1 = images.spinner();
+    const p2 = images.spinner();
+    gate.resolve("img_once");
+    assert.deepEqual(await Promise.all([p1, p2]), ["img_once", "img_once"]);
+    assert.equal(uploadCalls, 1);
+  });
+});
+
+test("F3-B11 restart recovery: in-flight card, unconfirmed newStatusCard, and legacy sent job", async t => {
+  const f = await setup(t, { deferStart: true });
+  const now = f.clock.now();
+  const t1 = new Date(Date.parse(now) + 1).toISOString();
+  const store = new StateStore({ root: f.root });
+  await store.load();
+  await store.update(d => {
+    d.jobs.push(
+      {
+        id: "j-inflight", chatId: "chat", agentId: "agent", text: "1", createdAt: now,
+        dispatch: "sent", after: { epoch: "e", seq: 0 }, reply: null,
+        card: { messageId: "mid_keep", shown: { kind: "thinking", endedAt: null }, attempts: 0, nextAt: now, closed: false },
+      },
+      {
+        id: "j-unconfirmed", chatId: "chat", agentId: "agent", text: "2", createdAt: t1,
+        dispatch: "sent", after: { epoch: "e", seq: 0 }, reply: null,
+        card: { messageId: null, shown: null, attempts: 0, nextAt: now, closed: false },
+      },
+      {
+        id: "j-legacy", chatId: "chat", agentId: "agent", text: "3", createdAt: now,
+        dispatch: "sent", after: { epoch: "e", seq: 0 },
+        reply: { text: "old reply", state: "sent", attempts: 0, cardsSent: 1, nextAt: now, code: null, messageId: "old_r", outcome: "reply" },
+        card: null,
+      },
+    );
+  });
+  await store.close();
+
+  f.paseo.append("agent", "j-inflight", { type: "user_message", messageId: "j-inflight", text: "1" });
+  f.paseo.append("agent", "j-inflight", { type: "assistant_message", text: "done 1" });
+  f.paseo.append("agent", "j-unconfirmed", { type: "user_message", messageId: "j-unconfirmed", text: "2" });
+  f.paseo.append("agent", "j-unconfirmed", { type: "assistant_message", text: "done 2" });
+  f.paseo.finish = "timeout";
+
+  await f.runtime.start();
+  await f.until(() =>
+    f.paseo.waits >= 1 &&
+    f.statusSent().some(c => c.uuid === statusCardUuid("j-unconfirmed")) &&
+    f.lark.patched.some(p => p.messageId === "mid_keep") &&
+    f.clock.pending >= 1,
+  );
+  await f.untilSaved(jobs =>
+    jobs.find(j => j.id === "j-legacy")?.card?.closed === true &&
+    jobs.find(j => j.id === "j-unconfirmed")?.card?.messageId !== null,
+  );
+  const outId = (await f.saved()).jobs.find(j => j.id === "j-unconfirmed")!.card!.messageId!;
+  const doneFor = (mid: string) =>
+    f.lark.patched.some(p => p.messageId === mid && JSON.stringify(p.card).includes(en.cardDone));
+
+  f.paseo.finish = "idle";
+  f.clock.advance(2000);
+  await f.until(() => f.replySent().length === 2 && f.runtime.status().pendingJobs === 0);
+  for (let step = 0; step < 3 && !(doneFor("mid_keep") && doneFor(outId)); step++) {
+    await f.until(() => (doneFor("mid_keep") && doneFor(outId)) || f.clock.pending >= 1);
+    if (!(doneFor("mid_keep") && doneFor(outId))) f.clock.advance(2000);
+  }
+  await f.until(() => doneFor("mid_keep") && doneFor(outId));
+  await f.untilSaved(jobs => jobs.every(j => j.card?.closed === true));
+
+  const finalJobs = (await f.saved()).jobs;
+  assert.equal(finalJobs.find(j => j.id === "j-inflight")!.card!.messageId, "mid_keep");
+  assert.ok(f.statusSent().every(c => c.uuid !== statusCardUuid("j-inflight") && c.uuid !== statusCardUuid("j-legacy")));
+  assert.equal(f.statusSent().filter(c => c.uuid === statusCardUuid("j-unconfirmed")).length, 1);
+  assert.equal(finalJobs.find(j => j.id === "j-legacy")!.card!.messageId, null);
+  assert.equal(finalJobs.find(j => j.id === "j-legacy")!.card!.closed, true);
+});
+
+test("F3-B12 reply finished before card creation abandons without sending status card", async t => {
+  const f = await setup(t);
+  const uploadGate = Promise.withResolvers<void>();
+  f.lark.upload = async () => {
+    await uploadGate.promise;
+    return { body: { code: 0, data: { image_key: "img_1" } } };
+  };
+  f.paseo.response = "fast answer";
+
+  await f.emit("m-fast");
+  await f.until(() => f.replySent().length === 1 && f.runtime.status().pendingJobs === 0);
+  uploadGate.resolve();
+  await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
+
+  assert.equal(f.statusSent().length, 0);
+  assert.equal(f.replySent().length, 1);
+});
+
+test("F3-B13 stop while create hung finishes under 1800ms, fences late result, zero timers", async t => {
+  t.mock.method(console, "warn", () => {});
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  const sendGate = Promise.withResolvers<void>();
+  t.after(() => sendGate.resolve());
+  let entered = false;
+  f.lark.send = async () => {
+    entered = true;
+    await sendGate.promise;
+    return { body: { code: 0, data: { message_id: "late_card" } } };
+  };
+
+  await f.emit("m1");
+  await f.until(() => entered);
+
+  const beforeStop = performance.now();
+  await f.runtime.stop();
+  assert.ok(performance.now() - beforeStop < 1800);
+  assert.equal(f.clock.pending, 0);
+
+  sendGate.resolve();
+  await tick();
+  assert.equal(f.clock.pending, 0);
+  const savedAfter = await f.saved();
+  assert.equal(savedAfter.jobs[0].card?.messageId ?? null, null);
+});
+
+test("F3-B14 status lane writes only job.card while worker writes job.reply", async t => {
+  await t.test("lane-completes-after-worker-writes-reply", async st => {
+    const f = await setup(st);
+    f.paseo.finish = "timeout";
+    f.paseo.response = "worker reply text";
+    const createGate = Promise.withResolvers<void>();
+    st.after(() => createGate.resolve());
+    let createEntered = false;
+
+    f.lark.send = async req => {
+      if (isStatusUuid(req.data.uuid)) {
+        createEntered = true;
+        await createGate.promise;
+        return { body: { code: 0, data: { message_id: "card_concurrent" } } };
+      }
+      return { body: { code: 0, data: { message_id: "reply_concurrent" } } };
+    };
+
+    await f.emit("m1");
+    await f.until(() => createEntered && f.paseo.waits === 1);
+    f.paseo.finish = "idle";
+    f.clock.advance(2000);
+    await f.until(() => f.replySent().length === 1 && f.runtime.status().pendingJobs === 0);
+
+    // Worker has already written reply; now lane finishes create and writes only card.
+    createGate.resolve();
+    await f.until(() => f.clock.pending >= 1);
+    await f.untilSaved(jobs => jobs[0]?.card?.messageId === "card_concurrent");
+    f.clock.advance(2000);
+    await f.until(() => f.lark.patched.length === 1);
+    await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
+
+    const job = (await f.saved()).jobs[0];
+    assert.equal(job.card!.messageId, "card_concurrent");
+    assert.equal(job.reply!.state, "sent");
+    assert.equal(job.reply!.text, "worker reply text");
+  });
+
+  await t.test("worker-completes-after-lane-writes-card", async st => {
+    const f = await setup(st);
+    f.paseo.response = "worker reply text 2";
+    const replyGate = Promise.withResolvers<void>();
+    st.after(() => replyGate.resolve());
+    let replyEntered = false;
+
+    f.lark.send = async req => {
+      if (isStatusUuid(req.data.uuid)) {
+        return { body: { code: 0, data: { message_id: "card_2" } } };
+      }
+      replyEntered = true;
+      await replyGate.promise;
+      return { body: { code: 0, data: { message_id: "reply_2" } } };
+    };
+
+    await f.emit("m2");
+    await f.until(() => replyEntered && f.statusSent().length === 1 && f.clock.pending >= 1);
+    await f.untilSaved(jobs => jobs[0]?.card?.messageId === "card_2");
+
+    // Lane wrote card while worker was mid-send; now worker writes reply without clobbering card.
+    replyGate.resolve();
+    await f.until(() => f.runtime.status().pendingJobs === 0);
+    f.clock.advance(2000);
+    await f.until(() => f.lark.patched.length === 1);
+    await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
+
+    const job = (await f.saved()).jobs[0];
+    assert.equal(job.card!.messageId, "card_2");
+    assert.equal(job.reply!.state, "sent");
+    assert.equal(job.reply!.text, "worker reply text 2");
+  });
+});
+
+test("F3-B15 status card create and patch bodies never contain user or reply text", async t => {
+  const f = await setup(t);
+  const userSecret = "SENTINEL_USER_SECRET_XYZ";
+  const replySecret = "SENTINEL_REPLY_SECRET_ABC";
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+
+  await f.emit("m-sec", "chat", userSecret);
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+  f.paseo.append("agent", "m-sec", { type: "tool_call", callId: "c1", name: "s",
+    detail: { type: "search", query: "q" }, error: null, status: "completed" });
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 1);
+
+  f.paseo.append("agent", "m-sec", { type: "assistant_message", text: replySecret });
+  f.paseo.finish = "idle";
+  f.clock.advance(4000);
+  await f.until(() => f.replySent().length === 1);
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 2);
+
+  for (const card of [...f.statusSent().map(s => s.card), ...f.lark.patched.map(p => p.card)]) {
+    const json = JSON.stringify(card);
+    assert.ok(!json.includes(userSecret));
+    assert.ok(!json.includes(replySecret));
+  }
+});
+
+test("F3-B16 switching locale to zh-CN uses Chinese on the next patch", async t => {
+  const f = await setup(t, { locale: "en" });
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  await f.emit("m-lang");
+  await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+  assert.ok(JSON.stringify(f.statusSent()[0].card).includes(en.cardThinking));
+
+  f.settings.change({ status: "ready", revision: "2", values: { locale: "zh-CN" } });
+  f.paseo.append("agent", "m-lang", { type: "tool_call", callId: "c1", name: "s",
+    detail: { type: "search", query: "q" }, error: null, status: "completed" });
+  f.clock.advance(2000);
+  await f.until(() => f.lark.patched.length === 1);
+  const patchedText = JSON.stringify(f.lark.patched[0].card);
+  assert.ok(patchedText.includes(zhCN.cardWorking));
+  assert.ok(patchedText.includes(zhCN.cardTool));
+});
+
+test("F3-B17 diagnostic throttling 5 minutes per operation without card content", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const f = await setup(t);
+  f.paseo.finish = "timeout";
+  f.lark.send = req => {
+    if (isStatusUuid(req.data.uuid)) return { body: { code: 42 } };
+    return { body: { code: 0, data: { message_id: "r" } } };
+  };
+
+  for (let i = 0; i < 5; i++) {
+    await f.emit(`m-${i}`, "chat", `BODY_SHOULD_NOT_LEAK_${i}`);
+  }
+  await f.until(() => f.statusSent().length === 4 && f.clock.pending > 0);
+  f.clock.advance(1000);
+  await f.until(() => f.statusSent().length === 9);
+  f.clock.advance(1000);
+  await f.until(() => f.statusSent().length === 10);
+  f.clock.advance(2000);
+  await f.until(() => f.statusSent().length === 14);
+  f.clock.advance(1000);
+  await f.until(() => f.statusSent().length === 15);
+  await f.untilSaved(jobs => jobs.every(j => j.card?.closed === true));
+
+  const createCalls = () => warn.mock.calls.filter(c => c.arguments[2]?.operation === "statusCard.create");
+  assert.equal(createCalls().length, 1);
+  assert.deepEqual(createCalls()[0].arguments, ["[feishu-bots]", "FEISHU_REJECTED", { operation: "statusCard.create" }]);
+
+  // Diagnostic was logged at t=0; now at t=5000 advance 294_999ms to t=299_999 (< 5 min).
+  f.clock.advance(294_999);
+  await f.emit("m-early");
+  await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-early")));
+  assert.equal(createCalls().length, 1);
+
+  f.clock.advance(1);
+  await f.emit("m-after5m");
+  await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-after5m")));
+  assert.equal(createCalls().length, 2);
+
+  for (const call of createCalls()) {
+    assert.deepEqual(Object.keys(call.arguments[2]), ["operation"]);
+    assert.ok(!JSON.stringify(call.arguments).includes("BODY_SHOULD_NOT_LEAK"));
+  }
+});

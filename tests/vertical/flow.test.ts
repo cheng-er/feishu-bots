@@ -49,6 +49,7 @@ async function fixture(t: TestContext, options: { secret?: boolean; corrupt?: bo
     assert.ok(condition(),"condition did not become true");
   }
   return {clock,lark,paseo,file,until,get runtime(){return runtime;},get connects(){return connects;},
+    replies: () => lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-")),
     async restart(){ await runtime.stop(); runtime=make(); await runtime.start(); },
     async emit(raw = event()){assert.deepEqual(await lark.emit(raw),{acked:true});},
     async done(){await until(() => runtime.status().pendingJobs === 0);} };
@@ -59,16 +60,16 @@ test("D5-1-owner-text-to-agent-to-group-card", async t => {
   f.paseo.responseItems = ["Hello, ", "group", "!"].map(text => ({ type: "assistant_message", text }));
   await f.emit(); await f.done();
   assert.deepEqual(f.paseo.calls,[{id:"agent",text:en.inbound + "\nhello",messageId:"in",activeTurnBehavior:"steer"}]);
-  assert.equal(f.lark.sent.length,1);
-  assert.equal(f.lark.sent[0].chatId,"chat");
-  assert.deepEqual(f.lark.sent[0].card, {schema:"2.0",config:{update_multi:true},
+  assert.equal(f.replies().length,1);
+  assert.equal(f.replies()[0].chatId,"chat");
+  assert.deepEqual(f.replies()[0].card, {schema:"2.0",config:{update_multi:true},
     body:{elements:[{tag:"markdown",content:"Hello, group!"}]}});
 });
 test("D5-2-concurrent-redelivery", async t => {
   const f = await fixture(t);
   await Promise.all([f.emit(),f.emit()]); await f.done();
   await f.emit();
-  assert.equal(f.paseo.calls.length,1); assert.equal(f.lark.sent.length,1);
+  assert.equal(f.paseo.calls.length,1); assert.equal(f.replies().length,1);
 });
 test("D5-3-restart-after-dispatch", async t => {
   const f = await fixture(t);
@@ -77,16 +78,20 @@ test("D5-3-restart-after-dispatch", async t => {
   assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs[0].dispatch,"sent");
   f.paseo.finish = "idle";
   await f.restart(); await f.done();
-  assert.equal(f.paseo.calls.length,1); assert.equal(f.lark.sent.length,1);
+  assert.equal(f.paseo.calls.length,1); assert.equal(f.replies().length,1);
 });
 test("D5-4-second-card-rate-limit", async t => {
   const f = await fixture(t);
   f.paseo.response = "x".repeat(21000);
-  f.lark.sendResults.push({code:0,data:{message_id:"first"}},{code:230020});
-  await f.emit(); await f.until(() => f.lark.sent.length === 2 && f.clock.pending > 0);
-  f.clock.advance(999); assert.equal(f.lark.sent.length,2);
+  let secondCardLimited = false;
+  f.lark.onSend = req => {
+    if (req.uuid === "in:1" && !secondCardLimited) { secondCardLimited = true; return { code: 230020 }; }
+    if (req.uuid === "in:0") return { code: 0, data: { message_id: "first" } };
+  };
+  await f.emit(); await f.until(() => f.replies().length === 2 && f.clock.pending > 0);
+  f.clock.advance(999); assert.equal(f.replies().length,2);
   f.clock.advance(1); await f.done();
-  assert.deepEqual(f.lark.sent.map(c => c.uuid),["in:0","in:1","in:1"]);
+  assert.deepEqual(f.replies().map(c => c.uuid),["in:0","in:1","in:1"]);
 });
 test("D5-5-ignore-unbound-nonowner-self-mention-only", async t => {
   const f = await fixture(t);
@@ -151,16 +156,16 @@ test("D2-uncertain-same-key-backoff-and-attention-cards", async t => {
   }
   await f.done();
   assert.deepEqual(f.paseo.calls.map(c=>c.messageId),["in","in"]);
-  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.unmatched));
+  assert.ok(JSON.stringify(f.replies()[0].card).includes(en.unmatched));
   f.paseo.missing = true;
   await f.emit(event("gone")); await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[1].card).includes(en.gone));
+  assert.ok(JSON.stringify(f.replies()[1].card).includes(en.gone));
   f.paseo.missing = false; f.paseo.omitId = false; f.paseo.response = " ";
   await f.emit(event("empty")); await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[2].card).includes(en.empty));
+  assert.ok(JSON.stringify(f.replies()[2].card).includes(en.empty));
   f.paseo.finish = "permission";
   await f.emit(event("perm")); await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[3].card).includes(en.attention));
+  assert.ok(JSON.stringify(f.replies()[3].card).includes(en.attention));
 });
 
 test("D2-independent-agents-progress-in-parallel", async t => {
@@ -171,11 +176,11 @@ test("D2-independent-agents-progress-in-parallel", async t => {
     await f.emit(); await f.until(() => f.paseo.calls.length === 1);
     f.paseo.sendGate = undefined;
     await f.emit(event("other-in","other"));
-    await f.until(() => f.lark.sent.length === 1);
-    assert.equal(f.lark.sent[0].chatId,"other");
+    await f.until(() => f.replies().length === 1);
+    assert.equal(f.replies()[0].chatId,"other");
   } finally { gate.resolve(); }
   await f.done();
-  assert.deepEqual(f.lark.sent.map(card => card.chatId),["other","chat"]);
+  assert.deepEqual(f.replies().map(card => card.chatId),["other","chat"]);
 });
 
 test("D2-stop-bounds-hung-step-and-fences-late-result", async t => {
@@ -195,7 +200,7 @@ test("D2-stop-bounds-hung-step-and-fences-late-result", async t => {
   assert.equal(JSON.parse(await readFile(f.file,"utf8")).jobs[0].dispatch,"sending");
   await f.restart(); await f.done();
   assert.equal(f.paseo.received.size,1);
-  assert.equal(f.lark.sent.length,1);
+  assert.equal(f.replies().length,1);
 });
 
 for (const field of ["archived","missing"] as const) {
@@ -209,7 +214,7 @@ for (const field of ["archived","missing"] as const) {
     f.clock.advance(2000);
     await f.done();
     assert.equal(f.paseo.calls.length,1);
-    assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.unavailable));
+    assert.ok(JSON.stringify(f.replies()[0].card).includes(en.unavailable));
   });
 }
 test("D2-G1-ten-consecutive-reply-failures-release-agent", async t => {
@@ -231,8 +236,8 @@ test("D2-G1-ten-consecutive-reply-failures-release-agent", async t => {
   }
   await f.done();
   assert.deepEqual(f.paseo.calls.map(c => c.messageId),["in","second"]);
-  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.replyFailed));
-  assert.match(JSON.stringify(f.lark.sent[1].card),/reply/);
+  assert.ok(JSON.stringify(f.replies()[0].card).includes(en.replyFailed));
+  assert.match(JSON.stringify(f.replies()[1].card),/reply/);
 });
 test("D2-G2-stop-persists-inflight-send-before-close", async t => {
   const f = await fixture(t);
@@ -307,7 +312,7 @@ test("D2-G5-interrupted-turn-card", async t => {
   await f.paseo.send("agent","interrupt","external");
   f.paseo.finish = "idle"; f.clock.advance(2000);
   await f.done();
-  assert.ok(JSON.stringify(f.lark.sent[0].card).includes(en.interrupted));
+  assert.ok(JSON.stringify(f.replies()[0].card).includes(en.interrupted));
 });
 test("F2-C-C3-D2-G6-startup-backoff-and-five-minute-diagnostics", async t => {
   const f = await fixture(t,{connectFailures:10,deferStart:true});
@@ -419,7 +424,7 @@ test("D2-N1-late-markSent-cannot-overwrite-restarted-runtime", {timeout:5000}, a
     await f.restart();
     await f.done();
     assert.equal(f.paseo.received.size,1);
-    assert.deepEqual(f.lark.sent.map(card => card.uuid),["in:0"]);
+    assert.deepEqual(f.replies().map(card => card.uuid),["in:0"]);
   } finally {
     release.resolve();
     slowRemoval.mock.restore();
@@ -450,15 +455,15 @@ for (const mode of ["offline","transport-errors"] as const) {
       f.clock.advance(1000);
       await f.until(() => f.clock.pending > 0 || f.runtime.status().pendingJobs === 0);
       assert.equal(f.runtime.status().pendingJobs,1);
-      assert.equal(f.lark.sent.length,0);
+      assert.equal(f.replies().length,0);
     }
     if (mode === "transport-errors") assert.ok(attempts >= 10);
     else assert.equal(attempts,0);
     unavailable = false; f.paseo.online = true; f.paseo.finish = "idle";
     f.clock.advance(30000); await f.done();
     assert.equal(f.paseo.calls.length,1);
-    assert.equal(f.lark.sent.length,1);
-    assert.match(JSON.stringify(f.lark.sent[0].card),/reply/);
+    assert.equal(f.replies().length,1);
+    assert.match(JSON.stringify(f.replies()[0].card),/reply/);
   });
 }
 

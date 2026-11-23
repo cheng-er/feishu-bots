@@ -37,6 +37,10 @@ export class FakePaseo implements AgentPort {
   }
   omitId = false;
   pageSize = 100;
+  epoch = "e";
+  pendingPermissions?: unknown;
+  pendingPermissionsByAgent = new Map<string, unknown>();
+  timelineFlags: { gap?: boolean; reset?: boolean; staleCursor?: boolean; freezeCursor?: boolean } = {};
   sendGate?: Promise<void>;
   errors: Error[] = [];
   calls: { id: string; text: string; messageId: string; activeTurnBehavior: string }[] = [];
@@ -67,8 +71,11 @@ export class FakePaseo implements AgentPort {
     refresh: async () => {
       if (this.refreshGate) await this.awaitGate(this.refreshGate);
       if (!this.online) throw Error("DAEMON_CONNECTION_LOST");
-      return this.missing ? null : { agent: { archivedAt: this.archived ? "date" : null,
-        status: this.finish === "timeout" ? "running" : "idle" } };
+      if (this.missing) return null;
+      const perms = this.pendingPermissionsByAgent.has(id) ? this.pendingPermissionsByAgent.get(id) : this.pendingPermissions;
+      return { agent: { archivedAt: this.archived ? "date" : null,
+        status: this.finish === "timeout" ? "running" : "idle",
+        ...(perms !== undefined ? { pendingPermissions: perms } : {}) } };
     },
     send: async (text: string, options: {messageId: string; activeTurnBehavior: string}) => {
       const key = options.messageId;
@@ -100,15 +107,20 @@ export class FakePaseo implements AgentPort {
       const history = this.history.get(id) ?? [];
       const entries = direction === "tail" ? history.slice(-limit)
         : history.slice(cursor!.seq, cursor!.seq + Math.min(this.pageSize, limit));
-      const seq = entries.at(-1)?.seqEnd ?? 0;
-      return { entries, epoch: "e", window: { maxSeq: history.length }, hasNewer: entries.length > 0 && seq < history.length,
-        endCursor: entries.length ? { epoch: "e", seq } : null, reset: false, staleCursor: false, gap: false };
+      const seq = this.timelineFlags.freezeCursor ? (cursor?.seq ?? 0) : (entries.at(-1)?.seqEnd ?? 0);
+      return { entries, epoch: this.epoch, window: { maxSeq: history.length },
+        hasNewer: entries.length > 0 && seq < history.length,
+        endCursor: entries.length ? { epoch: this.epoch, seq } : null,
+        reset: this.timelineFlags.reset ?? false,
+        staleCursor: this.timelineFlags.staleCursor ?? false,
+        gap: this.timelineFlags.gap ?? false };
     } },
   }) } } as unknown as Parameters<typeof createAgentPort>[0]["api"];
   private clock?: TimerClock;
   readonly snapshot: AgentPort["snapshot"];
   readonly tail: AgentPort["tail"];
   readonly send: AgentPort["send"];
+  readonly progress: AgentPort["progress"];
   readonly finalReply: AgentPort["finalReply"];
   readonly receiptsSupported: AgentPort["receiptsSupported"];
   constructor(clock?: TimerClock) {
@@ -117,6 +129,7 @@ export class FakePaseo implements AgentPort {
     this.snapshot = port.snapshot;
     this.tail = port.tail;
     this.send = port.send;
+    this.progress = port.progress;
     this.finalReply = port.finalReply;
     this.receiptsSupported = port.receiptsSupported;
   }

@@ -11,6 +11,11 @@ export function wireEvent<T extends object>(event: T, eventType = "im.message.re
 export class FakeLark {
   readonly sent: { chatId: string; card: object; uuid: string }[] = [];
   readonly sendResults: unknown[] = [];
+  onSend?: (req: { chatId: string; card: object; uuid: string }) => unknown;
+  readonly patched: { messageId: string; card: object }[] = [];
+  readonly patchResults: unknown[] = [];
+  readonly uploaded: { imageType: string; bytes: Uint8Array; filename: string }[] = [];
+  readonly uploadResults: unknown[] = [];
   botInfo: unknown = { code: 0, bot: { open_id: "bot" } };
   closeResult?: Promise<void>;
   closed = 0;
@@ -25,16 +30,37 @@ export class FakeLark {
         if (this.botInfo instanceof Error) throw this.botInfo;
         return this.botInfo;
       },
-      im: { v1: { message: { create: async ({ params, data }) => {
-        if (params.receive_id_type !== "chat_id" || data.msg_type !== "interactive") {
-          throw new Error("Unexpected message type");
-        }
-        this.sent.push({ chatId: data.receive_id, card: JSON.parse(data.content), uuid: data.uuid });
-        const result = this.sendResults.length ? this.sendResults.shift() :
-          { code: 0, data: { message_id: `out-${this.sent.length}` } };
-        if (result instanceof Error) throw result;
-        return result;
-      } } } },
+      im: { v1: {
+        message: {
+          create: async ({ params, data }) => {
+            if (params.receive_id_type !== "chat_id" || data.msg_type !== "interactive") {
+              throw new Error("Unexpected message type");
+            }
+            const item = { chatId: data.receive_id, card: JSON.parse(data.content), uuid: data.uuid };
+            this.sent.push(item);
+            const custom = this.onSend ? await this.onSend(item) : undefined;
+            const result = custom !== undefined ? custom : this.sendResults.length ? this.sendResults.shift() :
+              { code: 0, data: { message_id: `out-${this.sent.length}` } };
+            if (result instanceof Error) throw result;
+            return result;
+          },
+          patch: async ({ path, data }) => {
+            this.patched.push({ messageId: path.message_id, card: JSON.parse(data.content) });
+            const result = this.patchResults.length ? this.patchResults.shift() : { code: 0 };
+            if (result instanceof Error) throw result;
+            return result;
+          },
+        },
+        image: {
+          create: async ({ data }) => {
+            this.uploaded.push({ imageType: data.image_type, bytes: new Uint8Array(data.image), filename: "" });
+            const result = this.uploadResults.length ? this.uploadResults.shift() :
+              { image_key: `img-${this.uploaded.length}` };
+            if (result instanceof Error) throw result;
+            return result;
+          },
+        },
+      } },
     }),
     createDispatcher: () => new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error }),
     createWSClient: options => {

@@ -153,6 +153,8 @@ for (const [stage, status, code, expected] of [
 test("F2-A-V1-A2-total-deadline-isolated-client-and-live-traffic", async t => {
   const f = await setup(t, { configured: true });
   await f.message("before-test");
+  f.clock.advance(2000);
+  await until(() => f.clock.pending === 0);
   const gate = Promise.withResolvers<void>();
   const token = f.lark.token;
   f.lark.token = async req => { await gate.promise; return token(req); };
@@ -172,7 +174,7 @@ test("F2-A-V1-A2-total-deadline-isolated-client-and-live-traffic", async t => {
   f.lark.info = info;
   await f.message("after-test");
   assert.deepEqual(f.paseo.calls.map(row => row.messageId), ["before-test", "after-test"]);
-  assert.deepEqual(f.lark.sent.map(card => card.uuid), ["before-test:0", "after-test:0"]);
+  assert.deepEqual(f.lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-")).map(card => card.uuid), ["before-test:0", "after-test:0"]);
   assert.equal(f.lark.started, 1); assert.equal(f.lark.closed, 0);
 });
 
@@ -284,20 +286,27 @@ test("F2-A-V1-A7-language-applies-to-next-notice-and-fixed-reply", async t => {
     assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, strings.unboundHint);
     await f.message(locale);
     assert.equal(f.paseo.calls.at(-1)!.text, en.inbound + "\n" + locale);
-    assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, strings.empty);
+    assert.equal(f.lark.sent.filter(c => c.uuid === locale + ":0").at(-1)!.card.body.elements[0].content, strings.empty);
   }
 });
 
 test("F2-A-V1-A7-queued-reply-keeps-its-language", async t => {
   const f = await setup(t, { configured: true });
   f.paseo.response = " ";
-  f.lark.sendResults.push({ code: 230020 });
+  let limitedOnce = false;
+  f.lark.send = req => {
+    if (req.data.uuid === "queued:0" && !limitedOnce) {
+      limitedOnce = true;
+      return { body: { code: 230020 } };
+    }
+    return { body: { code: 0, data: { message_id: "out_" + req.data.uuid } } };
+  };
   await f.deliver("queued");
-  await until(() => { f.clock.advance(0); return f.lark.sent.length === 1 && f.clock.pending > 0; });
+  await until(() => { f.clock.advance(0); return f.lark.sent.some(c => c.uuid === "queued:0") && f.clock.pending > 0; });
   f.settings.change({ status: "ready", revision: "2", values: { locale: "zh-CN" } });
   f.clock.advance(1000);
   await until(() => f.runtime.status().pendingJobs === 0);
-  assert.deepEqual(f.lark.sent.map(row => row.card.body.elements[0].content), [en.empty, en.empty]);
+  assert.deepEqual(f.lark.sent.filter(c => c.uuid === "queued:0").map(row => row.card.body.elements[0].content), [en.empty, en.empty]);
 });
 
 test("F2-A-V1-A7-invalid-and-read-failure-use-en-once", async t => {
@@ -308,7 +317,7 @@ test("F2-A-V1-A7-invalid-and-read-failure-use-en-once", async t => {
   settings.change({ status: "invalid", revision: "bad", error: "bad settings" });
   f.paseo.response = " ";
   await f.message("fallback");
-  assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, en.empty);
+  assert.equal(f.lark.sent.filter(c => c.uuid === "fallback:0").at(-1)!.card.body.elements[0].content, en.empty);
   assert.equal(warn.mock.callCount(), 1);
 });
 
@@ -376,11 +385,11 @@ test("F2-A-G2-initial-read-deadline-updates-and-stop", async t => {
   assert.equal(f.runtime.status().state, "running");
   f.paseo.response = " ";
   await f.message("fallback");
-  assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, en.empty);
+  assert.equal(f.lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-")).at(-1)!.card.body.elements[0].content, en.empty);
   settings.change({ status: "ready", revision: "2", values: { locale: "zh-CN" } });
   gate.resolve({ status: "ready", revision: "1", values: { locale: "en" } });
   await f.message("subscribed");
-  assert.equal(f.lark.sent.at(-1)!.card.body.elements[0].content, zhCN.empty);
+  assert.equal(f.lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-")).at(-1)!.card.body.elements[0].content, zhCN.empty);
   await f.runtime.stop();
   settings.readGate = new Promise(() => {});
   const next = f.runtime.start();

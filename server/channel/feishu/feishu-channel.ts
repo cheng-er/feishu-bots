@@ -25,10 +25,24 @@ interface WSClientLike {
 }
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
-  im: { v1: { chat?: { get(options: { path: { chat_id: string } }): Promise<unknown> }; message: { create(options: {
-    params: { receive_id_type: "chat_id" };
-    data: { receive_id: string; msg_type: "interactive"; content: string; uuid: string };
-  }): Promise<unknown> } } };
+  im: { v1: {
+    chat?: { get(options: { path: { chat_id: string } }): Promise<unknown> };
+    message: {
+      create(options: {
+        params: { receive_id_type: "chat_id" };
+        data: { receive_id: string; msg_type: "interactive"; content: string; uuid: string };
+      }): Promise<unknown>;
+      patch(options: {
+        path: { message_id: string };
+        data: { content: string };
+      }): Promise<unknown>;
+    };
+    image: {
+      create(options: {
+        data: { image_type: "message"; image: Buffer };
+      }): Promise<unknown>;
+    };
+  } };
 }
 export interface FeishuDeps {
   createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName"): ClientLike;
@@ -102,7 +116,7 @@ function retryDelay(headers: unknown, now: () => number): number | null {
   return null;
 }
 
-function classify(value: unknown, failed: boolean, now: () => number): SendResult {
+function classify(value: unknown, failed: boolean, now: () => number, fallbackMessageId?: string): SendResult {
   const outer = fields(value);
   const response = fields(outer.response);
   const body = response.data === undefined ? outer : fields(response.data);
@@ -111,7 +125,7 @@ function classify(value: unknown, failed: boolean, now: () => number): SendResul
     return { kind: "rate_limited", retryAfterMs: retryDelay(response.headers ?? outer.headers, now) };
   }
   if (typeof code === "number" && code !== 0) return { kind: "rejected", code: `FEISHU_${code}` };
-  const id = fields(body.data).message_id;
+  const id = fallbackMessageId ?? fields(body.data).message_id;
   if (!failed && code === 0 && typeof id === "string" && id) return { kind: "sent", messageId: id };
   return { kind: "unknown" };
 }
@@ -278,6 +292,31 @@ export class FeishuChannel {
       return classify(result, false, now);
     } catch (error) {
       return classify(error, true, now);
+    }
+  }
+
+  async patchCard(messageId: string, card: object): Promise<SendResult> {
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#client.im.v1.message.patch({
+        path: { message_id: messageId },
+        data: { content: JSON.stringify(card) },
+      });
+      return classify(result, false, now, messageId);
+    } catch (error) {
+      return classify(error, true, now, messageId);
+    }
+  }
+
+  async uploadImage(bytes: Uint8Array, _name: string): Promise<string | null> {
+    try {
+      const result = await this.#client.im.v1.image.create({
+        data: { image_type: "message", image: Buffer.from(bytes) },
+      });
+      const key = fields(result).image_key;
+      return typeof key === "string" && key.length > 0 ? key : null;
+    } catch {
+      return null;
     }
   }
 }

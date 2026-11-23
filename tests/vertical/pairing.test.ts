@@ -70,10 +70,12 @@ async function fixture(t: TestContext, options: { secret?: boolean; full?: boole
     assert.ok(condition(), "condition timed out");
   }
   function card(index: number, chatId: string, text: string, uuid: string) {
-    assert.deepEqual(lark.sent[index], { chatId, uuid, card: renderReply(text)[0] });
+    const nonStatus = lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-"));
+    assert.deepEqual(nonStatus[index], { chatId, uuid, card: renderReply(text)[0] });
   }
   const file = join(root, "state.json");
   return { runtime, clock, paseo, lark, rpc, create, message, card, until, file,
+    sentReplies: () => lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-")),
     list: () => rpc("bindings.list"), done: () => until(() => runtime.status().pendingJobs === 0),
     saved: async () => PluginStateSchema.parse(JSON.parse(await readFile(file, "utf8"))) };
 }
@@ -90,7 +92,7 @@ test("F1-V1-R0-R1-R4-R5-owner-pairs-then-talks", async t => {
   await f.message("hello", { id: "text" }); await f.done();
   assert.deepEqual(f.paseo.calls, [{ id: "agent", text: en.inbound + "\nhello", messageId: "text", activeTurnBehavior: "steer" }]);
   f.card(1, "A", "reply", "text:0");
-  assert.equal(f.lark.sent.length, 2);
+  assert.equal(f.sentReplies().length, 2);
 });
 
 test("F1-V2-R1-fullwidth-lowercase-spaces", async t => {

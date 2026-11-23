@@ -4,40 +4,187 @@ import { createFeishuDeps } from "../../server/channel/feishu/feishu-channel.ts"
 import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import { FakeLark } from "./fake-lark.ts";
 
-type WireRequest = { path: string; data: Record<string, string>; signal: AbortSignal };
-type Response = { body: unknown; status?: number };
+export type MultipartData = { fields: Record<string, string>; files: Record<string, { filename: string; bytes: Uint8Array }> };
+export type WireRequest = {
+  method?: string;
+  path: string;
+  data: Record<string, string>;
+  rawBody?: Buffer;
+  multipart?: MultipartData;
+  signal: AbortSignal;
+};
+export type FakeHttpResponse = { body: unknown; status?: number; headers?: Record<string, string> };
+
+function toResponse(entry: unknown): FakeHttpResponse {
+  if (entry instanceof Error) throw entry;
+  if (typeof entry === "object" && entry !== null && "body" in entry) return entry as FakeHttpResponse;
+  return { body: entry };
+}
+
+async function readWireBody(data: unknown): Promise<{ raw: Buffer; contentType?: string; boundary?: string }> {
+  if (Buffer.isBuffer(data)) return { raw: data };
+  if (data instanceof Uint8Array) return { raw: Buffer.from(data) };
+  if (typeof data === "string") return { raw: Buffer.from(data, "utf8") };
+  if (data && typeof data === "object") {
+    const formLike = data as {
+      getBuffer?: () => Buffer;
+      getHeaders?: () => Record<string, string>;
+      getBoundary?: () => string;
+      on?: (event: string, cb: (...args: unknown[]) => void) => void;
+    };
+    if (typeof formLike.getBuffer === "function") {
+      return {
+        raw: formLike.getBuffer(),
+        contentType: formLike.getHeaders?.()["content-type"],
+        boundary: formLike.getBoundary?.(),
+      };
+    }
+    if (data instanceof FormData) {
+      const req = new Request("https://open.feishu.cn/upload", { method: "POST", body: data });
+      return { raw: Buffer.from(await req.arrayBuffer()), contentType: req.headers.get("content-type") ?? undefined };
+    }
+    if (typeof formLike.on === "function") {
+      const chunks: Buffer[] = [];
+      await new Promise<void>((resolve, reject) => {
+        formLike.on!("data", chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)));
+        formLike.on!("end", () => resolve());
+        formLike.on!("error", err => reject(err));
+      });
+      return { raw: Buffer.concat(chunks), contentType: formLike.getHeaders?.()["content-type"] };
+    }
+  }
+  return { raw: Buffer.alloc(0) };
+}
+
+function parseMultipart(raw: Buffer, contentType: string | undefined, explicitBoundary?: string): MultipartData {
+  const match = contentType?.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  let boundary = explicitBoundary ?? match?.[1] ?? match?.[2];
+  if (!boundary) {
+    const crlf = raw.indexOf("\r\n");
+    const firstLine = (crlf >= 0 ? raw.subarray(0, crlf) : raw).toString("latin1");
+    if (firstLine.startsWith("--")) boundary = firstLine.slice(2);
+  }
+  if (!boundary) throw Error("Missing multipart boundary");
+  const delimiter = Buffer.from("--" + boundary);
+  const crlf = Buffer.from("\r\n");
+  const headerSep = Buffer.from("\r\n\r\n");
+  const fields: Record<string, string> = {};
+  const files: Record<string, { filename: string; bytes: Uint8Array }> = {};
+
+  let pos = raw.indexOf(delimiter);
+  while (pos >= 0) {
+    pos += delimiter.length;
+    if (raw.subarray(pos, pos + 2).equals(Buffer.from("--"))) break;
+    if (raw.subarray(pos, pos + 2).equals(crlf)) pos += 2;
+    const next = raw.indexOf(delimiter, pos);
+    if (next < 0) break;
+    let partEnd = next;
+    if (partEnd >= 2 && raw.subarray(partEnd - 2, partEnd).equals(crlf)) partEnd -= 2;
+    const part = raw.subarray(pos, partEnd);
+    const sep = part.indexOf(headerSep);
+    if (sep >= 0) {
+      const headersText = part.subarray(0, sep).toString("utf8");
+      const bodyBytes = part.subarray(sep + headerSep.length);
+      const nameMatch = headersText.match(/content-disposition:[^\r\n]*?\bname="([^"]+)"/i);
+      const fileMatch = headersText.match(/content-disposition:[^\r\n]*?\bfilename="([^"]*)"/i);
+      const fieldName = nameMatch?.[1];
+      if (fieldName) {
+        if (fileMatch || /content-type:/i.test(headersText)) {
+          files[fieldName] = { filename: fileMatch?.[1] ?? "", bytes: new Uint8Array(bodyBytes) };
+        } else {
+          fields[fieldName] = bodyBytes.toString("utf8");
+        }
+      }
+    }
+    pos = next;
+  }
+  return { fields, files };
+}
+
 export class FakeLarkHttp extends FakeLark {
   readonly requests: WireRequest[] = [];
   readonly clients: object[] = [];
-  token: (req: WireRequest) => Response | Promise<Response> =
+  token: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse> =
     () => ({ body: { code: 0, tenant_access_token: "fake-token", expire: 7200 } });
-  info: () => Response | Promise<Response> = () => ({ body: { code: 0, bot: { open_id: "bot", app_name: "Test bot" } } });
-  chat: (req: WireRequest) => Response | Promise<Response> = req => ({ body: { code: 0, data: { name: req.path.split("/").pop() } } });
+  info: () => FakeHttpResponse | Promise<FakeHttpResponse> = () => ({ body: { code: 0, bot: { open_id: "bot", app_name: "Test bot" } } });
+  chat: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse> = req => ({ body: { code: 0, data: { name: req.path.split("/").pop() } } });
+  send?: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  patch?: (req: WireRequest, messageId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  upload?: (req: WireRequest, multipart: MultipartData) => FakeHttpResponse | Promise<FakeHttpResponse>;
 
   async install(t: TestContext) {
     const sdk = await loadLark();
     const http = sdk.defaultHttpInstance;
     // Install below Axios serialization and above the network. The SDK's own
-    // response interceptor, token manager and generated chat method all run.
+    // response interceptor, token manager and generated methods all run.
     const interceptor = http.interceptors.request.use(config => {
       config.adapter = async wire => {
         const origin = "https://open.feishu.cn";
         if (!wire.url?.startsWith(origin + "/")) throw Error("Unexpected SDK origin");
         const path = wire.url.slice(origin.length);
-        const req = { path, data: JSON.parse(wire.data || "{}"), signal: wire.signal as AbortSignal };
-        this.requests.push(req);
+        const method = (wire.method ?? "GET").toUpperCase();
+        const signal = wire.signal as AbortSignal;
         if (!path.endsWith("/tenant_access_token/internal")) {
           assert.equal(wire.headers.Authorization, "Bearer fake-token");
         }
-        let result: Response;
-        if (path.endsWith("/tenant_access_token/internal")) result = await this.token(req);
-        else if (path.endsWith("/bot/v3/info")) result = await this.info();
-        else if (path.includes("/im/v1/chats/")) result = await this.chat(req);
-        else if (path.endsWith("/im/v1/messages")) {
+
+        const isUpload = method === "POST" && path === "/open-apis/im/v1/images";
+        let req: WireRequest;
+        if (isUpload) {
+          const { raw, contentType, boundary } = await readWireBody(wire.data);
+          const headerType = String(wire.headers?.["Content-Type"] ?? wire.headers?.["content-type"] ?? "");
+          const multipart = parseMultipart(raw, contentType ?? headerType, boundary);
+          req = { method, path, data: multipart.fields, rawBody: raw, multipart, signal };
+        } else {
+          const text = typeof wire.data === "string" ? wire.data : "";
+          req = { method, path, data: text ? JSON.parse(text) : {}, signal };
+        }
+        this.requests.push(req);
+
+        let result: FakeHttpResponse;
+        if (path.endsWith("/tenant_access_token/internal")) {
+          result = await this.token(req);
+        } else if (path.endsWith("/bot/v3/info")) {
+          result = await this.info();
+        } else if (path.includes("/im/v1/chats/")) {
+          result = await this.chat(req);
+        } else if (isUpload) {
+          const imageFile = req.multipart?.files.image;
+          this.uploaded.push({
+            imageType: req.multipart?.fields.image_type ?? "",
+            bytes: imageFile?.bytes ?? new Uint8Array(0),
+            filename: imageFile?.filename ?? "",
+          });
+          result = this.upload
+            ? await this.upload(req, req.multipart!)
+            : this.uploadResults.length
+            ? toResponse(this.uploadResults.shift())
+            : { body: { code: 0, data: { image_key: `img_${this.uploaded.length}` } } };
+        } else if (method === "PATCH" && path.startsWith("/open-apis/im/v1/messages/")) {
+          const messageId = path.slice("/open-apis/im/v1/messages/".length).split("?")[0];
+          this.patched.push({ messageId, card: JSON.parse(req.data.content) });
+          result = this.patch
+            ? await this.patch(req, messageId)
+            : this.patchResults.length
+            ? toResponse(this.patchResults.shift())
+            : { body: { code: 0 } };
+        } else if (path.endsWith("/im/v1/messages")) {
           this.sent.push({ chatId: req.data.receive_id, uuid: req.data.uuid, card: JSON.parse(req.data.content) });
-          result = { body: this.sendResults.shift() ?? { code: 0, data: { message_id: "out" } } };
-        } else throw Error("Unexpected SDK request");
-        const response = { data: JSON.stringify(result.body), headers: {}, statusText: "", status: result.status ?? 200, config: wire };
+          result = this.send
+            ? await this.send(req)
+            : this.sendResults.length
+            ? toResponse(this.sendResults.shift())
+            : { body: { code: 0, data: { message_id: `out_${this.sent.length}` } } };
+        } else {
+          throw Error("Unexpected SDK request");
+        }
+
+        const data = result.body === undefined
+          ? undefined
+          : typeof result.body === "string"
+          ? result.body
+          : JSON.stringify(result.body);
+        const response = { data, headers: result.headers ?? {}, statusText: "", status: result.status ?? 200, config: wire };
         if (response.status >= 400) throw Object.assign(Error("HTTP"), { config: wire, response });
         return response;
       };

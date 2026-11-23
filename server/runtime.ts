@@ -7,7 +7,7 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { MembershipEvent, NormalizedMessage } from "./core/types.ts";
+import type { AgentProgress, MembershipEvent, NormalizedMessage } from "./core/types.ts";
 import type { Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
@@ -19,6 +19,7 @@ import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts";
+import { createStatusLane } from "./cards/status-lane.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -49,9 +50,21 @@ export function createRuntime(deps: Dependencies) {
     }
   }
   const replyFailures = new Map<string, number>();
+  const progressMap = new Map<string, AgentProgress>();
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
+  let statusLane: ReturnType<typeof createStatusLane> | undefined;
+
+  function kickAgentCards(agentId: string, primaryJobId: string) {
+    if (!statusLane) return;
+    statusLane.kick(primaryJobId);
+    for (const row of store.get().jobs) {
+      if (row.agentId === agentId && row.id !== primaryJobId && !row.card?.closed) {
+        statusLane.kick(row.id);
+      }
+    }
+  }
 
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
@@ -99,12 +112,19 @@ export function createRuntime(deps: Dependencies) {
     const signal = session.signal;
     const update = async (next: Job) => {
       if (generation !== token) return;
-      await store.update(draft => { draft.jobs[draft.jobs.findIndex(j => j.id === job.id)] = next; });
+      await store.update(draft => {
+        const index = draft.jobs.findIndex(j => j.id === job.id);
+        if (index >= 0) draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+      });
+      if (generation === token) {
+        if (next.reply !== null) progressMap.delete(job.id);
+        kickAgentCards(job.agentId, job.id);
+      }
     };
     const retry = (poll: boolean) => {
       const count = retries.get(job.id) ?? 0;
       retries.set(job.id, count + 1);
-      return poll ? Math.min(30000, 2000 * 2 ** count) : core.backoff(count);
+      return poll ? Math.min(5000, 2000 * 2 ** count) : core.backoff(count);
     };
     if (job.reply) {
       const now = clock.now();
@@ -121,7 +141,7 @@ export function createRuntime(deps: Dependencies) {
       code = null;
       if (!snapshot || snapshot.archived) {
         retries.delete(job.id);
-        await update(core.queueReply(core.markDispatchFailed(job), texts().gone, clock.now()));
+        await update(core.queueReply(core.markDispatchFailed(job), texts().gone, clock.now(), "error"));
         return 0;
       }
       if (job.dispatch === "pending") {
@@ -160,7 +180,7 @@ export function createRuntime(deps: Dependencies) {
         replyFailures.set(job.id, failures);
         return core.backoff(failures - 1);
       }
-      await update(core.queueReply(job, unavailable ? texts().unavailable : texts().replyFailed, clock.now()));
+      await update(core.queueReply(job, unavailable ? texts().unavailable : texts().replyFailed, clock.now(), "error"));
       replyFailures.delete(job.id);
       retries.delete(job.id);
       return 0;
@@ -168,12 +188,26 @@ export function createRuntime(deps: Dependencies) {
     if (generation !== token) return 0;
     code = null;
     replyFailures.delete(job.id);
-    if (reply.kind === "pending") return retry(true);
+    if (reply.kind === "pending") {
+      try {
+        const observed = await agent.progress(job.agentId, job.after, job.id, signal);
+        if (generation === token && live) {
+          progressMap.set(job.id, observed);
+          statusLane?.kick(job.id);
+        }
+      } catch {
+        // Ignore progress errors without affecting reply polling or diagnostics.
+      }
+      if (generation !== token || !live) return 0;
+      return retry(true);
+    }
     retries.delete(job.id);
-    const text = reply.kind === "reply" ? (isBlank(reply.text) ? texts().empty : reply.text)
-      : reply.reason === "unmatched" ? texts().unmatched
-      : reply.reason === "interrupted" ? texts().interrupted : texts().attention;
-    await update(core.queueReply(job, text, clock.now()));
+    const [text, outcome] = reply.kind === "reply"
+      ? [isBlank(reply.text) ? texts().empty : reply.text, "reply" as const]
+      : reply.reason === "interrupted"
+      ? [texts().interrupted, "interrupted" as const]
+      : [reply.reason === "unmatched" ? texts().unmatched : texts().attention, "error" as const];
+    await update(core.queueReply(job, text, clock.now(), outcome));
     return 0;
   }
   async function receive(m: NormalizedMessage, token: number, source: FeishuChannel) {
@@ -210,7 +244,10 @@ export function createRuntime(deps: Dependencies) {
       }
       draft.jobs.push(core.createJob(message, agent, clock.now()));
     });
-    if (agent && token === generation) schedule(agent);
+    if (agent && token === generation) {
+      schedule(agent);
+      statusLane?.kick(m.messageId);
+    }
     if (outcome) announce(outcome, hint, message, token);
   }
   let notices: ReturnType<typeof createNotices> | undefined;
@@ -407,6 +444,18 @@ export function createRuntime(deps: Dependencies) {
       }
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
+      statusLane = createStatusLane({
+        store,
+        channel: source,
+        clock,
+        texts,
+        progressOf: id => progressMap.get(id) ?? null,
+        isActive: () => live && generation === token,
+        timeZone: deps.timeZone,
+      });
+      for (const job of store.get().jobs) {
+        if (!job.card?.closed) statusLane.kick(job.id);
+      }
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
@@ -457,10 +506,13 @@ export function createRuntime(deps: Dependencies) {
     accepting = false;
     const pendingNotices = notices?.stop();
     notices = undefined;
+    const pendingCards = statusLane?.stop();
+    statusLane = undefined;
+    progressMap.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingNotices, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingNotices, pendingCards, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -567,6 +619,7 @@ interface Dependencies {
   clock?: Clock;
   preferences?: PreferenceSource;
   feishu?: FeishuDeps;
+  timeZone?: string;
 }
 
 export type RuntimeStatus = {
