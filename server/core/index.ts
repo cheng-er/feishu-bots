@@ -4,6 +4,10 @@ export { isSeen, remember } from "./dedupe.ts";
 export { MAX_REPLY_ATTEMPTS, createJob, markSending, markSent, markDispatchFailed, queueReply,
   applySendResult, applyCardResult, cardUuid, dueReplies, resumable } from "./jobs.ts";
 export { backoff } from "./backoff.ts";
+export { CARD_GAP_MS, CARD_CREATE_WINDOW_MS, CARD_MAX_FAILURES, CARD_COOLDOWN_MS,
+  CARD_RATE_LIMIT_MIN_MS, desiredView, cardTime, badgeFor, renderStatusCard, statusCardUuid,
+  newStatusCard, nextCardStep, applyCardStep } from "./status-card.ts";
+export type { StatusCardTexts, CardStep } from "./status-card.ts";
 export { renderReply } from "./render.ts";
 export { PAIR_CODE_ALPHABET, PAIR_TTL_MS, PAIR_WINDOW_MS, PAIR_LOCK_MS, PAIR_MAX_FAILURES,
   HINT_INTERVAL_MS, isPairCode, formatPairCode, pairCandidate, prunePairing, addPairing,

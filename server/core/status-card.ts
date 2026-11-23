@@ -1,0 +1,184 @@
+import type { CardView, Job, StatusCard } from "../../shared/state.ts";
+import type { AgentProgress, SendResult } from "./types.ts";
+import { backoff } from "./backoff.ts";
+
+const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "failed"]);
+const ACTIVE_KINDS = new Set<CardView["kind"]>(["thinking", "tool", "writing", "waiting"]);
+
+function isFinal(kind: CardView["kind"]): boolean {
+  return FINAL_KINDS.has(kind);
+}
+
+function isActive(kind: CardView["kind"]): boolean {
+  return ACTIVE_KINDS.has(kind);
+}
+
+export function desiredView(job: Job, ctx: { ahead: boolean; progress: AgentProgress | null; now: string }): CardView {
+  const shown = job.card?.shown ?? null;
+  if (shown !== null && isFinal(shown.kind)) return shown;
+  if (job.reply !== null) {
+    if (job.reply.state === "sent") {
+      const kind = job.reply.outcome === "interrupted" ? "stopped" : job.reply.outcome === "error" ? "failed" : "done";
+      return { kind, endedAt: ctx.now };
+    }
+    if (job.reply.state === "failed") return { kind: "failed", endedAt: ctx.now };
+    if (shown !== null && isActive(shown.kind)) return shown;
+    return { kind: "thinking", endedAt: null };
+  }
+  if (ctx.ahead) return { kind: "queued", endedAt: null };
+  if (job.dispatch === "pending" || job.dispatch === "sending") return { kind: "thinking", endedAt: null };
+  if (ctx.progress === null) {
+    if (shown !== null && isActive(shown.kind)) return shown;
+    return { kind: "thinking", endedAt: null };
+  }
+  if (!ctx.progress.turnFound) return { kind: "thinking", endedAt: null };
+  if (ctx.progress.waiting) return { kind: "waiting", endedAt: null };
+  return { kind: ctx.progress.phase, endedAt: null };
+}
+
+export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWorking" | "cardThinking" |
+  "cardTool" | "cardWriting" | "cardWaiting" | "cardWaitingDetail" | "cardDone" | "cardStopped" |
+  "cardFailed", string>;
+
+export function cardTime(iso: string, timeZone?: string): string {
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) throw new Error("INVALID_TIME");
+  return new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(time);
+}
+
+export function badgeFor(kind: CardView["kind"]): "done" | "stopped" | "error" | null {
+  if (kind === "done") return "done";
+  if (kind === "stopped") return "stopped";
+  if (kind === "failed") return "error";
+  return null;
+}
+
+function plain(content: string): object {
+  return { tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey", lines: 1 } };
+}
+
+function img(imgKey: string, alt: string): object {
+  return { tag: "img", img_key: imgKey, alt: { tag: "plain_text", content: alt }, size: "28px 28px",
+    scale_type: "crop_center", transparent: true, preview: false };
+}
+
+function activeParts(kind: CardView["kind"], texts: StatusCardTexts): { label: string; detail: string; color: string } {
+  if (kind === "queued") return { label: texts.cardQueued, detail: texts.cardQueuedDetail, color: "neutral" };
+  if (kind === "thinking") return { label: texts.cardWorking, detail: texts.cardThinking, color: "blue" };
+  if (kind === "tool") return { label: texts.cardWorking, detail: texts.cardTool, color: "blue" };
+  if (kind === "writing") return { label: texts.cardWorking, detail: texts.cardWriting, color: "blue" };
+  return { label: texts.cardWaiting, detail: texts.cardWaitingDetail, color: "orange" };
+}
+
+export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
+  spinnerKey?: string | null; badgeKey?: string | null }): object {
+  const config = { update_multi: true, width_mode: "compact" };
+  if (!isFinal(view.kind)) {
+    const { label, detail, color } = activeParts(view.kind, opts.texts);
+    const tag = { tag: "markdown", text_size: "notation",
+      content: "<text_tag color='" + color + "'>" + label + "</text_tag> " + detail };
+    const spinnerKey = opts.spinnerKey ?? null;
+    const body = spinnerKey !== null && view.kind !== "queued"
+      ? { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
+        { tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] },
+        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [tag] },
+      ] }] }
+      : { elements: [tag] };
+    return { schema: "2.0", config, body };
+  }
+  if (view.endedAt === null) throw new Error("INVALID_VIEW");
+  const label = view.kind === "done" ? opts.texts.cardDone : view.kind === "stopped" ? opts.texts.cardStopped : opts.texts.cardFailed;
+  const icon = view.kind === "done" ? "✓" : view.kind === "stopped" ? "■" : "✕";
+  const badgeKey = opts.badgeKey ?? null;
+  const iconElement = badgeKey !== null ? img(badgeKey, label) : plain(icon);
+  const body = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
+    horizontal_spacing: "8px", columns: [
+      { tag: "column", width: "28px", vertical_align: "center", elements: [iconElement] },
+      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
+        { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
+          { tag: "column", width: "weighted", weight: 1, elements: [{ tag: "markdown", text_size: "normal", content: "**" + label + "**" }] },
+          { tag: "column", width: "auto", elements: [plain(cardTime(view.endedAt, opts.timeZone))] },
+        ] },
+      ] },
+    ] }] };
+  return { schema: "2.0", config, body };
+}
+
+export function statusCardUuid(jobId: string): string {
+  const key = "st:" + jobId;
+  if (key.length <= 50) return key;
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(key)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return "fs-" + hash.toString(16).padStart(16, "0");
+}
+
+export const CARD_GAP_MS = 2000;
+export const CARD_CREATE_WINDOW_MS = 3_600_000;
+export const CARD_MAX_FAILURES = 3;
+export const CARD_COOLDOWN_MS = 60_000;
+export const CARD_RATE_LIMIT_MIN_MS = 5000;
+
+export type CardStep = { kind: "none" } | { kind: "create" } | { kind: "patch" } | { kind: "abandon" } | { kind: "wait"; at: string };
+
+function timestamp(now: string): number {
+  const time = Date.parse(now);
+  if (!Number.isFinite(time)) throw new Error("INVALID_TIME");
+  return time;
+}
+
+function at(time: number, delta: number): string {
+  return new Date(time + delta).toISOString();
+}
+
+function sameView(a: CardView | null, b: CardView | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.kind === b.kind && a.endedAt === b.endedAt;
+}
+
+export function newStatusCard(now: string): StatusCard {
+  return { messageId: null, shown: null, attempts: 0, nextAt: now, closed: false };
+}
+
+export function nextCardStep(job: Job, view: CardView, now: string): CardStep {
+  const time = timestamp(now);
+  if (job.card !== null && job.card.closed) return { kind: "none" };
+  if ((job.card === null || job.card.messageId === null) &&
+      time - timestamp(job.createdAt) > CARD_CREATE_WINDOW_MS) return { kind: "abandon" };
+  if (job.card !== null && time < timestamp(job.card.nextAt)) return { kind: "wait", at: job.card.nextAt };
+  if (job.card === null || job.card.messageId === null) return { kind: "create" };
+  if (sameView(job.card.shown, view)) return { kind: "none" };
+  return { kind: "patch" };
+}
+
+export function applyCardStep(card: StatusCard | null, step: "create" | "patch" | "abandon",
+  result: SendResult | null, view: CardView, now: string): StatusCard {
+  const time = timestamp(now);
+  const base = card ?? newStatusCard(now);
+  if (step === "abandon") return { ...base, closed: true };
+  if (result === null) throw new Error("ILLEGAL_STEP");
+  if (result.kind === "sent") {
+    const next: StatusCard = { ...base, shown: view, attempts: 0, nextAt: at(time, CARD_GAP_MS) };
+    if (step === "create") next.messageId = result.messageId;
+    if (isFinal(view.kind)) next.closed = true;
+    return next;
+  }
+  if (result.kind === "rate_limited") {
+    const hint = result.retryAfterMs ?? 0;
+    return { ...base, nextAt: at(time, Math.min(3_600_000, Math.max(hint, CARD_RATE_LIMIT_MIN_MS))) };
+  }
+  const attempts = Math.min(10, base.attempts + 1);
+  let closed = base.closed;
+  let nextAttempts = attempts;
+  let nextAt = at(time, backoff(base.attempts));
+  if (attempts >= CARD_MAX_FAILURES) {
+    if (step === "create" || isFinal(view.kind)) {
+      closed = true;
+    } else {
+      nextAttempts = 0;
+      nextAt = at(time, CARD_COOLDOWN_MS);
+    }
+  }
+  return { ...base, attempts: nextAttempts, nextAt, closed };
+}
