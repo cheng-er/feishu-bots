@@ -22,6 +22,13 @@ export type SendResult =
   | { kind: "rejected"; code: string }
   | { kind: "unknown" };
 
+// F3: what the agent is doing in the turn for one job. Types only; no text enters a card.
+export type AgentProgress = {
+  turnFound: boolean;
+  phase: "thinking" | "tool" | "writing";
+  waiting: boolean;
+};
+
 // F1: the bot joined or left a chat (im.chat.member.bot.added_v1 / deleted_v1).
 export type MembershipEvent = {
   eventId: string;

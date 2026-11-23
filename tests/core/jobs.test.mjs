@@ -28,7 +28,7 @@ const state = (...jobs) => freeze({ ...emptyState(), jobs });
 test("B5-create-dispatch-transitions", () => {
   const initial = job();
   assert.deepEqual(initial, { id: "m", agentId: "a", chatId: "c", createdAt: now,
-    text: "in", dispatch: "pending", reply: null, after: null });
+    text: "in", dispatch: "pending", reply: null, after: null, card: null });
   assert.deepEqual(sending(), { ...initial, dispatch: "sending", after });
   assert.deepEqual(sent(), { ...sending(), dispatch: "sent" });
   assert.deepEqual(markDispatchFailed(sending()), { ...sending(), dispatch: "failed", after: null });
@@ -37,7 +37,7 @@ test("B5-create-dispatch-transitions", () => {
 test("B5-queue-send-reject", () => {
   const j = queued();
   assert.deepEqual(j, { ...sent(), reply: { text: "out", state: "pending", attempts: 0,
-    nextAt: now, code: null, messageId: null, cardsSent: 0 } });
+    nextAt: now, code: null, messageId: null, cardsSent: 0, outcome: "reply" } });
   const delivered = receive(j, { kind: "sent", messageId: "remote" });
   assert.deepEqual(delivered.reply, { ...j.reply, state: "sent", messageId: "remote", cardsSent: 1 });
   const rejected = receive(j, { kind: "rejected", code: "FEISHU_42" });
@@ -241,4 +241,14 @@ test("B5-K1d-failed-dispatch-reply", () => {
     assert.deepEqual(dueReplies(state(errorCard), now), [errorCard]);
     assert.equal(receive(errorCard, limited).reply.attempts, 1);
   }
+});
+
+test("F3-S-old-job-loads-with-card-and-outcome-defaults", () => {
+  const old = { id: "m", chatId: "c", agentId: "a", text: "in", createdAt: "2026-01-01T00:00:00.000Z",
+    dispatch: "sent", after: { epoch: "e", seq: 1 },
+    reply: { text: "out", state: "sent", attempts: 0, cardsSent: 1, nextAt: "2026-01-01T00:00:00.000Z", code: null, messageId: "x" } };
+  const job = JobSchema.parse(old);
+  assert.equal(job.card, null);
+  assert.equal(job.reply.outcome, "reply");
+  assert.equal(queueReply({ ...job, reply: null }, "t", "2026-01-01T00:00:00.000Z", "interrupted").reply.outcome, "interrupted");
 });

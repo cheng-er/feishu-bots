@@ -31,7 +31,7 @@ export function cardUuid(jobId: string, cardIndex: number): string {
 export function createJob(message: NormalizedMessage, agentId: string, now: string): Job {
   timestamp(now);
   return { id: message.messageId, chatId: message.chatId, agentId, text: truncate(message.text, 12000),
-    createdAt: now, dispatch: "pending", after: null, reply: null };
+    createdAt: now, dispatch: "pending", after: null, reply: null, card: null };
 }
 
 export function markSending(job: Job, after: NonNullable<Job["after"]>): Job {
@@ -49,13 +49,13 @@ export function markDispatchFailed(job: Job): Job {
   return { ...job, dispatch: "failed", after: null };
 }
 
-export function queueReply(job: Job, text: string, now: string): Job {
+export function queueReply(job: Job, text: string, now: string, outcome: Reply["outcome"] = "reply"): Job {
   if ((job.dispatch !== "sent" && job.dispatch !== "failed") || job.reply !== null) throw new Error("ILLEGAL_TRANSITION");
   timestamp(now);
   const content = truncate(text, 60000);
   if (isBlank(content)) throw new Error("EMPTY_REPLY");
   return { ...job, reply: { text: content, state: "pending", attempts: 0, cardsSent: 0,
-    nextAt: now, code: null, messageId: null } };
+    nextAt: now, code: null, messageId: null, outcome } };
 }
 
 export function applySendResult(job: Job, result: SendResult, now: string): Job {

@@ -22,6 +22,27 @@ export const ReplySchema = z
     nextAt: isoTime,
     code: z.string().max(64).nullable(),
     messageId: id.nullable(),
+    // F3: what the reply text is. Drives the final status-card view.
+    outcome: z.enum(["reply", "interrupted", "error"]).default("reply"),
+  })
+  .strict();
+
+// F3: one status-card view. endedAt is set only for the final kinds (done, stopped, failed).
+export const CardViewSchema = z
+  .object({
+    kind: z.enum(["queued", "thinking", "tool", "writing", "waiting", "done", "stopped", "failed"]),
+    endedAt: isoTime.nullable(),
+  })
+  .strict();
+
+// F3: best-effort status card for one job. shown is the view Feishu last accepted.
+export const StatusCardSchema = z
+  .object({
+    messageId: id.nullable(),
+    shown: CardViewSchema.nullable(),
+    attempts: z.number().int().min(0).max(10),
+    nextAt: isoTime,
+    closed: z.boolean(),
   })
   .strict();
 
@@ -35,6 +56,7 @@ export const JobSchema = z
     dispatch: z.enum(["pending", "sending", "sent", "failed"]),
     after: z.object({ epoch: z.string().max(128), seq: z.number().int().min(0) }).strict().nullable(),
     reply: ReplySchema.nullable(),
+    card: StatusCardSchema.nullable().default(null),
   })
   .strict();
 
@@ -89,6 +111,8 @@ export const PluginStateSchema = z
 export type Binding = z.infer<typeof BindingSchema>;
 export type Reply = z.infer<typeof ReplySchema>;
 export type Job = z.infer<typeof JobSchema>;
+export type CardView = z.infer<typeof CardViewSchema>;
+export type StatusCard = z.infer<typeof StatusCardSchema>;
 export type Pairing = z.infer<typeof PairingSchema>;
 export type PairLock = z.infer<typeof PairLockSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
