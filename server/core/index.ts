@@ -19,3 +19,7 @@ export { PAIR_CODE_ALPHABET, PAIR_TTL_MS, PAIR_WINDOW_MS, PAIR_LOCK_MS, PAIR_MAX
   HINT_INTERVAL_MS, isPairCode, formatPairCode, pairCandidate, prunePairing, addPairing,
   cancelPairing, removeBinding, attemptPairing, mentionsBot, wantsUnboundHint, pairingsView } from "./pairing.ts";
 export { stripLeadingDivider } from "./text.ts";
+export { APPROVAL_MAX_FAILURES, APPROVAL_RATE_LIMIT_MIN_MS, APPROVAL_TITLE_MAX, APPROVAL_BODY_MAX,
+  approvalChoices, newApproval, renderApprovalCard, judgeAction, markApprovalSent, markAnswering,
+  applyRespond, reconcileApprovals } from "./approval.ts";
+export type { ApprovalTexts, ActionVerdict } from "./approval.ts";
