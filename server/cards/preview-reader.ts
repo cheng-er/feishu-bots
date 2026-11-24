@@ -1,6 +1,6 @@
 import { addTurnItems, newPreview, previewBody, type PreviewAcc } from "../core/preview.ts";
 import { stripLeadingDivider } from "../core/text.ts";
-import type { TurnCursor, TurnRead } from "../core/types.ts";
+import type { TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
 import type { TimerClock } from "../paseo/deadline.ts";
 
 export const PREVIEW_INTERVAL_MS = 1000;
@@ -25,6 +25,14 @@ interface WatchState {
   acc: PreviewAcc;
   body: string | null;
   cancelTimer?: () => void;
+}
+
+function isTurnItem(item: TurnItem): boolean {
+  return item?.kind === "break" || (
+    item?.kind === "assistant" &&
+    typeof item.text === "string" &&
+    (item.messageId === null || typeof item.messageId === "string")
+  );
 }
 
 export function createPreviewReader(deps: PreviewReaderDeps): {
@@ -61,42 +69,57 @@ export function createPreviewReader(deps: PreviewReaderDeps): {
       return;
     }
 
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const { promise, resolve } = Promise.withResolvers<void>();
     inFlight.set(state.id, promise);
-    void read(state)
-      .finally(() => { inFlight.delete(state.id); })
-      .then(resolve, reject);
+    const finish = () => {
+      inFlight.delete(state.id);
+      resolve();
+    };
+    void read(state).then(finish, finish);
   }
 
   async function read(state: WatchState): Promise<void> {
-    let result: TurnRead;
     try {
-      result = await port.readTurn(state.agentId, state.cursor, state.id, controller.signal);
+      const result = await port.readTurn(state.agentId, state.cursor, state.id, controller.signal);
+      if (!isCurrent(state)) return;
+
+      if (result.kind === "reset") {
+        const acc = newPreview();
+        schedule(state, PREVIEW_INTERVAL_MS);
+        state.cursor = state.initialCursor;
+        state.acc = acc;
+        return;
+      }
+
+      if (result.kind !== "items") throw new TypeError("Invalid turn read kind");
+      const { cursor, items, more } = result;
+      if (
+        typeof cursor?.epoch !== "string" ||
+        !Number.isFinite(cursor.seq) ||
+        (cursor.turnId !== null && typeof cursor.turnId !== "string") ||
+        !Array.isArray(items) ||
+        !items.every(isTurnItem) ||
+        typeof more !== "boolean"
+      ) {
+        throw new TypeError("Invalid turn read items result");
+      }
+
+      const acc = addTurnItems(state.acc, items);
+      const next = previewBody(stripLeadingDivider(acc.text));
+      schedule(state, more ? 0 : PREVIEW_INTERVAL_MS);
+      state.acc = acc;
+      state.cursor = cursor;
+      if (next !== state.body) {
+        state.body = next;
+        try {
+          onChange(state.id);
+        } catch {
+          // Notifications must not interrupt polling.
+        }
+      }
     } catch {
       schedule(state, PREVIEW_ERROR_DELAY_MS);
-      return;
     }
-    if (!isCurrent(state)) return;
-
-    if (result.kind === "reset") {
-      state.cursor = state.initialCursor;
-      state.acc = newPreview();
-      schedule(state, PREVIEW_INTERVAL_MS);
-      return;
-    }
-
-    state.acc = addTurnItems(state.acc, result.items);
-    state.cursor = result.cursor;
-    const next = previewBody(stripLeadingDivider(state.acc.text));
-    if (next !== state.body) {
-      state.body = next;
-      try {
-        onChange(state.id);
-      } catch {
-        // Notifications must not interrupt polling.
-      }
-    }
-    schedule(state, result.more ? 0 : PREVIEW_INTERVAL_MS);
   }
 
   function unwatch(jobId: string): void {

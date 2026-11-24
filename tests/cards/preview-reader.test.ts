@@ -44,6 +44,7 @@ async function setup(
   });
   return {
     reader, clock, calls, changes,
+    activate() { active = true; },
     deactivate() { active = false; },
     async advance(ms: number) {
       clock.advance(ms);
@@ -281,4 +282,59 @@ test("F4b3-16 a result arriving while inactive is discarded without retry", asyn
 
   f.reader.watch({ ...job, id: "j2" });
   assert.equal(f.clock.pending, 0);
+});
+
+test("F4b3-20 a malformed result retries from the initial cursor without an unhandled rejection", async t => {
+  const unhandled: unknown[] = [];
+  const recordRejection = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", recordRejection);
+  t.after(() => {
+    process.off("unhandledRejection", recordRejection);
+    assert.equal(unhandled.length, 0);
+  });
+
+  const malformed = { kind: "items", cursor: nextCursor, more: false } as TurnRead;
+  const f = await setup([malformed, items([a("Hello")])]);
+  f.reader.watch(job);
+  await f.advance(0);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.reader.previewOf("j1"), null);
+  assert.deepEqual(f.changes, []);
+
+  await f.advance(4999);
+  assert.equal(f.calls.length, 1);
+  await f.advance(1);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.calls[1][1], initialCursor);
+  assert.equal(f.reader.previewOf("j1"), "Hello");
+  assert.deepEqual(f.changes, ["j1"]);
+});
+
+test("F4b3-21 an inactive watch leaves the job available to watch when active", async () => {
+  const f = await setup([items([a("Hello")])]);
+  f.deactivate();
+  f.reader.watch(job);
+  await f.advance(0);
+  assert.equal(f.calls.length, 0);
+
+  f.activate();
+  f.reader.watch(job);
+  await f.advance(0);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.reader.previewOf("j1"), "Hello");
+});
+
+test("F4b3-22 a read rejected after unwatch leaves no retry timer", async () => {
+  const pending = Promise.withResolvers<TurnRead>();
+  const f = await setup([pending.promise]);
+  f.reader.watch(job);
+  await f.advance(0);
+  assert.equal(f.calls.length, 1);
+
+  f.reader.unwatch("j1");
+  pending.reject(new Error("late failure"));
+  await f.advance(0);
+  assert.equal(f.clock.pending, 0);
+  await f.advance(5000);
+  assert.equal(f.calls.length, 1);
 });
