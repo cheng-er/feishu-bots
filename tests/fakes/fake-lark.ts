@@ -155,7 +155,7 @@ export function wireMembership(eventType: MembershipType, eventId: string, chatI
   };
 }
 
-// Kept below the createDispatcher line: docs/范本.md points at tests/fakes/fake-lark.ts:65.
+// Keep this below line 65: the docs template references that createDispatcher line.
 type Client = ReturnType<FeishuDeps["createClient"]>;
 export type CardkitOp = "create" | "update" | "settings" | "content";
 export type CardkitCall = {

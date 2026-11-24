@@ -177,8 +177,29 @@ function classifyCardkit(value: unknown, failed: boolean, now: () => number): Ca
 }
 
 function entityFailure(value: unknown, failed: boolean, now: () => number): Exclude<EntityResult, { kind: "created" }> {
-  const result = classifyCardkit(value, failed, now);
+  let result: CardkitResult;
+  try {
+    result = classifyCardkit(value, failed, now);
+  } catch {
+    return { kind: "unknown" };
+  }
   return result.kind === "ok" ? { kind: "unknown" } : result;
+}
+
+function classifyFailure(error: unknown, now: () => number): SendResult {
+  try {
+    return classify(error, true, now);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+function cardkitFailure(error: unknown, now: () => number): CardkitResult {
+  try {
+    return classifyCardkit(error, true, now);
+  } catch {
+    return { kind: "unknown" };
+  }
 }
 
 async function closeSocket(socket: WSClientLike) {
@@ -409,7 +430,7 @@ export class FeishuChannel {
       const result = await this.#status().im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
       return classify(result, false, now);
     } catch (error) {
-      return classify(error, true, now);
+      return classifyFailure(error, now);
     }
   }
 
@@ -422,7 +443,7 @@ export class FeishuChannel {
       });
       return classifyCardkit(result, false, now);
     } catch (error) {
-      return classifyCardkit(error, true, now);
+      return cardkitFailure(error, now);
     }
   }
 
@@ -435,7 +456,7 @@ export class FeishuChannel {
       });
       return classifyCardkit(result, false, now);
     } catch (error) {
-      return classifyCardkit(error, true, now);
+      return cardkitFailure(error, now);
     }
   }
 
@@ -448,7 +469,7 @@ export class FeishuChannel {
       });
       return classifyCardkit(result, false, now);
     } catch (error) {
-      return classifyCardkit(error, true, now);
+      return cardkitFailure(error, now);
     }
   }
 }

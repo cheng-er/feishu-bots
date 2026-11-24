@@ -164,7 +164,19 @@ export class FakeLarkHttp extends FakeLark {
         this.requests.push(req);
 
         let result: FakeHttpResponse;
-        if (path.endsWith("/tenant_access_token/internal")) {
+        if (cardkit) {
+          this.cardkitCalls.push({ op: cardkit.op, cardId: cardkit.cardId, elementId: cardkit.elementId, body: req.data });
+          if (this.cardkit) {
+            result = await this.cardkit(req, cardkit.op, { cardId: cardkit.cardId, elementId: cardkit.elementId });
+          } else if (this.cardkitResults.length) {
+            result = toResponse(this.cardkitResults.shift());
+          } else if (cardkit.op === "create") {
+            const created = this.cardkitCalls.filter(call => call.op === "create").length;
+            result = { body: { code: 0, data: { card_id: `card_${created}` } } };
+          } else {
+            result = { body: { code: 0, data: {} } };
+          }
+        } else if (path.endsWith("/tenant_access_token/internal")) {
           result = await this.token(req);
         } else if (path.endsWith("/bot/v3/info")) {
           result = await this.info();
@@ -197,18 +209,6 @@ export class FakeLarkHttp extends FakeLark {
             : this.sendResults.length
             ? toResponse(this.sendResults.shift())
             : { body: { code: 0, data: { message_id: `out_${this.sent.length}` } } };
-        } else if (cardkit) {
-          this.cardkitCalls.push({ op: cardkit.op, cardId: cardkit.cardId, elementId: cardkit.elementId, body: req.data });
-          if (this.cardkit) {
-            result = await this.cardkit(req, cardkit.op, { cardId: cardkit.cardId, elementId: cardkit.elementId });
-          } else if (this.cardkitResults.length) {
-            result = toResponse(this.cardkitResults.shift());
-          } else if (cardkit.op === "create") {
-            const created = this.cardkitCalls.filter(call => call.op === "create").length;
-            result = { body: { code: 0, data: { card_id: `card_${created}` } } };
-          } else {
-            result = { body: { code: 0, data: {} } };
-          }
         } else {
           throw Error("Unexpected SDK request");
         }
