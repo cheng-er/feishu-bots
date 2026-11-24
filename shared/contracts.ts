@@ -1,7 +1,11 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { errorCodes } from "./errors.ts";
-import { BindingSchema } from "./state.ts";
+import {
+  AppIdSchema, BindingSchema, FeishuIdentityChallengeSchema, GroupCreationSchema, VerifiedFeishuIdentitySchema,
+} from "./state.ts";
+
+export { AppIdSchema };
 
 const failure = z.object({ ok: z.literal(false), code: z.enum(errorCodes) }).strict();
 const id = z.string().min(1).max(128);
@@ -62,7 +66,6 @@ export const bindingsRemove = defineRpc({
 });
 
 // F2: app credentials. The secret goes in and never comes back; reads expose only its last 4 characters.
-export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
 export const AppSecretSchema = z.string().min(1).max(128).regex(/^\S+$/);
 const credentialsInput = z.object({ appId: AppIdSchema, appSecret: AppSecretSchema.optional() }).strict();
 const botName = z.string().max(100).nullable();
@@ -115,3 +118,87 @@ export const agentsList = defineRpc({
     failure,
   ]),
 });
+
+const groupCreation = GroupCreationSchema.shape;
+const identityChallenge = FeishuIdentityChallengeSchema.shape;
+
+export const F6OperationViewSchema = z.object({
+  id: groupCreation.id,
+  agentId: groupCreation.agentId,
+  name: groupCreation.name,
+  chatId: groupCreation.chatId,
+  currentApp: z.boolean(),
+  state: groupCreation.state,
+  code: groupCreation.code,
+  revision: groupCreation.revision,
+  updatedAt: groupCreation.updatedAt,
+  retryMode: z.enum(["same_request", "check_member"]).nullable(),
+  retryNotBefore: groupCreation.retryNotBefore,
+  bindingPresent: z.boolean(),
+}).strict();
+
+const f6Read = z.object({
+  identity: VerifiedFeishuIdentitySchema.pick({ verifiedAt: true }).nullable(),
+  challenge: FeishuIdentityChallengeSchema.pick({ id: true, expiresAt: true }).nullable(),
+  operations: z.array(F6OperationViewSchema).max(50),
+}).strict();
+
+const f6Action = z.object({ operationId: groupCreation.id, revision: groupCreation.revision }).strict();
+const f6OperationResult = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), operation: F6OperationViewSchema }).strict(),
+  failure,
+]);
+
+export const f6Get = defineRpc({
+  name: "f6.get",
+  input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [f6Read.extend({ ok: z.literal(true) }), failure]),
+});
+
+export const f6StartIdentity = defineRpc({
+  name: "f6.identity.start",
+  input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok: z.literal(true),
+      challengeId: identityChallenge.id,
+      codeText: z.string().regex(/^F6-ID [0-9a-fA-F]{24}$/),
+      expiresAt: identityChallenge.expiresAt,
+    }).strict(),
+    failure,
+  ]),
+});
+
+export const f6CreateChat = defineRpc({
+  name: "f6.create",
+  input: z.object({ agentId: groupCreation.agentId, previousOperationId: groupCreation.id.nullable() }).strict(),
+  output: f6OperationResult,
+});
+
+export const f6Retry = defineRpc({
+  name: "f6.retry",
+  input: f6Action,
+  output: f6OperationResult,
+});
+
+export const f6Abandon = defineRpc({
+  name: "f6.abandon",
+  input: f6Action,
+  output: f6OperationResult,
+});
+
+export type F6Failure = z.infer<typeof failure>;
+export type F6OperationView = z.infer<typeof F6OperationViewSchema>;
+export type F6Read = z.infer<typeof f6Read>;
+export type F6Action = z.infer<typeof f6Action>;
+export type F6OperationResult = z.infer<typeof f6OperationResult>;
+export type F6GetInput = z.infer<typeof f6Get.input>;
+export type F6GetOutput = z.infer<typeof f6Get.output>;
+export type F6StartIdentityInput = z.infer<typeof f6StartIdentity.input>;
+export type F6StartIdentityOutput = z.infer<typeof f6StartIdentity.output>;
+export type F6CreateChatInput = z.infer<typeof f6CreateChat.input>;
+export type F6CreateChatOutput = F6OperationResult;
+export type F6RetryInput = F6Action;
+export type F6RetryOutput = F6OperationResult;
+export type F6AbandonInput = F6Action;
+export type F6AbandonOutput = F6OperationResult;

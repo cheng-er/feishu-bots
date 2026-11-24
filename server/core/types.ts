@@ -1,3 +1,5 @@
+import type { ErrorCode } from "../../shared/errors.ts";
+
 export type Mention = {
   key: string;
   name: string | null;
@@ -83,3 +85,18 @@ export type CardActionResponse = {
   toast?: { type: "info" | "error"; content: string };
   card?: { type: "raw"; data: object };
 };
+
+export type CreateChatInput = { name: string; openId: string; uuid: string };
+export type GroupRequestError =
+  | { kind: "rate_limited"; retryAfterMs: number | null }
+  | { kind: "rejected"; code: ErrorCode }   // Documented, definitive refusal of this HTTP attempt.
+  | { kind: "unknown"; code: ErrorCode };  // Includes in-progress and malformed results.
+export type CreateChatResult =
+  | { kind: "created"; chatId: string; external: boolean | null }
+  | GroupRequestError;
+export type ChatHasMemberResult = { kind: "present" } | { kind: "absent" } | GroupRequestError;
+
+export interface GroupCreatePort {
+  createChat(input: CreateChatInput, signal?: AbortSignal): Promise<CreateChatResult>;
+  chatHasMember(chatId: string, openId: string, signal?: AbortSignal): Promise<ChatHasMemberResult>;
+}

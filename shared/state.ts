@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { errorCodes } from "./errors.ts";
 
 const id = z.string().min(1).max(128);
 const isoTime = z.string().min(1).max(40);
@@ -116,6 +117,73 @@ export const ApprovalSchema = z
   })
   .strict();
 
+export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
+const f6Time = z.iso.datetime();
+const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+export const VerifiedFeishuIdentitySchema = z
+  .object({
+    appId: AppIdSchema,
+    openId: id,
+    verifiedAt: f6Time,
+  })
+  .strict();
+
+export const FeishuIdentityChallengeSchema = z
+  .object({
+    id: uuidV4,
+    appId: AppIdSchema,
+    codeHash: sha256Hex,
+    createdAt: f6Time,
+    expiresAt: f6Time,
+  })
+  .strict();
+
+export const GroupCreationStateSchema = z.enum([
+  "creating", "checking_member", "needs_reconciliation", "bound", "failed", "abandoned",
+]);
+
+export const GroupCreationSchema = z
+  .object({
+    id: uuidV4,
+    appId: AppIdSchema,
+    agentId: id,
+    openId: id,
+    name: z.string().min(1).refine(name => Array.from(name).length <= 60),
+    uuid: uuidV4,
+    chatId: id.nullable(),
+    external: z.boolean().nullable(),
+    state: GroupCreationStateSchema,
+    code: z.enum(errorCodes).nullable(),
+    createdAt: f6Time,
+    updatedAt: f6Time,
+    revision: z.int().positive(),
+    createAttempts: z.int().nonnegative(),
+    retryNotBefore: f6Time.nullable(),
+  })
+  .strict()
+  .superRefine((operation, ctx) => {
+    if (operation.uuid !== operation.id) {
+      ctx.addIssue({ code: "custom", message: "uuid must equal id", path: ["uuid"] });
+    }
+    if (operation.state === "creating" || operation.state === "failed") {
+      if (operation.chatId !== null) {
+        ctx.addIssue({ code: "custom", message: "chatId must be null in " + operation.state, path: ["chatId"] });
+      }
+    }
+    if (operation.state === "checking_member" || operation.state === "bound") {
+      if (operation.chatId === null) {
+        ctx.addIssue({ code: "custom", message: "chatId is required in " + operation.state, path: ["chatId"] });
+      }
+    }
+    if (operation.state === "failed" && operation.createAttempts !== 1) {
+      ctx.addIssue({ code: "custom", message: "failed is reserved for the initial attempt", path: ["createAttempts"] });
+    }
+    if (operation.state === "bound" && operation.code !== null) {
+      ctx.addIssue({ code: "custom", message: "code must be null in bound", path: ["code"] });
+    }
+  });
+
 function unique<T>(items: T[], key: (item: T) => string, path: string, ctx: z.RefinementCtx) {
   const keys = new Set<string>();
   for (const item of items) {
@@ -125,17 +193,23 @@ function unique<T>(items: T[], key: (item: T) => string, path: string, ctx: z.Re
   }
 }
 
+const bindingLimit = 500;
+
 // Fields added after the first release use .default(...) so older v1 files still load.
 // A change that older files cannot satisfy needs a new version literal and a migration.
 export const PluginStateSchema = z
   .object({
     version: z.literal(1),
-    bindings: z.array(BindingSchema).max(500),
+    bindings: z.array(BindingSchema).max(bindingLimit),
     seen: z.array(id).max(1000),
     jobs: z.array(JobSchema).max(200),
     pairings: z.array(PairingSchema).max(50).default([]),
     pairLocks: z.array(PairLockSchema).max(500).default([]),
     approvals: z.array(ApprovalSchema).max(200).default([]),
+    f6AppId: AppIdSchema.nullable().default(null),
+    verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
+    feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
+    groupCreations: z.array(GroupCreationSchema).max(50).default([]),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -145,6 +219,23 @@ export const PluginStateSchema = z
     unique(state.pairings, p => p.codeHash, "pairings", ctx);
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
     unique(state.approvals, a => a.id, "approvals", ctx);
+    unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
+    const inFlight = state.groupCreations.filter(operation =>
+      operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
+    );
+    unique(inFlight, operation => operation.appId, "groupCreations", ctx);
+    unique(inFlight, operation => operation.agentId, "groupCreations", ctx);
+    unique(inFlight.filter(operation => operation.chatId !== null),
+      operation => JSON.stringify([operation.appId, operation.chatId]), "groupCreations", ctx);
+    if (state.bindings.length + inFlight.length > bindingLimit) {
+      ctx.addIssue({ code: "custom", message: "bindings and in-flight group creations exceed capacity", path: ["bindings"] });
+    }
+    for (const field of ["verifiedFeishuIdentity", "feishuIdentityChallenge"] as const) {
+      const entry = state[field];
+      if (entry !== null && entry.appId !== state.f6AppId) {
+        ctx.addIssue({ code: "custom", message: "appId must match f6AppId", path: [field, "appId"] });
+      }
+    }
   });
 
 export type Binding = z.infer<typeof BindingSchema>;
@@ -156,8 +247,15 @@ export type Pairing = z.infer<typeof PairingSchema>;
 export type PairLock = z.infer<typeof PairLockSchema>;
 export type ApprovalChoice = z.infer<typeof ApprovalChoiceSchema>;
 export type Approval = z.infer<typeof ApprovalSchema>;
+export type VerifiedFeishuIdentity = z.infer<typeof VerifiedFeishuIdentitySchema>;
+export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSchema>;
+export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
+export type GroupCreation = z.infer<typeof GroupCreationSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
-  return { version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [] };
+  return {
+    version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
+    f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
+  };
 }
