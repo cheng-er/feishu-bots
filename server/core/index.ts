@@ -18,3 +18,4 @@ export { renderReply } from "./render.ts";
 export { PAIR_CODE_ALPHABET, PAIR_TTL_MS, PAIR_WINDOW_MS, PAIR_LOCK_MS, PAIR_MAX_FAILURES,
   HINT_INTERVAL_MS, isPairCode, formatPairCode, pairCandidate, prunePairing, addPairing,
   cancelPairing, removeBinding, attemptPairing, mentionsBot, wantsUnboundHint, pairingsView } from "./pairing.ts";
+export { stripLeadingDivider } from "./text.ts";

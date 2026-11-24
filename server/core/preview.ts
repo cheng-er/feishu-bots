@@ -32,11 +32,11 @@ export function addTurnItems(acc: PreviewAcc, items: TurnItem[]): PreviewAcc {
       }
     }
     const key = item.messageId ?? "";
-    const prev = segment[key] ?? "";
+    const prev = Object.hasOwn(segment, key) ? segment[key] : "";
     const delta = prev.length >= CUMULATIVE_MIN_CHARS && item.text.startsWith(prev)
       ? item.text.slice(prev.length)
       : item.text;
-    segment[key] = prev + delta;
+    Object.defineProperty(segment, key, { value: prev + delta, enumerable: true, configurable: true, writable: true });
     text += delta;
   }
   return { text, segment, newSegment };
@@ -78,27 +78,63 @@ function fenceAt(text: string, end: number): string | null {
   return run;
 }
 
+function unitLength(text: string, end: number): { start: number; bytes: number } {
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && end >= 2) {
+    const high = text.charCodeAt(end - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return { start: end - 2, bytes: 4 };
+    return { start: end - 1, bytes: 3 };
+  }
+  if (code < 0x80) return { start: end - 1, bytes: 1 };
+  if (code < 0x800) return { start: end - 1, bytes: 2 };
+  return { start: end - 1, bytes: 3 };
+}
+
 function tailWithin(text: string, maxBytes: number): string {
-  const bytes = new TextEncoder().encode(text);
-  if (bytes.length <= maxBytes) return text;
-  let start = bytes.length - maxBytes;
-  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1;
-  return new TextDecoder().decode(bytes.slice(start));
+  let end = text.length;
+  let bytes = 0;
+  while (end > 0) {
+    const unit = unitLength(text, end);
+    if (bytes + unit.bytes > maxBytes) break;
+    bytes += unit.bytes;
+    end = unit.start;
+  }
+  return text.slice(end);
+}
+
+function tailOf(text: string): string {
+  let tail = tailWithin(text, PREVIEW_TAIL_BYTES);
+  const newline = tail.indexOf("\n");
+  if (newline !== -1 && tail.slice(newline + 1).trim() !== "") tail = tail.slice(newline + 1);
+  return tail;
+}
+
+function assemble(text: string, tail: string): string {
+  const openAtCut = fenceAt(text, text.length - tail.length);
+  return "\u2026\n\n" + (openAtCut === null ? "" : openAtCut + "\n") + tail;
+}
+
+function closeFences(body: string): string {
+  const open = fenceAtEnd(body);
+  return open === null ? body : body + (body.endsWith("\n") ? "" : "\n") + open;
 }
 
 export function previewBody(text: string): string | null {
   if (text.trim() === "") return null;
+  const originalBytes = new TextEncoder().encode(text).length;
+  let tail: string | null = null;
   let body: string;
-  if (new TextEncoder().encode(text).length <= PREVIEW_MAX_BYTES) {
-    body = text;
+  if (originalBytes <= PREVIEW_MAX_BYTES) {
+    body = closeFences(text);
   } else {
-    let tail = tailWithin(text, PREVIEW_TAIL_BYTES);
-    const newline = tail.indexOf("\n");
-    if (newline !== -1 && tail.slice(newline + 1).trim() !== "") tail = tail.slice(newline + 1);
-    const openAtCut = fenceAt(text, text.length - tail.length);
-    body = "\u2026\n\n" + (openAtCut === null ? "" : openAtCut + "\n") + tail;
+    tail = tailOf(text);
+    body = closeFences(assemble(text, tail));
   }
-  const open = fenceAtEnd(body);
-  if (open !== null) body += (body.endsWith("\n") ? "" : "\n") + open;
-  return body;
+  if (new TextEncoder().encode(body).length <= PREVIEW_MAX_BYTES) return body;
+  if (originalBytes <= PREVIEW_MAX_BYTES) {
+    tail = tailOf(text);
+    body = closeFences(assemble(text, tail));
+    if (new TextEncoder().encode(body).length <= PREVIEW_MAX_BYTES) return body;
+  }
+  return "\u2026\n\n" + (tail === null ? tailOf(text) : tail);
 }
