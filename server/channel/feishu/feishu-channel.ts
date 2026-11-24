@@ -1,6 +1,7 @@
-import type { CardkitResult, EntityResult, MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
+import type { CardAction, CardActionResponse, CardkitResult, EntityResult, MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
+import { cardActionHandler } from "./card-action.ts";
 import { normalizeEvent, normalizeMembership } from "./normalize.ts";
 import type { LarkModule } from "./runtime-loader.ts";
 
@@ -17,6 +18,7 @@ interface DispatcherLike {
     "im.message.receive_v1": Handler;
     "im.chat.member.bot.added_v1": Handler;
     "im.chat.member.bot.deleted_v1": Handler;
+    "card.action.trigger"?: (raw: unknown) => Promise<object>;
   }): unknown;
 }
 interface WSClientLike {
@@ -259,6 +261,7 @@ export class FeishuChannel {
     onMessage: (m: NormalizedMessage) => Promise<void>,
     onMembership?: (event: MembershipEvent) => Promise<void>,
     onConnection?: (state: ConnectionState) => void,
+    onCardAction?: (action: CardAction) => Promise<CardActionResponse>,
   ): Promise<void> {
     validateAppId(this.#cred.appId);
     if (this.#session) throw new UserFacingError("INTERNAL");
@@ -288,7 +291,7 @@ export class FeishuChannel {
         const event = normalizeMembership(raw);
         if (event) await onMembership?.(event);
       };
-      session.dispatcher.register({
+      const handlers: Parameters<DispatcherLike["register"]>[0] = {
         "im.message.receive_v1": async raw => {
           if (this.#session !== session) throw new Error("Feishu channel stopped");
           const message = normalizeEvent(raw, this.#openId);
@@ -296,7 +299,14 @@ export class FeishuChannel {
         },
         "im.chat.member.bot.added_v1": handleMembership,
         "im.chat.member.bot.deleted_v1": handleMembership,
-      });
+      };
+      if (onCardAction) {
+        handlers["card.action.trigger"] = cardActionHandler(async action => {
+          if (this.#session !== session) return {};
+          return onCardAction(action);
+        });
+      }
+      session.dispatcher.register(handlers);
       await this.#connect();
     } catch (error) {
       if (this.#session === session) await this.stop();

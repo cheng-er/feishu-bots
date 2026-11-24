@@ -155,6 +155,21 @@ export function wireMembership(eventType: MembershipType, eventId: string, chatI
   };
 }
 
+export function wireCardAction(
+  value: unknown,
+  opts?: { openId?: string; chatId?: string; messageId?: string; eventId?: string },
+) {
+  return {
+    schema: "2.0",
+    header: { event_id: opts?.eventId ?? "card-1", event_type: "card.action.trigger" },
+    event: {
+      operator: { open_id: opts?.openId ?? "owner" },
+      action: { value, tag: "button" },
+      context: { open_chat_id: opts?.chatId ?? "chat", open_message_id: opts?.messageId ?? "om_1" },
+    },
+  };
+}
+
 // Keep this below line 65: the docs template references that createDispatcher line.
 type Client = ReturnType<FeishuDeps["createClient"]>;
 export type CardkitOp = "create" | "update" | "settings" | "content";
