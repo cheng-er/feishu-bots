@@ -57,3 +57,29 @@ export type CardkitResult =
   | { kind: "unknown" };
 
 export type EntityResult = { kind: "created"; cardId: string } | Exclude<CardkitResult, { kind: "ok" }>;
+
+// F5: one pending Paseo permission request, normalized. Paseo "mode" is folded into "other".
+export type PermissionRequest = {
+  requestId: string;
+  kind: "tool" | "plan" | "question" | "other";
+  name: string;
+  title: string | null;
+  description: string | null;
+  detail: string | null;
+  planText: string | null;
+  actions: { id: string; label: string; behavior: "allow" | "deny" }[];
+  questions: { header: string | null; question: string; options: string[]; multiSelect: boolean }[];
+};
+
+export type PermissionReply =
+  | { behavior: "allow"; selectedActionId?: string; updatedInput?: Record<string, unknown> }
+  | { behavior: "deny"; selectedActionId?: string; message?: string };
+
+export type RespondResult = { kind: "resolved" | "gone" | "invalid" | "busy" | "uncertain" };
+
+// F5: a Feishu card.action.trigger callback, normalized, and what the handler returns.
+export type CardAction = { operatorOpenId: string; chatId: string; messageId: string; value: unknown };
+export type CardActionResponse = {
+  toast?: { type: "info" | "error"; content: string };
+  card?: { type: "raw"; data: object };
+};

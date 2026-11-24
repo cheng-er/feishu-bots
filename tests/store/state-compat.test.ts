@@ -18,7 +18,7 @@ test("P5-store-legacy-v1-persists-defaults-on-update", async t => {
   const contents = JSON.stringify(legacy);
   const { path, store } = await fixture(t, contents);
   await store.load();
-  const expected = { ...legacy, pairings: [], pairLocks: [] };
+  const expected = { ...legacy, pairings: [], pairLocks: [], approvals: [] };
   assert.deepEqual(store.get(), expected);
   assert.equal(await readFile(path, "utf8"), contents);
   await store.update(draft => { draft.seen.push("next"); });
