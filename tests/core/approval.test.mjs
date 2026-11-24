@@ -220,6 +220,10 @@ test("F5a-11 markApprovalSent applies sent, rate limit and failure rules", () =>
   assert.deepEqual(markApprovalSent(sending, { kind: "sent", messageId: "m9" }, NOW),
     { ...sending, state: "open", messageId: "m9", attempts: 0, nextAt: NOW });
 
+  const retrying = approvalOf({ state: "sending", messageId: null, attempts: 2 });
+  assert.equal(markApprovalSent(retrying, { kind: "sent", messageId: "m9" }, NOW).attempts, 0);
+  assert.equal(markApprovalSent(retrying, { kind: "rate_limited", retryAfterMs: null }, NOW).attempts, 2);
+
   for (const [hint, wait] of [[1000, 5000], [8000, 8000], [null, 5000], [NaN, 5000], [Infinity, 3600000]]) {
     const next = markApprovalSent(sending, { kind: "rate_limited", retryAfterMs: hint }, NOW);
     assert.equal(next.state, "sending");
@@ -257,6 +261,10 @@ test("F5a-13 applyRespond maps results and retries uncertain submits", () => {
   assert.deepEqual(applyRespond(answering, { kind: "gone" }, NOW), { ...answering, state: "elsewhere" });
   assert.deepEqual(applyRespond(answering, { kind: "invalid" }, NOW),
     { ...answering, state: "open", chosen: null, note: "retry", attempts: 0 });
+  const retrying = approvalOf({ state: "answering", chosen: "allow", attempts: 2 });
+  const retriedInvalid = applyRespond(retrying, { kind: "invalid" }, NOW);
+  assert.equal(retriedInvalid.state, "open");
+  assert.equal(retriedInvalid.attempts, 0);
   assert.equal(applyRespond(answering, { kind: "busy" }, NOW), answering);
 
   const first = applyRespond(answering, { kind: "uncertain" }, NOW);
@@ -284,12 +292,27 @@ test("F5a-14 reconcileApprovals closes records that are no longer pending", () =
     approvalOf({ id: "ap_3", requestId: "r3", state: "answering", chosen: "allow" }),
     approvalOf({ id: "ap_4", requestId: "r4", state: "answered", chosen: "allow" }),
     approvalOf({ id: "ap_5", requestId: "r5", state: "elsewhere" }),
-    approvalOf({ id: "ap_6", requestId: "r6", state: "open", agentId: "other" }),
+    approvalOf({ id: "ap_6", requestId: "r6", state: "open", agentId: "other", messageId: "m6",
+      attempts: 2, nextAt: plus(5000), note: null }),
   ];
   const closed = reconcileApprovals(list, "ag", []);
   assert.deepEqual(closed.map(approval => approval.state),
     ["elsewhere", "elsewhere", "answered", "answered", "elsewhere", "open"]);
+  const expected = [
+    { ...list[0], state: "elsewhere" },
+    { ...list[1], state: "elsewhere" },
+    { ...list[2], state: "answered" },
+    { ...list[3] },
+    { ...list[4] },
+    { ...list[5] },
+  ];
+  closed.forEach((approval, index) => assert.deepEqual(approval, expected[index]));
+  assert.equal(closed[5].note, null);
+  assert.equal(closed[5].attempts, 2);
+  assert.equal(closed[5].nextAt, plus(5000));
+  assert.notEqual(closed, list);
   assert.deepEqual(reconcileApprovals(list, "ag", list.map(approval => approval.requestId)), list);
+  assert.notEqual(reconcileApprovals(list, "ag", list.map(approval => approval.requestId)), list);
 });
 
 test("F5a-15 no function mutates its inputs", () => {
@@ -353,4 +376,10 @@ test("F5a-17 question body drops the title line only for one titled question", (
     questionOf({ question: "Why", options: [] }),
   ] }), en, NOW, () => RANDOM1);
   assert.equal(two.body, "Pick\n- A\n\nWhy");
+
+  const none = newApproval(jobOf(), requestOf({ kind: "question", title: null, name: "", description: "D",
+    questions: [] }), en, NOW, () => RANDOM1);
+  assert.deepEqual(none.choices, []);
+  assert.equal(none.title, "Question");
+  assert.equal(none.body, "");
 });

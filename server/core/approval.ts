@@ -84,6 +84,7 @@ function pickTitle(request: PermissionRequest, texts: ApprovalTexts): { title: s
 }
 
 function questionBody(request: PermissionRequest, titleFromQuestion: boolean): string {
+  if (request.questions.length === 0) return "";
   const blocks: string[] = [];
   request.questions.forEach((question, index) => {
     const lines: string[] = [];
