@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
-import { agentsList, bindingsList, credentialsGet, status } from "../shared/contracts.ts";
+import { agentsList, bindingsList, credentialsGet, f6Get, status, type F6GetOutput } from "../shared/contracts.ts";
 import type { ErrorCode } from "../shared/errors.ts";
 import { createReader } from "./refresh.ts";
 
@@ -15,22 +15,49 @@ function useReader<Value extends { ok: true }>(call: (input: {}) => Promise<Repl
   useEffect(() => () => reader.invalidate(), [reader]);
   return { value, error, refresh: reader.refresh };
 }
+function useF6Reader(call: (input: {}) => Promise<F6GetOutput>) {
+  const [state, setState] = useState<{
+    value?: Extract<F6GetOutput, { ok: true }>;
+    error: ErrorCode | null;
+    readId: number;
+  }>({ error: null, readId: 0 });
+  const counter = useRef(0);
+  const activeRead = useRef(0);
+  const reader = useMemo(() => createReader(
+    () => {
+      activeRead.current = ++counter.current;
+      return call({});
+    },
+    result => {
+      const completedId = activeRead.current;
+      setState(prev => ({
+        value: result.ok ? result : prev.value,
+        error: result.ok ? null : result.code,
+        readId: result.ok ? completedId : prev.readId,
+      }));
+    },
+  ), [call]);
+  useEffect(() => () => reader.invalidate(), [reader]);
+  const startedReadId = useCallback(() => counter.current, []);
+  return { value: state.value, error: state.error, readId: state.readId, startedReadId, refresh: reader.refresh };
+}
 export function useDashboard() {
   const connection = useReader(useRpc(status));
   const credentials = useReader(useRpc(credentialsGet));
   const agents = useReader(useRpc(agentsList));
   const list = useReader(useRpc(bindingsList));
+  const f6 = useF6Reader(useRpc(f6Get));
   const [revision, setRevision] = useState(0);
   const readAll = useCallback((afterAction = false) => {
-    void connection.refresh(afterAction); void credentials.refresh(afterAction); void list.refresh(afterAction); void agents.refresh(afterAction);
-  }, [connection.refresh, credentials.refresh, list.refresh, agents.refresh]);
+    void connection.refresh(afterAction); void credentials.refresh(afterAction); void list.refresh(afterAction); void agents.refresh(afterAction); void f6.refresh(afterAction);
+  }, [connection.refresh, credentials.refresh, list.refresh, agents.refresh, f6.refresh]);
   useEffect(() => {
     readAll();
     const interval = setInterval(readAll, 5000);
     return () => clearInterval(interval);
   }, [readAll]);
   const refresh = useCallback(() => { setRevision(value => value + 1); readAll(true); }, [readAll]);
-  return { connection, credentials, list, agents, revision, refresh };
+  return { connection, credentials, list, agents, f6, revision, refresh };
 }
 export type Dashboard = ReturnType<typeof useDashboard>;
 

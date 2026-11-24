@@ -1,0 +1,841 @@
+import { useEffect, useRef, useState } from "react";
+import { useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { copyText, Loading, useToast } from "@getpaseo/plugin/client/ui";
+import { Text, View } from "react-native";
+import {
+  f6Abandon,
+  f6CreateChat,
+  f6Retry,
+  f6StartIdentity,
+  type F6OperationView,
+  type F6Read,
+} from "../shared/contracts.ts";
+import type { ErrorCode } from "../shared/errors.ts";
+import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
+import { type Dashboard, useAction } from "./hooks.ts";
+import { messages } from "./messages.ts";
+import { bindingTime, countdown, errorKey, secondsLeft } from "./model.ts";
+
+export type LocalIdentityChallenge = {
+  challengeId: string;
+  codeText: string;
+  expiresAt: string;
+  appId: string | null;
+  baselineReadId: number;
+  baselineRead: F6Read | undefined;
+};
+
+export type F6ViewInput = {
+  f6: F6Read | undefined;
+  f6Error?: ErrorCode | null;
+  bindings: readonly { chatId: string; agentId: string }[] | undefined;
+  pairings: readonly { agentId: string; expiresAt: string }[] | undefined;
+  localPairingActive?: boolean;
+  selectedAgentId: string;
+  connected: boolean;
+  currentAppId: string | null;
+  localChallenge: LocalIdentityChallenge | null;
+  challengeExpired: boolean;
+  busy: boolean;
+  now: number;
+};
+
+export type F6OperationItem = {
+  operation: F6OperationView;
+  statusKey: "f6Creating" | "f6CheckingMember" | "f6Reconciliation";
+  previousAppKey: "f6PreviousApp" | null;
+  errorCode: ErrorCode | null;
+  canCopyChatId: boolean;
+  retryNotBefore: string | null;
+  retryAction: {
+    mode: "same_request" | "check_member";
+    labelKey: "f6RetrySame" | "f6CheckAgain";
+    disabled: boolean;
+  } | null;
+  canAbandon: boolean;
+  abandonDisabled: boolean;
+};
+
+export type GroupCreationView = {
+  identity: {
+    status: "loading" | "error" | "unverified" | "verified";
+    promptKey: "f6VerifyRequired" | null;
+    labelKey: "f6IdentityVerified" | null;
+    verifiedAt: string | null;
+    generateButton: {
+      labelKey: "f6IdentityGenerate" | "f6IdentityVerifyAgain";
+      disabled: boolean;
+    };
+    challenge:
+      | { kind: "none" }
+      | { kind: "expired"; messageKey: "f6IdentityExpired" }
+      | {
+          kind: "active_local";
+          challengeId: string;
+          codeText: string;
+          expiresAt: string;
+          remainingSeconds: number;
+          canCopy: true;
+        }
+      | {
+          kind: "active_remote";
+          challengeId: string;
+          expiresAt: string;
+          remainingSeconds: number;
+          canCopy: false;
+        };
+  };
+  create: {
+    visible: boolean;
+    disabled: boolean;
+    labelKey: "f6CreateChat" | "f6Creating" | "f6CheckingMember";
+    previousOperationId: string | null;
+    reasonCode: ErrorCode | null;
+    retryNotBefore: string | null;
+    boundNoticeKey: "f6Bound" | null;
+    lastFailure: {
+      operationId: string;
+      titleKey: "f6Failed";
+      code: ErrorCode | null;
+      retryNotBefore: string | null;
+    } | null;
+  };
+  operations: F6OperationItem[];
+  f1Blocked: boolean;
+  f1BlockedCode: "F6_ACTIVE" | null;
+  ticking: boolean;
+};
+
+type ObservedOperation = {
+  operation: F6OperationView;
+  baselineReadId: number;
+  baselineRead: F6Read | undefined;
+};
+
+const staleRefreshCodes = new Set<ErrorCode>([
+  "F6_OPERATION_STALE",
+  "F6_ACTIVE",
+  "F6_AGENT_BOUND",
+  "F6_PAIRING_ACTIVE",
+  "F6_IDENTITY_REQUIRED",
+]);
+
+/** True when a group creation operation is still in-flight or waiting for review. */
+export function isInFlightF6State(
+  state: F6OperationView["state"],
+): state is "creating" | "checking_member" | "needs_reconciliation" {
+  return state === "creating" || state === "checking_member" || state === "needs_reconciliation";
+}
+
+/** True when the given agent currently has an in-flight or unresolved group creation. */
+export function hasAgentInFlightF6(
+  operations: readonly F6OperationView[] | undefined,
+  agentId: string,
+): boolean {
+  return !!agentId && !!operations?.some(op => op.agentId === agentId && isInFlightF6State(op.state));
+}
+
+/** Checks whether an `f6.get` read is strictly newer than a captured baseline read. */
+export function isFreshF6Read(
+  current: F6Read | undefined,
+  currentReadId: number | undefined,
+  baseline: F6Read | undefined,
+  baselineReadId: number,
+): boolean {
+  if (!current) return false;
+  if (typeof currentReadId === "number") return currentReadId > baselineReadId;
+  return current !== baseline;
+}
+
+/** Reconciles the in-memory verification challenge against expiry, app switches, and fresh reads. */
+export function reconcileLocalChallenge(
+  local: LocalIdentityChallenge | null,
+  ctx: { f6: F6Read | undefined; f6ReadId?: number; currentAppId: string | null; now: number },
+): { next: LocalIdentityChallenge | null; expired: boolean } {
+  if (!local) return { next: null, expired: false };
+  if (ctx.currentAppId !== local.appId) return { next: null, expired: false };
+  if (secondsLeft(local.expiresAt, ctx.now) === 0) return { next: null, expired: true };
+  if (isFreshF6Read(ctx.f6, ctx.f6ReadId, local.baselineRead, local.baselineReadId)) {
+    if (!ctx.f6?.challenge || ctx.f6.challenge.id !== local.challengeId) {
+      return { next: null, expired: false };
+    }
+  }
+  return { next: local, expired: false };
+}
+
+/** Overlays newer RPC-returned operation snapshots onto the latest polled operation list. */
+export function mergeObservedOperations(
+  serverOps: readonly F6OperationView[] | undefined,
+  observedOps: readonly F6OperationView[],
+): F6OperationView[] {
+  const base = [...(serverOps ?? [])];
+  if (!observedOps.length) return base;
+  const byId = new Map<string, F6OperationView>();
+  for (const obs of observedOps) {
+    const prev = byId.get(obs.id);
+    if (!prev || obs.revision >= prev.revision) byId.set(obs.id, obs);
+  }
+  const merged: F6OperationView[] = [];
+  const handled = new Set<string>();
+  for (const op of base) {
+    const obs = byId.get(op.id);
+    if (obs && obs.revision >= op.revision) {
+      merged.push(obs);
+      handled.add(op.id);
+    } else {
+      merged.push(op);
+      handled.add(op.id);
+    }
+  }
+  const prepended: F6OperationView[] = [];
+  for (const obs of byId.values()) {
+    if (!handled.has(obs.id)) prepended.push(obs);
+  }
+  return [...prepended, ...merged];
+}
+
+/** Confirms an operation actually succeeded by checking both `bindingPresent` and `bindings.list`. */
+export function isConfirmedBoundOperation(
+  op: F6OperationView | null | undefined,
+  bindings: readonly { chatId: string; agentId: string }[] | undefined,
+): boolean {
+  if (!op || op.state !== "bound" || !op.bindingPresent || op.chatId === null) return false;
+  return !!bindings?.some(b => b.agentId === op.agentId && b.chatId === op.chatId);
+}
+
+/** Returns tracked operation IDs that have reached confirmed bound state and have not toasted yet. */
+export function newlyBoundOperationIds(
+  operations: readonly F6OperationView[],
+  bindings: readonly { chatId: string; agentId: string }[] | undefined,
+  trackedIds: ReadonlySet<string>,
+  toastedIds: ReadonlySet<string>,
+): string[] {
+  const ids: string[] = [];
+  for (const op of operations) {
+    if (trackedIds.has(op.id) && !toastedIds.has(op.id) && isConfirmedBoundOperation(op, bindings)) {
+      ids.push(op.id);
+    }
+  }
+  return ids;
+}
+
+/** Formats a rate-limit retry deadline timestamp in the active locale. */
+export function retryTime(timestamp: string, locale: string, timeZone?: string): string {
+  return new Intl.DateTimeFormat(locale, {
+    timeZone,
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(new Date(timestamp));
+}
+
+function activeRetryDeadline(retryNotBefore: string | null, now: number): string | null {
+  if (!retryNotBefore) return null;
+  return secondsLeft(retryNotBefore, now) > 0 ? retryNotBefore : null;
+}
+
+function operationStatusKey(
+  state: "creating" | "checking_member" | "needs_reconciliation",
+): F6OperationItem["statusKey"] {
+  if (state === "creating") return "f6Creating";
+  if (state === "checking_member") return "f6CheckingMember";
+  return "f6Reconciliation";
+}
+
+/** Derives the complete F6 identity, create-group, and operation-review view state. */
+export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
+  const {
+    f6,
+    f6Error,
+    bindings,
+    pairings,
+    localPairingActive = false,
+    selectedAgentId,
+    connected,
+    localChallenge,
+    challengeExpired,
+    busy,
+    now,
+  } = input;
+
+  const ops = f6?.operations ?? [];
+  const verifiedAt = f6?.identity?.verifiedAt ?? null;
+  const identityStatus: GroupCreationView["identity"]["status"] = !f6
+    ? f6Error
+      ? "error"
+      : "loading"
+    : verifiedAt
+      ? "verified"
+      : "unverified";
+
+  let challenge: GroupCreationView["identity"]["challenge"] = { kind: "none" };
+  if (localChallenge) {
+    const remaining = secondsLeft(localChallenge.expiresAt, now);
+    if (remaining > 0) {
+      challenge = {
+        kind: "active_local",
+        challengeId: localChallenge.challengeId,
+        codeText: localChallenge.codeText,
+        expiresAt: localChallenge.expiresAt,
+        remainingSeconds: remaining,
+        canCopy: true,
+      };
+    } else {
+      challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
+    }
+  } else if (challengeExpired) {
+    challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
+  } else if (f6?.challenge) {
+    const remaining = secondsLeft(f6.challenge.expiresAt, now);
+    if (remaining > 0) {
+      challenge = {
+        kind: "active_remote",
+        challengeId: f6.challenge.id,
+        expiresAt: f6.challenge.expiresAt,
+        remainingSeconds: remaining,
+        canCopy: false,
+      };
+    } else if (!verifiedAt) {
+      challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
+    }
+  }
+
+  const inFlightOps = ops.filter(op => isInFlightF6State(op.state));
+  const sortedInFlight = [
+    ...inFlightOps.filter(op => op.currentApp),
+    ...inFlightOps.filter(op => !op.currentApp),
+  ];
+
+  const operationItems: F6OperationItem[] = sortedInFlight.map(op => {
+    const itemRetryNotBefore = op.currentApp ? activeRetryDeadline(op.retryNotBefore, now) : null;
+    const state = op.state as "creating" | "checking_member" | "needs_reconciliation";
+    let retryAction: F6OperationItem["retryAction"] = null;
+    if (op.currentApp && op.state === "needs_reconciliation" && op.retryMode !== null) {
+      retryAction = {
+        mode: op.retryMode,
+        labelKey: op.retryMode === "check_member" ? "f6CheckAgain" : "f6RetrySame",
+        disabled: !connected || !verifiedAt || itemRetryNotBefore !== null || busy,
+      };
+    }
+    return {
+      operation: op,
+      statusKey: operationStatusKey(state),
+      previousAppKey: op.currentApp ? null : "f6PreviousApp",
+      errorCode: op.code,
+      canCopyChatId: op.chatId !== null,
+      retryNotBefore: itemRetryNotBefore,
+      retryAction,
+      canAbandon: op.state === "needs_reconciliation",
+      abandonDisabled: busy,
+    };
+  });
+
+  const isSelectedAgentBound = !!selectedAgentId && !!bindings?.some(b => b.agentId === selectedAgentId);
+  const selectedCurrentOp = selectedAgentId
+    ? ops.find(op => op.currentApp && op.agentId === selectedAgentId) ?? null
+    : null;
+  const selectedLatestOp = selectedAgentId
+    ? ops.find(op => op.agentId === selectedAgentId) ?? null
+    : null;
+  const selectedAgentInFlight = selectedAgentId
+    ? inFlightOps.find(op => op.agentId === selectedAgentId) ?? null
+    : null;
+  const currentAppInFlight = inFlightOps.find(op => op.currentApp) ?? null;
+  const blockingInFlight = selectedAgentInFlight ?? currentAppInFlight;
+
+  const hasActiveF1Pairing =
+    !!selectedAgentId &&
+    (localPairingActive ||
+      !!pairings?.some(row => row.agentId === selectedAgentId && secondsLeft(row.expiresAt, now) > 0));
+
+  const createRateLimit = selectedCurrentOp?.currentApp
+    ? activeRetryDeadline(selectedCurrentOp.retryNotBefore, now)
+    : null;
+
+  const createVisible = !!selectedAgentId && !isSelectedAgentBound;
+  let createLabelKey: GroupCreationView["create"]["labelKey"] = "f6CreateChat";
+  if (selectedAgentInFlight?.state === "creating") createLabelKey = "f6Creating";
+  else if (selectedAgentInFlight?.state === "checking_member") createLabelKey = "f6CheckingMember";
+
+  let reasonCode: ErrorCode | null = null;
+  if (createVisible && f6 && bindings) {
+    if (blockingInFlight) {
+      const selectedActivelyCreating =
+        selectedAgentInFlight !== null &&
+        (selectedAgentInFlight.state === "creating" || selectedAgentInFlight.state === "checking_member");
+      if (!selectedActivelyCreating || blockingInFlight !== selectedAgentInFlight) {
+        reasonCode = "F6_ACTIVE";
+      }
+    } else if (connected) {
+      if (!verifiedAt) reasonCode = "F6_IDENTITY_REQUIRED";
+      else if (hasActiveF1Pairing) reasonCode = "F6_PAIRING_ACTIVE";
+    }
+  }
+
+  const createDisabled =
+    !createVisible ||
+    !f6 ||
+    !bindings ||
+    blockingInFlight !== null ||
+    !connected ||
+    !verifiedAt ||
+    hasActiveF1Pairing ||
+    createRateLimit !== null ||
+    busy;
+
+  const boundNoticeKey =
+    selectedAgentId && isConfirmedBoundOperation(selectedLatestOp, bindings) ? "f6Bound" : null;
+
+  const lastFailure =
+    createVisible && selectedCurrentOp?.state === "failed"
+      ? {
+          operationId: selectedCurrentOp.id,
+          titleKey: "f6Failed" as const,
+          code: selectedCurrentOp.code,
+          retryNotBefore: createRateLimit,
+        }
+      : null;
+
+  const ticking =
+    challenge.kind === "active_local" ||
+    challenge.kind === "active_remote" ||
+    createRateLimit !== null ||
+    operationItems.some(item => item.retryNotBefore !== null);
+
+  return {
+    identity: {
+      status: identityStatus,
+      promptKey: identityStatus === "unverified" ? "f6VerifyRequired" : null,
+      labelKey: identityStatus === "verified" ? "f6IdentityVerified" : null,
+      verifiedAt,
+      generateButton: {
+        labelKey: identityStatus === "verified" ? "f6IdentityVerifyAgain" : "f6IdentityGenerate",
+        disabled: !connected || !f6 || busy,
+      },
+      challenge,
+    },
+    create: {
+      visible: createVisible,
+      disabled: createDisabled,
+      labelKey: createLabelKey,
+      previousOperationId: selectedCurrentOp?.id ?? null,
+      reasonCode,
+      retryNotBefore: createRateLimit,
+      boundNoticeKey,
+      lastFailure,
+    },
+    operations: operationItems,
+    f1Blocked: selectedAgentInFlight !== null,
+    f1BlockedCode: selectedAgentInFlight !== null ? "F6_ACTIVE" : null,
+    ticking,
+  };
+}
+
+/** Settings sub-panel for recipient identity verification, Feishu group creation, and review actions. */
+export function GroupCreation({
+  data,
+  colors,
+  compact,
+  selectedAgentId,
+  agentNames,
+  localPairingActive,
+  externalBusy,
+  onBusyChange,
+}: {
+  data: Dashboard;
+  colors: Colors;
+  compact: boolean;
+  selectedAgentId: string;
+  agentNames: ReadonlyMap<string, string>;
+  localPairingActive: boolean;
+  externalBusy: boolean;
+  onBusyChange?: (busy: boolean) => void;
+}) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+  const startIdentity = useRpc(f6StartIdentity);
+  const createChat = useRpc(f6CreateChat);
+  const retryOp = useRpc(f6Retry);
+  const abandonOp = useRpc(f6Abandon);
+  const { busy, error, run } = useAction(data);
+
+  const [now, setNow] = useState(Date.now);
+  const [localChallenge, setLocalChallenge] = useState<LocalIdentityChallenge | null>(null);
+  const [challengeExpired, setChallengeExpired] = useState(false);
+  const [observedOps, setObservedOps] = useState<ObservedOperation[]>([]);
+  const [abandonTarget, setAbandonTarget] = useState<{ operationId: string; revision: number } | null>(null);
+
+  const trackedOpsRef = useRef(new Set<string>());
+  const toastedOpsRef = useRef(new Set<string>());
+
+  const connected = data.connection.value?.state === "running";
+  const currentAppId = data.credentials.value?.appId ?? null;
+  const f6Value = data.f6?.value;
+  const f6ReadId = data.f6?.readId;
+  const bindings = data.list.value?.bindings;
+  const pairings = data.list.value?.pairings;
+
+  const prevAppIdRef = useRef(currentAppId);
+  const prevVerifiedAtRef = useRef(f6Value?.identity?.verifiedAt ?? null);
+
+  const activeObserved = observedOps
+    .filter(item => !isFreshF6Read(f6Value, f6ReadId, item.baselineRead, item.baselineReadId))
+    .map(item => item.operation);
+
+  const effectiveOps = mergeObservedOperations(f6Value?.operations, activeObserved);
+  const effectiveF6: F6Read | undefined = f6Value
+    ? { ...f6Value, operations: effectiveOps }
+    : undefined;
+
+  const reconciled = reconcileLocalChallenge(localChallenge, {
+    f6: effectiveF6,
+    f6ReadId,
+    currentAppId,
+    now,
+  });
+
+  const view = buildGroupCreationView({
+    f6: effectiveF6,
+    f6Error: data.f6?.error ?? null,
+    bindings,
+    pairings,
+    localPairingActive,
+    selectedAgentId,
+    connected,
+    currentAppId,
+    localChallenge: reconciled.next,
+    challengeExpired: (challengeExpired || reconciled.expired) && currentAppId === prevAppIdRef.current,
+    busy: !!busy || externalBusy,
+    now,
+  });
+
+  useEffect(() => {
+    onBusyChange?.(!!busy);
+  }, [busy, onBusyChange]);
+
+  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+
+  useEffect(() => {
+    if (prevAppIdRef.current !== currentAppId) {
+      prevAppIdRef.current = currentAppId;
+      setLocalChallenge(null);
+      setChallengeExpired(false);
+    }
+  }, [currentAppId]);
+
+  useEffect(() => {
+    const nextVerifiedAt = f6Value?.identity?.verifiedAt ?? null;
+    if (nextVerifiedAt && nextVerifiedAt !== prevVerifiedAtRef.current) {
+      setChallengeExpired(false);
+    }
+    prevVerifiedAtRef.current = nextVerifiedAt;
+  }, [f6Value?.identity?.verifiedAt]);
+
+  useEffect(() => {
+    if (localChallenge && !reconciled.next) {
+      setLocalChallenge(null);
+      if (reconciled.expired && currentAppId === localChallenge.appId) {
+        setChallengeExpired(true);
+      }
+    }
+  }, [localChallenge, reconciled.next, reconciled.expired, currentAppId]);
+
+  useEffect(() => {
+    if (!f6Value) return;
+    const remaining = observedOps.filter(
+      item => !isFreshF6Read(f6Value, f6ReadId, item.baselineRead, item.baselineReadId),
+    );
+    if (remaining.length !== observedOps.length) {
+      setObservedOps(remaining);
+    }
+  }, [f6Value, f6ReadId, observedOps]);
+
+  useEffect(() => {
+    for (const op of effectiveOps) {
+      if (isInFlightF6State(op.state)) trackedOpsRef.current.add(op.id);
+    }
+    for (const boundId of newlyBoundOperationIds(
+      effectiveOps,
+      bindings,
+      trackedOpsRef.current,
+      toastedOpsRef.current,
+    )) {
+      toastedOpsRef.current.add(boundId);
+      trackedOpsRef.current.delete(boundId);
+      toast.show(t("f6Bound"), { variant: "success" });
+    }
+  }, [effectiveOps, bindings, t, toast]);
+
+  useEffect(() => {
+    if (!view.ticking) return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [view.ticking]);
+
+  useEffect(() => () => setLocalChallenge(null), []);
+
+  function copy(value: string) {
+    void copyText(value).then(
+      () => {},
+      () => toast.error(t("errINTERNAL")),
+    );
+  }
+
+  async function refreshOnStale<Result extends { ok: true } | { ok: false; code: ErrorCode }>(
+    call: () => Promise<Result>,
+  ): Promise<Result> {
+    const result = await call();
+    if (!result.ok && staleRefreshCodes.has(result.code)) {
+      void data.f6?.refresh(true);
+      void data.list.refresh(true);
+    }
+    return result;
+  }
+
+  function recordObserved(operation: F6OperationView) {
+    const baselineReadId = Math.max(data.f6?.readId ?? 0, data.f6?.startedReadId?.() ?? 0);
+    const baselineRead = data.f6?.value;
+    setObservedOps(prev => [
+      ...prev.filter(item => item.operation.id !== operation.id),
+      { operation, baselineReadId, baselineRead },
+    ]);
+  }
+
+  function handleStartIdentity() {
+    const appIdAtStart = currentAppId;
+    void run(
+      "identityStart",
+      () => refreshOnStale(() => startIdentity({})),
+      result => {
+        const baselineReadId = Math.max(data.f6?.readId ?? 0, data.f6?.startedReadId?.() ?? 0);
+        setNow(Date.now());
+        setChallengeExpired(false);
+        setLocalChallenge({
+          challengeId: result.challengeId,
+          codeText: result.codeText,
+          expiresAt: result.expiresAt,
+          appId: appIdAtStart,
+          baselineReadId,
+          baselineRead: data.f6?.value,
+        });
+      },
+    );
+  }
+
+  function handleCreateChat() {
+    if (!selectedAgentId) return;
+    const previousOperationId = view.create.previousOperationId;
+    void run(
+      "f6Create",
+      () => refreshOnStale(() => createChat({ agentId: selectedAgentId, previousOperationId })),
+      result => {
+        trackedOpsRef.current.add(result.operation.id);
+        recordObserved(result.operation);
+      },
+    );
+  }
+
+  function handleRetry(operation: F6OperationView) {
+    void run(
+      "f6Retry",
+      () => refreshOnStale(() => retryOp({ operationId: operation.id, revision: operation.revision })),
+      result => {
+        trackedOpsRef.current.add(result.operation.id);
+        recordObserved(result.operation);
+      },
+    );
+  }
+
+  function handleAbandon(target: { operationId: string; revision: number }) {
+    void run(
+      "f6Abandon",
+      () => refreshOnStale(() => abandonOp(target)),
+      result => {
+        recordObserved(result.operation);
+      },
+    );
+  }
+
+  const ch = view.identity.challenge;
+
+  return (
+    <View style={{ width: "100%", padding: 14, gap: 12 }}>
+      <View style={{ gap: 8 }}>
+        {view.identity.status === "loading" && !data.f6?.error && <Loading />}
+        {view.identity.status === "error" && data.f6?.error && (
+          <Notice color={colors.statusDanger}>{t(errorKey(data.f6.error))}</Notice>
+        )}
+        {view.identity.promptKey && (
+          <Notice color={colors.foregroundMuted}>{t(view.identity.promptKey)}</Notice>
+        )}
+        {view.identity.labelKey && view.identity.verifiedAt && (
+          <Notice color={colors.foregroundMuted}>
+            {t(view.identity.labelKey)} · {bindingTime(view.identity.verifiedAt, locale)}
+          </Notice>
+        )}
+        {ch.kind === "active_local" && (
+          <View style={{ gap: 6, padding: 14, borderRadius: 8, backgroundColor: colors.surface2 }}>
+            <Text selectable style={{ fontFamily: "monospace", fontSize: 18, fontWeight: "700", color: colors.foreground }}>
+              {ch.codeText}
+            </Text>
+            <Notice color={colors.foregroundMuted}>{t("expires", { time: countdown(ch.remainingSeconds) })}</Notice>
+            <Notice color={colors.foregroundMuted}>{t("f6IdentitySendDm")}</Notice>
+            <Actions compact={compact}>
+              <Button colors={colors} label={t("copy")} disabled={false} onPress={() => copy(ch.codeText)} />
+            </Actions>
+          </View>
+        )}
+        {ch.kind === "active_remote" && (
+          <View style={{ gap: 6, padding: 14, borderRadius: 8, backgroundColor: colors.surface2 }}>
+            <Notice color={colors.foregroundMuted}>{t("expires", { time: countdown(ch.remainingSeconds) })}</Notice>
+            <Notice color={colors.foregroundMuted}>{t("f6IdentitySendDm")}</Notice>
+          </View>
+        )}
+        {ch.kind === "expired" && (
+          <Notice color={colors.statusWarning}>{t(ch.messageKey)}</Notice>
+        )}
+        <Actions compact={compact}>
+          <Button
+            colors={colors}
+            label={t(busy === "identityStart" ? "working" : view.identity.generateButton.labelKey)}
+            disabled={view.identity.generateButton.disabled}
+            onPress={handleStartIdentity}
+          />
+        </Actions>
+      </View>
+
+      {view.create.boundNoticeKey && (
+        <Notice color={colors.statusSuccess}>{t(view.create.boundNoticeKey)}</Notice>
+      )}
+
+      {view.create.visible && (
+        <View style={{ gap: 8 }}>
+          <Actions compact={compact}>
+            <Button
+              colors={colors}
+              kind="primary"
+              label={t(view.create.labelKey)}
+              disabled={view.create.disabled}
+              onPress={handleCreateChat}
+            />
+          </Actions>
+          {view.create.reasonCode && (
+            <Notice color={colors.foregroundMuted}>{t(errorKey(view.create.reasonCode))}</Notice>
+          )}
+          {view.create.lastFailure && (
+            <View style={{ gap: 4 }}>
+              <Notice color={colors.statusDanger}>{t(view.create.lastFailure.titleKey)}</Notice>
+              {view.create.lastFailure.code && (
+                <Notice color={colors.statusDanger}>{t(errorKey(view.create.lastFailure.code))}</Notice>
+              )}
+              {view.create.lastFailure.retryNotBefore && (
+                <Notice color={colors.statusWarning}>
+                  {t("f6RetryAfter", { time: retryTime(view.create.lastFailure.retryNotBefore, locale) })}
+                </Notice>
+              )}
+            </View>
+          )}
+        </View>
+      )}
+
+      {error && <Notice color={colors.statusDanger}>{t(errorKey(error))}</Notice>}
+
+      {view.operations.map(item => (
+        <View
+          key={item.operation.id}
+          style={{ gap: 8, padding: 14, borderRadius: 8, backgroundColor: colors.surface2 }}
+        >
+          <View
+            style={{
+              flexDirection: compact ? "column" : "row",
+              alignItems: compact ? "stretch" : "center",
+              justifyContent: "space-between",
+              gap: 6,
+            }}
+          >
+            <Text style={{ fontWeight: "600", color: colors.foreground }}>
+              {agentNames.get(item.operation.agentId) ?? t("agentGone")} · {item.operation.name}
+            </Text>
+            <Notice
+              color={
+                item.operation.state === "needs_reconciliation"
+                  ? colors.statusWarning
+                  : colors.foregroundMuted
+              }
+            >
+              {t(item.statusKey)}
+            </Notice>
+          </View>
+          {item.previousAppKey && (
+            <Notice color={colors.statusWarning}>{t(item.previousAppKey)}</Notice>
+          )}
+          {item.errorCode && (
+            <Notice color={colors.statusDanger}>{t(errorKey(item.errorCode))}</Notice>
+          )}
+          {item.retryNotBefore && (
+            <Notice color={colors.statusWarning}>
+              {t("f6RetryAfter", { time: retryTime(item.retryNotBefore, locale) })}
+            </Notice>
+          )}
+          {item.canCopyChatId && item.operation.chatId && (
+            <Text selectable style={{ fontFamily: "monospace", color: colors.foreground }}>
+              {t("chatId", { id: item.operation.chatId })}
+            </Text>
+          )}
+          {(item.canCopyChatId || item.retryAction || item.canAbandon) && (
+            <Actions compact={compact}>
+              {item.canCopyChatId && item.operation.chatId && (
+                <Button
+                  colors={colors}
+                  label={t("copy")}
+                  disabled={false}
+                  onPress={() => copy(item.operation.chatId!)}
+                />
+              )}
+              {item.retryAction && (
+                <Button
+                  colors={colors}
+                  kind="primary"
+                  label={t(item.retryAction.labelKey)}
+                  disabled={item.retryAction.disabled}
+                  onPress={() => handleRetry(item.operation)}
+                />
+              )}
+              {item.canAbandon && (
+                <Button
+                  colors={colors}
+                  kind="danger"
+                  label={t("f6Abandon")}
+                  disabled={item.abandonDisabled}
+                  onPress={() =>
+                    setAbandonTarget({
+                      operationId: item.operation.id,
+                      revision: item.operation.revision,
+                    })
+                  }
+                />
+              )}
+            </Actions>
+          )}
+        </View>
+      ))}
+
+      {abandonTarget && (
+        <Confirmation
+          colors={colors}
+          compact={compact}
+          title={t("f6Abandon")}
+          body={t("f6AbandonBody")}
+          confirm={t("f6Abandon")}
+          onClose={() => setAbandonTarget(null)}
+          onConfirm={() => {
+            const target = abandonTarget;
+            setAbandonTarget(null);
+            handleAbandon(target);
+          }}
+        />
+      )}
+    </View>
+  );
+}
