@@ -192,10 +192,14 @@ export class FakeLarkHttp extends FakeLark {
     });
     t.after(() => http.interceptors.request.eject(interceptor));
     const real = createFeishuDeps(sdk);
-    return { ...this.deps, createClient: (...args: Parameters<typeof real.createClient>) => {
-      const client = real.createClient(...args);
-      this.clients.push(client);
-      return client;
-    } };
+    return {
+      ...this.deps,
+      createClient: (...args: Parameters<typeof real.createClient>) => {
+        const client = real.createClient(...args);
+        this.clients.push(client);
+        return client;
+      },
+      createStatusClient: (cred, signal) => real.createStatusClient!(cred, signal),
+    };
   }
 }

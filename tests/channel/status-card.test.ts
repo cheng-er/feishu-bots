@@ -16,6 +16,8 @@ test("F3-B21 patchCard classifies all responses and hits PATCH endpoint", async 
     ["code-0-no-data", { body: { code: 0 } }, { kind: "sent", messageId: "om_target" }],
     ["code-230020", { body: { code: 230020 } }, { kind: "rate_limited", retryAfterMs: null }],
     ["http-429-retry-after", { status: 429, headers: { "retry-after": "3" }, body: {} }, { kind: "rate_limited", retryAfterMs: 3000 }],
+    ["http-500-with-code", { status: 500, body: { code: 99991672 } }, { kind: "unknown" }],
+    ["http-400-rate-code", { status: 400, body: { code: 230020 } }, { kind: "rate_limited", retryAfterMs: null }],
     ["code-99991672", { body: { code: 99991672 } }, { kind: "rejected", code: "FEISHU_99991672" }],
     ["network-error", Object.assign(new Error("socket closed"), { code: "ECONNRESET" }), { kind: "unknown" }],
     ["missing-code", { body: { data: { ok: true } } }, { kind: "unknown" }],

@@ -45,7 +45,8 @@ interface ClientLike {
   } };
 }
 export interface FeishuDeps {
-  createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName"): ClientLike;
+  createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard"): ClientLike;
+  createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
   createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void; onReconnecting?(): void; onReconnected?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
   reconnectDelaysMs?: number[];
@@ -79,12 +80,14 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       warn: () => {}, info: () => {}, debug: () => {}, trace: () => {},
     },
   };
+  const silent = { ...options, logger: { ...options.logger, error: () => {} } };
+  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard") => new lark.Client({
+    ...cred, ...(purpose ? silent : options),
+    cache: new lark.DefaultCache(), httpInstance: transport(signal),
+  });
   return {
-    createClient: (cred, signal, purpose) => new lark.Client({
-      ...cred, ...options,
-      logger: purpose === "chatName" ? { ...options.logger, error: () => {} } : options.logger,
-      cache: new lark.DefaultCache(), httpInstance: transport(signal),
-    }),
+    createClient: makeClient,
+    createStatusClient: (cred, signal) => makeClient(cred, signal, "statusCard"),
     createWSClient: cred => new lark.WSClient({ ...cred, ...options }),
     createDispatcher: () => new lark.EventDispatcher(options),
   };
@@ -116,14 +119,27 @@ function retryDelay(headers: unknown, now: () => number): number | null {
   return null;
 }
 
-function classify(value: unknown, failed: boolean, now: () => number, fallbackMessageId?: string): SendResult {
+function responseBody(value: unknown) {
   const outer = fields(value);
   const response = fields(outer.response);
   const body = response.data === undefined ? outer : fields(response.data);
+  return { outer, response, body };
+}
+
+function rateLimitResult(value: unknown, now: () => number): SendResult | null {
+  const { outer, response, body } = responseBody(value);
   const { code } = body;
   if (response.status === 429 || outer.status === 429 || code === 230020 || code === 99991400) {
     return { kind: "rate_limited", retryAfterMs: retryDelay(response.headers ?? outer.headers, now) };
   }
+  return null;
+}
+
+function classify(value: unknown, failed: boolean, now: () => number, fallbackMessageId?: string): SendResult {
+  const limited = rateLimitResult(value, now);
+  if (limited) return limited;
+  const { body } = responseBody(value);
+  const { code } = body;
   if (typeof code === "number" && code !== 0) return { kind: "rejected", code: `FEISHU_${code}` };
   const id = fallbackMessageId ?? fields(body.data).message_id;
   if (!failed && code === 0 && typeof id === "string" && id) return { kind: "sent", messageId: id };
@@ -150,6 +166,7 @@ export class FeishuChannel {
   readonly #deps: FeishuDeps;
   #client: ClientLike;
   #chatClient?: ClientLike;
+  #statusClient?: ClientLike;
   #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
@@ -159,6 +176,13 @@ export class FeishuChannel {
     this.#cred = cred;
     this.#deps = deps;
     this.#client = deps.createClient(cred, this.#requests.signal);
+  }
+
+  #status(): ClientLike {
+    this.#statusClient ??= this.#deps.createStatusClient
+      ? this.#deps.createStatusClient(this.#cred, this.#requests.signal)
+      : this.#deps.createClient(this.#cred, this.#requests.signal, "statusCard");
+    return this.#statusClient;
   }
 
   botName() { return this.#name; }
@@ -278,17 +302,19 @@ export class FeishuChannel {
     const session = this.#session;
     this.#requests.abort();
     this.#chatClient = undefined;
+    this.#statusClient = undefined;
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
     if (session?.socket) await closeSocket(session.socket);
   }
 
-  async sendCard(chatId: string, card: object, uuid: string): Promise<SendResult> {
+  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult> {
     const data = { receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid };
     const now = this.#deps.now ?? Date.now;
+    const client = options?.silent ? this.#status() : this.#client;
     try {
-      const result = await this.#client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
+      const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
       return classify(result, false, now);
     } catch (error) {
       return classify(error, true, now);
@@ -298,19 +324,19 @@ export class FeishuChannel {
   async patchCard(messageId: string, card: object): Promise<SendResult> {
     const now = this.#deps.now ?? Date.now;
     try {
-      const result = await this.#client.im.v1.message.patch({
+      const result = await this.#status().im.v1.message.patch({
         path: { message_id: messageId },
         data: { content: JSON.stringify(card) },
       });
       return classify(result, false, now, messageId);
     } catch (error) {
-      return classify(error, true, now, messageId);
+      return rateLimitResult(error, now) ?? { kind: "unknown" };
     }
   }
 
   async uploadImage(bytes: Uint8Array, _name: string): Promise<string | null> {
     try {
-      const result = await this.#client.im.v1.image.create({
+      const result = await this.#status().im.v1.image.create({
         data: { image_type: "message", image: Buffer.from(bytes) },
       });
       const key = fields(result).image_key;

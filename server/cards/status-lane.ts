@@ -149,6 +149,28 @@ export function createStatusLane(deps: StatusLaneDeps) {
     waitTimers.set(jobId, timer);
   }
 
+  function decideStep(ctx: JobContext): core.CardStep {
+    const rawStep = core.nextCardStep(ctx.job, ctx.view, ctx.now);
+    const uncreated = ctx.job.card === null || ctx.job.card.messageId === null;
+    return isFinal(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))
+      ? { kind: "abandon" as const }
+      : rawStep;
+  }
+
+  async function recheck(jobId: string, expected: "create" | "patch"): Promise<JobContext | null> {
+    if (!active()) return null;
+    const latest = readContext(jobId);
+    if (!latest) return null;
+    const step = decideStep(latest);
+    if (step.kind === expected) return latest;
+    if (step.kind === "abandon") {
+      await writeCard(jobId, core.applyCardStep(latest.job.card, "abandon", null, latest.view, latest.now));
+    } else if (step.kind === "wait") {
+      scheduleWait(jobId, step.at, latest.now);
+    }
+    return null;
+  }
+
   async function runCreate(jobId: string, initialCtx: JobContext): Promise<void> {
     if (initialCtx.job.card === null) {
       const wroteInit = await writeCard(jobId, core.newStatusCard(initialCtx.now));
@@ -159,27 +181,16 @@ export function createStatusLane(deps: StatusLaneDeps) {
     let spinnerKey: string | null = fetchedSpinner ? await images.spinner() : null;
     if (!active()) return;
     await waitForSlot();
-    if (!active()) return;
-
-    let latest = readContext(jobId);
-    if (!latest || latest.job.card === null || latest.job.card.closed || latest.job.card.messageId !== null) return;
-    if (isFinal(latest.view.kind)) {
-      await writeCard(jobId, core.applyCardStep(latest.job.card, "abandon", null, latest.view, latest.now));
-      return;
-    }
+    let latest = await recheck(jobId, "create");
+    if (!latest) return;
 
     if (latest.view.kind !== "queued" && !fetchedSpinner) {
       fetchedSpinner = true;
       spinnerKey = await images.spinner();
       if (!active()) return;
       await waitForSlot();
-      if (!active()) return;
-      latest = readContext(jobId);
-      if (!latest || latest.job.card === null || latest.job.card.closed || latest.job.card.messageId !== null) return;
-      if (isFinal(latest.view.kind)) {
-        await writeCard(jobId, core.applyCardStep(latest.job.card, "abandon", null, latest.view, latest.now));
-        return;
-      }
+      latest = await recheck(jobId, "create");
+      if (!latest) return;
     }
 
     const payload = core.renderStatusCard(latest.view, {
@@ -188,7 +199,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       spinnerKey: latest.view.kind === "queued" ? null : spinnerKey,
     });
     recordCall();
-    const result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id));
+    const result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
     if (!active()) return;
     if (result.kind !== "sent") reportSendFailure(result, "statusCard.create");
 
@@ -213,11 +224,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
     if (!active()) return;
     await waitForSlot();
-    if (!active()) return;
-
-    let latest = readContext(jobId);
-    if (!latest || !latest.job.card || latest.job.card.closed || !latest.job.card.messageId) return;
-    if (sameView(latest.job.card.shown, latest.view)) return;
+    let latest = await recheck(jobId, "patch");
+    if (!latest || !latest.job.card?.messageId) return;
 
     const latestBadge = core.badgeFor(latest.view.kind);
     const needsBadge = latestBadge !== null && latestBadge !== badgeKind;
@@ -232,10 +240,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
       }
       if (!active()) return;
       await waitForSlot();
-      if (!active()) return;
-      latest = readContext(jobId);
-      if (!latest || !latest.job.card || latest.job.card.closed || !latest.job.card.messageId) return;
-      if (sameView(latest.job.card.shown, latest.view)) return;
+      latest = await recheck(jobId, "patch");
+      if (!latest || !latest.job.card?.messageId) return;
     }
 
     const finalBadge = core.badgeFor(latest.view.kind);
@@ -262,11 +268,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!active()) return;
     const ctx = readContext(jobId);
     if (!ctx) return;
-    const rawStep = core.nextCardStep(ctx.job, ctx.view, ctx.now);
-    const uncreated = ctx.job.card === null || ctx.job.card.messageId === null;
-    const step = isFinal(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))
-      ? { kind: "abandon" as const }
-      : rawStep;
+    const step = decideStep(ctx);
 
     if (step.kind === "none") return;
     if (step.kind === "wait") {

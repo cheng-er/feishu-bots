@@ -38,7 +38,7 @@ function isStatusUuid(uuid: string) {
   return uuid.startsWith("st:") || uuid.startsWith("fs-");
 }
 
-async function setup(t: TestContext, opts: { bindings?: [string, string][]; locale?: "en" | "zh-CN"; deferStart?: boolean } = {}) {
+async function setup(t: TestContext, opts: { bindings?: [string, string][]; locale?: "en" | "zh-CN"; deferStart?: boolean; statusCards?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "feishu-card-lane-"));
   const clock = new FakeClock();
   const paseo = new FakePaseo(clock);
@@ -57,7 +57,7 @@ async function setup(t: TestContext, opts: { bindings?: [string, string][]; loca
 
   const make = () => createRuntime({
     home: root, root, clock, connect: async () => paseo, feishu,
-    preferences: settings.registerSettings(preferences), timeZone: tz,
+    preferences: settings.registerSettings(preferences), timeZone: tz, statusCards: opts.statusCards,
   });
   let runtime = make();
   t.after(async () => {
@@ -146,15 +146,23 @@ test("F3-B02 queued second job has no spinner then switches to thinking", async 
   assert.deepEqual(secondCreate.card, renderStatusCard({ kind: "queued", endedAt: null }, { texts: en }));
   assert.ok(!JSON.stringify(secondCreate.card).includes("img_"));
 
-  // Hold m2 dispatch via sendGate once m1 finishes so m2 cleanly transitions to thinking before finishing.
-  const m2Gate = Promise.withResolvers<void>();
-  f.paseo.sendGate = m2Gate.promise;
+  // Gate m2 before its first worker update() so thinking can only come from m1 completion kick.
+  const origSnapshot = f.paseo.snapshot.bind(f.paseo);
+  const m2SnapGate = Promise.withResolvers<void>();
+  t.after(() => m2SnapGate.resolve());
+  let m2SnapEntered = false;
+  f.paseo.snapshot = async (...args) => {
+    m2SnapEntered = true;
+    await m2SnapGate.promise;
+    return origSnapshot(...args);
+  };
   f.paseo.finish = "idle";
   f.clock.advance(2000);
-  await f.until(() => f.replySent().length === 1);
+  await f.until(() => f.replySent().length === 1 && m2SnapEntered);
+  assert.deepEqual(f.paseo.calls.map(c => c.messageId), ["m1"]);
   await f.until(() => f.lark.patched.some(p => p.messageId === "out_2" && JSON.stringify(p.card).includes(en.cardThinking)));
 
-  m2Gate.resolve();
+  m2SnapGate.resolve();
   await f.until(() => f.replySent().length === 2);
   f.clock.advance(2000);
   await f.until(() => f.lark.patched.some(p => p.messageId === "out_2" && JSON.stringify(p.card).includes(en.cardDone)));
@@ -230,33 +238,86 @@ test("F3-B04 three final views: interrupted, archived agent, rejected reply", as
   assert.ok(JSON.stringify(rejPatch.card).includes(en.cardFailed));
 });
 
-test("F3-B05 create failures (rejected, 429, error) do not affect dispatch or reply", async t => {
+test("F3-B05 create failures (rejected, 429, error, hung) do not affect dispatch or reply", async t => {
   t.mock.method(console, "warn", () => {});
-  async function runScenario(st: TestContext, injectCreateError: (() => unknown) | null) {
-    const f = await setup(st);
+  async function runScenario(
+    st: TestContext,
+    opts: { statusCards: boolean; mode?: "rejected" | "429" | "timeout" | "hung" },
+  ) {
+    const f = await setup(st, { statusCards: opts.statusCards });
     f.paseo.response = "identical reply";
-    f.lark.send = req => {
-      if (isStatusUuid(req.data.uuid) && injectCreateError) {
-        const res = injectCreateError();
-        if (res instanceof Error) throw res;
-        return res as { body: unknown; status?: number };
-      }
-      return { body: { code: 0, data: { message_id: "ok" } } };
+    f.paseo.finish = "timeout";
+    let dispatchAt: string | null = null;
+    const origSend = f.paseo.send.bind(f.paseo);
+    f.paseo.send = async (...args) => {
+      dispatchAt ??= f.clock.now();
+      return origSend(...args);
     };
+
+    const hungGate = Promise.withResolvers<void>();
+    st.after(() => hungGate.resolve());
+    let hungEntered = false;
+    let replyAt: string | null = null;
+    f.lark.send = async req => {
+      if (isStatusUuid(req.data.uuid)) {
+        if (opts.mode === "rejected") return { body: { code: 99991672 } };
+        if (opts.mode === "429") return { status: 429, headers: { "retry-after": "5" }, body: {} };
+        if (opts.mode === "timeout") throw Object.assign(Error("timeout"), { code: "ETIMEDOUT" });
+        if (opts.mode === "hung") {
+          hungEntered = true;
+          await hungGate.promise;
+          return { body: { code: 0, data: { message_id: "late_card" } } };
+        }
+      }
+      replyAt = f.clock.now();
+      return { body: { code: 0, data: { message_id: "reply_ok" } } };
+    };
+
     await f.emit("m1", "chat", "same input");
+    if (opts.mode === "hung") {
+      await f.until(() => hungEntered && f.paseo.waits === 1 && f.clock.pending >= 1);
+    } else if (opts.statusCards) {
+      await f.until(() => f.statusSent().length >= 1 && f.paseo.waits === 1 && f.clock.pending >= 1);
+    } else {
+      await f.until(() => f.paseo.waits === 1 && f.clock.pending >= 1);
+    }
+
+    f.paseo.finish = "idle";
+    f.clock.advance(2000);
     await f.until(() => f.replySent().length === 1 && f.runtime.status().pendingJobs === 0);
-    return { calls: f.paseo.calls, replies: f.replySent() };
+
+    const statusReqs = f.lark.requests.filter(
+      r => r.method === "POST" && r.path === "/open-apis/im/v1/messages" && r.data.uuid === statusCardUuid("m1"),
+    );
+    if (opts.statusCards) {
+      assert.ok(statusReqs.length >= 1, `expected status create HTTP hit for ${opts.mode}`);
+    } else {
+      assert.equal(statusReqs.length, 0);
+      assert.equal(f.statusSent().length, 0);
+      assert.equal(f.lark.uploaded.length, 0);
+    }
+
+    const result = {
+      calls: f.paseo.calls,
+      waits: f.paseo.waits,
+      dispatchAt,
+      replyAt,
+      replies: f.replySent(),
+    };
+    if (opts.mode === "hung") {
+      hungGate.resolve();
+      await tick();
+    }
+    return result;
   }
 
   let baseline!: Awaited<ReturnType<typeof runScenario>>;
-  await t.test("baseline", async st => { baseline = await runScenario(st, null); });
-  for (const [name, mode] of [
-    ["rejected", () => ({ body: { code: 99991672 } })],
-    ["429", () => ({ status: 429, headers: { "retry-after": "5" }, body: {} })],
-    ["timeout", () => Object.assign(Error("timeout"), { code: "ETIMEDOUT" })],
-  ] as const) {
-    await t.test(name, async st => {
-      const actual = await runScenario(st, mode);
+  await t.test("baseline-no-status-cards", async st => {
+    baseline = await runScenario(st, { statusCards: false });
+  });
+  for (const mode of ["rejected", "429", "timeout", "hung"] as const) {
+    await t.test(mode, async st => {
+      const actual = await runScenario(st, { statusCards: true, mode });
       assert.deepEqual(actual, baseline);
     });
   }
@@ -305,6 +366,39 @@ test("F3-B06 unknown create retries same uuid, closes after 3 failures, abandons
     await fOld.until(() => fOld.paseo.waits >= 1 && fOld.clock.pending >= 1);
     await fOld.untilSaved(jobs => jobs[0]?.card?.closed === true);
     assert.equal(fOld.statusSent().length, 0);
+  });
+
+  await t.test("ages-past-one-hour-while-upload-held", async st => {
+    const f = await setup(st, { deferStart: true });
+    const oldCreated = new Date(Date.parse(f.clock.now()) - 3_599_999).toISOString();
+    const store = new StateStore({ root: f.root });
+    await store.load();
+    await store.update(d => {
+      d.jobs.push({
+        id: "old-edge", chatId: "chat", agentId: "agent", text: "hi",
+        createdAt: oldCreated, dispatch: "sent", after: { epoch: "e", seq: 0 }, reply: null, card: null,
+      });
+    });
+    await store.close();
+
+    const uploadGate = Promise.withResolvers<void>();
+    st.after(() => uploadGate.resolve());
+    let uploadEntered = false;
+    f.lark.upload = async () => {
+      uploadEntered = true;
+      await uploadGate.promise;
+      return { body: { code: 0, data: { image_key: "img_1" } } };
+    };
+    f.paseo.finish = "timeout";
+
+    await f.runtime.start();
+    await f.until(() => uploadEntered);
+    f.clock.advance(2);
+    uploadGate.resolve();
+    await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
+
+    assert.equal(f.statusSent().length, 0);
+    assert.equal((await f.saved()).jobs[0].card?.messageId, null);
   });
 });
 
@@ -356,40 +450,88 @@ test("F3-B07 active patch cools down 60s after 3 failures; final patch closes af
   assert.equal(f.lark.patched.length, 7);
 });
 
-test("F3-B08 plugin-wide rate limit max 5 Feishu calls in any 1000ms window", async t => {
+test("F3-B08 plugin-wide rate limit max 5 Feishu calls in any 1000ms window across upload, patch, create", async t => {
   const bindings: [string, string][] = Array.from({ length: 10 }, (_, i) => [`chat-${i}`, `agent-${i}`]);
-  const f = await setup(t, { bindings });
-  f.paseo.finish = "timeout";
+  const f = await setup(t, { bindings, deferStart: true });
+  const start = Date.parse(f.clock.now());
+  const now = f.clock.now();
+  const store = new StateStore({ root: f.root });
+  await store.load();
+  await store.update(d => {
+    for (let i = 0; i < 10; i++) {
+      d.jobs.push({
+        id: `job-${i}`,
+        chatId: `chat-${i}`,
+        agentId: `agent-${i}`,
+        text: `msg-${i}`,
+        createdAt: now,
+        dispatch: "sending",
+        after: { epoch: "e", seq: 0 },
+        reply: null,
+        card: i < 5
+          ? { messageId: `mid-${i}`, shown: { kind: "queued", endedAt: null }, attempts: 0, nextAt: now, closed: false }
+          : null,
+      });
+    }
+  });
+  await store.close();
 
-  const callTimestamps: number[] = [];
-  f.lark.send = () => {
-    callTimestamps.push(Date.parse(f.clock.now()));
-    return { body: { code: 0, data: { message_id: "m_" + callTimestamps.length } } };
-  };
+  f.paseo.finish = "timeout";
+  f.paseo.responseItems = [];
+  const calls: { t: number; kind: "upload" | "patch" | "create" }[] = [];
   f.lark.upload = () => {
-    callTimestamps.push(Date.parse(f.clock.now()));
+    calls.push({ t: Date.parse(f.clock.now()) - start, kind: "upload" });
     return { body: { code: 0, data: { image_key: "img_shared" } } };
   };
+  f.lark.patch = () => {
+    calls.push({ t: Date.parse(f.clock.now()) - start, kind: "patch" });
+    return { body: { code: 0 } };
+  };
+  f.lark.send = req => {
+    if (isStatusUuid(req.data.uuid)) calls.push({ t: Date.parse(f.clock.now()) - start, kind: "create" });
+    return { body: { code: 0, data: { message_id: "m_" + calls.length } } };
+  };
 
-  await Promise.all(bindings.map(([chatId], i) => f.emit(`job-${i}`, chatId, `msg-${i}`)));
-  // Window 0 (t=0): 1 image upload + 4 creates = 5 calls.
-  await f.until(() => f.statusSent().length === 4 && f.clock.pending > 0);
-  // Window 1 (t=1000): 5 more creates = 5 calls.
-  f.clock.advance(1000);
-  await f.until(() => f.statusSent().length === 9 && f.clock.pending > 0);
+  await f.runtime.start();
+  // Window 0 (t=0): 1 image upload + 4 patches = 5 calls; 5th patch waits in waitForSlot until t=1000.
+  await f.until(() => calls.length >= 5 && f.paseo.waits === 10);
+  await delay(40);
+  f.clock.advance(0);
+  await delay(40);
+  const at0 = calls.length;
+
+  f.clock.advance(999);
+  await delay(40);
+  f.clock.advance(0);
+  await delay(40);
+  const at999 = calls.length;
+
+  // Window 1 (t=1000): 5th patch + 4 creates = 5 calls.
+  f.clock.advance(1);
+  await f.until(() => calls.length >= 10);
+  await delay(40);
+  f.clock.advance(0);
+  await delay(40);
+  const at1000 = calls.length;
+
   // Window 2 (t=2000): remaining 1 create = 1 call.
   f.clock.advance(1000);
-  await f.until(() => f.statusSent().length === 10);
+  await f.until(() => calls.length >= 11);
+  await delay(40);
 
-  assert.equal(f.lark.uploaded.length, 1);
-  assert.equal(callTimestamps.length, 11);
-  for (let i = 0; i < callTimestamps.length; i++) {
-    const inWindow = callTimestamps.filter(ts => ts >= callTimestamps[i] && ts < callTimestamps[i] + 1000);
-    assert.ok(inWindow.length <= 5, `More than 5 calls in 1000ms window at ${callTimestamps[i]}: ${inWindow.length}`);
+  assert.equal(calls.filter(c => c.kind === "upload").length, 1);
+  assert.equal(calls.filter(c => c.kind === "patch").length, 5);
+  assert.equal(calls.filter(c => c.kind === "create").length, 5);
+  assert.deepEqual([at0, at999, at1000, calls.length], [5, 5, 10, 11]);
+  for (const c of calls) {
+    const inWindow = calls.filter(x => x.t >= c.t && x.t < c.t + 1000);
+    assert.ok(inWindow.length <= 5, `More than 5 calls in [${c.t}, ${c.t + 1000}): ${inWindow.length}`);
   }
 });
 
-test("F3-B09 minimum 2000ms gap between any two calls for the same card", async t => {
+// Rule ruling: minimum 2000ms applies between successful calls for the same card;
+// non-rate failures back off from 1000ms (covered by F3-B06/B07) and rate limits wait >= 5000ms.
+test("F3-B09 minimum 2000ms gap between successful calls for the same card", async t => {
   const f = await setup(t);
   f.paseo.finish = "timeout";
   f.paseo.responseItems = [{ type: "tool_call", callId: "c1", name: "s",
@@ -595,32 +737,78 @@ test("F3-B12 reply finished before card creation abandons without sending status
   assert.equal(f.replySent().length, 1);
 });
 
-test("F3-B13 stop while create hung finishes under 1800ms, fences late result, zero timers", async t => {
+test("F3-B13 stop while create hung finishes under 1800ms, drains pending lane timers, fences late result", async t => {
   t.mock.method(console, "warn", () => {});
-  const f = await setup(t);
-  f.paseo.finish = "timeout";
+  const f = await setup(t, { bindings: [["c1", "a1"], ["c2", "a2"]], deferStart: true });
+  const now = f.clock.now();
+  const store = new StateStore({ root: f.root });
+  await store.load();
+  await store.update(d => {
+    d.jobs.push(
+      {
+        id: "j-wait",
+        chatId: "c1",
+        agentId: "a1",
+        text: "done",
+        createdAt: now,
+        dispatch: "sent",
+        after: { epoch: "e", seq: 0 },
+        reply: { text: "ok", state: "sent", attempts: 0, cardsSent: 1, nextAt: now, code: null, messageId: "r1", outcome: "reply" },
+        card: {
+          messageId: "existing",
+          shown: { kind: "thinking", endedAt: null },
+          attempts: 0,
+          nextAt: new Date(Date.parse(now) + 2000).toISOString(),
+          closed: false,
+        },
+      },
+      {
+        id: "j-hang",
+        chatId: "c2",
+        agentId: "a2",
+        text: "hang",
+        createdAt: now,
+        dispatch: "sending",
+        after: { epoch: "e", seq: 0 },
+        reply: null,
+        card: null,
+      },
+    );
+  });
+  await store.close();
+
+  const workerGate = Promise.withResolvers<void>();
+  f.paseo.sendGate = workerGate.promise;
   const sendGate = Promise.withResolvers<void>();
-  t.after(() => sendGate.resolve());
+  t.after(() => {
+    workerGate.resolve();
+    sendGate.resolve();
+  });
   let entered = false;
-  f.lark.send = async () => {
-    entered = true;
-    await sendGate.promise;
-    return { body: { code: 0, data: { message_id: "late_card" } } };
+  f.lark.send = async req => {
+    if (isStatusUuid(req.data.uuid)) {
+      entered = true;
+      await sendGate.promise;
+      return { body: { code: 0, data: { message_id: "late_card" } } };
+    }
+    return { body: { code: 0, data: { message_id: "reply_ok" } } };
   };
 
-  await f.emit("m1");
-  await f.until(() => entered);
+  await f.runtime.start();
+  await f.until(() => entered && f.clock.pending === 1);
+  assert.equal(f.clock.pending, 1);
 
   const beforeStop = performance.now();
   await f.runtime.stop();
   assert.ok(performance.now() - beforeStop < 1800);
   assert.equal(f.clock.pending, 0);
 
+  workerGate.resolve();
   sendGate.resolve();
   await tick();
   assert.equal(f.clock.pending, 0);
   const savedAfter = await f.saved();
-  assert.equal(savedAfter.jobs[0].card?.messageId ?? null, null);
+  assert.equal(savedAfter.jobs.find(j => j.id === "j-hang")?.card?.messageId ?? null, null);
 });
 
 test("F3-B14 status lane writes only job.card while worker writes job.reply", async t => {
@@ -742,45 +930,97 @@ test("F3-B16 switching locale to zh-CN uses Chinese on the next patch", async t 
 });
 
 test("F3-B17 diagnostic throttling 5 minutes per operation without card content", async t => {
-  const warn = t.mock.method(console, "warn", () => {});
-  const f = await setup(t);
-  f.paseo.finish = "timeout";
-  f.lark.send = req => {
-    if (isStatusUuid(req.data.uuid)) return { body: { code: 42 } };
-    return { body: { code: 0, data: { message_id: "r" } } };
-  };
+  await t.test("rejected-5min-throttle", async st => {
+    const warn = st.mock.method(console, "warn", () => {});
+    const f = await setup(st);
+    f.paseo.finish = "timeout";
+    f.lark.send = req => {
+      if (isStatusUuid(req.data.uuid)) return { body: { code: 42 } };
+      return { body: { code: 0, data: { message_id: "r" } } };
+    };
 
-  for (let i = 0; i < 5; i++) {
-    await f.emit(`m-${i}`, "chat", `BODY_SHOULD_NOT_LEAK_${i}`);
-  }
-  await f.until(() => f.statusSent().length === 4 && f.clock.pending > 0);
-  f.clock.advance(1000);
-  await f.until(() => f.statusSent().length === 9);
-  f.clock.advance(1000);
-  await f.until(() => f.statusSent().length === 10);
-  f.clock.advance(2000);
-  await f.until(() => f.statusSent().length === 14);
-  f.clock.advance(1000);
-  await f.until(() => f.statusSent().length === 15);
-  await f.untilSaved(jobs => jobs.every(j => j.card?.closed === true));
+    for (let i = 0; i < 5; i++) {
+      await f.emit(`m-${i}`, "chat", `BODY_SHOULD_NOT_LEAK_${i}`);
+    }
+    await f.until(() => f.statusSent().length === 4 && f.clock.pending > 0);
+    f.clock.advance(1000);
+    await f.until(() => f.statusSent().length === 9);
+    f.clock.advance(1000);
+    await f.until(() => f.statusSent().length === 10);
+    f.clock.advance(2000);
+    await f.until(() => f.statusSent().length === 14);
+    f.clock.advance(1000);
+    await f.until(() => f.statusSent().length === 15);
+    await f.untilSaved(jobs => jobs.every(j => j.card?.closed === true));
 
-  const createCalls = () => warn.mock.calls.filter(c => c.arguments[2]?.operation === "statusCard.create");
-  assert.equal(createCalls().length, 1);
-  assert.deepEqual(createCalls()[0].arguments, ["[feishu-bots]", "FEISHU_REJECTED", { operation: "statusCard.create" }]);
+    const createCalls = () => warn.mock.calls.filter(c => c.arguments[2]?.operation === "statusCard.create");
+    assert.equal(createCalls().length, 1);
+    assert.deepEqual(createCalls()[0].arguments, ["[feishu-bots]", "FEISHU_REJECTED", { operation: "statusCard.create" }]);
 
-  // Diagnostic was logged at t=0; now at t=5000 advance 294_999ms to t=299_999 (< 5 min).
-  f.clock.advance(294_999);
-  await f.emit("m-early");
-  await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-early")));
-  assert.equal(createCalls().length, 1);
+    // Diagnostic was logged at t=0; now at t=5000 advance 294_999ms to t=299_999 (< 5 min).
+    f.clock.advance(294_999);
+    await f.emit("m-early");
+    await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-early")));
+    assert.equal(createCalls().length, 1);
 
-  f.clock.advance(1);
-  await f.emit("m-after5m");
-  await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-after5m")));
-  assert.equal(createCalls().length, 2);
+    f.clock.advance(1);
+    await f.emit("m-after5m");
+    await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-after5m")));
+    assert.equal(createCalls().length, 2);
 
-  for (const call of createCalls()) {
-    assert.deepEqual(Object.keys(call.arguments[2]), ["operation"]);
-    assert.ok(!JSON.stringify(call.arguments).includes("BODY_SHOULD_NOT_LEAK"));
-  }
+    assert.equal(warn.mock.calls.length, 2);
+    for (const call of createCalls()) {
+      assert.deepEqual(Object.keys(call.arguments[2]), ["operation"]);
+      assert.ok(!JSON.stringify(call.arguments).includes("BODY_SHOULD_NOT_LEAK"));
+    }
+  });
+
+  await t.test("http-429-single-diagnostic-no-sdk-leak", async st => {
+    const warn = st.mock.method(console, "warn", () => {});
+    const f = await setup(st);
+    f.paseo.finish = "timeout";
+    f.lark.send = req => {
+      if (isStatusUuid(req.data.uuid)) return { status: 429, headers: { "retry-after": "5" }, body: {} };
+      return { body: { code: 0, data: { message_id: "r" } } };
+    };
+
+    await f.emit("limit");
+    const start = Date.parse(f.clock.now());
+    for (let n = 1; n <= 5; n++) {
+      const next = new Date(start + n * 5000).toISOString();
+      await f.until(() => f.statusSent().length === n && f.clock.pending >= 1);
+      await f.untilSaved(jobs => jobs[0]?.card?.nextAt === next);
+      if (n < 5) f.clock.advance(5000);
+    }
+
+    assert.deepEqual(
+      warn.mock.calls.map(c => c.arguments),
+      [["[feishu-bots]", "FEISHU_RATE_LIMIT", { operation: "statusCard.create" }]],
+    );
+  });
+
+  await t.test("upload-and-patch-http-errors-no-sdk-leak", async st => {
+    const warn = st.mock.method(console, "warn", () => {});
+    const f = await setup(st);
+    f.paseo.finish = "timeout";
+    f.lark.uploadResults.push(
+      { status: 500, body: { msg: "webp 500" } },
+      { status: 500, body: { msg: "gif 500" } },
+    );
+    f.lark.patchResults.push({ status: 500, body: { msg: "patch 500" } });
+
+    await f.emit("m1");
+    await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
+    f.paseo.finish = "idle";
+    f.clock.advance(2000);
+    await f.until(() => f.lark.patched.length === 1);
+
+    assert.deepEqual(
+      warn.mock.calls.map(c => c.arguments),
+      [
+        ["[feishu-bots]", "FEISHU_UNAVAILABLE", { operation: "statusCard.image" }],
+        ["[feishu-bots]", "FEISHU_UNAVAILABLE", { operation: "statusCard.patch" }],
+      ],
+    );
+  });
 });

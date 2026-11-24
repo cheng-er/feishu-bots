@@ -51,10 +51,30 @@ export function createRuntime(deps: Dependencies) {
   }
   const replyFailures = new Map<string, number>();
   const progressMap = new Map<string, AgentProgress>();
+  const progressInflight = new Set<string>();
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
+
+  function observeProgress(agent: Port, job: Job, token: number, signal: AbortSignal) {
+    if (!statusLane || !job.after || progressInflight.has(job.id)) return;
+    progressInflight.add(job.id);
+    void (async () => {
+      try {
+        const observed = await agent.progress(job.agentId, job.after!, job.id, signal);
+        if (generation !== token || !live) return;
+        const current = store.get().jobs.find(j => j.id === job.id);
+        if (!current || current.reply !== null) return;
+        progressMap.set(job.id, observed);
+        statusLane?.kick(job.id);
+      } catch {
+        // Ignore progress errors without affecting reply polling or diagnostics.
+      } finally {
+        if (generation === token) progressInflight.delete(job.id);
+      }
+    })();
+  }
 
   function kickAgentCards(agentId: string, primaryJobId: string) {
     if (!statusLane) return;
@@ -189,16 +209,7 @@ export function createRuntime(deps: Dependencies) {
     code = null;
     replyFailures.delete(job.id);
     if (reply.kind === "pending") {
-      try {
-        const observed = await agent.progress(job.agentId, job.after, job.id, signal);
-        if (generation === token && live) {
-          progressMap.set(job.id, observed);
-          statusLane?.kick(job.id);
-        }
-      } catch {
-        // Ignore progress errors without affecting reply polling or diagnostics.
-      }
-      if (generation !== token || !live) return 0;
+      observeProgress(agent, job, token, signal);
       return retry(true);
     }
     retries.delete(job.id);
@@ -444,17 +455,19 @@ export function createRuntime(deps: Dependencies) {
       }
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
-      statusLane = createStatusLane({
-        store,
-        channel: source,
-        clock,
-        texts,
-        progressOf: id => progressMap.get(id) ?? null,
-        isActive: () => live && generation === token,
-        timeZone: deps.timeZone,
-      });
-      for (const job of store.get().jobs) {
-        if (!job.card?.closed) statusLane.kick(job.id);
+      if (deps.statusCards !== false) {
+        statusLane = createStatusLane({
+          store,
+          channel: source,
+          clock,
+          texts,
+          progressOf: id => progressMap.get(id) ?? null,
+          isActive: () => live && generation === token,
+          timeZone: deps.timeZone,
+        });
+        for (const job of store.get().jobs) {
+          if (!job.card?.closed) statusLane.kick(job.id);
+        }
       }
     } catch (error) {
       if (generation !== token) return;
@@ -509,6 +522,7 @@ export function createRuntime(deps: Dependencies) {
     const pendingCards = statusLane?.stop();
     statusLane = undefined;
     progressMap.clear();
+    progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
@@ -620,6 +634,7 @@ interface Dependencies {
   preferences?: PreferenceSource;
   feishu?: FeishuDeps;
   timeZone?: string;
+  statusCards?: boolean;
 }
 
 export type RuntimeStatus = {
