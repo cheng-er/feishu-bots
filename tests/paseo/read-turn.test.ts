@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createAgentPort } from "../../server/paseo/agents.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 
 type Row = Parameters<FakePaseo["append"]>[2];
@@ -18,6 +19,19 @@ const R = (text: string, turn: string | undefined): Placed =>
 function write(fake: FakePaseo, ...rows: Placed[]) {
   for (const row of rows) fake.append("ag", row.turnId, row.item);
 }
+
+type RefetchOptions = { direction: string; projection: string; limit: number; cursor?: { epoch?: string; seq: number } };
+
+function overrideRefetch(fake: FakePaseo, refetch: (options: RefetchOptions) => Promise<unknown>) {
+  const original = fake.api.agents.ref;
+  fake.api.agents.ref = ((id: string) => ({ ...original(id), timeline: { refetch } })) as typeof fake.api.agents.ref;
+  return () => { fake.api.agents.ref = original; };
+}
+
+const hangingPage = {
+  epoch: "e", entries: [], window: { maxSeq: 10 }, hasNewer: true,
+  endCursor: { epoch: "e", seq: 1 }, reset: false, staleCursor: false, gap: false,
+};
 
 const start = { epoch: "e", seq: 0, turnId: null };
 
@@ -238,7 +252,110 @@ test("F4b2-13 uses a null messageId when the assistant row has none", async () =
 test("F4b2-14 propagates refetch failures", async () => {
   const fake = new FakePaseo();
   write(fake, u("k", "t1"), A("a", "t1"));
+  const restore = overrideRefetch(fake, () => Promise.reject(new Error("timeline boom")));
+  try {
+    await assert.rejects(fake.readTurn("ag", start, "k"), /timeline boom/);
+  } finally {
+    restore();
+  }
+});
 
+test("F4b2-16 keeps tail working while offline", async () => {
+  const fake = new FakePaseo();
+  write(fake, u("k", "t1"));
   fake.online = false;
-  await assert.rejects(fake.readTurn("ag", start, "k"), /DAEMON_CONNECTION_LOST/);
+
+  assert.deepEqual(await fake.tail("ag"), { epoch: "e", seq: 1 });
+});
+
+test("F4b2-17 keeps the old hasNewer rule when the cursor is frozen", async () => {
+  const fake = new FakePaseo();
+  write(fake, u("k", "t1"));
+  fake.timelineFlags.freezeCursor = true;
+
+  const page = await fake.api.agents.ref("ag").timeline.refetch({
+    direction: "after", projection: "canonical", limit: 100, cursor: { epoch: "e", seq: 0 },
+  });
+  assert.equal(page.hasNewer, true);
+  assert.equal(page.window.maxSeq, 1);
+  assert.equal(page.endCursor?.seq, 0);
+});
+
+test("F4b2-18 skips an injected row whose seqStart equals the input cursor", async () => {
+  const fake = new FakePaseo();
+  const page = {
+    epoch: "e",
+    entries: [
+      { seqStart: 2, seqEnd: 3, turnId: "t1", item: T("t1").item },
+      { seqStart: 4, seqEnd: 4, turnId: "t1", item: { type: "assistant_message", text: "z" } },
+    ],
+    window: { maxSeq: 4 },
+    hasNewer: false,
+    endCursor: { epoch: "e", seq: 4 },
+    reset: false,
+    staleCursor: false,
+    gap: false,
+  };
+  const restore = overrideRefetch(fake, () => Promise.resolve(page));
+  try {
+    assert.deepEqual(await fake.readTurn("ag", { epoch: "e", seq: 2, turnId: "t1" }, "k"), {
+      kind: "items",
+      cursor: { epoch: "e", seq: 4, turnId: "t1" },
+      items: [{ kind: "assistant", messageId: null, text: "z" }],
+      more: false,
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("F4b2-19a rejects with a timeout when the second page hangs", async () => {
+  const fake = new FakePaseo();
+  let calls = 0;
+  const restore = overrideRefetch(fake, () => {
+    calls += 1;
+    return calls === 1 ? Promise.resolve(hangingPage) : new Promise(() => {});
+  });
+  const port = createAgentPort({ api: fake.api, receiptsSupported: () => true }, { callTimeoutMs: 20 });
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = port.readTurn("ag", { epoch: "e", seq: 0, turnId: "t1" }, "k");
+    const watchdog = new Promise<string>(resolve => { guard = setTimeout(() => resolve("still pending"), 500); });
+    const outcome = await Promise.race([
+      result.then(() => "resolved", error => (error as { code?: string }).code),
+      watchdog,
+    ]);
+    assert.equal(outcome, "PASEO_UNAVAILABLE");
+    assert.equal(calls, 2);
+  } finally {
+    if (guard) clearTimeout(guard);
+    restore();
+  }
+});
+
+test("F4b2-19b rejects on abort when the second page hangs", async () => {
+  const fake = new FakePaseo();
+  const controller = new AbortController();
+  let calls = 0;
+  const restore = overrideRefetch(fake, () => {
+    calls += 1;
+    if (calls === 1) return Promise.resolve(hangingPage);
+    queueMicrotask(() => controller.abort());
+    return new Promise(() => {});
+  });
+  const port = createAgentPort({ api: fake.api, receiptsSupported: () => true }, { callTimeoutMs: 100 });
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = port.readTurn("ag", { epoch: "e", seq: 0, turnId: "t1" }, "k", controller.signal);
+    const watchdog = new Promise<string>(resolve => { guard = setTimeout(() => resolve("still pending"), 500); });
+    const outcome = await Promise.race([
+      result.then(() => "resolved", error => (error as { code?: string }).code),
+      watchdog,
+    ]);
+    assert.equal(outcome, "STOPPED");
+    assert.equal(calls, 2);
+  } finally {
+    if (guard) clearTimeout(guard);
+    restore();
+  }
 });

@@ -47,7 +47,7 @@ export class FakePaseo implements AgentPort {
   calls: { id: string; text: string; messageId: string; activeTurnBehavior: string }[] = [];
   received = new Map<string, string>();
   history = new Map<string, Entry[]>();
-  refetches: { id: string; direction: string; projection: string; limit: number; cursor?: { epoch?: string; seq: number } }[] = [];
+  readonly refetches: { id: string; direction: string; projection: string; limit: number; cursor?: { epoch?: string; seq: number } }[] = [];
   waits = 0;
   closes = 0;
 
@@ -109,15 +109,15 @@ export class FakePaseo implements AgentPort {
       direction: string; cursor?: { epoch?: string; seq: number }; limit: number; projection: string;
     }) => {
       this.refetches.push({ id, direction, projection, limit, ...(cursor ? { cursor: { epoch: cursor.epoch, seq: cursor.seq } } : {}) });
-      if (!this.online) throw Error("DAEMON_CONNECTION_LOST");
       if (projection !== "canonical") throw Error("Expected canonical projection");
       const history = this.history.get(id) ?? [];
       const maxSeq = history.at(-1)?.seqEnd ?? 0;
       const entries = direction === "tail" ? history.slice(-limit)
         : history.filter(entry => entry.seqStart > (cursor?.seq ?? 0)).slice(0, Math.min(this.pageSize, limit));
-      const seq = this.timelineFlags.freezeCursor ? (cursor?.seq ?? 0) : (entries.at(-1)?.seqEnd ?? 0);
+      const frozen = this.timelineFlags.freezeCursor === true;
+      const seq = frozen ? (cursor?.seq ?? 0) : (entries.at(-1)?.seqEnd ?? 0);
       return { entries, epoch: this.epoch, window: { maxSeq },
-        hasNewer: entries.length > 0 && (entries.at(-1)?.seqEnd ?? 0) < maxSeq,
+        hasNewer: entries.length > 0 && (frozen ? seq < history.length : (entries.at(-1)?.seqEnd ?? 0) < maxSeq),
         endCursor: entries.length ? { epoch: this.epoch, seq } : null,
         reset: this.timelineFlags.reset ?? false,
         staleCursor: this.timelineFlags.staleCursor ?? false,
