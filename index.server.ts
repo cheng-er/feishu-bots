@@ -9,7 +9,7 @@ import { logDiagnostic } from "./server/diag/log.ts";
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
-  const runtime = createRuntime({ root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)), streaming: true });
+  const runtime = createRuntime({ root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)), streaming: true, approvals: true });
   const unregisterAgents = registerAgents(server);
   const unregister = registerStatus(server, runtime.status);
   const unregisterPairing = registerPairing(server, runtime.pairing);

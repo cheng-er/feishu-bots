@@ -5,7 +5,7 @@ import {
 } from "../core/stream-card.ts";
 import type { AgentProgress, CardkitResult, EntityResult, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
-import { wait, type TimerClock } from "../paseo/deadline.ts";
+import type { TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
 import type { CardView, Job, StatusCard } from "../../shared/state.ts";
 import { createRateLimiter, type RateLimiter } from "./rate-gate.ts";

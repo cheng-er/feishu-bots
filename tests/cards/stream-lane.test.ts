@@ -604,6 +604,29 @@ test("F4b5-L1 unknown body push keeps the earlier 300 ms status wait", async t =
   assert.equal(status.at, now + 300);
 });
 
+test("F5d2-15 unknown body push shortens a later 5000 ms status wait to 1000 ms", async t => {
+  const f = await setup(t);
+  await f.open();
+  await f.flush(1000);
+  const now = Date.parse(f.clock.now());
+  await f.store.update(draft => {
+    draft.jobs[0].card!.nextAt = new Date(now + 5000).toISOString();
+  });
+  f.fake.content.push({ kind: "unknown" });
+  await f.body("third body");
+  assert.equal(f.calls().at(-1)?.args[1], "body");
+  const before = f.calls().length;
+  assert.ok(f.clock.hasTimerAt(now + 1000));
+
+  await f.flush(999);
+  assert.equal(f.calls().length, before);
+  await f.flush(1);
+  const retry = f.calls()[before];
+  assert.equal(retry?.method, "streamCardContent");
+  assert.deepEqual(retry.args.slice(0, 3), ["card_1", "body", "third body"]);
+  assert.equal(retry.at, now + 1000);
+});
+
 test("F4b4-26 syncs the current view once after sending a restored entity", async t => {
   const f = await setup(t, { preview: false });
   f.phase.set("job", "tool");

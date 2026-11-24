@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
@@ -7,8 +8,8 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, MembershipEvent, NormalizedMessage } from "./core/types.ts";
-import type { Job } from "../shared/state.ts";
+import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
+import type { Approval, Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
@@ -19,7 +20,9 @@ import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts";
+import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
+import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
@@ -27,9 +30,31 @@ import { en } from "../shared/i18n/en.ts";
 type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
 type Clock = TimerClock & { now(): string };
 
+const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
+const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
+
+function oldestTerminalApprovalIndex(approvals: Approval[]): number {
+  let index = -1;
+  let earliestTime = Infinity;
+  let earliestRaw = "";
+  for (let i = 0; i < approvals.length; i++) {
+    const row = approvals[i];
+    if (!TERMINAL_APPROVAL_STATES.has(row.state)) continue;
+    const parsed = Date.parse(row.createdAt);
+    const time = Number.isFinite(parsed) ? parsed : Infinity;
+    if (index < 0 || time < earliestTime || (time === earliestTime && row.createdAt < earliestRaw)) {
+      index = i;
+      earliestTime = time;
+      earliestRaw = row.createdAt;
+    }
+  }
+  return index;
+}
+
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
+  const random = deps.random ?? (() => randomBytes(16).toString("hex"));
   let state: RuntimeStatus["state"] = "stopped";
   let code: ErrorCode | null = null;
   let loaded = false;
@@ -58,6 +83,29 @@ export function createRuntime(deps: Dependencies) {
   const retries = new Map<string, number>();
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
+  let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
+
+  function hasActiveApprovals(agentId: string): boolean {
+    return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
+  }
+
+  async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
+    try {
+      if (!live || generation !== token || !approvalLane) {
+        return { toast: { type: "error", content: texts().approvalStale } };
+      }
+      const verdict = core.judgeAction(store.get(), action);
+      switch (verdict.kind) {
+        case "ignore": return {};
+        case "stale": return { toast: { type: "error", content: texts().approvalStale } };
+        case "forbidden": return { toast: { type: "error", content: texts().approvalForbidden } };
+        case "settled": return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
+        case "accept": return await approvalLane.accept(verdict.approval.id, verdict.choice.id);
+      }
+    } catch {
+      return {};
+    }
+  }
 
   function observeProgress(agent: Port, job: Job, token: number, signal: AbortSignal) {
     if (!statusLane || !job.after || progressInflight.has(job.id)) return;
@@ -213,10 +261,77 @@ export function createRuntime(deps: Dependencies) {
     if (generation !== token) return 0;
     code = null;
     replyFailures.delete(job.id);
+    const lane = approvalLane;
     if (reply.kind === "pending") {
+      if (lane && hasActiveApprovals(job.agentId)) {
+        try {
+          const pending = await agent.permissions(job.agentId, signal);
+          if (live && generation === token) {
+            await lane.reconcile(job.agentId, pending.map(r => r.requestId));
+          }
+        } catch {
+          // Ignore polling reconciliation errors; next poll will retry.
+        }
+        if (!live || generation !== token) return 0;
+      }
       if (job.reply === null) previewReader?.watch({ id: job.id, agentId: job.agentId, after: job.after });
       observeProgress(agent, job, token, signal);
       return retry(true);
+    }
+    if (reply.kind === "attention" && reply.reason === "permission" && lane) {
+      let requests: PermissionRequest[];
+      try {
+        requests = await agent.permissions(job.agentId, signal);
+      } catch {
+        if (!live || generation !== token) return 0;
+        return retry(false);
+      }
+      if (!live || generation !== token) return 0;
+      const pendingIds = requests.map(r => r.requestId);
+      const pendingSet = new Set(pendingIds);
+      const created: string[] = [];
+      let fallback = false;
+      let activeJob = false;
+      await store.update(draft => {
+        if (!live || generation !== token) return;
+        const current = draft.jobs.find(j => j.id === job.id);
+        if (!current || current.reply !== null) return;
+        activeJob = true;
+        for (const request of requests) {
+          if (draft.approvals.some(a => a.agentId === current.agentId && a.requestId === request.requestId)) {
+            continue;
+          }
+          if (draft.approvals.length >= 200) {
+            const evict = oldestTerminalApprovalIndex(draft.approvals);
+            if (evict < 0) {
+              fallback = true;
+              continue;
+            }
+            draft.approvals.splice(evict, 1);
+          }
+          const approval = core.newApproval(current, request, texts(), clock.now(), random);
+          draft.approvals.push(approval);
+          created.push(approval.id);
+        }
+        if (draft.approvals.some(a => a.jobId === current.id && a.state === "dropped" && pendingSet.has(a.requestId))) {
+          fallback = true;
+        }
+      });
+      if (!activeJob || !live || generation !== token) return 0;
+      await lane.reconcile(job.agentId, pendingIds);
+      if (!live || generation !== token) return 0;
+      for (const id of created) lane.kick(id);
+      if (fallback) {
+        retries.delete(job.id);
+        await update(core.queueReply(job, texts().attention, clock.now(), "error"));
+        return 0;
+      }
+      observeProgress(agent, job, token, signal);
+      return retry(true);
+    }
+    if (lane && hasActiveApprovals(job.agentId)) {
+      await lane.reconcile(job.agentId, []);
+      if (!live || generation !== token) return 0;
     }
     retries.delete(job.id);
     const stripped = reply.kind === "reply" ? core.stripLeadingDivider(reply.text) : "";
@@ -449,7 +564,12 @@ export function createRuntime(deps: Dependencies) {
         }
         if (live) state = ready ? "running" : "starting";
       }
-      await source.start(m => receive(m, token, source), event => membership(event, token), connectionChanged);
+      await source.start(
+        m => receive(m, token, source),
+        event => membership(event, token),
+        connectionChanged,
+        ...(deps.approvals === true ? [(action: CardAction) => cardAction(action, token)] : []),
+      );
       if (generation !== token) return;
       bot = source.botName() ?? bot;
       live = true;
@@ -462,6 +582,7 @@ export function createRuntime(deps: Dependencies) {
       }
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
+      const limiter = deps.approvals === true ? createRateLimiter(clock) : undefined;
       if (deps.statusCards !== false) {
         const reader = deps.streaming === true ? createPreviewReader({
           port: connection,
@@ -477,12 +598,37 @@ export function createRuntime(deps: Dependencies) {
           texts,
           progressOf: id => progressMap.get(id) ?? null,
           isActive: () => live && generation === token,
+          ...(limiter ? { limiter } : {}),
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
         });
         for (const job of store.get().jobs) {
           if (!job.card?.closed) statusLane.kick(job.id);
         }
+      }
+      if (limiter) {
+        const rawGate = limiter.gate();
+        approvalLane = createApprovalLane({
+          store,
+          channel: source,
+          port: {
+            respondPermission: (agentId, requestId, reply, signal) =>
+              connection.respondPermission(agentId, requestId, reply, signal),
+          },
+          clock,
+          logic: {
+            render: approval => core.renderApprovalCard(approval, texts()),
+            markSent: core.markApprovalSent,
+            markAnswering: core.markAnswering,
+            applyRespond: core.applyRespond,
+            reconcile: core.reconcileApprovals,
+            staleText: () => texts().approvalStale,
+          },
+          gate: { wait: signal => rawGate.wait(signal).catch(() => {}) },
+          isActive: () => live && generation === token,
+          onDropped: approval => schedule(approval.agentId),
+        });
+        approvalLane.resume();
       }
     } catch (error) {
       if (generation !== token) return;
@@ -538,12 +684,14 @@ export function createRuntime(deps: Dependencies) {
     statusLane = undefined;
     const pendingPreview = previewReader?.stop();
     previewReader = undefined;
+    const pendingApprovals = approvalLane?.stop();
+    approvalLane = undefined;
     progressMap.clear();
     progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingNotices, pendingCards, pendingPreview, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -653,6 +801,8 @@ interface Dependencies {
   timeZone?: string;
   statusCards?: boolean;
   streaming?: boolean;
+  approvals?: boolean;
+  random?: () => string;
 }
 
 export type RuntimeStatus = {

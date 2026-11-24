@@ -1,10 +1,11 @@
 # Feishu Bots
 
-Feishu Bots is a Paseo plugin scaffold for mapping one Feishu group to one bot under a shared Feishu application. This version exposes a local status RPC and a translated settings screen. It does not connect to Feishu, store credentials, or relay messages.
+Feishu Bots is a Paseo plugin that connects Feishu groups and direct chats to local Paseo agents under a shared Feishu application. It stores app credentials locally, connects over a Feishu long connection, pairs chats with one-time codes, relays messages and replies, shows live status cards with optional streaming previews, and forwards approvals and single-select questions as interactive cards.
 
 ## Feishu app permissions
 
 - `cardkit:card:write` enables live text previews in status cards. The plugin can operate without this permission and uses plain status cards in that case.
+- Interactive approval cards require subscribing to `card.action.trigger` over long connection under "Events & Callbacks" in the Feishu Developer Console.
 
 ## Development
 

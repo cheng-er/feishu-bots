@@ -248,7 +248,7 @@ test("F4b5-05 restores the same card and replays the turn after restart", async 
   await f.advanceUntil(() => resumed().some(call => bodyElement(call)?.content.includes("Hello... world")), "replayed body");
   assert.equal(streamingMode(resumed()[0]), false);
   const restoredBody = resumed().findIndex(call => bodyElement(call)?.content.includes("Hello... world"));
-  assert.ok(restoredBody > 0);
+  assert.equal(restoredBody, 1);
   assert.equal(resumed()[restoredBody].cardId, prior.cardId);
   assert.equal((await f.saved(id))?.card?.messageId, prior.messageId);
   assert.ok(resumed().every(call => streamingMode(call) !== true));
