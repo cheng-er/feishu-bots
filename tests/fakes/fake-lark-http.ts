@@ -12,6 +12,9 @@ export type WireRequest = {
   rawBody?: Buffer;
   multipart?: MultipartData;
   signal: AbortSignal;
+  params?: Record<string, unknown>;
+  body?: unknown;
+  timeout?: number;
 };
 export type FakeHttpResponse = { body: unknown; status?: number; headers?: Record<string, string> };
 
@@ -132,8 +135,10 @@ export class FakeLarkHttp extends FakeLark {
   patch?: (req: WireRequest, messageId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
   upload?: (req: WireRequest, multipart: MultipartData) => FakeHttpResponse | Promise<FakeHttpResponse>;
   cardkit?: (req: WireRequest, op: CardkitOp, ids: { cardId: string | null; elementId: string | null }) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  createChat?: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  chatMembers?: (req: WireRequest, chatId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
 
-  async install(t: TestContext) {
+  async install(t: TestContext, timeoutMs?: number) {
     const sdk = await loadLark();
     const http = sdk.defaultHttpInstance;
     // Install below Axios serialization and above the network. The SDK's own
@@ -143,9 +148,19 @@ export class FakeLarkHttp extends FakeLark {
         const origin = "https://open.feishu.cn";
         if (!wire.url?.startsWith(origin + "/")) throw Error("Unexpected SDK origin");
         const path = wire.url.slice(origin.length);
+        const cleanPath = path.split("?")[0];
         const method = (wire.method ?? "GET").toUpperCase();
         const signal = wire.signal as AbortSignal;
         const cardkit = cardkitRoute(method, path);
+        const parsedUrl = new URL(wire.url);
+        const mergedParams: Record<string, unknown> = {};
+        for (const [k, v] of parsedUrl.searchParams.entries()) mergedParams[k] = v;
+        if (wire.params && typeof wire.params === "object") {
+          for (const [k, v] of Object.entries(wire.params as Record<string, unknown>)) {
+            if (v !== undefined) mergedParams[k] = v;
+          }
+        }
+        const timeout = typeof wire.timeout === "number" ? wire.timeout : undefined;
         if (!path.endsWith("/tenant_access_token/internal")) {
           assert.equal(wire.headers.Authorization, "Bearer fake-token");
         }
@@ -156,10 +171,11 @@ export class FakeLarkHttp extends FakeLark {
           const { raw, contentType, boundary } = await readWireBody(wire.data);
           const headerType = String(wire.headers?.["Content-Type"] ?? wire.headers?.["content-type"] ?? "");
           const multipart = parseMultipart(raw, contentType ?? headerType, boundary);
-          req = { method, path, data: multipart.fields, rawBody: raw, multipart, signal };
+          req = { method, path, data: multipart.fields, rawBody: raw, multipart, signal, params: mergedParams, timeout };
         } else {
           const text = typeof wire.data === "string" ? wire.data : "";
-          req = { method, path, data: text ? JSON.parse(text) : {}, signal };
+          const parsedBody = text ? JSON.parse(text) : {};
+          req = { method, path, data: parsedBody, body: parsedBody, signal, params: mergedParams, timeout };
         }
         this.requests.push(req);
 
@@ -180,6 +196,24 @@ export class FakeLarkHttp extends FakeLark {
           result = await this.token(req);
         } else if (path.endsWith("/bot/v3/info")) {
           result = await this.info();
+        } else if (method === "POST" && cleanPath === "/open-apis/im/v1/chats") {
+          this.createdChats.push({
+            params: mergedParams,
+            data: (req.body ?? {}) as Record<string, unknown>,
+          });
+          result = this.createChat
+            ? await this.createChat(req)
+            : this.createChatResults.length
+            ? toResponse(this.createChatResults.shift())
+            : { body: { code: 0, data: { chat_id: `oc_created_${this.createdChats.length}`, external: false } } };
+        } else if (method === "GET" && /^\/open-apis\/im\/v1\/chats\/[^/]+\/members$/.test(cleanPath)) {
+          const chatId = decodeURIComponent(cleanPath.slice("/open-apis/im/v1/chats/".length, -"/members".length));
+          this.memberLookups.push({ chatId, params: mergedParams });
+          result = this.chatMembers
+            ? await this.chatMembers(req, chatId)
+            : this.memberResults.length
+            ? toResponse(this.memberResults.shift())
+            : { body: { code: 0, data: { items: [], has_more: false } } };
         } else if (path.includes("/im/v1/chats/")) {
           result = await this.chat(req);
         } else if (isUpload) {
@@ -225,7 +259,7 @@ export class FakeLarkHttp extends FakeLark {
       return config;
     });
     t.after(() => http.interceptors.request.eject(interceptor));
-    const real = createFeishuDeps(sdk);
+    const real = createFeishuDeps(sdk, timeoutMs);
     return {
       ...this.deps,
       createClient: (...args: Parameters<typeof real.createClient>) => {
