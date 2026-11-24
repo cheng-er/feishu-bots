@@ -1,4 +1,4 @@
-import type { MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
+import type { CardkitResult, EntityResult, MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import { normalizeEvent, normalizeMembership } from "./normalize.ts";
@@ -40,6 +40,27 @@ interface ClientLike {
     image: {
       create(options: {
         data: { image_type: "message"; image: Buffer };
+      }): Promise<unknown>;
+    };
+  } };
+  cardkit: { v1: {
+    card: {
+      create(options: {
+        data: { type: "card_json"; data: string };
+      }): Promise<unknown>;
+      update(options: {
+        path: { card_id: string };
+        data: { card: { type: "card_json"; data: string }; sequence: number };
+      }): Promise<unknown>;
+      settings(options: {
+        path: { card_id: string };
+        data: { settings: string; sequence: number };
+      }): Promise<unknown>;
+    };
+    cardElement: {
+      content(options: {
+        path: { card_id: string; element_id: string };
+        data: { content: string; sequence: number };
       }): Promise<unknown>;
     };
   } };
@@ -144,6 +165,41 @@ function classify(value: unknown, failed: boolean, now: () => number, fallbackMe
   const id = fallbackMessageId ?? fields(body.data).message_id;
   if (!failed && code === 0 && typeof id === "string" && id) return { kind: "sent", messageId: id };
   return { kind: "unknown" };
+}
+
+function classifyCardkit(value: unknown, failed: boolean, now: () => number): CardkitResult {
+  const limited = rateLimitResult(value, now);
+  if (limited?.kind === "rate_limited") return limited;
+  const { code } = responseBody(value).body;
+  if (typeof code === "number" && code !== 0) return { kind: "rejected", code: `FEISHU_${code}` };
+  if (!failed && code === 0) return { kind: "ok" };
+  return { kind: "unknown" };
+}
+
+function entityFailure(value: unknown, failed: boolean, now: () => number): Exclude<EntityResult, { kind: "created" }> {
+  let result: CardkitResult;
+  try {
+    result = classifyCardkit(value, failed, now);
+  } catch {
+    return { kind: "unknown" };
+  }
+  return result.kind === "ok" ? { kind: "unknown" } : result;
+}
+
+function classifyFailure(error: unknown, now: () => number): SendResult {
+  try {
+    return classify(error, true, now);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+function cardkitFailure(error: unknown, now: () => number): CardkitResult {
+  try {
+    return classifyCardkit(error, true, now);
+  } catch {
+    return { kind: "unknown" };
+  }
 }
 
 async function closeSocket(socket: WSClientLike) {
@@ -343,6 +399,77 @@ export class FeishuChannel {
       return typeof key === "string" && key.length > 0 ? key : null;
     } catch {
       return null;
+    }
+  }
+
+  async createCardEntity(card: object): Promise<EntityResult> {
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#status().cardkit.v1.card.create({
+        data: { type: "card_json", data: JSON.stringify(card) },
+      });
+      const classified = classifyCardkit(result, false, now);
+      if (classified.kind !== "ok") return classified;
+      const cardId = fields(fields(result).data).card_id;
+      if (typeof cardId === "string" && cardId) return { kind: "created", cardId };
+      return { kind: "unknown" };
+    } catch (error) {
+      return entityFailure(error, true, now);
+    }
+  }
+
+  async sendCardEntity(chatId: string, cardId: string, uuid: string): Promise<SendResult> {
+    const data = {
+      receive_id: chatId,
+      msg_type: "interactive" as const,
+      content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
+      uuid,
+    };
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#status().im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
+      return classify(result, false, now);
+    } catch (error) {
+      return classifyFailure(error, now);
+    }
+  }
+
+  async updateCardEntity(cardId: string, card: object, sequence: number): Promise<CardkitResult> {
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#status().cardkit.v1.card.update({
+        path: { card_id: cardId },
+        data: { card: { type: "card_json", data: JSON.stringify(card) }, sequence },
+      });
+      return classifyCardkit(result, false, now);
+    } catch (error) {
+      return cardkitFailure(error, now);
+    }
+  }
+
+  async streamCardContent(cardId: string, elementId: string, content: string, sequence: number): Promise<CardkitResult> {
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#status().cardkit.v1.cardElement.content({
+        path: { card_id: cardId, element_id: elementId },
+        data: { content, sequence },
+      });
+      return classifyCardkit(result, false, now);
+    } catch (error) {
+      return cardkitFailure(error, now);
+    }
+  }
+
+  async setCardStreaming(cardId: string, settings: object, sequence: number): Promise<CardkitResult> {
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#status().cardkit.v1.card.settings({
+        path: { card_id: cardId },
+        data: { settings: JSON.stringify(settings), sequence },
+      });
+      return classifyCardkit(result, false, now);
+    } catch (error) {
+      return cardkitFailure(error, now);
     }
   }
 }

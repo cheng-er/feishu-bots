@@ -2,7 +2,7 @@ import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createFeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
 import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
-import { FakeLark } from "./fake-lark.ts";
+import { FakeLark, type CardkitOp } from "./fake-lark.ts";
 
 export type MultipartData = { fields: Record<string, string>; files: Record<string, { filename: string; bytes: Uint8Array }> };
 export type WireRequest = {
@@ -101,6 +101,26 @@ function parseMultipart(raw: Buffer, contentType: string | undefined, explicitBo
   return { fields, files };
 }
 
+function cardkitRoute(method: string, path: string): { op: CardkitOp; cardId: string | null; elementId: string | null } | null {
+  const clean = path.split("?")[0];
+  if (method === "POST" && clean === "/open-apis/cardkit/v1/cards") {
+    return { op: "create", cardId: null, elementId: null };
+  }
+  const prefix = "/open-apis/cardkit/v1/cards/";
+  if (!clean.startsWith(prefix)) return null;
+  const segments = clean.slice(prefix.length).split("/");
+  if (method === "PUT" && segments.length === 1 && segments[0]) {
+    return { op: "update", cardId: segments[0], elementId: null };
+  }
+  if (method === "PATCH" && segments.length === 2 && segments[0] && segments[1] === "settings") {
+    return { op: "settings", cardId: segments[0], elementId: null };
+  }
+  if (method === "PUT" && segments.length === 4 && segments[0] && segments[1] === "elements" && segments[2] && segments[3] === "content") {
+    return { op: "content", cardId: segments[0], elementId: segments[2] };
+  }
+  return null;
+}
+
 export class FakeLarkHttp extends FakeLark {
   readonly requests: WireRequest[] = [];
   readonly clients: object[] = [];
@@ -111,6 +131,7 @@ export class FakeLarkHttp extends FakeLark {
   send?: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse>;
   patch?: (req: WireRequest, messageId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
   upload?: (req: WireRequest, multipart: MultipartData) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  cardkit?: (req: WireRequest, op: CardkitOp, ids: { cardId: string | null; elementId: string | null }) => FakeHttpResponse | Promise<FakeHttpResponse>;
 
   async install(t: TestContext) {
     const sdk = await loadLark();
@@ -124,6 +145,7 @@ export class FakeLarkHttp extends FakeLark {
         const path = wire.url.slice(origin.length);
         const method = (wire.method ?? "GET").toUpperCase();
         const signal = wire.signal as AbortSignal;
+        const cardkit = cardkitRoute(method, path);
         if (!path.endsWith("/tenant_access_token/internal")) {
           assert.equal(wire.headers.Authorization, "Bearer fake-token");
         }
@@ -142,7 +164,19 @@ export class FakeLarkHttp extends FakeLark {
         this.requests.push(req);
 
         let result: FakeHttpResponse;
-        if (path.endsWith("/tenant_access_token/internal")) {
+        if (cardkit) {
+          this.cardkitCalls.push({ op: cardkit.op, cardId: cardkit.cardId, elementId: cardkit.elementId, body: req.data });
+          if (this.cardkit) {
+            result = await this.cardkit(req, cardkit.op, { cardId: cardkit.cardId, elementId: cardkit.elementId });
+          } else if (this.cardkitResults.length) {
+            result = toResponse(this.cardkitResults.shift());
+          } else if (cardkit.op === "create") {
+            const created = this.cardkitCalls.filter(call => call.op === "create").length;
+            result = { body: { code: 0, data: { card_id: `card_${created}` } } };
+          } else {
+            result = { body: { code: 0, data: {} } };
+          }
+        } else if (path.endsWith("/tenant_access_token/internal")) {
           result = await this.token(req);
         } else if (path.endsWith("/bot/v3/info")) {
           result = await this.info();

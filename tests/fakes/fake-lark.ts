@@ -24,7 +24,7 @@ export class FakeLark {
   onError?: (error: Error) => void;
 
   readonly deps: FeishuDeps = {
-    createClient: () => ({
+    createClient: () => ({ ...this.#cardkitClient,
       request: async ({ method, url }) => {
         if (method !== "GET" || url !== "/open-apis/bot/v3/info") throw new Error("Unexpected request");
         if (this.botInfo instanceof Error) throw this.botInfo;
@@ -88,6 +88,32 @@ export class FakeLark {
 
   autoReady = true;
   readonly sockets: Parameters<FeishuDeps["createWSClient"]>[0][] = [];
+  readonly cardkitCalls: CardkitCall[] = [];
+  readonly cardkitResults: unknown[] = [];
+
+  get #cardkitClient(): Pick<Client, "cardkit"> {
+    return { cardkit: { v1: {
+      card: {
+        create: async ({ data }) => this.#cardkit("create", null, null, data),
+        update: async ({ path, data }) => this.#cardkit("update", path.card_id, null, data),
+        settings: async ({ path, data }) => this.#cardkit("settings", path.card_id, null, data),
+      },
+      cardElement: {
+        content: async ({ path, data }) => this.#cardkit("content", path.card_id, path.element_id, data),
+      },
+    } } };
+  }
+
+  #cardkit(op: CardkitOp, cardId: string | null, elementId: string | null, body: unknown) {
+    this.cardkitCalls.push({ op, cardId, elementId, body });
+    const result = this.cardkitResults.length
+      ? this.cardkitResults.shift()
+      : op === "create"
+      ? { code: 0, data: { card_id: `card_${this.cardkitCalls.filter(call => call.op === "create").length}` } }
+      : { code: 0, data: {} };
+    if (result instanceof Error) throw result;
+    return result;
+  }
 
   captureDelivery() {
     const dispatcher = this.#active;
@@ -128,3 +154,13 @@ export function wireMembership(eventType: MembershipType, eventId: string, chatI
     },
   };
 }
+
+// Keep this below line 65: the docs template references that createDispatcher line.
+type Client = ReturnType<FeishuDeps["createClient"]>;
+export type CardkitOp = "create" | "update" | "settings" | "content";
+export type CardkitCall = {
+  op: CardkitOp;
+  cardId: string | null;
+  elementId: string | null;
+  body: any;
+};
