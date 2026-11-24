@@ -12,29 +12,53 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function logInternal() {
+  try {
+    logDiagnostic("INTERNAL", { operation: "feishu.cardAction" });
+  } catch {
+    // Ignore diagnostic output failures so callbacks never reject.
+  }
+}
+
 function sanitizeResponse(raw: unknown): CardActionResponse {
   if (!isObject(raw)) return {};
   const out: CardActionResponse = {};
-  if (isObject(raw.toast)) {
-    const { type, content } = raw.toast;
-    if ((type === "info" || type === "error") && typeof content === "string") {
-      out.toast = { type, content };
+  const toast = raw.toast;
+  if (isObject(toast)) {
+    const type = toast.type;
+    if (type === "info" || type === "error") {
+      const content = toast.content;
+      if (typeof content === "string") {
+        out.toast = { type, content };
+      }
     }
   }
-  if (isObject(raw.card) && raw.card.type === "raw" && isObject(raw.card.data)) {
-    out.card = { type: "raw", data: raw.card.data };
+  const card = raw.card;
+  if (isObject(card)) {
+    const type = card.type;
+    if (type === "raw") {
+      const data = card.data;
+      if (isObject(data)) {
+        out.card = { type: "raw", data };
+      }
+    }
   }
   return out;
 }
 
 export function normalizeCardAction(raw: unknown): CardAction | null {
   if (!isObject(raw)) return null;
-  const src = isObject(raw.event) && !isObject(raw.operator) ? raw.event : raw;
-  const operator = isObject(src.operator) ? src.operator : null;
-  const action = isObject(src.action) ? src.action : null;
-  if (!operator || !action) return null;
+  const rawEvent = raw.event;
+  const rawOperator = raw.operator;
+  const useEvent = isObject(rawEvent) && !isObject(rawOperator);
+  const src = useEvent ? rawEvent : raw;
+  const operator = useEvent ? src.operator : rawOperator;
+  if (!isObject(operator)) return null;
+  const action = src.action;
+  if (!isObject(action)) return null;
   const operatorOpenId = nonEmptyString(operator.open_id);
-  const context = isObject(src.context) ? src.context : null;
+  const rawContext = src.context;
+  const context = isObject(rawContext) ? rawContext : null;
   const chatId = nonEmptyString(context?.open_chat_id ?? src.open_chat_id);
   const messageId = nonEmptyString(context?.open_message_id ?? src.open_message_id);
   if (!operatorOpenId || !chatId || !messageId) return null;
@@ -49,43 +73,63 @@ export function cardActionHandler(
   const budgetMs = opts?.budgetMs ?? CARD_ACTION_BUDGET_MS;
   return (raw: unknown): Promise<object> => {
     let action: CardAction | null;
-    let pending: Promise<CardActionResponse>;
     try {
       action = normalizeCardAction(raw);
-      if (!action) return Promise.resolve({});
-      pending = Promise.resolve(onAction(action));
     } catch {
-      logDiagnostic("INTERNAL", { operation: "feishu.cardAction" });
+      logInternal();
       return Promise.resolve({});
     }
+    if (!action) return Promise.resolve({});
     return new Promise<object>(resolve => {
       let settled = false;
+      let hasTimer = false;
       let timer: unknown;
+      const clearTimer = () => {
+        if (!hasTimer) return;
+        hasTimer = false;
+        try {
+          clock.clearTimeout(timer);
+        } catch {
+          // Ignore clock cleanup failures.
+        }
+      };
       const finish = (value: object) => {
         if (settled) return;
         settled = true;
-        try {
-          clock.clearTimeout(timer);
-        } finally {
-          resolve(value);
-        }
+        clearTimer();
+        resolve(value);
       };
-      timer = clock.setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        resolve({});
-      }, budgetMs);
+      try {
+        timer = clock.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          hasTimer = false;
+          resolve({});
+        }, budgetMs);
+        hasTimer = !settled;
+      } catch {
+        // Treat setTimeout failure as no timer and still await onAction.
+      }
+      let pending: Promise<CardActionResponse>;
+      try {
+        pending = Promise.resolve(onAction(action));
+      } catch {
+        logInternal();
+        finish({});
+        return;
+      }
       pending.then(
         value => {
+          if (settled) return;
           try {
             finish(sanitizeResponse(value));
           } catch {
-            if (!settled) logDiagnostic("INTERNAL", { operation: "feishu.cardAction" });
+            logInternal();
             finish({});
           }
         },
         () => {
-          if (!settled) logDiagnostic("INTERNAL", { operation: "feishu.cardAction" });
+          logInternal();
           finish({});
         },
       );
