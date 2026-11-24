@@ -71,19 +71,22 @@ function activeParts(kind: CardView["kind"], texts: StatusCardTexts): { label: s
 }
 
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
-  spinnerKey?: string | null; badgeKey?: string | null }): object {
+  spinnerKey?: string | null; badgeKey?: string | null; entity?: boolean; body?: string | null }): object {
   const config = { update_multi: true, width_mode: "compact" };
+  const entity = opts.entity === true;
   if (!isFinal(view.kind)) {
     const { label, detail, color } = activeParts(view.kind, opts.texts);
-    const tag = { tag: "markdown", text_size: "notation",
+    const tag: { tag: string; text_size: string; content: string; element_id?: string } = { tag: "markdown", text_size: "notation",
       content: "<text_tag color='" + color + "'>" + label + "</text_tag> " + detail };
+    if (entity) tag.element_id = "st";
     const spinnerKey = opts.spinnerKey ?? "";
-    const body = spinnerKey !== "" && view.kind !== "queued"
+    const body: { elements: object[] } = spinnerKey !== "" && view.kind !== "queued"
       ? { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
         { tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] },
         { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [tag] },
       ] }] }
       : { elements: [tag] };
+    if (entity && typeof opts.body === "string" && opts.body.trim() !== "") body.elements.push(bodyMarkdown(opts.body));
     return { schema: "2.0", config, body };
   }
   if (view.endedAt === null) throw new Error("INVALID_VIEW");
@@ -91,7 +94,7 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
   const icon = view.kind === "done" ? "✓" : view.kind === "stopped" ? "■" : "✕";
   const badgeKey = opts.badgeKey ?? "";
   const iconElement = badgeKey !== "" ? img(badgeKey, label) : plain(icon);
-  const body = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
+  const body: { padding: string; elements: object[] } = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
     horizontal_spacing: "8px", columns: [
       { tag: "column", width: "28px", vertical_align: "center", elements: [iconElement] },
       { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
@@ -101,7 +104,26 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
         ] },
       ] },
     ] }] };
+  if (entity && view.kind === "stopped" && typeof opts.body === "string" && opts.body.trim() !== "") {
+    body.elements.push(bodyMarkdown(opts.body));
+  }
   return { schema: "2.0", config, body };
+}
+
+function bodyMarkdown(content: string): object {
+  return { tag: "markdown", element_id: "body", text_size: "normal", content };
+}
+
+export function renderStatusLine(view: CardView, texts: StatusCardTexts): string {
+  if (isFinal(view.kind)) throw new Error("INVALID_VIEW");
+  const { label, detail, color } = activeParts(view.kind, texts);
+  return "<text_tag color='" + color + "'>" + label + "</text_tag> " + detail;
+}
+
+export function streamSettings(on: boolean, texts: StatusCardTexts): object {
+  if (!on) return { config: { streaming_mode: false } };
+  return { config: { streaming_mode: true, summary: { content: texts.cardWorking },
+    streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 2 }, print_strategy: "fast" } } };
 }
 
 export function statusCardUuid(jobId: string): string {
