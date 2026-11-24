@@ -34,8 +34,8 @@ function detailText(value: unknown): unknown {
 }
 
 function permissionDetail(detail: unknown, input: Record<string, unknown> | undefined): string | null {
-  const text = detailText(detail);
-  if (typeof text === "string") return text;
+  const text = nonEmptyString(detailText(detail));
+  if (text !== null) return text;
   if (!input) return null;
   try {
     return JSON.stringify(input)?.slice(0, 1500) ?? null;
@@ -49,8 +49,8 @@ function normalizePermission(value: unknown): PermissionRequest | null {
   if (!request) return null;
   const requestId = nonEmptyString(request.id);
   if (requestId === null) return null;
-  const { kind, name, title, description, detail, metadata, actions } = request;
-  const input = record(request.input);
+  const { kind, name, title, description, detail, metadata, actions, input: rawInput } = request;
+  const input = Array.isArray(rawInput) ? undefined : record(rawInput);
   const normalizedActions: PermissionRequest["actions"] = [];
   if (Array.isArray(actions)) {
     for (const value of actions) {
@@ -270,8 +270,21 @@ export function createAgentPort(conn: {
       }
     },
     async permissions(id, signal) {
-      const pending = (await within(ref(id).refresh(), timeout, signal))?.agent?.pendingPermissions;
-      return Array.isArray(pending) ? pending.map(normalizePermission).filter(request => request !== null) : [];
+      const snapshot = await within(ref(id).refresh(), timeout, signal);
+      const requests: PermissionRequest[] = [];
+      try {
+        const pending = snapshot?.agent?.pendingPermissions;
+        if (!Array.isArray(pending)) return [];
+        for (let index = 0; index < pending.length; index++) {
+          try {
+            const request = normalizePermission(pending[index]);
+            if (request !== null) requests.push(request);
+          } catch { /* Skip this unreadable request. */ }
+        }
+      } catch {
+        return [];
+      }
+      return requests;
     },
     async respondPermission(id, requestId, reply, signal) {
       try {
@@ -287,12 +300,14 @@ export function createAgentPort(conn: {
         await within(ref(id).respondToPermission({ requestId, response: reply }), timeout, signal);
         return { kind: "uncertain" };
       } catch (error) {
-        const message = record(error)?.message;
-        if (typeof message === "string") {
-          if (message.includes("No pending permission request")) return { kind: "gone" };
-          if (message.includes("question_answer_required")) return { kind: "invalid" };
-          if (message.includes("already being submitted")) return { kind: "busy" };
-        }
+        try {
+          const message = record(error)?.message;
+          if (typeof message === "string") {
+            if (message.includes("No pending permission request")) return { kind: "gone" };
+            if (message.includes("question_answer_required")) return { kind: "invalid" };
+            if (message.includes("already being submitted")) return { kind: "busy" };
+          }
+        } catch { /* An unreadable error message leaves the outcome uncertain. */ }
         return { kind: "uncertain" };
       }
     },

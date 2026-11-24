@@ -26,6 +26,7 @@ test("F5c-02 extracts the plan text and valid actions", async () => {
     actions: [
       { id: "reject", label: "Reject", behavior: "deny", variant: "danger" },
       { id: "bad", label: 1, behavior: "allow" },
+      { id: "maybe", label: "Maybe", behavior: "maybe" },
       { id: "implement", label: "Implement", behavior: "allow", intent: "implement" },
     ],
   }];
@@ -45,6 +46,7 @@ test("F5c-03 extracts questions and options in order", async () => {
       { question: "Q1", header: "H", options: [{ label: "A" }, { label: "B" }], multiSelect: false, allowOther: true },
       { question: "", header: "x" },
       { question: "Q3", options: ["C"], multiSelect: true },
+      { question: "Q4", multiSelect: "yes" },
     ] },
   }];
   const [request] = await fake.permissions("a");
@@ -52,6 +54,7 @@ test("F5c-03 extracts questions and options in order", async () => {
   assert.deepEqual(request.questions, [
     { header: "H", question: "Q1", options: ["A", "B"], multiSelect: false },
     { header: null, question: "Q3", options: ["C"], multiSelect: true },
+    { header: null, question: "Q4", options: [], multiSelect: false },
   ]);
 });
 
@@ -170,6 +173,23 @@ test("F5c-09 falls back to the public API after disabling wait", async () => {
     { agentId: "a", requestId: "r1", response: { behavior: "allow" }, via: "api" },
   ]);
   assert.deepEqual(await fake.permissions("a"), []);
+
+  const ref = fake.api.agents.ref;
+  const api = { agents: { ...fake.api.agents, ref: (id: string) => ({
+    ...ref(id),
+    respondToPermission: () => new Promise<void>(() => {}),
+  }) } };
+  const port = createAgentPort({ api, receiptsSupported: () => true }, { callTimeoutMs: 20 });
+  const watchdog = Promise.withResolvers<string>();
+  const timer = setTimeout(() => watchdog.resolve("response still pending"), 1000);
+  try {
+    assert.deepEqual(await Promise.race([
+      port.respondPermission("a", "r1", { behavior: "allow" }),
+      watchdog.promise,
+    ]), { kind: "uncertain" });
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 test("F5c-10 propagates refresh failure and timeout", async () => {
@@ -216,4 +236,52 @@ test("F5c-11 forwards the daemon permission response with the original arguments
   const reply = { behavior: "allow" as const, selectedActionId: "implement", updatedInput: { answers: { Q1: "A" } } };
   assert.equal(await conn.respondAndWait("a", "r1", reply, 15000), result);
   assert.deepEqual(calls, [["a", "r1", reply, 15000]]);
+});
+
+test("F5c-13 isolates property reads that throw", async t => {
+  await t.test("skips the failing item and keeps the next request", async () => {
+    const fake = new FakePaseo();
+    fake.pendingPermissions = [
+      { id: "r1", get title() { throw Error("title getter"); } },
+      { id: "r2", title: "Ready" },
+    ];
+    assert.deepEqual((await fake.permissions("a")).map(request => request.requestId), ["r2"]);
+  });
+
+  await t.test("returns an empty list when pendingPermissions cannot be read", async () => {
+    const fake = new FakePaseo();
+    const ref = fake.api.agents.ref;
+    const api = { agents: { ...fake.api.agents, ref: (id: string) => ({
+      ...ref(id),
+      refresh: async () => ({ agent: {
+        get pendingPermissions() { throw Error("pendingPermissions getter"); },
+      } }),
+    }) } } as typeof fake.api;
+    const port = createAgentPort({ api, receiptsSupported: () => true });
+    assert.deepEqual(await port.permissions("a"), []);
+  });
+
+  await t.test("returns uncertain when the error message cannot be read", async () => {
+    const fake = new FakePaseo();
+    const port = createAgentPort({
+      api: fake.api,
+      receiptsSupported: () => true,
+      async respondAndWait() { throw { get message() { throw Error("message getter"); } }; },
+    });
+    assert.deepEqual(await port.respondPermission("a", "r1", { behavior: "allow" }), { kind: "uncertain" });
+  });
+});
+
+test("F5c-14 uses object input when detail text is empty", async () => {
+  const fake = new FakePaseo();
+  fake.pendingPermissions = [{ id: "r1", detail: { type: "shell", command: "" }, input: { a: 1 } }];
+  const [request] = await fake.permissions("a");
+  assert.equal(request.detail, '{"a":1}');
+});
+
+test("F5c-15 does not serialize array input as detail", async () => {
+  const fake = new FakePaseo();
+  fake.pendingPermissions = [{ id: "r1", input: [1] }];
+  const [request] = await fake.permissions("a");
+  assert.equal(request.detail, null);
 });
