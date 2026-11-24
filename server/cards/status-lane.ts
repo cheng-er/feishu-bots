@@ -157,18 +157,23 @@ export function createStatusLane(deps: StatusLaneDeps) {
       : rawStep;
   }
 
-  async function recheck(jobId: string, expected: "create" | "patch"): Promise<JobContext | null> {
-    if (!active()) return null;
+  type RecheckResult = { ok: true; ctx: JobContext } | { ok: false; abandon?: JobContext };
+
+  function recheckSync(jobId: string, expected: "create" | "patch"): RecheckResult {
+    if (!active()) return { ok: false };
     const latest = readContext(jobId);
-    if (!latest) return null;
+    if (!latest || !active()) return { ok: false };
     const step = decideStep(latest);
-    if (step.kind === expected) return latest;
-    if (step.kind === "abandon") {
-      await writeCard(jobId, core.applyCardStep(latest.job.card, "abandon", null, latest.view, latest.now));
-    } else if (step.kind === "wait") {
-      scheduleWait(jobId, step.at, latest.now);
+    if (step.kind === expected) return { ok: true, ctx: latest };
+    if (step.kind === "abandon") return { ok: false, abandon: latest };
+    if (step.kind === "wait") scheduleWait(jobId, step.at, latest.now);
+    return { ok: false };
+  }
+
+  async function abandonChecked(jobId: string, check: { abandon?: JobContext }): Promise<void> {
+    if (check.abandon) {
+      await writeCard(jobId, core.applyCardStep(check.abandon.job.card, "abandon", null, check.abandon.view, check.abandon.now));
     }
-    return null;
   }
 
   async function runCreate(jobId: string, initialCtx: JobContext): Promise<void> {
@@ -181,18 +186,26 @@ export function createStatusLane(deps: StatusLaneDeps) {
     let spinnerKey: string | null = fetchedSpinner ? await images.spinner() : null;
     if (!active()) return;
     await waitForSlot();
-    let latest = await recheck(jobId, "create");
-    if (!latest) return;
+    let check = recheckSync(jobId, "create");
+    if (!check.ok) {
+      await abandonChecked(jobId, check);
+      return;
+    }
 
-    if (latest.view.kind !== "queued" && !fetchedSpinner) {
+    if (check.ctx.view.kind !== "queued" && !fetchedSpinner) {
       fetchedSpinner = true;
       spinnerKey = await images.spinner();
       if (!active()) return;
       await waitForSlot();
-      latest = await recheck(jobId, "create");
-      if (!latest) return;
+      check = recheckSync(jobId, "create");
+      if (!check.ok) {
+        await abandonChecked(jobId, check);
+        return;
+      }
     }
 
+    // Stay synchronous from the final active/context/step check into the channel call.
+    const latest = check.ctx;
     const payload = core.renderStatusCard(latest.view, {
       texts: deps.texts(),
       timeZone: deps.timeZone,
@@ -224,12 +237,16 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
     if (!active()) return;
     await waitForSlot();
-    let latest = await recheck(jobId, "patch");
-    if (!latest || !latest.job.card?.messageId) return;
+    let check = recheckSync(jobId, "patch");
+    if (!check.ok) {
+      await abandonChecked(jobId, check);
+      return;
+    }
+    if (!check.ctx.job.card?.messageId) return;
 
-    const latestBadge = core.badgeFor(latest.view.kind);
+    const latestBadge = core.badgeFor(check.ctx.view.kind);
     const needsBadge = latestBadge !== null && latestBadge !== badgeKind;
-    const needsSpinner = latestBadge === null && latest.view.kind !== "queued" && !fetchedSpinner;
+    const needsSpinner = latestBadge === null && check.ctx.view.kind !== "queued" && !fetchedSpinner;
     if (needsBadge || needsSpinner) {
       if (latestBadge) {
         badgeKind = latestBadge;
@@ -240,10 +257,16 @@ export function createStatusLane(deps: StatusLaneDeps) {
       }
       if (!active()) return;
       await waitForSlot();
-      latest = await recheck(jobId, "patch");
-      if (!latest || !latest.job.card?.messageId) return;
+      check = recheckSync(jobId, "patch");
+      if (!check.ok) {
+        await abandonChecked(jobId, check);
+        return;
+      }
+      if (!check.ctx.job.card?.messageId) return;
     }
 
+    // Stay synchronous from the final active/context/step check into the channel call.
+    const latest = check.ctx;
     const finalBadge = core.badgeFor(latest.view.kind);
     const payload = core.renderStatusCard(latest.view, {
       texts: deps.texts(),
@@ -252,7 +275,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       badgeKey: finalBadge ? badgeKey : null,
     });
     recordCall();
-    const result = await deps.channel.patchCard(latest.job.card.messageId, payload);
+    const result = await deps.channel.patchCard(latest.job.card!.messageId!, payload);
     if (!active()) return;
     if (result.kind !== "sent") reportSendFailure(result, "statusCard.patch");
 
