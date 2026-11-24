@@ -1,4 +1,5 @@
 import { UserFacingError } from "./errors.ts";
+import { BINDING_LIMIT, bindingSlotsUsed, hasGroupCreationReservation, inFlightGroupCreationForApp } from "./group-create.ts";
 import type { Binding, Pairing, PairLock, PluginState } from "../../shared/state.ts";
 import type { Mention, NormalizedMessage } from "./types.ts";
 
@@ -44,6 +45,7 @@ export function prunePairing(state: PluginState, now: string): PluginState {
 }
 
 export function addPairing(state: PluginState, input: Pick<Pairing, "agentId" | "codeHash">, now: string): PluginState {
+  if (hasGroupCreationReservation(state, input.agentId)) throw new UserFacingError("F6_ACTIVE");
   const next = prunePairing(state, now);
   const pairings = next.pairings.filter(p => p.agentId !== input.agentId);
   if (pairings.some(p => p.codeHash === input.codeHash)) throw new Error("DUPLICATE_CODE");
@@ -65,7 +67,7 @@ export function removeBinding(state: PluginState, chatId: string): { state: Plug
 
 export type PairInput = Pick<NormalizedMessage, "chatId" | "senderOpenId" | "senderType"> & { candidateHash: string | null };
 export type Outcome = { kind: "pass" }
-  | { kind: "rejected"; reason: "LOCKED" | "CHAT_TAKEN" | "BINDING_LIMIT" | "LOCKED_NOW" | "INVALID" }
+  | { kind: "rejected"; reason: "LOCKED" | "CHAT_TAKEN" | "BINDING_LIMIT" | "LOCKED_NOW" | "INVALID" | "F6_ACTIVE" }
   | { kind: "paired"; agentId: string; chatId: string; previous: Binding | null };
 
 // Select among the existing entries so the newly attempted chat retains its first failure.
@@ -80,8 +82,15 @@ function evictionChat(locks: PairLock[]): string {
 export function attemptPairing(state: PluginState, input: PairInput, now: string): { state: PluginState; outcome: Outcome } {
   const { chatId, senderOpenId, senderType, candidateHash } = input;
   if (senderType !== "user" || candidateHash === null) return { state, outcome: { kind: "pass" } };
+  if (state.f6AppId !== null && inFlightGroupCreationForApp(state, state.f6AppId)?.chatId === chatId) {
+    return { state, outcome: { kind: "rejected", reason: "F6_ACTIVE" } };
+  }
 
   const next = prunePairing(state, now);
+  const match = next.pairings.find(p => p.codeHash === candidateHash);
+  if (match && hasGroupCreationReservation(state, match.agentId)) {
+    return { state, outcome: { kind: "rejected", reason: "F6_ACTIVE" } };
+  }
   const binding = next.bindings.find(b => b.chatId === chatId);
   const isOwner = binding?.ownerOpenId === senderOpenId;
   const lock = next.pairLocks.find(entry => entry.chatId === chatId);
@@ -89,12 +98,11 @@ export function attemptPairing(state: PluginState, input: PairInput, now: string
     return { state: next, outcome: isOwner ? { kind: "pass" } : { kind: "rejected", reason: "LOCKED" } };
   }
 
-  const match = next.pairings.find(p => p.codeHash === candidateHash);
   if (match) {
     const { agentId } = match;
     if (binding && binding.agentId !== agentId) return { state: next, outcome: { kind: "rejected", reason: "CHAT_TAKEN" } };
     const previous = next.bindings.find(b => b.agentId === agentId) ?? null;
-    if (!previous && !binding && next.bindings.length >= 500) {
+    if (!previous && !binding && bindingSlotsUsed(next) >= BINDING_LIMIT) {
       return { state: next, outcome: { kind: "rejected", reason: "BINDING_LIMIT" } };
     }
     const bindings = next.bindings.filter(b => b.agentId !== agentId && b.chatId !== chatId);

@@ -23,3 +23,9 @@ export { APPROVAL_MAX_FAILURES, APPROVAL_RATE_LIMIT_MIN_MS, APPROVAL_TITLE_MAX, 
   approvalChoices, newApproval, renderApprovalCard, judgeAction, markApprovalSent, markAnswering,
   applyRespond, reconcileApprovals } from "./approval.ts";
 export type { ApprovalTexts, ActionVerdict } from "./approval.ts";
+export { F6_GROUP_NAME_MAX, F6_HINT_SUPPRESSION_MS, F6_DEDUP_WINDOW_MS, F6_REPLAY_MARGIN_MS,
+  F6_OPERATION_LIMIT, F6_RATE_LIMIT_DEFAULT_MS, BINDING_LIMIT, isGroupCreationInFlight,
+  inFlightGroupCreationForApp, hasGroupCreationReservation, bindingSlotsUsed, groupCreationName,
+  startGroupCreation, groupCreationRetryMode, retryGroupCreation, abandonGroupCreation,
+  markGroupCreationForReview, applyGroupCreateResult, applyGroupMemberResult, suppressUnboundHint } from "./group-create.ts";
+export type { StartGroupCreationInput, GroupCreationAction, GroupCreationRetryMode, GroupCreationChange } from "./group-create.ts";
