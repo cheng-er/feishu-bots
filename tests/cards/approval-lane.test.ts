@@ -736,3 +736,315 @@ test("F5e-13 does nothing when isActive returns false", async t => {
   assert.equal(f.pt.calls.length, 0);
   assert.equal(f.get(apOpen.id)?.state, "open");
 });
+
+
+test("F5e-15 late sendCard cannot overwrite reconciled elsewhere approval or concurrent job updates", async t => {
+  const f = await setup(t);
+  const target = makeApproval(f.clock);
+  const other = makeApproval(f.clock, { id: "ap_000000000000000000000098", requestId: "other" });
+  await f.put(target, other);
+  const held = Promise.withResolvers<SendResult>();
+  f.ch.sendQueue.push(held.promise);
+
+  let expected!: ReturnType<typeof f.store.get>;
+  try {
+    f.lane.kick(target.id);
+    await f.until(() => f.ch.sendCalls().length === 1, "sendCard held");
+    await f.lane.reconcile(target.agentId, [other.requestId]);
+    await f.store.update(draft => {
+      draft.approvals[1].title = "concurrent update";
+      draft.approvals[1].state = "open";
+      draft.approvals[1].messageId = "m_other";
+      draft.jobs.push({
+        id: "job_1",
+        chatId: "chat_1",
+        agentId: "agent_1",
+        text: "concurrent job",
+        dispatch: "pending",
+        createdAt: f.clock.now(),
+        after: null,
+        reply: null,
+        card: null,
+      });
+    });
+    expected = f.store.get();
+  } finally {
+    held.resolve({ kind: "sent", messageId: "m_late" });
+  }
+
+  f.lane.kick(other.id);
+  await f.until(() => f.ch.patchCalls().length === 1, "queue drained past late send");
+  const actual = f.store.get();
+  assert.equal(actual.approvals[0].state, "elsewhere");
+  assert.equal(actual.approvals[0].messageId, null);
+  assert.deepEqual(actual.approvals[0], expected.approvals[0]);
+  assert.deepEqual(actual.approvals[1], expected.approvals[1]);
+  assert.deepEqual(actual.jobs, expected.jobs);
+});
+
+test("F5e-16 accept with missing id does not call store.update or create state.json", async t => {
+  const { access } = await import("node:fs/promises");
+  const f = await setup(t);
+  const statePath = join(f.root, "state.json");
+  await assert.rejects(access(statePath), { code: "ENOENT" });
+
+  let updateCalls = 0;
+  const origUpdate = f.store.update.bind(f.store);
+  f.store.update = mutator => {
+    updateCalls++;
+    return origUpdate(mutator);
+  };
+
+  try {
+    assert.deepEqual(await f.lane.accept("ap_missing", "allow"), {
+      toast: { type: "error", content: f.logic.staleText() },
+    });
+    assert.equal(updateCalls, 0);
+    assert.equal(f.pt.calls.length, 0);
+    await assert.rejects(access(statePath), { code: "ENOENT" });
+  } finally {
+    f.store.update = origUpdate;
+  }
+});
+
+test("F5e-17 uncertain submission followed by resolved on attempt two transitions to answered", async t => {
+  const f = await setup(t);
+  const a = makeApproval(f.clock, {
+    id: "ap_000000000000000000000102",
+    state: "answering",
+    chosen: "allow",
+    messageId: "m_second",
+  });
+  await f.put(a);
+  f.pt.queue.push({ kind: "uncertain" }, { kind: "resolved" });
+
+  f.lane.resume();
+  await f.until(() => f.get(a.id)?.attempts === 1, "uncertain persisted");
+  assert.equal(f.pt.calls.length, 1);
+
+  await f.flush(999);
+  assert.equal(f.pt.calls.length, 1);
+  await f.flush(1);
+  await f.until(() => f.get(a.id)?.state === "answered" && f.ch.patchCalls().length === 2, "resolved on attempt two");
+  assert.equal(f.pt.calls.length, 2);
+  assert.deepEqual(f.ch.patchCalls()[1].args, ["m_second", f.logic.render(f.get(a.id)!)]);
+});
+
+test("F5e-18 resume honors persisted future nextAt on answering and ignores repeated resume or kick", async t => {
+  const f = await setup(t);
+  const a = makeApproval(f.clock, {
+    id: "ap_000000000000000000000103",
+    state: "answering",
+    chosen: "allow",
+    attempts: 1,
+    nextAt: addMs(f.clock.now(), 1000),
+    messageId: "m_resumed",
+  });
+  await f.put(a);
+  f.pt.queue.push({ kind: "uncertain" }, { kind: "resolved" });
+
+  f.lane.resume();
+  f.lane.resume();
+  f.lane.resume();
+  f.lane.kick(a.id);
+  await f.flush(999);
+  assert.equal(f.pt.calls.length, 0);
+
+  await f.flush(1);
+  await f.until(() => f.pt.calls.length === 1 && f.get(a.id)?.attempts === 2, "submitted at persisted nextAt");
+
+  f.lane.resume();
+  f.lane.resume();
+  f.lane.kick(a.id);
+  await f.flush(2999);
+  assert.equal(f.pt.calls.length, 1);
+
+  await f.flush(1);
+  await f.until(() => f.pt.calls.length === 2 && f.get(a.id)?.state === "answered", "resolved on second retry");
+});
+
+test("F5e-19 busy retries every 2000ms up to 5 times, stops with zero timers, and resets count on non-busy", async t => {
+  await t.test("stops after initial attempt plus 5 busy retries every 2000ms", async st => {
+    const f = await setup(st);
+    const a = makeApproval(f.clock, {
+      id: "ap_000000000000000000000104",
+      state: "answering",
+      chosen: "allow",
+      messageId: "m_busy",
+    });
+    await f.put(a);
+    let completedUpdates = 0;
+    const origUpdate = f.store.update.bind(f.store);
+    f.store.update = async mutator => {
+      const res = await origUpdate(mutator);
+      completedUpdates++;
+      return res;
+    };
+    for (let i = 0; i < 7; i++) f.pt.queue.push({ kind: "busy" });
+
+    f.lane.resume();
+    await f.until(() => completedUpdates === 1 && f.clock.hasTimerAt(f.pt.calls[0].at + 2000), "initial submission");
+
+    for (let retry = 1; retry <= 5; retry++) {
+      await f.flush(1999);
+      assert.equal(f.pt.calls.length, retry);
+      await f.flush(1);
+      await f.until(() => completedUpdates === retry + 1, "busy retry " + retry);
+      if (retry < 5) {
+        assert.ok(f.clock.hasTimerAt(f.pt.calls[retry].at + 2000));
+      }
+    }
+
+    await f.flush();
+    assert.equal(f.pt.calls.length, 6);
+    assert.equal(f.clock.pending, 0);
+    assert.equal(f.get(a.id)?.state, "answering");
+
+    await f.flush(60_000);
+    assert.equal(f.pt.calls.length, 6);
+    assert.equal(f.clock.pending, 0);
+  });
+
+  await t.test("busy followed by resolved transitions to answered", async st => {
+    const f = await setup(st);
+    const a = makeApproval(f.clock, {
+      id: "ap_000000000000000000000105",
+      state: "answering",
+      chosen: "allow",
+      messageId: "m_busy_ok",
+    });
+    await f.put(a);
+    f.pt.queue.push({ kind: "busy" }, { kind: "resolved" });
+
+    f.lane.resume();
+    await f.until(() => f.pt.calls.length === 1 && f.clock.hasTimerAt(f.pt.calls[0].at + 2000), "initial busy call");
+    await f.flush(1999);
+    assert.equal(f.pt.calls.length, 1);
+    await f.flush(1);
+    await f.until(() => f.get(a.id)?.state === "answered" && f.ch.patchCalls().length === 2, "resolved after busy");
+    assert.equal(f.pt.calls.length, 2);
+    assert.deepEqual(f.ch.patchCalls()[1].args, ["m_busy_ok", f.logic.render(f.get(a.id)!)]);
+  });
+
+  await t.test("non-busy result resets consecutive busy retry counter", async st => {
+    const f = await setup(st);
+    const a = makeApproval(f.clock, {
+      id: "ap_000000000000000000000106",
+      state: "answering",
+      chosen: "allow",
+      messageId: "m_busy_reset",
+    });
+    await f.put(a);
+    f.pt.queue.push(
+      { kind: "busy" },
+      { kind: "busy" },
+      { kind: "busy" },
+      { kind: "uncertain" },
+      { kind: "busy" },
+      { kind: "busy" },
+      { kind: "busy" },
+      { kind: "busy" },
+      { kind: "busy" },
+      { kind: "resolved" },
+    );
+
+    f.lane.resume();
+    await f.until(() => f.pt.calls.length === 1 && f.clock.hasTimerAt(f.pt.calls[0].at + 2000), "initial busy");
+    for (let i = 1; i <= 2; i++) {
+      await f.flush(2000);
+      await f.until(() => f.pt.calls.length === i + 1 && f.clock.hasTimerAt(f.pt.calls[i].at + 2000), "busy " + (i + 1));
+    }
+    await f.flush(2000);
+    await f.until(() => f.pt.calls.length === 4 && f.get(a.id)?.attempts === 1, "uncertain after 3 busy");
+
+    await f.flush(1000);
+    await f.until(() => f.pt.calls.length === 5 && f.clock.hasTimerAt(f.pt.calls[4].at + 2000), "first busy after uncertain");
+    for (let i = 1; i <= 4; i++) {
+      await f.flush(2000);
+      await f.until(() => f.pt.calls.length === 5 + i && f.clock.hasTimerAt(f.pt.calls[4 + i].at + 2000), "post-reset busy " + i);
+    }
+    await f.flush(2000);
+    await f.until(() => f.get(a.id)?.state === "answered", "answered after counter reset");
+    assert.equal(f.pt.calls.length, 10);
+  });
+});
+
+test("F5e-20 logs create diagnostics for non-terminal failures and uses separate approvalCard.dropped operation", async t => {
+  await t.test("rate_limited then unknown x3 emits both FEISHU_RATE_LIMIT and approvalCard.dropped FEISHU_REJECTED", async st => {
+    const warn = st.mock.method(console, "warn", () => {});
+    const f = await setup(st);
+    const a = makeApproval(f.clock, { id: "ap_000000000000000000000107" });
+    await f.put(a);
+    f.ch.sendQueue.push(
+      { kind: "rate_limited", retryAfterMs: null },
+      { kind: "unknown" },
+      { kind: "unknown" },
+      { kind: "unknown" },
+    );
+
+    f.lane.kick(a.id);
+    await f.until(() => f.get(a.id)?.nextAt === addMs(f.clock.now(), 5000), "rate-limit persisted");
+    await f.flush(5000);
+    await f.until(() => f.get(a.id)?.attempts === 1, "unknown 1");
+    await f.flush(1000);
+    await f.until(() => f.get(a.id)?.attempts === 2, "unknown 2");
+    await f.flush(3000);
+    await f.until(() => f.dropped.length === 1, "dropped");
+
+    assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+      ["FEISHU_RATE_LIMIT", { operation: "approvalCard.create" }],
+      ["FEISHU_REJECTED", { operation: "approvalCard.dropped" }],
+    ]);
+  });
+
+  await t.test("non-terminal unknown and rejected emit approvalCard.create diagnostics with 5-minute cooldown", async st => {
+    const warn = st.mock.method(console, "warn", () => {});
+    const f1 = await setup(st);
+    const a1 = makeApproval(f1.clock, { id: "ap_000000000000000000000108" });
+    await f1.put(a1);
+    f1.ch.sendQueue.push({ kind: "unknown" }, { kind: "unknown" }, { kind: "unknown" });
+
+    f1.lane.kick(a1.id);
+    await f1.until(() => f1.get(a1.id)?.attempts === 1, "first unknown");
+    assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+      ["FEISHU_UNAVAILABLE", { operation: "approvalCard.create" }],
+    ]);
+
+    await f1.flush(1000);
+    await f1.until(() => f1.get(a1.id)?.attempts === 2, "second unknown");
+    assert.equal(warn.mock.calls.length, 1);
+
+    await f1.flush(3000);
+    await f1.until(() => f1.dropped.length === 1, "dropped after 3 unknowns");
+    assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+      ["FEISHU_UNAVAILABLE", { operation: "approvalCard.create" }],
+      ["FEISHU_REJECTED", { operation: "approvalCard.dropped" }],
+    ]);
+
+    warn.mock.resetCalls();
+    const f2 = await setup(st);
+    const origMarkSent = f2.logic.markSent;
+    f2.logic.markSent = (approval, result, now) => {
+      if (result.kind === "rejected" && approval.attempts === 0) {
+        return { ...approval, attempts: 1, nextAt: addMs(now, 1000) };
+      }
+      return origMarkSent(approval, result, now);
+    };
+    const a2 = makeApproval(f2.clock, { id: "ap_000000000000000000000109" });
+    await f2.put(a2);
+    f2.ch.sendQueue.push({ kind: "rejected", code: "FEISHU_1" }, { kind: "rejected", code: "FEISHU_1" });
+
+    f2.lane.kick(a2.id);
+    await f2.until(() => f2.get(a2.id)?.attempts === 1, "first non-terminal rejected");
+    assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+      ["FEISHU_REJECTED", { operation: "approvalCard.create" }],
+    ]);
+
+    await f2.flush(1000);
+    await f2.until(() => f2.dropped.length === 1, "dropped on second rejected");
+    assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+      ["FEISHU_REJECTED", { operation: "approvalCard.create" }],
+      ["FEISHU_REJECTED", { operation: "approvalCard.dropped" }],
+    ]);
+  });
+});

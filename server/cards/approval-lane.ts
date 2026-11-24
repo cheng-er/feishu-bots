@@ -43,6 +43,8 @@ export const APPROVAL_PATCH_MAX_FAILURES = 3;
 
 const DIAG_COOLDOWN_MS = 300_000;
 const PATCH_RETRY_BASE_MS = 1000;
+const BUSY_RETRY_MS = 2000;
+const BUSY_MAX_RETRIES = 5;
 
 /** Serial lane that sends and patches approval cards and forwards responses to Paseo. */
 export function createApprovalLane(deps: ApprovalLaneDeps): {
@@ -59,6 +61,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   const shown = new Map<string, string>();
   const patchFailures = new Map<string, number>();
   const lastDiag = new Map<string, number>();
+  const busyRetries = new Map<string, number>();
   const laneAbort = new AbortController();
   let stopped = false;
   let kickTimer: unknown | undefined;
@@ -183,10 +186,10 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       shown.set(id, JSON.stringify(deps.logic.render(written)));
       patchFailures.delete(id);
     } else if (written.state === "sending") {
-      if (result.kind === "rate_limited") reportFailure(result, "approvalCard.create");
+      if (result.kind !== "sent") reportFailure(result, "approvalCard.create");
       scheduleKickAt(id, written.nextAt, deps.clock.now());
     } else if (written.state === "dropped") {
-      reportDiag("FEISHU_REJECTED", "approvalCard.create");
+      reportDiag("FEISHU_REJECTED", "approvalCard.dropped");
       deps.onDropped?.(written);
     } else if (result.kind !== "sent") {
       reportFailure(result, "approvalCard.create");
@@ -295,6 +298,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
         result = { kind: "uncertain" };
       }
       if (!active()) return;
+      if (result.kind !== "busy") busyRetries.delete(id);
 
       const beforeWrite = findApproval(id);
       if (!beforeWrite || beforeWrite.state !== "answering" || beforeWrite.chosen !== expectedChosen) return;
@@ -309,8 +313,16 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
 
       kick(id);
       if (written.state === "answering") {
-        const delay = Date.parse(written.nextAt) - nowMs();
-        if (result.kind !== "busy" || delay > 0) {
+        if (result.kind === "busy") {
+          const retries = (busyRetries.get(id) ?? 0) + 1;
+          if (retries <= BUSY_MAX_RETRIES) {
+            busyRetries.set(id, retries);
+            scheduleRespondIn(id, BUSY_RETRY_MS);
+          } else {
+            busyRetries.delete(id);
+          }
+        } else {
+          const delay = Date.parse(written.nextAt) - nowMs();
           scheduleRespondIn(id, Math.max(0, delay));
         }
       }
@@ -328,11 +340,24 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     responding.set(id, task);
   }
 
+  function resumeRespond(approval: Approval): void {
+    if (!active() || responding.has(approval.id) || respondTimers.has(approval.id)) return;
+    const delay = Date.parse(approval.nextAt) - nowMs();
+    if (delay > 0) {
+      scheduleRespondIn(approval.id, delay);
+    } else {
+      startRespond(approval.id, false);
+    }
+  }
+
   async function accept(approvalId: string, choiceId: string): Promise<CardActionResponse> {
     if (!active()) {
       return { toast: { type: "error", content: deps.logic.staleText() } };
     }
     try {
+      if (!findApproval(approvalId)) {
+        return { toast: { type: "error", content: deps.logic.staleText() } };
+      }
       const updated = await updateApproval(approvalId, current => deps.logic.markAnswering(current, choiceId));
       if (!updated || !active()) {
         return { toast: { type: "error", content: deps.logic.staleText() } };
@@ -373,7 +398,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       if (approval.state === "sending" || approval.state === "open") {
         kick(approval.id);
       } else if (approval.state === "answering") {
-        startRespond(approval.id, false);
+        resumeRespond(approval);
       }
     }
   }
@@ -390,6 +415,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     for (const timer of respondTimers.values()) deps.clock.clearTimeout(timer);
     respondTimers.clear();
     queue.clear();
+    busyRetries.clear();
     laneAbort.abort();
     const inflight: Promise<unknown>[] = [...responding.values()];
     if (running) inflight.push(running);
