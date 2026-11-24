@@ -295,24 +295,30 @@ test("F5a-14 reconcileApprovals closes records that are no longer pending", () =
     approvalOf({ id: "ap_6", requestId: "r6", state: "open", agentId: "other", messageId: "m6",
       attempts: 2, nextAt: plus(5000), note: null }),
   ];
+  const before = structuredClone(list);
+  const expected = [
+    { ...before[0], state: "elsewhere" },
+    { ...before[1], state: "elsewhere" },
+    { ...before[2], state: "answered" },
+    { ...before[3] },
+    { ...before[4] },
+    { ...before[5] },
+  ];
   const closed = reconcileApprovals(list, "ag", []);
   assert.deepEqual(closed.map(approval => approval.state),
     ["elsewhere", "elsewhere", "answered", "answered", "elsewhere", "open"]);
-  const expected = [
-    { ...list[0], state: "elsewhere" },
-    { ...list[1], state: "elsewhere" },
-    { ...list[2], state: "answered" },
-    { ...list[3] },
-    { ...list[4] },
-    { ...list[5] },
-  ];
+  assert.deepEqual(closed, expected);
+  assert.deepEqual(list, before);
   closed.forEach((approval, index) => assert.deepEqual(approval, expected[index]));
   assert.equal(closed[5].note, null);
   assert.equal(closed[5].attempts, 2);
   assert.equal(closed[5].nextAt, plus(5000));
   assert.notEqual(closed, list);
-  assert.deepEqual(reconcileApprovals(list, "ag", list.map(approval => approval.requestId)), list);
-  assert.notEqual(reconcileApprovals(list, "ag", list.map(approval => approval.requestId)), list);
+
+  const retained = reconcileApprovals(list, "ag", before.map(approval => approval.requestId));
+  assert.deepEqual(retained, before);
+  assert.deepEqual(list, before);
+  assert.notEqual(retained, list);
 });
 
 test("F5a-15 no function mutates its inputs", () => {
