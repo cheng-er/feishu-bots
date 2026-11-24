@@ -36,7 +36,11 @@ test("F5f-01 start registers card.action.trigger and returns handler response", 
     },
   );
 
-  const result = await fake.invoke(wireCardAction({ fb: 1 }));
+  const raw = wireCardAction({ fb: 1 });
+  assert.deepEqual(raw.event.context, { open_chat_id: "chat", open_message_id: "om_1" });
+  assert.equal(Object.hasOwn(raw.event, "open_chat_id"), false);
+  assert.equal(Object.hasOwn(raw.event, "open_message_id"), false);
+  const result = await fake.invoke(raw);
   assert.deepEqual(received, [
     { operatorOpenId: "owner", chatId: "chat", messageId: "om_1", value: { fb: 1 } },
   ]);
