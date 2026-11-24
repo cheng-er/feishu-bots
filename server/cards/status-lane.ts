@@ -1,7 +1,8 @@
 import * as core from "../core/index.ts";
 import type { ErrorCode } from "../core/errors.ts";
-import { applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor,
-  SEQUENCE_BUMP, STREAM_OFF_MS, type StreamMemory, type StreamOp } from "../core/stream-card.ts";
+import {
+  applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor, SEQUENCE_BUMP, STREAM_OFF_MS, type StreamMemory, type StreamOp,
+} from "../core/stream-card.ts";
 import type { AgentProgress, CardkitResult, EntityResult, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
@@ -14,24 +15,9 @@ const RATE_MAX_CALLS = 5;
 const DIAG_COOLDOWN_MS = 300_000;
 const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "failed"]);
 
-function isFinal(kind: CardView["kind"]): boolean {
-  return FINAL_KINDS.has(kind);
-}
-
 function sameView(a: CardView | null, b: CardView | null): boolean {
   if (a === null || b === null) return a === b;
   return a.kind === b.kind && a.endedAt === b.endedAt;
-}
-
-export interface StatusChannel {
-  sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult>;
-  patchCard(messageId: string, card: object): Promise<SendResult>;
-  uploadImage(bytes: Uint8Array, name: string): Promise<string | null>;
-  createCardEntity?(card: object): Promise<EntityResult>;
-  sendCardEntity?(chatId: string, cardId: string, uuid: string): Promise<SendResult>;
-  updateCardEntity?(cardId: string, card: object, sequence: number): Promise<CardkitResult>;
-  streamCardContent?(cardId: string, elementId: string, content: string, sequence: number): Promise<CardkitResult>;
-  setCardStreaming?(cardId: string, settings: object, sequence: number): Promise<CardkitResult>;
 }
 
 export interface StatusLaneDeps {
@@ -51,9 +37,6 @@ interface JobContext {
   now: string;
   view: CardView;
 }
-
-type StreamRequest = Exclude<StreamOp, { kind: "none" | "wait" }>;
-type LaneStreamMemory = StreamMemory & { nextSequenceAt?: string };
 
 /** Independent serial lane that creates and patches best-effort Feishu status cards. */
 export function createStatusLane(deps: StatusLaneDeps) {
@@ -176,7 +159,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
   function decideStep(ctx: JobContext): core.CardStep {
     const rawStep = core.nextCardStep(ctx.job, ctx.view, ctx.now);
     const uncreated = ctx.job.card === null || ctx.job.card.messageId === null;
-    return isFinal(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))
+    return FINAL_KINDS.has(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))
       ? { kind: "abandon" as const }
       : rawStep;
   }
@@ -546,3 +529,17 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
   return { kick, stop };
 }
+
+export interface StatusChannel {
+  sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult>;
+  patchCard(messageId: string, card: object): Promise<SendResult>;
+  uploadImage(bytes: Uint8Array, name: string): Promise<string | null>;
+  createCardEntity?(card: object): Promise<EntityResult>;
+  sendCardEntity?(chatId: string, cardId: string, uuid: string): Promise<SendResult>;
+  updateCardEntity?(cardId: string, card: object, sequence: number): Promise<CardkitResult>;
+  streamCardContent?(cardId: string, elementId: string, content: string, sequence: number): Promise<CardkitResult>;
+  setCardStreaming?(cardId: string, settings: object, sequence: number): Promise<CardkitResult>;
+}
+
+type StreamRequest = Exclude<StreamOp, { kind: "none" | "wait" }>;
+type LaneStreamMemory = StreamMemory & { nextSequenceAt?: string };
