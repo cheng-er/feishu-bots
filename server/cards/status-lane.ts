@@ -8,10 +8,9 @@ import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
 import type { CardView, Job, StatusCard } from "../../shared/state.ts";
+import { createRateLimiter, type RateLimiter } from "./rate-gate.ts";
 import { createStatusImages } from "./status-images.ts";
 
-const RATE_WINDOW_MS = 1000;
-const RATE_MAX_CALLS = 5;
 const DIAG_COOLDOWN_MS = 300_000;
 const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "failed"]);
 
@@ -27,6 +26,7 @@ export interface StatusLaneDeps {
   texts: () => core.StatusCardTexts;
   progressOf: (jobId: string) => AgentProgress | null;
   isActive: () => boolean;
+  limiter?: RateLimiter;
   timeZone?: string;
   streaming?: boolean;
   previewOf?: (jobId: string) => string | null;
@@ -42,7 +42,7 @@ interface JobContext {
 export function createStatusLane(deps: StatusLaneDeps) {
   const queue = new Set<string>();
   const waitTimers = new Map<string, unknown>();
-  const callTimes: number[] = [];
+  const limiter = deps.limiter ?? createRateLimiter(deps.clock);
   const lastDiag = new Map<string, number>();
   const laneAbort = new AbortController();
   const pendingEntityViews = new Map<string, CardView>();
@@ -79,20 +79,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
   }
 
   async function waitForSlot(): Promise<void> {
-    for (;;) {
-      if (!active()) return;
-      const time = nowMs();
-      while (callTimes.length > 0 && time - callTimes[0] >= RATE_WINDOW_MS) {
-        callTimes.shift();
-      }
-      if (callTimes.length < RATE_MAX_CALLS) return;
-      const delay = Math.max(1, callTimes[0] + RATE_WINDOW_MS - time);
-      await wait(delay, laneAbort.signal, deps.clock);
-    }
+    return limiter.waitForSlot(laneAbort.signal, active);
   }
 
   function recordCall() {
-    callTimes.push(nowMs());
+    limiter.record();
   }
 
   const images = createStatusImages({
@@ -521,7 +512,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
     for (const timer of waitTimers.values()) deps.clock.clearTimeout(timer);
     waitTimers.clear();
     queue.clear();
-    callTimes.length = 0;
     lastDiag.clear();
     pendingEntityViews.clear();
     streams.clear();
