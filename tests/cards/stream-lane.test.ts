@@ -76,12 +76,16 @@ async function setup(t: TestContext, options: {
   if (options.missing) delete fake.channel[options.missing];
   const phase = new Map<string, AgentProgress["phase"]>();
   const preview = new Map<string, string>();
+  let onProgress: (() => void) | undefined;
   let writes = 0;
   const update = store.update.bind(store);
   store.update = mutator => { writes++; return update(mutator); };
   const lane = createStatusLane({
     store, clock, channel: fake.channel, texts: () => en, isActive: () => true, timeZone: "UTC",
-    progressOf: id => ({ turnFound: true, phase: phase.get(id) ?? "thinking", waiting: false }),
+    progressOf: id => {
+      onProgress?.();
+      return { turnFound: true, phase: phase.get(id) ?? "thinking", waiting: false };
+    },
     ...(options.streaming === "default" ? {} : { streaming: true }),
     ...(options.preview === false ? {} : { previewOf: (id: string) => preview.get(id) ?? null }),
   });
@@ -138,6 +142,7 @@ async function setup(t: TestContext, options: {
     await flush();
   }
   return { store, clock, fake, lane, card, calls, methods, add, until, flush, start, body, open, finish, phase, preview,
+    observeProgress(callback: () => void) { onProgress = callback; },
     get writes() { return writes; } };
 }
 
@@ -355,18 +360,16 @@ test("F4b4-13 reopens streaming after a 300309 body rejection", async t => {
   assert.deepEqual(f.calls()[7].args.slice(0, 3), ["card_1", "body", "retry me"]);
 });
 
-test("F4b4-14 advances sequence by at least 1001 after 300317", async t => {
+test("F4b4-14 advances sequence by at least 1000 after 300317 in the same millisecond", async t => {
   const f = await setup(t);
   await f.start();
   f.fake.put.push({ kind: "rejected", code: "FEISHU_300317" });
   await f.body("first", 100);
   await f.body("first");
-  assert.deepEqual(f.methods().slice(2), ["updateCardEntity"]);
-  await f.flush(1);
   const calls = f.calls().slice(2);
   assert.deepEqual(calls.map(c => c.method), ["updateCardEntity", "updateCardEntity"]);
   const [first, next] = sequences(calls);
-  assert.ok(next >= first + 1001);
+  assert.ok(next >= first + 1000);
 });
 
 test("F4b4-15 waits 5000 ms after body rate limiting without a retry hint", async t => {
@@ -407,7 +410,11 @@ async function brokenBody(t: TestContext, failures: CardkitResult[]) {
 }
 
 test("F4b4-16 permanent body rejection stops preview but preserves status updates", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
   await brokenBody(t, [{ kind: "rejected", code: "FEISHU_230099" }]);
+  assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+    ["FEISHU_REJECTED", { operation: "statusCard.stream" }],
+  ]);
 });
 
 test("F4b4-17 three consecutive unknown body results stop preview", async t => {
@@ -539,4 +546,185 @@ test("F4b4-24 keeps legacy JSON cards on the F3 terminal patch path", async t =>
   assert.match(JSON.stringify(payload), /\*\*Replied\*\*/);
   assert.deepEqual(elements(payload, "body"), []);
   assert.equal(f.card()?.cardId, null);
+});
+
+test("F4b4-25 retries unknown body results automatically and honors the rate-limit deadline", async t => {
+  for (const result of [{ kind: "unknown" }, { kind: "rate_limited", retryAfterMs: 8000 }] as const) {
+    const f = await setup(t);
+    await f.open();
+    f.fake.content.push(result);
+    await f.body("retry without a kick", 1000);
+    const before = f.calls().length;
+    assert.equal(before, 6);
+    const failedAt = f.calls()[before - 1].at;
+    assert.ok(f.clock.hasTimerAt(failedAt + 1000));
+    await f.flush(999);
+    assert.equal(f.calls().length, before);
+    await f.flush(1);
+    if (result.kind === "rate_limited") {
+      assert.equal(f.calls().length, before);
+      assert.ok(f.clock.hasTimerAt(failedAt + 8000));
+      await f.flush(6999);
+      assert.equal(f.calls().length, before);
+      await f.flush(1);
+    }
+    const retries = f.calls().slice(before);
+    assert.equal(retries.length, 1);
+    assert.equal(retries[0].method, "streamCardContent");
+    assert.deepEqual(retries[0].args.slice(0, 3), ["card_1", "body", "retry without a kick"]);
+    assert.equal(retries[0].at - failedAt, result.kind === "unknown" ? 1000 : 8000);
+  }
+});
+
+function savedEntity(clock: FakeClock, messageId: string | null = "entity_old"): StatusCard {
+  return { cardId: "card_9", messageId, shown: messageId === null ? null : { kind: "thinking", endedAt: null },
+    attempts: 0, nextAt: clock.now(), closed: false };
+}
+
+test("F4b4-26 syncs the current view once after sending a restored entity", async t => {
+  const f = await setup(t, { preview: false });
+  f.phase.set("job", "tool");
+  await f.add("job", savedEntity(f.clock, null));
+  await f.until(() => !!f.card()?.messageId, "restored entity sent");
+  assert.deepEqual(f.methods(), ["sendCardEntity"]);
+  await f.flush(2000);
+  await f.until(() => f.methods().includes("updateCardEntity") && f.card()?.shown?.kind === "tool", "restored entity synchronized");
+  assert.deepEqual(f.methods(), ["sendCardEntity", "setCardStreaming", "updateCardEntity"]);
+  const [sent, settings, put] = f.calls();
+  assert.deepEqual(sent.args, ["chat_job", "card_9", "st:job"]);
+  assert.deepEqual(settings.args.slice(0, 2), ["card_9", off]);
+  assert.equal(put.args[0], "card_9");
+  assert.ok(JSON.stringify(put.args[1]).includes(toolLine));
+  await f.flush(2000);
+  f.lane.kick("job");
+  await f.flush();
+  assert.equal(f.calls().length, 3);
+});
+
+function callsAtSnapshotChange(f: Awaited<ReturnType<typeof setup>>, change: () => void) {
+  let reads = 0;
+  const observed: Call[] = [];
+  f.observeProgress(() => {
+    if (++reads === 2) queueMicrotask(() => {
+      observed.push(...f.calls());
+      change();
+    });
+  });
+  return observed;
+}
+
+test("F4b4-27 creates the entity synchronously after its final recheck", async t => {
+  const f = await setup(t, { preview: false });
+  const calls = callsAtSnapshotChange(f, () => f.phase.set("job", "tool"));
+  await f.start();
+  assert.deepEqual(calls.map(c => c.method), ["createCardEntity"]);
+  assert.ok(JSON.stringify(calls[0].args[0]).includes("Thinking"));
+});
+
+test("F4b4-28 sends a pending entity synchronously after its final recheck", async t => {
+  const f = await setup(t, { preview: false });
+  const calls = callsAtSnapshotChange(f, () => f.phase.set("job", "tool"));
+  await f.add("job", savedEntity(f.clock, null));
+  await f.until(() => !!f.card()?.messageId, "pending entity sent");
+  assert.deepEqual(calls.map(c => c.method), ["sendCardEntity"]);
+  assert.deepEqual(calls[0].args, ["chat_job", "card_9", "st:job"]);
+});
+
+test("F4b4-29 patches entity status synchronously after its final recheck", async t => {
+  const f = await setup(t, { preview: false });
+  await f.start();
+  await f.flush(2000);
+  const before = f.calls().length;
+  const calls = callsAtSnapshotChange(f, () => f.phase.set("job", "writing"));
+  f.phase.set("job", "tool");
+  f.lane.kick("job");
+  await f.until(() => f.card()?.shown?.kind === "tool", "rechecked tool status persisted");
+  assert.deepEqual(calls.slice(before).map(c => c.method), ["updateCardEntity"]);
+  assert.ok(JSON.stringify(calls[before].args[1]).includes(toolLine));
+});
+
+test("F4b4-30 puts body synchronously after its final recheck", async t => {
+  const f = await setup(t);
+  await f.start();
+  const before = f.calls().length;
+  const calls = callsAtSnapshotChange(f, () => f.preview.delete("job"));
+  await f.body("still available at recheck");
+  assert.deepEqual(calls.slice(before).map(c => c.method), ["updateCardEntity"]);
+  assert.deepEqual(elements(calls[before].args[1], "body"), [bodyElement("still available at recheck")]);
+});
+
+test("F4b4-31 drops a body operation when its kind changes at recheck", async t => {
+  const f = await setup(t);
+  await f.start();
+  let reads = 0;
+  f.observeProgress(() => { if (++reads === 2) f.preview.delete("job"); });
+  await f.body("gone by recheck");
+  assert.ok(reads >= 2);
+  assert.deepEqual(f.methods(), ["createCardEntity", "sendCardEntity"]);
+});
+
+test("F4b4-32 drops the stale body step when the current status is unsynchronized", async t => {
+  const f = await setup(t);
+  await f.start();
+  let changed = false;
+  f.observeProgress(() => {
+    if (!changed) queueMicrotask(() => {
+      changed = true;
+      f.phase.set("job", "tool");
+    });
+  });
+  await f.body("wait for the status to catch up");
+  assert.ok(changed);
+  assert.deepEqual(f.methods(), ["createCardEntity", "sendCardEntity"]);
+  await f.flush(2000);
+  await f.until(() => f.card()?.shown?.kind === "tool", "latest status patched first");
+  const [patch] = f.calls().slice(2);
+  assert.ok(JSON.stringify(patch.args[1]).includes(toolLine));
+  assert.deepEqual(elements(patch.args[1], "body"), []);
+});
+
+test("F4b4-33 counts entity creation and sending in the shared five-call rate window", async t => {
+  const f = await setup(t, { preview: false });
+  const start = Date.parse(f.clock.now());
+  for (let i = 1; i <= 6; i++) await f.add("job" + i);
+  await f.until(() => f.clock.hasTimerAt(start + 1000), "entity calls fill the first rate window");
+  assert.deepEqual(f.fake.calls.map(c => c.method), [
+    "uploadImage", "createCardEntity", "sendCardEntity", "createCardEntity", "sendCardEntity",
+  ]);
+});
+
+test("F4b4-34 rejects an exhausted patch sequence and marks the body stream broken", async t => {
+  const f = await setup(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  await f.add("job", savedEntity(f.clock));
+  f.phase.set("job", "tool");
+  await f.flush(2147483648);
+  await f.until(() => f.card()?.attempts === 1, "exhausted sequence counted as a failed patch");
+  assert.deepEqual(f.methods(), []);
+  assert.equal(f.card()?.shown?.kind, "thinking");
+  assert.equal(f.card()?.nextAt, new Date(Date.parse(f.clock.now()) + 1000).toISOString());
+  assert.deepEqual(warn.mock.calls.map(c => c.arguments.slice(1)), [
+    ["FEISHU_REJECTED", { operation: "statusCard.patch" }],
+  ]);
+  // Move back into the valid sequence range to isolate the broken flag from sequence exhaustion.
+  f.clock.advance(-2147483648);
+  f.phase.set("job", "thinking");
+  await f.body("no longer streamed");
+  assert.deepEqual(f.methods(), []);
+});
+
+test("F4b4-35 loads a spinner when an entity fallback becomes active during creation", async t => {
+  const f = await setup(t, { preview: false });
+  f.fake.entity.push({ kind: "unknown" });
+  const create = f.fake.channel.createCardEntity!;
+  f.fake.channel.createCardEntity = async card => {
+    const result = await create(card);
+    await f.store.update(d => { d.jobs = d.jobs.filter(j => j.id !== "ahead"); });
+    return result;
+  };
+  await f.add();
+  await f.store.update(d => { d.jobs.unshift({ ...d.jobs[0], id: "ahead" }); });
+  await f.until(() => !!f.card()?.messageId, "fallback JSON card sent");
+  assert.deepEqual(f.fake.calls.map(c => c.method), ["createCardEntity", "uploadImage", "sendCard"]);
+  assert.ok(JSON.stringify(f.fake.calls[2].args[1]).includes('"img_key":"img_1"'));
 });

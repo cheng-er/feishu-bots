@@ -1,7 +1,7 @@
 import * as core from "../core/index.ts";
 import type { ErrorCode } from "../core/errors.ts";
 import {
-  applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor, SEQUENCE_BUMP, STREAM_OFF_MS, type StreamMemory, type StreamOp,
+  applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor, BODY_GAP_MS, STREAM_OFF_MS, type StreamMemory, type StreamOp,
 } from "../core/stream-card.ts";
 import type { AgentProgress, CardkitResult, EntityResult, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -46,7 +46,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const lastDiag = new Map<string, number>();
   const laneAbort = new AbortController();
   const pendingEntityViews = new Map<string, CardView>();
-  const streams = new Map<string, LaneStreamMemory>();
+  const streams = new Map<string, StreamMemory>();
   const channel = deps.channel;
   const entity = deps.streaming === true && channel.createCardEntity && channel.sendCardEntity &&
     channel.updateCardEntity && channel.streamCardContent && channel.setCardStreaming
@@ -183,10 +183,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
   }
 
-  async function finishCardStep(jobId: string, ctx: JobContext, step: "create" | "patch" | "abandon", result: SendResult | null) {
+  async function finishCardStep(jobId: string, ctx: JobContext, step: "create" | "patch" | "abandon", result: SendResult | null,
+    viewUnconfirmed = false) {
     if (!active()) return;
     if (result && result.kind !== "sent") reportFailure(result, step === "create" ? "statusCard.create" : "statusCard.patch");
     const nextCard = core.applyCardStep(ctx.job.card, step, result, ctx.view, step === "abandon" ? ctx.now : deps.clock.now());
+    if (viewUnconfirmed) nextCard.shown = null;
     const wrote = await writeCard(jobId, nextCard);
     if (!wrote || !active()) return;
     if (nextCard.closed) {
@@ -219,7 +221,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
       pendingEntityViews.delete(cardId);
       if (createdView) streams.set(cardId, newStreamMemory(true));
     }
-    await finishCardStep(jobId, { ...check.ctx, view: createdView ?? check.ctx.view }, "create", result);
+    // A restored entity can still display its original view, which we no longer know.
+    await finishCardStep(jobId, { ...check.ctx, view: createdView ?? check.ctx.view }, "create", result,
+      createdView === undefined && result.kind === "sent");
   }
 
   async function runCreate(jobId: string, initialCtx: JobContext): Promise<void> {
@@ -279,7 +283,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
         return;
       }
       if (check.ctx.view.kind !== "queued" && !fetchedSpinner) {
+        fetchedSpinner = true;
         spinnerKey = await images.spinner();
+        if (!active()) return;
         await waitForSlot();
         check = recheckSync(jobId, "create");
         if (!check.ok) {
@@ -301,7 +307,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     await finishCardStep(jobId, latest, "create", result);
   }
 
-  function streamMemory(cardId: string): LaneStreamMemory {
+  function streamMemory(cardId: string): StreamMemory {
     const current = streams.get(cardId);
     if (current) return current;
     const restored = newStreamMemory(false);
@@ -310,17 +316,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
   }
 
   async function performStreamOp(
-    ctx: JobContext, cardId: string, mem: LaneStreamMemory, op: StreamRequest,
+    ctx: JobContext, cardId: string, mem: StreamMemory, op: StreamRequest,
     options: Parameters<typeof core.renderStatusCard>[1],
   ): Promise<CardkitResult | undefined> {
     const seq = cardSequence(ctx.job.createdAt, ctx.now, mem.seq, mem.bump);
     if (seq === null) {
       streams.set(cardId, { ...mem, broken: true });
       return { kind: "rejected", code: "SEQUENCE_EXHAUSTED" };
-    }
-    if (mem.nextSequenceAt && ctx.now < mem.nextSequenceAt) {
-      scheduleWait(ctx.job.id, mem.nextSequenceAt, ctx.now);
-      return;
     }
     const kit = entity!;
     recordCall();
@@ -334,12 +336,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       result = await kit.setCardStreaming(cardId, core.streamSettings(op.kind === "settings_on", options.texts), seq);
     }
     if (!active()) return;
-    const next: LaneStreamMemory = applyStreamOp(mem, op, result, { now: deps.clock.now(), seq });
-    if (next.bump > mem.bump) {
-      // Wait for the time-based sequence to clear the full bump on a same-tick retry.
-      next.nextSequenceAt = new Date(Date.parse(ctx.job.createdAt) + seq + SEQUENCE_BUMP - next.bump).toISOString();
-    }
-    streams.set(cardId, next);
+    streams.set(cardId, applyStreamOp(mem, op, result, { now: deps.clock.now(), seq }));
     return result;
   }
 
@@ -452,8 +449,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const result = await performStreamOp({ ...latest, view: current.shown }, current.cardId, mem, checkedOp,
       { texts: deps.texts(), timeZone: deps.timeZone, spinnerKey });
     if (!result || !active()) return;
-    if (result.kind === "ok") kick(jobId);
-    else reportFailure(result, "statusCard.stream");
+    if (result.kind === "ok") {
+      kick(jobId);
+    } else {
+      reportFailure(result, "statusCard.stream");
+      const now = deps.clock.now();
+      scheduleWait(jobId, new Date(Date.parse(now) + BODY_GAP_MS).toISOString(), now);
+    }
   }
 
   async function processJob(jobId: string): Promise<void> {
@@ -542,4 +544,3 @@ export interface StatusChannel {
 }
 
 type StreamRequest = Exclude<StreamOp, { kind: "none" | "wait" }>;
-type LaneStreamMemory = StreamMemory & { nextSequenceAt?: string };
