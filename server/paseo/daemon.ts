@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 import { UserFacingError } from "../core/errors.ts";
+import type { PermissionReply } from "../core/types.ts";
 import { within } from "./deadline.ts";
 
 function localTarget(listen: string) {
@@ -43,6 +44,8 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
     await within(active.connect(), timeout, opts?.signal);
     const api = createPaseoApi(active);
     return { api, connected: () => active.isConnected, receiptsSupported: () => active.getLastServerInfoMessage()?.features?.agentRequestReceipts === true,
+      respondAndWait: (agentId: string, requestId: string, response: PermissionReply, timeoutMs: number) =>
+        active.respondToPermissionAndWait(agentId, requestId, response, timeoutMs),
       async close() { try { await api.dispose(); } finally { await active.close(); } } };
   } catch {
     try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }

@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
-import type { AgentProgress, TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
+import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
 type Cursor = { epoch: string; seq: number };
@@ -10,6 +10,87 @@ type Outcome = { kind: "reply"; text: string } | { kind: "pending" }
 
 const PROGRESS_MAX_PAGES = 20;
 const READ_TURN_MAX_PAGES = 5;
+const PERMISSION_RESPONSE_TIMEOUT_MS = 15000;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function detailText(value: unknown): unknown {
+  const detail = record(value);
+  switch (detail?.type) {
+    case "shell": return detail.command;
+    case "read":
+    case "edit":
+    case "write": return detail.filePath;
+    case "search": return detail.query;
+    case "fetch": return detail.url;
+    case "plain_text": return detail.text;
+  }
+}
+
+function permissionDetail(detail: unknown, input: Record<string, unknown> | undefined): string | null {
+  const text = detailText(detail);
+  if (typeof text === "string") return text;
+  if (!input) return null;
+  try {
+    return JSON.stringify(input)?.slice(0, 1500) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizePermission(value: unknown): PermissionRequest | null {
+  const request = record(value);
+  if (!request) return null;
+  const requestId = nonEmptyString(request.id);
+  if (requestId === null) return null;
+  const { kind, name, title, description, detail, metadata, actions } = request;
+  const input = record(request.input);
+  const normalizedActions: PermissionRequest["actions"] = [];
+  if (Array.isArray(actions)) {
+    for (const value of actions) {
+      const action = record(value);
+      if (!action) continue;
+      const { id, label, behavior } = action;
+      if (typeof id === "string" && typeof label === "string" && (behavior === "allow" || behavior === "deny")) {
+        normalizedActions.push({ id, label, behavior });
+      }
+    }
+  }
+  const questions: PermissionRequest["questions"] = [];
+  if (Array.isArray(input?.questions)) {
+    for (const value of input.questions) {
+      const item = record(value);
+      if (!item || typeof item.question !== "string" || !item.question) continue;
+      const options: string[] = [];
+      if (Array.isArray(item.options)) {
+        for (const option of item.options) {
+          const label = typeof option === "string" ? option : record(option)?.label;
+          if (typeof label === "string") options.push(label);
+        }
+      }
+      questions.push({
+        header: nonEmptyString(item.header), question: item.question, options, multiSelect: item.multiSelect === true,
+      });
+    }
+  }
+  return {
+    requestId,
+    kind: kind === "tool" || kind === "plan" || kind === "question" ? kind : "other",
+    name: typeof name === "string" ? name : "",
+    title: nonEmptyString(title),
+    description: nonEmptyString(description),
+    detail: permissionDetail(detail, input),
+    planText: nonEmptyString(record(metadata)?.planText),
+    actions: normalizedActions,
+    questions,
+  };
+}
 
 const connectionCodes = new Set(["PASEO_UNAVAILABLE", "DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT",
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE"]);
@@ -29,10 +110,16 @@ export interface AgentPort {
   send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
+  permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
+  respondPermission(agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
   finalReply(agentId: string, after: Cursor, requestKey: string, timeoutMs: number, signal?: AbortSignal): Promise<Outcome>;
 }
 
-export function createAgentPort(conn: { api: PaseoApi; receiptsSupported(): boolean }, opts?: { callTimeoutMs?: number; clock?: TimerClock }): AgentPort {
+export function createAgentPort(conn: {
+  api: PaseoApi;
+  receiptsSupported(): boolean;
+  respondAndWait?(agentId: string, requestId: string, response: PermissionReply, timeoutMs: number): Promise<unknown>;
+}, opts?: { callTimeoutMs?: number; clock?: TimerClock }): AgentPort {
   const ref = (id: string) => conn.api.agents.ref(id);
   const timeout = opts?.callTimeoutMs ?? 8000;
   async function walkTurn(
@@ -180,6 +267,33 @@ export function createAgentPort(conn: { api: PaseoApi; receiptsSupported(): bool
         if (!page.hasNewer) return result;
         if (!page.endCursor || page.endCursor.seq <= before) return result;
         if (pages >= READ_TURN_MAX_PAGES) return { ...result, more: true };
+      }
+    },
+    async permissions(id, signal) {
+      const pending = (await within(ref(id).refresh(), timeout, signal))?.agent?.pendingPermissions;
+      return Array.isArray(pending) ? pending.map(normalizePermission).filter(request => request !== null) : [];
+    },
+    async respondPermission(id, requestId, reply, signal) {
+      try {
+        const respondAndWait = conn.respondAndWait;
+        if (respondAndWait) {
+          await within(
+            respondAndWait.call(conn, id, requestId, reply, PERMISSION_RESPONSE_TIMEOUT_MS),
+            PERMISSION_RESPONSE_TIMEOUT_MS + timeout,
+            signal,
+          );
+          return { kind: "resolved" };
+        }
+        await within(ref(id).respondToPermission({ requestId, response: reply }), timeout, signal);
+        return { kind: "uncertain" };
+      } catch (error) {
+        const message = record(error)?.message;
+        if (typeof message === "string") {
+          if (message.includes("No pending permission request")) return { kind: "gone" };
+          if (message.includes("question_answer_required")) return { kind: "invalid" };
+          if (message.includes("already being submitted")) return { kind: "busy" };
+        }
+        return { kind: "uncertain" };
       }
     },
     async finalReply(id, after, key, timeoutMs, signal) {
