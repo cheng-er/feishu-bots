@@ -663,4 +663,68 @@ test("F5d2-13 stops cleanly with zero pending timers and keeps approvals working
     await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "answered without status cards");
     assert.equal(f.paseo.responds.length, 1);
   });
+
+  await t.test("stop clears a scheduled approval send retry timer", async t => {
+    const f = await setup(t, {
+      approvals: true,
+      statusCards: false,
+      seed(draft, now) {
+        draft.approvals.push(makeSeedApproval(1, now, { attempts: 1 }));
+      },
+    });
+    const nextAt = Date.parse((await f.savedState()).approvals[0].nextAt);
+    await f.until(() => f.clock.hasTimerAt(nextAt), "approval retry timer scheduled");
+    await f.runtime.stop();
+    assert.equal(f.clock.hasTimerAt(nextAt), false);
+    assert.equal(f.clock.pending, 0);
+  });
+});
+
+test("F5d2-18 preserves pending dropped fallback and dedupe under 200-record cap", async t => {
+  const f = await setup(t, {
+    approvals: true,
+    statusCards: false,
+    seed(draft, now) {
+      draft.approvals.push(makeSeedApproval(0, now, {
+        jobId: "m-cap-drop",
+        chatId: "chat",
+        agentId: "agent",
+        requestId: "r-old",
+        state: "dropped",
+        attempts: 3,
+      }));
+      draft.approvals.push(makeSeedApproval(1, now, {
+        state: "answered",
+        chosen: "allow",
+        messageId: "om_settled",
+      }));
+      for (let i = 2; i < 200; i++) {
+        draft.approvals.push(makeSeedApproval(i, now));
+      }
+    },
+  });
+  f.paseo.pendingPermissionsByAgent.set("agent", [toolRequest("r-old"), toolRequest("r-new")]);
+
+  await f.emit("m-cap-drop");
+  await f.advanceUntil(async () => {
+    const state = await f.savedState();
+    const job = state.jobs.find(j => j.id === "m-cap-drop");
+    return (f.replySent("m-cap-drop").length > 0 && job?.reply?.state === "sent") ||
+      state.approvals.some(a => a.requestId === "r-old" && a.state === "open");
+  }, "fallback reply sent without recreating dropped approval");
+
+  assert.deepEqual(f.replySent("m-cap-drop").map(s => s.card), [replyCard(en.attention)]);
+  assert.equal(f.approvalSent().length, 0);
+  const state = await f.savedState();
+  const job = state.jobs.find(j => j.id === "m-cap-drop");
+  assert.equal(job?.reply?.state, "sent");
+  assert.equal(job?.reply?.outcome, "error");
+  assert.equal(state.approvals.length, 200);
+  const kept = state.approvals.filter(a => a.agentId === "agent");
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].id, "ap_seed_000000000000000000");
+  assert.equal(kept[0].requestId, "r-old");
+  assert.equal(kept[0].state, "dropped");
+  assert.equal(kept[0].attempts, 3);
+  assert.equal(state.approvals.some(a => a.requestId === "r-new"), false);
 });

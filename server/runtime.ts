@@ -33,13 +33,13 @@ type Clock = TimerClock & { now(): string };
 const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
 
-function oldestTerminalApprovalIndex(approvals: Approval[]): number {
+function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pendingIds: Set<string>): number {
   let index = -1;
   let earliestTime = Infinity;
   let earliestRaw = "";
   for (let i = 0; i < approvals.length; i++) {
     const row = approvals[i];
-    if (!TERMINAL_APPROVAL_STATES.has(row.state)) continue;
+    if (!TERMINAL_APPROVAL_STATES.has(row.state) || (row.agentId === agentId && pendingIds.has(row.requestId))) continue;
     const parsed = Date.parse(row.createdAt);
     const time = Number.isFinite(parsed) ? parsed : Infinity;
     if (index < 0 || time < earliestTime || (time === earliestTime && row.createdAt < earliestRaw)) {
@@ -297,24 +297,24 @@ export function createRuntime(deps: Dependencies) {
         const current = draft.jobs.find(j => j.id === job.id);
         if (!current || current.reply !== null) return;
         activeJob = true;
+        // Preserve fallback and dedupe keys for requests still pending in this poll.
+        if (draft.approvals.some(a => a.jobId === current.id && a.state === "dropped" && pendingSet.has(a.requestId))) {
+          fallback = true;
+          return;
+        }
         for (const request of requests) {
-          if (draft.approvals.some(a => a.agentId === current.agentId && a.requestId === request.requestId)) {
-            continue;
-          }
+          if (draft.approvals.some(a => a.agentId === current.agentId && a.requestId === request.requestId)) continue;
           if (draft.approvals.length >= 200) {
-            const evict = oldestTerminalApprovalIndex(draft.approvals);
+            const evict = oldestTerminalApprovalIndex(draft.approvals, current.agentId, pendingSet);
             if (evict < 0) {
               fallback = true;
-              continue;
+              break;
             }
             draft.approvals.splice(evict, 1);
           }
           const approval = core.newApproval(current, request, texts(), clock.now(), random);
           draft.approvals.push(approval);
           created.push(approval.id);
-        }
-        if (draft.approvals.some(a => a.jobId === current.id && a.state === "dropped" && pendingSet.has(a.requestId))) {
-          fallback = true;
         }
       });
       if (!activeJob || !live || generation !== token) return 0;
