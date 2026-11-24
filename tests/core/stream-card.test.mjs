@@ -152,6 +152,17 @@ test("F4-A5-09 status changes choose content or a full put", () => {
   assert.deepEqual(statusOpFor(mem({ mode: "on" }), v("stopped"), en), { kind: "settings_off" });
 });
 
+test("F4-A5-10 an unchanged body wins over the body gap", () => {
+  const m = mem({ hasBody: true, body: "A", bodyAt: NOW });
+  assert.deepEqual(nextBodyOp(m, { body: "A", view: v("thinking"), now: plus(500) }), { kind: "none" });
+});
+
+test("F4-A5-11 a mute deadline wins over the body gap", () => {
+  const m = mem({ mutedUntil: plus(5000), bodyAt: NOW });
+  assert.deepEqual(nextBodyOp(m, { body: "AB", view: v("thinking"), now: plus(500) }),
+    { kind: "wait", at: plus(5000) });
+});
+
 test("F4-A6-01 ok results apply the operation", () => {
   assert.equal(call(mem({ mode: "on" }), { kind: "settings_off" }).mode, "off");
   assert.equal(call(mem({ mode: "off" }), { kind: "settings_on" }).mode, "on");

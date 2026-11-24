@@ -94,6 +94,23 @@ test("F4-A1-11 feeding twice equals feeding once", () => {
   assert.equal(split.text, expected);
 });
 
+test("F4-A1-12 inherited object keys are ordinary message ids", () => {
+  for (const id of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+    const first = addTurnItems(newPreview(), [a("0123456789abcdef", id)]);
+    assert.equal(first.text, "0123456789abcdef");
+    const second = addTurnItems(first, [a("0123456789abcdefG", id)]);
+    assert.equal(second.text, "0123456789abcdefG");
+  }
+});
+
+test("F4-A1-13 a split cumulative block stays in one segment", () => {
+  const items = [a("one"), b, a("0123456789abcdef"), a("0123456789abcdefXYZ")];
+  const once = addTurnItems(newPreview(), items);
+  const split = addTurnItems(addTurnItems(newPreview(), items.slice(0, 3)), items.slice(3));
+  assert.equal(once.text, "one\n\n0123456789abcdefXYZ");
+  assert.equal(split.text, "one\n\n0123456789abcdefXYZ");
+});
+
 test("F4-A2-01 blank text has no preview", () => {
   assert.equal(previewBody(""), null);
   assert.equal(previewBody("  \n "), null);
@@ -149,4 +166,55 @@ test("F4-A2-09 a fence cut by truncation is reopened without its language", () =
 test("F4-A2-10 a fence closed before the cut is not reopened", () => {
   const body = previewBody("```\ncode\n```\n" + "w\n".repeat(7000));
   assert.equal(body, CUT + "w\n".repeat(3999));
+});
+
+test("F4-A2-11 a BOM at the cut stays in the original suffix", () => {
+  const text = "x".repeat(5000) + "\uFEFF" + "y".repeat(7997);
+  assert.equal(previewBody(text), CUT + "\uFEFF" + "y".repeat(7997));
+});
+
+test("F4-A2-12 a lone surrogate at the cut is preserved", () => {
+  const text = "x".repeat(5000) + "\uD800" + "y".repeat(7997);
+  assert.equal(previewBody(text), CUT + "\uD800" + "y".repeat(7997));
+});
+
+test("F4-A2-13 closing a fence never exceeds the byte budget", () => {
+  const text = "```\n" + "x".repeat(11996);
+  assert.equal(previewBody(text), CUT + "```\n" + "x".repeat(8000) + "\n```");
+});
+
+test("F4-A2-14 an oversized fence run falls back to the bare tail", () => {
+  const body = previewBody("`".repeat(12000) + "\n" + "line\n".repeat(3000));
+  assert.equal(/`{4,}/.test(body), false);
+  assert.ok(body.startsWith(CUT));
+  assert.ok(new TextEncoder().encode(body).length <= 12000);
+});
+
+test("F4-A2-15 every preview stays within 12000 bytes", () => {
+  const inputs = [
+    "", "  \n ", "hello",
+    "x".repeat(12000),
+    "x".repeat(12001),
+    "head\n" + "y".repeat(9000) + "\n" + "z".repeat(5000),
+    "\u6C49".repeat(5000),
+    "\u{1F600}".repeat(3001),
+    "q".repeat(12000) + "\n   ",
+    "text\n```js\nconst a = 1;",
+    "```\ncode\n",
+    "```\ncode\n```\n",
+    "~~~~\ncode\n~~~",
+    "```\na\n````",
+    "```\na\n``` x",
+    "    ```\nx",
+    "```py\n" + "line\n".repeat(3000),
+    "```\ncode\n```\n" + "w\n".repeat(7000),
+    "x".repeat(5000) + "\uFEFF" + "y".repeat(7997),
+    "x".repeat(5000) + "\uD800" + "y".repeat(7997),
+    "```\n" + "x".repeat(11996),
+    "`".repeat(12000) + "\n" + "line\n".repeat(3000),
+  ];
+  for (const text of inputs) {
+    const body = previewBody(text);
+    if (body !== null) assert.ok(new TextEncoder().encode(body).length <= 12000, JSON.stringify(text.slice(0, 20)));
+  }
 });
