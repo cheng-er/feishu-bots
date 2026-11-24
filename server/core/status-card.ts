@@ -138,7 +138,7 @@ function sameView(a: CardView | null, b: CardView | null): boolean {
 }
 
 export function newStatusCard(now: string): StatusCard {
-  return { messageId: null, shown: null, attempts: 0, nextAt: now, closed: false };
+  return { messageId: null, shown: null, attempts: 0, nextAt: now, closed: false, cardId: null };
 }
 
 export function nextCardStep(job: Job, view: CardView, now: string): CardStep {

@@ -43,6 +43,8 @@ export const StatusCardSchema = z
     attempts: z.number().int().min(0).max(10),
     nextAt: isoTime,
     closed: z.boolean(),
+    // F4: Feishu card entity id. Non-null means this card streams through cardkit for its whole life.
+    cardId: id.nullable().default(null),
   })
   .strict();
 

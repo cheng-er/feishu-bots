@@ -36,3 +36,24 @@ export type MembershipEvent = {
   chatId: string;
   operatorOpenId: string | null;
 };
+
+// F4: one item of the agent turn, reduced for the streaming preview. break = any non-assistant row.
+export type TurnItem =
+  | { kind: "assistant"; messageId: string | null; text: string }
+  | { kind: "break" };
+
+// F4: incremental read position inside one agent timeline. turnId is null until the request's turn is found.
+export type TurnCursor = { epoch: string; seq: number; turnId: string | null };
+
+export type TurnRead =
+  | { kind: "items"; cursor: TurnCursor; items: TurnItem[]; more: boolean }
+  | { kind: "reset" };
+
+// F4: result of a cardkit call that returns no id.
+export type CardkitResult =
+  | { kind: "ok" }
+  | { kind: "rate_limited"; retryAfterMs: number | null }
+  | { kind: "rejected"; code: string }
+  | { kind: "unknown" };
+
+export type EntityResult = { kind: "created"; cardId: string } | Exclude<CardkitResult, { kind: "ok" }>;

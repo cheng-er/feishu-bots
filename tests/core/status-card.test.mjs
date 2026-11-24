@@ -14,7 +14,7 @@ const message = (patch = {}) => ({ messageId: "m", text: "in", mentions: [], cha
 const jobOf = (patch = {}) => ({ ...createJob(message(), "a", NOW), ...patch });
 const replyOf = (patch = {}) => ({ text: "out", state: "pending", attempts: 0, cardsSent: 0, nextAt: NOW,
   code: null, messageId: null, outcome: "reply", ...patch });
-const cardOf = (patch = {}) => ({ messageId: null, shown: null, attempts: 0, nextAt: NOW, closed: false, ...patch });
+const cardOf = (patch = {}) => ({ messageId: null, shown: null, attempts: 0, nextAt: NOW, closed: false, cardId: null, ...patch });
 const plus = ms => new Date(Date.parse(NOW) + ms).toISOString();
 const minutes = count => new Date(Date.parse(NOW) + count * 60000).toISOString();
 const beside = (ahead = false, progress = null, now = NOW) => ({ ahead, progress, now });
@@ -395,7 +395,7 @@ test("F3-A4-05 same view skips and any difference patches", () => {
 test("F3-A4-06 a sent create records the message and the shown view", () => {
   const view = viewOf("thinking");
   const created = applyCardStep(null, "create", { kind: "sent", messageId: "mid" }, view, NOW);
-  assert.deepEqual(created, { messageId: "mid", shown: view, attempts: 0, nextAt: plus(CARD_GAP_MS), closed: false });
+  assert.deepEqual(created, { messageId: "mid", shown: view, attempts: 0, nextAt: plus(CARD_GAP_MS), closed: false, cardId: null });
   const final = applyCardStep(null, "create", { kind: "sent", messageId: "mid" }, viewOf("done", "T1"), NOW);
   assert.equal(final.closed, true);
   const patched = applyCardStep(cardOf({ messageId: "mid", shown: viewOf("thinking") }), "patch",
@@ -409,7 +409,7 @@ test("F3-A4-07 a sent patch keeps the message id", () => {
   const card = cardOf({ messageId: "mid", shown: viewOf("queued"), attempts: 2, nextAt: minutes(1) });
   const view = viewOf("thinking");
   assert.deepEqual(applyCardStep(card, "patch", { kind: "sent", messageId: "other" }, view, NOW), {
-    messageId: "mid", shown: view, attempts: 0, nextAt: plus(CARD_GAP_MS), closed: false,
+    messageId: "mid", shown: view, attempts: 0, nextAt: plus(CARD_GAP_MS), closed: false, cardId: null,
   });
 });
 
@@ -451,7 +451,7 @@ test("F3-A4-10 three failed patches on an active view enter cooldown", () => {
   for (let count = 1; count <= 3; count++) {
     card = applyCardStep(card, "patch", { kind: "unknown" }, viewOf("thinking"), NOW);
   }
-  assert.deepEqual(card, { messageId: "mid", shown: viewOf("queued"), attempts: 0, nextAt: plus(CARD_COOLDOWN_MS), closed: false });
+  assert.deepEqual(card, { messageId: "mid", shown: viewOf("queued"), attempts: 0, nextAt: plus(CARD_COOLDOWN_MS), closed: false, cardId: null });
   assert.equal(CARD_COOLDOWN_MS, 60_000);
 });
 
@@ -467,7 +467,7 @@ test("F3-A4-11 three failed patches on a final view close the card", () => {
 test("F3-A4-12 abandon closes without dropping the message id", () => {
   const view = viewOf("thinking");
   assert.deepEqual(applyCardStep(null, "abandon", null, view, NOW), {
-    messageId: null, shown: null, attempts: 0, nextAt: NOW, closed: true,
+    messageId: null, shown: null, attempts: 0, nextAt: NOW, closed: true, cardId: null,
   });
   const card = cardOf({ messageId: "mid", shown: viewOf("queued"), attempts: 1 });
   assert.deepEqual(applyCardStep(card, "abandon", { kind: "sent", messageId: "x" }, view, NOW), {
