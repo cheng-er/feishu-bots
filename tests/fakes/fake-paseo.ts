@@ -3,6 +3,7 @@ import { createAgentPort, type AgentPort } from "../../server/paseo/agents.ts";
 import { wait, type TimerClock } from "../../server/paseo/deadline.ts";
 
 type Item = { type: "user_message" | "assistant_message"; text: string; messageId?: string; clientMessageId?: string }
+  | { type: "reasoning"; text: string }
   | { type: "tool_call"; callId: string; name: string; detail: { type: "search"; query: string }; error: null; status: "completed" };
 type Entry = { item: Item; turnId?: string; seqStart: number; seqEnd: number };
 // Protocol 0.16.2 messages.d.ts:13977–14005, agent-types.d.ts:320–329.
@@ -46,13 +47,17 @@ export class FakePaseo implements AgentPort {
   calls: { id: string; text: string; messageId: string; activeTurnBehavior: string }[] = [];
   received = new Map<string, string>();
   history = new Map<string, Entry[]>();
+  refetches: { id: string; direction: string; projection: string; limit: number; cursor?: { epoch?: string; seq: number } }[] = [];
   waits = 0;
   closes = 0;
 
   append(id: string, turnId: string | undefined, item: Item) {
+    this.appendSpan(id, turnId, item, 1);
+  }
+  appendSpan(id: string, turnId: string | undefined, item: Item, width: number) {
     const entries = this.history.get(id) ?? [];
-    const seq = entries.length + 1;
-    entries.push({ seqStart: seq, seqEnd: seq, turnId, item });
+    const seqStart = (entries.at(-1)?.seqEnd ?? 0) + 1;
+    entries.push({ seqStart, seqEnd: seqStart + width - 1, turnId, item });
     this.history.set(id, entries);
   }
   agentRows: { id: string; title: string | null; cwd: string; updatedAt: string; archivedAt: string | null }[] = [];
@@ -101,15 +106,18 @@ export class FakePaseo implements AgentPort {
       return { status: result === "timeout" ? "timeout" : this.finish };
     },
     timeline: { refetch: async ({ direction, cursor, limit, projection }: {
-      direction: string; cursor?: { seq: number }; limit: number; projection: string;
+      direction: string; cursor?: { epoch?: string; seq: number }; limit: number; projection: string;
     }) => {
+      this.refetches.push({ id, direction, projection, limit, ...(cursor ? { cursor: { epoch: cursor.epoch, seq: cursor.seq } } : {}) });
+      if (!this.online) throw Error("DAEMON_CONNECTION_LOST");
       if (projection !== "canonical") throw Error("Expected canonical projection");
       const history = this.history.get(id) ?? [];
+      const maxSeq = history.at(-1)?.seqEnd ?? 0;
       const entries = direction === "tail" ? history.slice(-limit)
-        : history.slice(cursor!.seq, cursor!.seq + Math.min(this.pageSize, limit));
+        : history.filter(entry => entry.seqStart > (cursor?.seq ?? 0)).slice(0, Math.min(this.pageSize, limit));
       const seq = this.timelineFlags.freezeCursor ? (cursor?.seq ?? 0) : (entries.at(-1)?.seqEnd ?? 0);
-      return { entries, epoch: this.epoch, window: { maxSeq: history.length },
-        hasNewer: entries.length > 0 && seq < history.length,
+      return { entries, epoch: this.epoch, window: { maxSeq },
+        hasNewer: entries.length > 0 && (entries.at(-1)?.seqEnd ?? 0) < maxSeq,
         endCursor: entries.length ? { epoch: this.epoch, seq } : null,
         reset: this.timelineFlags.reset ?? false,
         staleCursor: this.timelineFlags.staleCursor ?? false,
@@ -121,6 +129,7 @@ export class FakePaseo implements AgentPort {
   readonly tail: AgentPort["tail"];
   readonly send: AgentPort["send"];
   readonly progress: AgentPort["progress"];
+  readonly readTurn: AgentPort["readTurn"];
   readonly finalReply: AgentPort["finalReply"];
   readonly receiptsSupported: AgentPort["receiptsSupported"];
   constructor(clock?: TimerClock) {
@@ -130,6 +139,7 @@ export class FakePaseo implements AgentPort {
     this.tail = port.tail;
     this.send = port.send;
     this.progress = port.progress;
+    this.readTurn = port.readTurn;
     this.finalReply = port.finalReply;
     this.receiptsSupported = port.receiptsSupported;
   }

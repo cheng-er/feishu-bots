@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
-import type { AgentProgress } from "../core/types.ts";
+import type { AgentProgress, TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
 type Cursor = { epoch: string; seq: number };
@@ -9,6 +9,7 @@ type Outcome = { kind: "reply"; text: string } | { kind: "pending" }
   | { kind: "attention"; reason: "permission" | "error" | "unmatched" | "interrupted" };
 
 const PROGRESS_MAX_PAGES = 20;
+const READ_TURN_MAX_PAGES = 5;
 
 const connectionCodes = new Set(["PASEO_UNAVAILABLE", "DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT",
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE"]);
@@ -27,6 +28,7 @@ export interface AgentPort {
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
   send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
+  readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
   finalReply(agentId: string, after: Cursor, requestKey: string, timeoutMs: number, signal?: AbortSignal): Promise<Outcome>;
 }
 
@@ -138,6 +140,47 @@ export function createAgentPort(conn: { api: PaseoApi; receiptsSupported(): bool
         },
       });
       return found ? { turnFound: true, phase, waiting } : { turnFound: false, phase: "thinking", waiting };
+    },
+    async readTurn(id, cursor, requestKey, signal) {
+      const agent = ref(id);
+      const start = cursor.seq;
+      let position = cursor.seq;
+      let turn = cursor.turnId;
+      const items: TurnItem[] = [];
+      for (let pages = 1; ; pages++) {
+        const page = await within(
+          agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor: { epoch: cursor.epoch, seq: position } }),
+          timeout,
+          signal,
+        );
+        if (page.epoch !== cursor.epoch || page.gap || page.reset || page.staleCursor) return { kind: "reset" };
+        for (const entry of page.entries) {
+          if (entry.seqStart <= start) continue;
+          const item = entry.item;
+          if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
+            if (turn === null) {
+              if (!entry.turnId) return { kind: "reset" };
+              turn = entry.turnId;
+            } else if (entry.turnId !== turn) {
+              return { kind: "reset" };
+            }
+            continue;
+          }
+          if (turn === null) continue;
+          if (entry.turnId !== turn) continue;
+          if (item.type === "assistant_message") {
+            items.push({ kind: "assistant", messageId: item.messageId ?? null, text: item.text });
+          } else if (item.type !== "user_message" && item.type !== "reasoning") {
+            items.push({ kind: "break" });
+          }
+        }
+        const before = position;
+        if (page.endCursor) position = page.endCursor.seq;
+        const result: TurnRead = { kind: "items", cursor: { epoch: cursor.epoch, seq: position, turnId: turn }, items, more: false };
+        if (!page.hasNewer) return result;
+        if (!page.endCursor || page.endCursor.seq <= before) return result;
+        if (pages >= READ_TURN_MAX_PAGES) return { ...result, more: true };
+      }
     },
     async finalReply(id, after, key, timeoutMs, signal) {
       const agent = ref(id);
