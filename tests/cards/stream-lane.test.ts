@@ -581,6 +581,29 @@ function savedEntity(clock: FakeClock, messageId: string | null = "entity_old"):
     attempts: 0, nextAt: clock.now(), closed: false };
 }
 
+test("F4b5-L1 unknown body push keeps the earlier 300 ms status wait", async t => {
+  const f = await setup(t);
+  await f.open();
+  await f.flush(1000);
+  const now = Date.parse(f.clock.now());
+  await f.store.update(draft => {
+    draft.jobs[0].card!.nextAt = new Date(now + 300).toISOString();
+  });
+  f.fake.content.push({ kind: "unknown" });
+  await f.body("third body");
+  assert.equal(f.calls().at(-1)?.args[1], "body");
+  const before = f.calls().length;
+
+  f.phase.set("job", "tool");
+  await f.flush(299);
+  assert.equal(f.calls().length, before);
+  await f.flush(1);
+  const status = f.calls()[before];
+  assert.equal(status?.method, "streamCardContent");
+  assert.deepEqual(status.args.slice(0, 3), ["card_1", "st", toolLine]);
+  assert.equal(status.at, now + 300);
+});
+
 test("F4b4-26 syncs the current view once after sending a restored entity", async t => {
   const f = await setup(t, { preview: false });
   f.phase.set("job", "tool");

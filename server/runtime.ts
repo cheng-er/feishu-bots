@@ -19,6 +19,7 @@ import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts";
+import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
@@ -56,6 +57,7 @@ export function createRuntime(deps: Dependencies) {
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
+  let previewReader: ReturnType<typeof createPreviewReader> | undefined;
 
   function observeProgress(agent: Port, job: Job, token: number, signal: AbortSignal) {
     if (!statusLane || !job.after || progressInflight.has(job.id)) return;
@@ -137,7 +139,10 @@ export function createRuntime(deps: Dependencies) {
         if (index >= 0) draft.jobs[index] = { ...next, card: draft.jobs[index].card };
       });
       if (generation === token) {
-        if (next.reply !== null) progressMap.delete(job.id);
+        if (next.reply !== null) {
+          progressMap.delete(job.id);
+          previewReader?.unwatch(job.id);
+        }
         kickAgentCards(job.agentId, job.id);
       }
     };
@@ -209,12 +214,14 @@ export function createRuntime(deps: Dependencies) {
     code = null;
     replyFailures.delete(job.id);
     if (reply.kind === "pending") {
+      if (job.reply === null) previewReader?.watch({ id: job.id, agentId: job.agentId, after: job.after });
       observeProgress(agent, job, token, signal);
       return retry(true);
     }
     retries.delete(job.id);
+    const stripped = reply.kind === "reply" ? core.stripLeadingDivider(reply.text) : "";
     const [text, outcome] = reply.kind === "reply"
-      ? [isBlank(reply.text) ? texts().empty : reply.text, "reply" as const]
+      ? [isBlank(stripped) ? texts().empty : stripped, "reply" as const]
       : reply.reason === "interrupted"
       ? [texts().interrupted, "interrupted" as const]
       : [reply.reason === "unmatched" ? texts().unmatched : texts().attention, "error" as const];
@@ -456,6 +463,13 @@ export function createRuntime(deps: Dependencies) {
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
       if (deps.statusCards !== false) {
+        const reader = deps.streaming === true ? createPreviewReader({
+          port: connection,
+          clock,
+          isActive: () => live && generation === token,
+          onChange: id => statusLane?.kick(id),
+        }) : undefined;
+        previewReader = reader;
         statusLane = createStatusLane({
           store,
           channel: source,
@@ -464,6 +478,7 @@ export function createRuntime(deps: Dependencies) {
           progressOf: id => progressMap.get(id) ?? null,
           isActive: () => live && generation === token,
           timeZone: deps.timeZone,
+          ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
         });
         for (const job of store.get().jobs) {
           if (!job.card?.closed) statusLane.kick(job.id);
@@ -521,12 +536,14 @@ export function createRuntime(deps: Dependencies) {
     notices = undefined;
     const pendingCards = statusLane?.stop();
     statusLane = undefined;
+    const pendingPreview = previewReader?.stop();
+    previewReader = undefined;
     progressMap.clear();
     progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingNotices, pendingCards, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingNotices, pendingCards, pendingPreview, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -635,6 +652,7 @@ interface Dependencies {
   feishu?: FeishuDeps;
   timeZone?: string;
   statusCards?: boolean;
+  streaming?: boolean;
 }
 
 export type RuntimeStatus = {

@@ -454,7 +454,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
     } else {
       reportFailure(result, "statusCard.stream");
       const now = deps.clock.now();
-      scheduleWait(jobId, new Date(Date.parse(now) + BODY_GAP_MS).toISOString(), now);
+      const at = new Date(Date.parse(now) + BODY_GAP_MS).toISOString();
+      if (step.kind !== "wait" || step.at > at || !waitTimers.has(jobId)) scheduleWait(jobId, at, now);
     }
   }
 
