@@ -41,6 +41,9 @@ export class FakePaseo implements AgentPort {
   epoch = "e";
   pendingPermissions?: unknown;
   pendingPermissionsByAgent = new Map<string, unknown>();
+  readonly responds: { agentId: string; requestId: string; response: unknown; via: "wait" | "api" }[] = [];
+  respondResults: (unknown | Error)[] = [];
+  waitSupported = true;
   timelineFlags: { gap?: boolean; reset?: boolean; staleCursor?: boolean; freezeCursor?: boolean } = {};
   sendGate?: Promise<void>;
   errors: Error[] = [];
@@ -72,6 +75,19 @@ export class FakePaseo implements AgentPort {
     const hasMore = end < this.agentRows.length;
     return { entries: this.agentRows.slice(start, end).map(agent => ({ agent })), pageInfo: { hasMore, nextCursor: hasMore ? String(end) : null } };
   };
+  private async respond(agentId: string, requestId: string, response: unknown, via: "wait" | "api") {
+    this.responds.push({ agentId, requestId, response, via });
+    const result = this.respondResults.shift();
+    if (result instanceof Error) throw result;
+
+    if (this.pendingPermissionsByAgent.has(agentId)) {
+      const pending = this.pendingPermissionsByAgent.get(agentId);
+      if (Array.isArray(pending)) this.pendingPermissionsByAgent.set(agentId, pending.filter(request => request?.id !== requestId));
+    } else if (Array.isArray(this.pendingPermissions)) {
+      this.pendingPermissions = this.pendingPermissions.filter(request => request?.id !== requestId);
+    }
+    return result;
+  }
   readonly api = { agents: { list: this.listAgents, ref: (id: string) => ({
     refresh: async () => {
       if (this.refreshGate) await this.awaitGate(this.refreshGate);
@@ -97,6 +113,9 @@ export class FakePaseo implements AgentPort {
       for (const item of this.responseItems ?? [{ type: "assistant_message", text: this.response }]) {
         this.append(id, key, item);
       }
+    },
+    respondToPermission: async ({ requestId, response }: { requestId: string; response: unknown }) => {
+      await this.respond(id, requestId, response, "api");
     },
     waitForFinish: async (ms: number) => {
       this.waits++;
@@ -130,16 +149,29 @@ export class FakePaseo implements AgentPort {
   readonly send: AgentPort["send"];
   readonly progress: AgentPort["progress"];
   readonly readTurn: AgentPort["readTurn"];
+  readonly permissions: AgentPort["permissions"];
+  readonly respondPermission: AgentPort["respondPermission"];
   readonly finalReply: AgentPort["finalReply"];
   readonly receiptsSupported: AgentPort["receiptsSupported"];
   constructor(clock?: TimerClock) {
     this.clock = clock;
-    const port = createAgentPort({ api: this.api, receiptsSupported: () => this.receipts }, { clock });
+    const fake = this;
+    const port = createAgentPort({
+      api: this.api,
+      receiptsSupported: () => this.receipts,
+      get respondAndWait() {
+        return fake.waitSupported
+          ? (agentId: string, requestId: string, response: unknown) => fake.respond(agentId, requestId, response, "wait")
+          : undefined;
+      },
+    }, { clock });
     this.snapshot = port.snapshot;
     this.tail = port.tail;
     this.send = port.send;
     this.progress = port.progress;
     this.readTurn = port.readTurn;
+    this.permissions = port.permissions;
+    this.respondPermission = port.respondPermission;
     this.finalReply = port.finalReply;
     this.receiptsSupported = port.receiptsSupported;
   }
