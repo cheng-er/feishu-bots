@@ -62,6 +62,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   const patchFailures = new Map<string, number>();
   const lastDiag = new Map<string, number>();
   const busyRetries = new Map<string, number>();
+  const busyExhausted = new Set<string>();
   const laneAbort = new AbortController();
   let stopped = false;
   let kickTimer: unknown | undefined;
@@ -298,10 +299,19 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
         result = { kind: "uncertain" };
       }
       if (!active()) return;
-      if (result.kind !== "busy") busyRetries.delete(id);
+      if (result.kind !== "busy") {
+        busyRetries.delete(id);
+        busyExhausted.delete(id);
+      }
 
       const beforeWrite = findApproval(id);
-      if (!beforeWrite || beforeWrite.state !== "answering" || beforeWrite.chosen !== expectedChosen) return;
+      if (!beforeWrite || beforeWrite.state !== "answering" || beforeWrite.chosen !== expectedChosen) {
+        if (!beforeWrite || beforeWrite.state !== "answering") {
+          busyRetries.delete(id);
+          busyExhausted.delete(id);
+        }
+        return;
+      }
 
       const respondedNow = deps.clock.now();
       const written = await updateApproval(id, item =>
@@ -309,7 +319,16 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
           ? deps.logic.applyRespond(item, result, respondedNow)
           : null,
       );
-      if (!written || !active()) return;
+      if (!written || !active()) {
+        if (active()) {
+          const after = findApproval(id);
+          if (!after || after.state !== "answering") {
+            busyRetries.delete(id);
+            busyExhausted.delete(id);
+          }
+        }
+        return;
+      }
 
       kick(id);
       if (written.state === "answering") {
@@ -320,11 +339,15 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
             scheduleRespondIn(id, BUSY_RETRY_MS);
           } else {
             busyRetries.delete(id);
+            busyExhausted.add(id);
           }
         } else {
           const delay = Date.parse(written.nextAt) - nowMs();
           scheduleRespondIn(id, Math.max(0, delay));
         }
+      } else {
+        busyRetries.delete(id);
+        busyExhausted.delete(id);
       }
     } catch {
       if (active()) reportDiag("INTERNAL", "approvalCard.respond");
@@ -332,7 +355,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   }
 
   function startRespond(id: string, defer: boolean): void {
-    if (!active() || responding.has(id)) return;
+    if (!active() || responding.has(id) || busyExhausted.has(id)) return;
     clearRespondTimer(id);
     const task = runRespond(id, defer).finally(() => {
       if (responding.get(id) === task) responding.delete(id);
@@ -341,7 +364,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   }
 
   function resumeRespond(approval: Approval): void {
-    if (!active() || responding.has(approval.id) || respondTimers.has(approval.id)) return;
+    if (!active() || responding.has(approval.id) || respondTimers.has(approval.id) || busyExhausted.has(approval.id)) return;
     const delay = Date.parse(approval.nextAt) - nowMs();
     if (delay > 0) {
       scheduleRespondIn(approval.id, delay);
@@ -358,13 +381,22 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       if (!findApproval(approvalId)) {
         return { toast: { type: "error", content: deps.logic.staleText() } };
       }
-      const updated = await updateApproval(approvalId, current => deps.logic.markAnswering(current, choiceId));
+      let transitionedToAnswering = false;
+      const updated = await updateApproval(approvalId, current => {
+        const next = deps.logic.markAnswering(current, choiceId);
+        transitionedToAnswering = current.state !== "answering" && next.state === "answering";
+        return next;
+      });
       if (!updated || !active()) {
         return { toast: { type: "error", content: deps.logic.staleText() } };
       }
       const card = deps.logic.render(updated);
       shown.set(approvalId, JSON.stringify(card));
       patchFailures.delete(approvalId);
+      if (transitionedToAnswering) {
+        busyRetries.delete(approvalId);
+        busyExhausted.delete(approvalId);
+      }
       if (updated.state === "answering") {
         startRespond(approvalId, true);
       }
@@ -378,17 +410,30 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   async function reconcile(agentId: string, pendingIds: string[]): Promise<void> {
     if (!active()) return;
     const changed: string[] = [];
+    const leftAnswering: string[] = [];
     await deps.store.update(draft => {
       if (!active()) return;
       const before = new Map(draft.approvals.map(item => [item.id, item.state]));
       const next = deps.logic.reconcile(draft.approvals, agentId, pendingIds);
       draft.approvals = next;
       changed.length = 0;
+      leftAnswering.length = 0;
+      const nextById = new Map(next.map(item => [item.id, item.state]));
       for (const item of next) {
         if (before.get(item.id) !== item.state) changed.push(item.id);
       }
+      for (const [id, prevState] of before) {
+        if (prevState === "answering" && nextById.get(id) !== "answering") {
+          leftAnswering.push(id);
+        }
+      }
     });
     if (!active()) return;
+    for (const id of leftAnswering) {
+      clearRespondTimer(id);
+      busyRetries.delete(id);
+      busyExhausted.delete(id);
+    }
     for (const id of changed) kick(id);
   }
 
@@ -416,6 +461,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     respondTimers.clear();
     queue.clear();
     busyRetries.clear();
+    busyExhausted.clear();
     laneAbort.abort();
     const inflight: Promise<unknown>[] = [...responding.values()];
     if (running) inflight.push(running);

@@ -743,43 +743,59 @@ test("F5e-15 late sendCard cannot overwrite reconciled elsewhere approval or con
   const target = makeApproval(f.clock);
   const other = makeApproval(f.clock, { id: "ap_000000000000000000000098", requestId: "other" });
   await f.put(target, other);
+  await f.store.update(draft => {
+    draft.jobs.push({
+      id: "job_1",
+      chatId: "chat_1",
+      agentId: "agent_1",
+      text: "initial job text",
+      dispatch: "pending",
+      createdAt: f.clock.now(),
+      after: null,
+      reply: null,
+      card: null,
+    });
+  });
   const held = Promise.withResolvers<SendResult>();
   f.ch.sendQueue.push(held.promise);
 
   let expected!: ReturnType<typeof f.store.get>;
+  let lateUpdateCalls = 0;
+  const origUpdate = f.store.update.bind(f.store);
   try {
-    f.lane.kick(target.id);
-    await f.until(() => f.ch.sendCalls().length === 1, "sendCard held");
-    await f.lane.reconcile(target.agentId, [other.requestId]);
-    await f.store.update(draft => {
-      draft.approvals[1].title = "concurrent update";
-      draft.approvals[1].state = "open";
-      draft.approvals[1].messageId = "m_other";
-      draft.jobs.push({
-        id: "job_1",
-        chatId: "chat_1",
-        agentId: "agent_1",
-        text: "concurrent job",
-        dispatch: "pending",
-        createdAt: f.clock.now(),
-        after: null,
-        reply: null,
-        card: null,
+    try {
+      f.lane.kick(target.id);
+      await f.until(() => f.ch.sendCalls().length === 1, "sendCard held");
+      await f.lane.reconcile(target.agentId, [other.requestId]);
+      await f.store.update(draft => {
+        draft.approvals[1].title = "concurrent update";
+        draft.approvals[1].state = "open";
+        draft.approvals[1].messageId = "m_other";
+        draft.jobs[0].text = "updated job text";
       });
-    });
-    expected = f.store.get();
-  } finally {
-    held.resolve({ kind: "sent", messageId: "m_late" });
-  }
+      expected = f.store.get();
+      f.store.update = mutator => {
+        lateUpdateCalls++;
+        return origUpdate(mutator);
+      };
+    } finally {
+      held.resolve({ kind: "sent", messageId: "m_late" });
+    }
 
-  f.lane.kick(other.id);
-  await f.until(() => f.ch.patchCalls().length === 1, "queue drained past late send");
-  const actual = f.store.get();
-  assert.equal(actual.approvals[0].state, "elsewhere");
-  assert.equal(actual.approvals[0].messageId, null);
-  assert.deepEqual(actual.approvals[0], expected.approvals[0]);
-  assert.deepEqual(actual.approvals[1], expected.approvals[1]);
-  assert.deepEqual(actual.jobs, expected.jobs);
+    f.lane.kick(other.id);
+    await f.until(() => f.ch.patchCalls().length === 1, "queue drained past late send");
+    await f.flush();
+    const actual = f.store.get();
+    assert.equal(lateUpdateCalls, 0);
+    assert.equal(actual.approvals[0].state, "elsewhere");
+    assert.equal(actual.approvals[0].messageId, null);
+    assert.equal(actual.jobs[0].text, "updated job text");
+    assert.deepEqual(actual.approvals[0], expected.approvals[0]);
+    assert.deepEqual(actual.approvals[1], expected.approvals[1]);
+    assert.deepEqual(actual.jobs, expected.jobs);
+  } finally {
+    f.store.update = origUpdate;
+  }
 });
 
 test("F5e-16 accept with missing id does not call store.update or create state.json", async t => {
@@ -1047,4 +1063,84 @@ test("F5e-20 logs create diagnostics for non-terminal failures and uses separate
       ["FEISHU_REJECTED", { operation: "approvalCard.dropped" }],
     ]);
   });
+});
+
+test("F5e-21 busy exhaustion blocks repeated resume until reconcile leaves answering", async t => {
+  const f = await setup(t);
+  const a = makeApproval(f.clock, {
+    id: "ap_000000000000000000000110",
+    state: "answering",
+    chosen: "allow",
+    messageId: "m_busy_exhausted",
+  });
+  await f.put(a);
+
+  let completedUpdates = 0;
+  const origUpdate = f.store.update.bind(f.store);
+  f.store.update = async mutator => {
+    const res = await origUpdate(mutator);
+    completedUpdates++;
+    return res;
+  };
+
+  try {
+    for (let i = 0; i < 8; i++) f.pt.queue.push({ kind: "busy" });
+
+    f.lane.resume();
+    await f.until(() => completedUpdates === 1 && f.clock.hasTimerAt(f.pt.calls[0].at + 2000), "initial busy call");
+
+    for (let retry = 1; retry <= 5; retry++) {
+      await f.flush(1999);
+      assert.equal(f.pt.calls.length, retry);
+      await f.flush(1);
+      await f.until(() => completedUpdates === retry + 1, "busy retry " + retry);
+      if (retry < 5) {
+        assert.ok(f.clock.hasTimerAt(f.pt.calls[retry].at + 2000));
+      }
+    }
+
+    await f.flush();
+    assert.equal(f.pt.calls.length, 6);
+    assert.equal(f.clock.pending, 0);
+    assert.equal(f.get(a.id)?.state, "answering");
+    assert.equal(f.ch.patchCalls().length, 1);
+
+    f.lane.resume();
+    f.lane.resume();
+    f.lane.kick(a.id);
+    await f.flush(2000);
+    assert.equal(f.pt.calls.length, 6);
+    assert.equal(f.clock.pending, 0);
+    assert.equal(f.get(a.id)?.state, "answering");
+  } finally {
+    f.store.update = origUpdate;
+  }
+
+  f.pt.queue.length = 0;
+  await f.lane.reconcile(a.agentId, []);
+  await f.until(
+    () => f.get(a.id)?.state === "answered" && f.ch.patchCalls().length === 2,
+    "reconcile transitions exhausted answering approval to answered",
+  );
+  assert.deepEqual(f.ch.patchCalls()[1].args, ["m_busy_exhausted", f.logic.render(f.get(a.id)!)]);
+
+  // Verify busy exhaustion for this approval was cleared by reconcile.
+  await f.store.update(draft => {
+    draft.approvals[0] = {
+      ...draft.approvals[0],
+      state: "answering",
+      chosen: "allow",
+      note: null,
+      attempts: 0,
+      nextAt: f.clock.now(),
+    };
+  });
+  f.pt.queue.push({ kind: "busy" }, { kind: "resolved" });
+
+  f.lane.resume();
+  await f.until(() => f.pt.calls.length === 7 && f.clock.hasTimerAt(f.pt.calls[6].at + 2000), "busy retries again after reconcile");
+  await f.flush(1999);
+  assert.equal(f.pt.calls.length, 7);
+  await f.flush(1);
+  await f.until(() => f.pt.calls.length === 8 && f.get(a.id)?.state === "answered", "resolved after post-reconcile busy retry");
 });
