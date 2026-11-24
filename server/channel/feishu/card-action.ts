@@ -124,7 +124,7 @@ export function cardActionHandler(
           try {
             finish(sanitizeResponse(value));
           } catch {
-            logInternal();
+            if (!settled) logInternal();
             finish({});
           }
         },

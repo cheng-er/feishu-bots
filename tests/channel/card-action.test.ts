@@ -431,3 +431,23 @@ test("F5b-15 default budget times out at 2500ms without explicit budgetMs", asyn
   assert.deepEqual(await resultPromise, {});
   assert.equal(clock.pending, 0);
 });
+
+test("F5b-16 getter throwing after timeout does not log INTERNAL", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const clock = new FakeClock();
+  const nestedSuccess = {
+    get toast() {
+      clock.advance(100);
+      throw new Error("response getter after timeout");
+    },
+  };
+  const result = await cardActionHandler(async () => nestedSuccess as unknown as CardActionResponse, {
+    clock,
+    budgetMs: 100,
+  })(wireCardAction());
+  await setImmediate();
+  await setImmediate();
+  assert.deepEqual(result, {});
+  assert.equal(warn.mock.calls.length, 0);
+  assert.equal(clock.pending, 0);
+});
