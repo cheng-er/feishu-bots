@@ -1,7 +1,8 @@
 import * as core from "../core/index.ts";
 import type { ErrorCode } from "../core/errors.ts";
-import type { AgentProgress, SendResult } from "../core/types.ts";
-import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
+import { applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor,
+  SEQUENCE_BUMP, STREAM_OFF_MS, type StreamMemory, type StreamOp } from "../core/stream-card.ts";
+import type { AgentProgress, CardkitResult, EntityResult, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
@@ -22,14 +23,27 @@ function sameView(a: CardView | null, b: CardView | null): boolean {
   return a.kind === b.kind && a.endedAt === b.endedAt;
 }
 
+export interface StatusChannel {
+  sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult>;
+  patchCard(messageId: string, card: object): Promise<SendResult>;
+  uploadImage(bytes: Uint8Array, name: string): Promise<string | null>;
+  createCardEntity?(card: object): Promise<EntityResult>;
+  sendCardEntity?(chatId: string, cardId: string, uuid: string): Promise<SendResult>;
+  updateCardEntity?(cardId: string, card: object, sequence: number): Promise<CardkitResult>;
+  streamCardContent?(cardId: string, elementId: string, content: string, sequence: number): Promise<CardkitResult>;
+  setCardStreaming?(cardId: string, settings: object, sequence: number): Promise<CardkitResult>;
+}
+
 export interface StatusLaneDeps {
   store: StateStore;
-  channel: Pick<FeishuChannel, "sendCard" | "patchCard" | "uploadImage">;
+  channel: StatusChannel;
   clock: TimerClock & { now(): string };
   texts: () => core.StatusCardTexts;
   progressOf: (jobId: string) => AgentProgress | null;
   isActive: () => boolean;
   timeZone?: string;
+  streaming?: boolean;
+  previewOf?: (jobId: string) => string | null;
 }
 
 interface JobContext {
@@ -38,6 +52,9 @@ interface JobContext {
   view: CardView;
 }
 
+type StreamRequest = Exclude<StreamOp, { kind: "none" | "wait" }>;
+type LaneStreamMemory = StreamMemory & { nextSequenceAt?: string };
+
 /** Independent serial lane that creates and patches best-effort Feishu status cards. */
 export function createStatusLane(deps: StatusLaneDeps) {
   const queue = new Set<string>();
@@ -45,6 +62,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const callTimes: number[] = [];
   const lastDiag = new Map<string, number>();
   const laneAbort = new AbortController();
+  const pendingEntityViews = new Map<string, CardView>();
+  const streams = new Map<string, LaneStreamMemory>();
+  const channel = deps.channel;
+  const entity = deps.streaming === true && channel.createCardEntity && channel.sendCardEntity &&
+    channel.updateCardEntity && channel.streamCardContent && channel.setCardStreaming
+    ? channel as Required<StatusChannel> : null;
+  let streamOffUntil: number | null = null;
   let stopped = false;
   let kickTimer: unknown | undefined;
   let running: Promise<void> | undefined;
@@ -65,7 +89,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
   }
 
-  function reportSendFailure(result: SendResult, operation: "statusCard.create" | "statusCard.patch") {
+  function reportFailure(result: SendResult, operation: "statusCard.create" | "statusCard.patch" | "statusCard.entity" | "statusCard.stream") {
     if (result.kind === "rate_limited") reportDiag("FEISHU_RATE_LIMIT", operation);
     else if (result.kind === "rejected") reportDiag("FEISHU_REJECTED", operation);
     else if (result.kind === "unknown") reportDiag("FEISHU_UNAVAILABLE", operation);
@@ -172,11 +196,54 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
   async function abandonChecked(jobId: string, check: { abandon?: JobContext }): Promise<void> {
     if (check.abandon) {
-      await writeCard(jobId, core.applyCardStep(check.abandon.job.card, "abandon", null, check.abandon.view, check.abandon.now));
+      await finishCardStep(jobId, check.abandon, "abandon", null);
     }
   }
 
+  async function finishCardStep(jobId: string, ctx: JobContext, step: "create" | "patch" | "abandon", result: SendResult | null) {
+    if (!active()) return;
+    if (result && result.kind !== "sent") reportFailure(result, step === "create" ? "statusCard.create" : "statusCard.patch");
+    const nextCard = core.applyCardStep(ctx.job.card, step, result, ctx.view, step === "abandon" ? ctx.now : deps.clock.now());
+    const wrote = await writeCard(jobId, nextCard);
+    if (!wrote || !active()) return;
+    if (nextCard.closed) {
+      if (nextCard.cardId !== null) {
+        pendingEntityViews.delete(nextCard.cardId);
+        streams.delete(nextCard.cardId);
+      }
+      return;
+    }
+    const post = readContext(jobId);
+    const previewReady = entity && deps.previewOf && nextCard.cardId !== null && result?.kind === "sent";
+    if (post && (!sameView(nextCard.shown, post.view) || previewReady)) kick(jobId);
+  }
+
+  async function runEntitySend(jobId: string) {
+    await waitForSlot();
+    const check = recheckSync(jobId, "create");
+    if (!check.ok) {
+      await abandonChecked(jobId, check);
+      return;
+    }
+    const { job } = check.ctx;
+    const cardId = job.card?.cardId;
+    if (cardId == null) return;
+    const createdView = pendingEntityViews.get(cardId);
+    recordCall();
+    const result = await entity!.sendCardEntity(job.chatId, cardId, core.statusCardUuid(jobId));
+    if (!active()) return;
+    if (result.kind === "sent") {
+      pendingEntityViews.delete(cardId);
+      if (createdView) streams.set(cardId, newStreamMemory(true));
+    }
+    await finishCardStep(jobId, { ...check.ctx, view: createdView ?? check.ctx.view }, "create", result);
+  }
+
   async function runCreate(jobId: string, initialCtx: JobContext): Promise<void> {
+    if (entity && initialCtx.job.card?.cardId != null) {
+      await runEntitySend(jobId);
+      return;
+    }
     if (initialCtx.job.card === null) {
       const wroteInit = await writeCard(jobId, core.newStatusCard(initialCtx.now));
       if (!wroteInit || !active()) return;
@@ -204,6 +271,41 @@ export function createStatusLane(deps: StatusLaneDeps) {
       }
     }
 
+    if (entity && (streamOffUntil === null || Date.parse(check.ctx.now) >= streamOffUntil)) {
+      const { job, view } = check.ctx;
+      const payload = core.renderStatusCard(view, {
+        texts: deps.texts(), timeZone: deps.timeZone, spinnerKey: view.kind === "queued" ? null : spinnerKey, entity: true,
+      });
+      recordCall();
+      const created = await entity.createCardEntity(payload);
+      if (!active()) return;
+      if (created.kind === "created") {
+        const wrote = await writeCard(jobId, { ...job.card!, cardId: created.cardId });
+        if (wrote && active()) {
+          pendingEntityViews.set(created.cardId, view);
+          await runEntitySend(jobId);
+        }
+        return;
+      }
+      if (created.kind === "rejected") streamOffUntil = nowMs() + STREAM_OFF_MS;
+      reportFailure(created, "statusCard.entity");
+      await waitForSlot();
+      check = recheckSync(jobId, "create");
+      if (!check.ok) {
+        await abandonChecked(jobId, check);
+        return;
+      }
+      if (check.ctx.view.kind !== "queued" && !fetchedSpinner) {
+        spinnerKey = await images.spinner();
+        await waitForSlot();
+        check = recheckSync(jobId, "create");
+        if (!check.ok) {
+          await abandonChecked(jobId, check);
+          return;
+        }
+      }
+    }
+
     // Stay synchronous from the final active/context/step check into the channel call.
     const latest = check.ctx;
     const payload = core.renderStatusCard(latest.view, {
@@ -213,14 +315,49 @@ export function createStatusLane(deps: StatusLaneDeps) {
     });
     recordCall();
     const result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
-    if (!active()) return;
-    if (result.kind !== "sent") reportSendFailure(result, "statusCard.create");
+    await finishCardStep(jobId, latest, "create", result);
+  }
 
-    const nextCard = core.applyCardStep(latest.job.card, "create", result, latest.view, deps.clock.now());
-    const wrote = await writeCard(jobId, nextCard);
-    if (!wrote || !active() || nextCard.closed) return;
-    const post = readContext(jobId);
-    if (post && !sameView(nextCard.shown, post.view)) kick(jobId);
+  function streamMemory(cardId: string): LaneStreamMemory {
+    const current = streams.get(cardId);
+    if (current) return current;
+    const restored = newStreamMemory(false);
+    streams.set(cardId, restored);
+    return restored;
+  }
+
+  async function performStreamOp(
+    ctx: JobContext, cardId: string, mem: LaneStreamMemory, op: StreamRequest,
+    options: Parameters<typeof core.renderStatusCard>[1],
+  ): Promise<CardkitResult | undefined> {
+    const seq = cardSequence(ctx.job.createdAt, ctx.now, mem.seq, mem.bump);
+    if (seq === null) {
+      streams.set(cardId, { ...mem, broken: true });
+      return { kind: "rejected", code: "SEQUENCE_EXHAUSTED" };
+    }
+    if (mem.nextSequenceAt && ctx.now < mem.nextSequenceAt) {
+      scheduleWait(ctx.job.id, mem.nextSequenceAt, ctx.now);
+      return;
+    }
+    const kit = entity!;
+    recordCall();
+    let result: CardkitResult;
+    if (op.kind === "put") {
+      const card = core.renderStatusCard(ctx.view, { ...options, entity: true, body: op.body });
+      result = await kit.updateCardEntity(cardId, card, seq);
+    } else if (op.kind === "content") {
+      result = await kit.streamCardContent(cardId, op.element, op.content, seq);
+    } else {
+      result = await kit.setCardStreaming(cardId, core.streamSettings(op.kind === "settings_on", options.texts), seq);
+    }
+    if (!active()) return;
+    const next: LaneStreamMemory = applyStreamOp(mem, op, result, { now: deps.clock.now(), seq });
+    if (next.bump > mem.bump) {
+      // Wait for the time-based sequence to clear the full bump on a same-tick retry.
+      next.nextSequenceAt = new Date(Date.parse(ctx.job.createdAt) + seq + SEQUENCE_BUMP - next.bump).toISOString();
+    }
+    streams.set(cardId, next);
+    return result;
   }
 
   async function runPatch(jobId: string, initialCtx: JobContext): Promise<void> {
@@ -268,22 +405,72 @@ export function createStatusLane(deps: StatusLaneDeps) {
     // Stay synchronous from the final active/context/step check into the channel call.
     const latest = check.ctx;
     const finalBadge = core.badgeFor(latest.view.kind);
-    const payload = core.renderStatusCard(latest.view, {
+    const options = {
       texts: deps.texts(),
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
       badgeKey: finalBadge ? badgeKey : null,
-    });
+    };
+    const card = latest.job.card!;
+    if (entity && card.cardId !== null) {
+      const mem = streamMemory(card.cardId);
+      const op = statusOpFor(mem, latest.view, options.texts);
+      if (op.kind === "none" || op.kind === "wait") return;
+      const result = await performStreamOp(latest, card.cardId, mem, op, options);
+      if (!result || !active()) return;
+      if (op.kind === "settings_off" && result.kind === "ok") {
+        // With streaming off, the next status operation is a full update.
+        await runPatch(jobId, latest);
+        return;
+      }
+      await finishCardStep(jobId, latest, "patch", result.kind === "ok"
+        ? { kind: "sent", messageId: card.messageId! } : result);
+      return;
+    }
+    const payload = core.renderStatusCard(latest.view, options);
     recordCall();
-    const result = await deps.channel.patchCard(latest.job.card!.messageId!, payload);
-    if (!active()) return;
-    if (result.kind !== "sent") reportSendFailure(result, "statusCard.patch");
+    const result = await deps.channel.patchCard(card.messageId!, payload);
+    await finishCardStep(jobId, latest, "patch", result);
+  }
 
-    const nextCard = core.applyCardStep(latest.job.card, "patch", result, latest.view, deps.clock.now());
-    const wrote = await writeCard(jobId, nextCard);
-    if (!wrote || !active() || nextCard.closed) return;
-    const post = readContext(jobId);
-    if (post && !sameView(nextCard.shown, post.view)) kick(jobId);
+  function bodyCard(ctx: JobContext, step: core.CardStep) {
+    const card = ctx.job.card;
+    if (!card || card.cardId === null || card.messageId === null || card.closed || card.shown === null) return null;
+    if (step.kind !== "none" && !(step.kind === "wait" && sameView(card.shown, ctx.view))) return null;
+    return { cardId: card.cardId, shown: card.shown };
+  }
+
+  async function runBody(jobId: string, ctx: JobContext, step: core.CardStep, previewOf: NonNullable<StatusLaneDeps["previewOf"]>) {
+    const card = bodyCard(ctx, step);
+    if (!card) return;
+    const op = nextBodyOp(streamMemory(card.cardId), { body: previewOf(jobId), view: card.shown, now: ctx.now });
+    if (op.kind === "none") return;
+    if (op.kind === "wait") {
+      const at = step.kind === "wait" && step.at < op.at ? step.at : op.at;
+      scheduleWait(jobId, at, ctx.now);
+      return;
+    }
+    const spinnerKey = op.kind === "put" ? await images.spinner() : null;
+    await waitForSlot();
+    if (!active()) return;
+    const latest = readContext(jobId);
+    if (!latest || !active()) return;
+    const current = bodyCard(latest, decideStep(latest));
+    if (!current || current.cardId !== card.cardId) {
+      kick(jobId);
+      return;
+    }
+    const mem = streamMemory(current.cardId);
+    const checkedOp = nextBodyOp(mem, { body: previewOf(jobId), view: current.shown, now: latest.now });
+    if (checkedOp.kind !== op.kind) {
+      kick(jobId);
+      return;
+    }
+    const result = await performStreamOp({ ...latest, view: current.shown }, current.cardId, mem, checkedOp,
+      { texts: deps.texts(), timeZone: deps.timeZone, spinnerKey });
+    if (!result || !active()) return;
+    if (result.kind === "ok") kick(jobId);
+    else reportFailure(result, "statusCard.stream");
   }
 
   async function processJob(jobId: string): Promise<void> {
@@ -293,13 +480,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!ctx) return;
     const step = decideStep(ctx);
 
-    if (step.kind === "none") return;
-    if (step.kind === "wait") {
-      scheduleWait(jobId, step.at, ctx.now);
+    if (step.kind === "none" || step.kind === "wait") {
+      if (step.kind === "wait") scheduleWait(jobId, step.at, ctx.now);
+      if (entity && deps.previewOf) await runBody(jobId, ctx, step, deps.previewOf);
       return;
     }
     if (step.kind === "abandon") {
-      await writeCard(jobId, core.applyCardStep(ctx.job.card, "abandon", null, ctx.view, ctx.now));
+      await finishCardStep(jobId, ctx, "abandon", null);
       return;
     }
     if (step.kind === "create") {
@@ -350,6 +537,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
     queue.clear();
     callTimes.length = 0;
     lastDiag.clear();
+    pendingEntityViews.clear();
+    streams.clear();
+    streamOffUntil = null;
     images.clear();
     return running ?? Promise.resolve();
   }
