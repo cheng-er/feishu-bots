@@ -1,5 +1,6 @@
 ﻿import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
+import { clearPendingStop, loadPendingStops, savePendingStop, type PendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
 import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
@@ -12,7 +13,8 @@ import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
 import type { Approval, Binding, Job, PluginState } from "../shared/state.ts";
 import {
-  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, type StopAgent,
+  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
+  type StopAgent, type StopResult,
 } from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
@@ -98,6 +100,15 @@ export function createRuntime(deps: Dependencies) {
   const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
   const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
+  // An in-flight stop fences the reply but keeps the job at the head of its queue.
+  const stopLatches = new Map<string, "inFlight" | "terminal">();
+  const stopPreparing = new Set<string>();
+  const maxStopCleanupAttempts = 4;
+  const stopCleanups = new Map<string, { attempts: number; removing: boolean; timer?: unknown }>();
+  const isStopped = (job: Job) => job.stoppedAt !== undefined || stopLatches.get(job.id) === "terminal";
+  const stopPersistTimers = new Map<string, unknown>();
+  const stopPersistAttempts = new Map<string, number>();
+  const wakeRequested = new Set<string>();
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
@@ -155,6 +166,7 @@ export function createRuntime(deps: Dependencies) {
       return snapshot === null ? null : { busy: snapshot.busy };
     },
     state: () => loaded ? store.get() : null,
+    isStopped,
     texts: () => texts(),
     timeZone: deps.timeZone,
     verify: scope => statusScopeValid(scope),
@@ -366,8 +378,8 @@ export function createRuntime(deps: Dependencies) {
     });
   }
 
-  function resumableJobs(): Job[] {
-    return core.resumable(store.get()).filter(job => job.legacyResult === undefined);
+  function resumableJobs(data = store.get()): Job[] {
+    return core.resumable(data).filter(job => job.legacyResult === undefined && !isStopped(job));
   }
 
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
@@ -427,12 +439,167 @@ export function createRuntime(deps: Dependencies) {
     }
   }
 
+  // G2bc: clear an old backoff timer and let the same agent pick up newer work now.
+  function wakeAgent(agentId: string) {
+    const timer = timers.get(agentId);
+    if (timer !== undefined) {
+      clock.clearTimeout(timer);
+      timers.delete(agentId);
+    }
+    if (!live) { waitingAgents.add(agentId); return; }
+    if (workers.has(agentId)) { wakeRequested.add(agentId); return; }
+    if (timers.has(agentId)) return;
+    schedule(agentId, 0);
+  }
+
+  type StopPersistOutcome = "marked" | "alreadyReplied" | "unpersisted" | "gone";
+
+  function matchesStopBinding(fresh: Binding | undefined, binding: Binding): boolean {
+    return fresh !== undefined && fresh.agentId === binding.agentId &&
+      fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
+  }
+
+  function forgetStopCleanup(jobId: string) {
+    const cleanup = stopCleanups.get(jobId);
+    if (cleanup?.timer !== undefined) clock.clearTimeout(cleanup.timer);
+    stopCleanups.delete(jobId);
+  }
+
+  function scheduleStopCleanup(jobId: string, token: number) {
+    const cleanup = stopCleanups.get(jobId);
+    if (!live || generation !== token || !cleanup || cleanup.removing || cleanup.timer !== undefined ||
+        cleanup.attempts >= maxStopCleanupAttempts || stopPreparing.has(jobId)) return;
+    cleanup.timer = clock.setTimeout(() => {
+      cleanup.timer = undefined;
+      void removeReleasedStop(jobId, token);
+    }, core.backoff(cleanup.attempts - 1));
+  }
+
+  function removeReleasedStop(jobId: string, token: number) {
+    const cleanup = stopCleanups.get(jobId);
+    if (!live || generation !== token || !cleanup || cleanup.removing || stopPreparing.has(jobId)) return;
+    if (cleanup.timer !== undefined) clock.clearTimeout(cleanup.timer);
+    cleanup.timer = undefined;
+    cleanup.removing = true;
+    cleanup.attempts += 1;
+    return clearPendingStop(deps.root, jobId).then(() => {
+      if (stopCleanups.get(jobId) === cleanup) forgetStopCleanup(jobId);
+    }, () => {
+      if (stopCleanups.get(jobId) !== cleanup) return;
+      logDiagnostic("INTERNAL", { operation: "stop.journalClear" });
+      cleanup.removing = false;
+      if (cleanup.attempts >= maxStopCleanupAttempts && !store.get().jobs.some(job => job.id === jobId)) {
+        forgetStopCleanup(jobId);
+        return;
+      }
+      scheduleStopCleanup(jobId, token);
+    });
+  }
+
+  function releaseStopIntent(jobId: string, token: number) {
+    if (!live || generation !== token) return;
+    stopLatches.delete(jobId);
+    const cleanup = stopCleanups.get(jobId);
+    if (cleanup) cleanup.attempts = 0;
+    else stopCleanups.set(jobId, { attempts: 0, removing: false });
+    return removeReleasedStop(jobId, token);
+  }
+
+  async function persistStopped(job: Job, binding: Binding): Promise<StopPersistOutcome> {
+    let outcome: StopPersistOutcome = "gone";
+    try {
+      await store.update(draft => {
+        const target = draft.jobs.find(row => row.id === job.id);
+        const fresh = draft.bindings.find(row => row.chatId === binding.chatId);
+        if (!target || target.chatId !== binding.chatId || target.agentId !== binding.agentId ||
+            !matchesStopBinding(fresh, binding) || !jobBindingCurrent(target)) {
+          outcome = "gone";
+          return;
+        }
+        // First settlement wins: a delivered reply is never rewritten as stopped.
+        if (target.reply?.state === "sent") {
+          outcome = "alreadyReplied";
+          return;
+        }
+        if (target.stoppedAt === undefined) target.stoppedAt = clock.now();
+        outcome = "marked";
+      });
+    } catch {
+      outcome = "unpersisted";
+    }
+    return outcome;
+  }
+
+  function finishStopped(job: Job) {
+    progressMap.delete(job.id);
+    previewReader?.unwatch(job.id);
+    kickAgentCards(job.agentId, job.id);
+    wakeAgent(job.agentId);
+  }
+
+  function scheduleStopRecovery(entry: PendingStop, token: number, confirmed: boolean) {
+    const id = entry.jobId;
+    const attempt = stopPersistAttempts.get(id) ?? 0;
+    stopPersistAttempts.set(id, attempt + 1);
+    const previous = stopPersistTimers.get(id);
+    if (previous !== undefined) clock.clearTimeout(previous);
+    const timer = clock.setTimeout(() => {
+      stopPersistTimers.delete(id);
+      void recoverStop(entry, token, confirmed);
+    }, core.backoff(attempt));
+    stopPersistTimers.set(id, timer);
+  }
+
+  async function settleStop(job: Job, entry: PendingStop, token: number): Promise<StopPersistOutcome> {
+    const outcome = await persistStopped(job, entry.binding);
+    if (!live || generation !== token) return outcome;
+    if (outcome === "unpersisted") {
+      scheduleStopRecovery(entry, token, true);
+      return outcome;
+    }
+    stopPersistAttempts.delete(job.id);
+    if (outcome !== "gone" || !store.get().jobs.some(row => row.id === job.id)) {
+      await releaseStopIntent(job.id, token);
+    }
+    if (outcome === "marked" && live && generation === token) finishStopped(job);
+    return outcome;
+  }
+
+  async function recoverStop(entry: PendingStop, token: number, confirmed = entry.turnId === undefined) {
+    if (!live || generation !== token) return;
+    const data = store.get();
+    const job = data.jobs.find(row => row.id === entry.jobId);
+    if (!job || job.stoppedAt !== undefined || job.reply?.state === "sent") {
+      stopPersistAttempts.delete(entry.jobId);
+      await releaseStopIntent(entry.jobId, token);
+      return;
+    }
+    const binding = entry.binding;
+    if (job.chatId !== binding.chatId || job.agentId !== binding.agentId || !jobBindingCurrent(job) ||
+        !matchesStopBinding(data.bindings.find(row => row.chatId === binding.chatId), binding)) {
+      stopPersistAttempts.delete(entry.jobId);
+      logDiagnostic("INTERNAL", { operation: "stop.journalBindingChanged" });
+      return;
+    }
+    if (!confirmed && entry.turnId !== undefined) {
+      try {
+        const snapshot = await port?.stopSnapshot?.(binding.agentId, session.signal);
+        confirmed = !!snapshot && turnHasStopped(snapshot, entry.turnId);
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "stop.verifyIntent" });
+      }
+      if (!live || generation !== token) return;
+    }
+    if (confirmed) await settleStop(job, entry, token);
+    else scheduleStopRecovery(entry, token, false);
+  }
+
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
     const currentCode = state === "running" && port?.connected
       ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
     return { state, code: currentCode, bindings: data?.bindings.length ?? 0,
-      pendingJobs: data ? core.resumable(data).filter(job => job.legacyResult === undefined).length : 0 };
+      pendingJobs: data ? resumableJobs(data).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
     if (!live) { waitingAgents.add(agent); return; }
@@ -451,6 +618,10 @@ export function createRuntime(deps: Dependencies) {
         const job = resumableJobs().filter(j => j.agentId === agent)
           .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
         if (!job) break;
+        if (stopLatches.get(job.id) === "inFlight") {
+          delay = core.backoff(0);
+          break;
+        }
         delay = await step(job, token);
         if (delay > 0) break;
       }
@@ -465,7 +636,8 @@ export function createRuntime(deps: Dependencies) {
     } finally {
       if (generation === token) {
         workers.delete(agent);
-        if (live && resumableJobs().some(j => j.agentId === agent)) schedule(agent, delay);
+        const nextDelay = wakeRequested.delete(agent) ? 0 : delay;
+        if (live && resumableJobs().some(j => j.agentId === agent)) schedule(agent, nextDelay);
       }
     }
   }
@@ -482,7 +654,17 @@ export function createRuntime(deps: Dependencies) {
       await store.update(draft => {
         const index = draft.jobs.findIndex(j => j.id === job.id);
         if (index >= 0 && draft.jobs[index].legacyResult === undefined) {
-          draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+          const current = draft.jobs[index];
+          draft.jobs[index] = {
+            ...next,
+            stoppedAt: current.stoppedAt,
+            previewCollapsed: current.previewCollapsed,
+            previewCollapseState: current.previewCollapseState,
+            previewCollapseFailures: current.previewCollapseFailures,
+            previewCollapseAttempts: current.previewCollapseAttempts,
+            previewCollapseAt: current.previewCollapseAt,
+            card: current.card,
+          };
         }
       });
       if (generation === token) {
@@ -520,18 +702,35 @@ export function createRuntime(deps: Dependencies) {
       }
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
-      const result = await sendGuardedCard(job.chatId, cards[i], core.cardUuid(job.id, i),
-        () => live && generation === token && !signal.aborted && jobBindingCurrent(job));
+      const latched = () => {
+        const current = store.get().jobs.find(j => j.id === job.id);
+        return !current || current.stoppedAt !== undefined || stopLatches.has(current.id);
+      };
+      if (latched()) return 0;
+      const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), {
+        beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job),
+        guard: "reply",
+      });
       if (generation !== token || !live) return 0;
-      if (result === "cancelled") {
-        await terminalizeLegacyJob(job.id);
-        return 0;
-      }
       if (!jobBindingCurrent(job)) {
         await terminalizeLegacyJob(job.id);
         return 0;
       }
-      await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
+      if (result.kind === "rejected") {
+        if (result.code === "STOPPED") return 0;
+        if (result.code === "STOP_GUARD_MISSING") {
+          if (latched()) return 0;
+          if (followScoped(job.chatId)) {
+            await terminalizeLegacyJob(job.id);
+            return 0;
+          }
+        }
+      }
+      const current = store.get().jobs.find(j => j.id === job.id);
+      if (!current || isStopped(current)) return 0;
+      const settled = core.applyCardResult(job, i, cards.length, result, clock.now());
+      await update(settled);
+      if (settled.reply?.state === "sent" && stopCleanups.has(job.id)) void releaseStopIntent(job.id, token);
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
@@ -706,6 +905,8 @@ export function createRuntime(deps: Dependencies) {
     }
     code = null;
     replyFailures.delete(job.id);
+    const current = store.get().jobs.find(j => j.id === job.id);
+    if (!current || isStopped(current)) return 0;
     const lane = approvalLane;
     if (reply.kind === "pending") {
       if (lane && hasActiveApprovals(job.agentId)) {
@@ -827,6 +1028,7 @@ export function createRuntime(deps: Dependencies) {
     let statusLimited = false;
     let queuedMedia = false;
     let stopRequest: StopRequest | null = null;
+    let evictedStop: string | undefined;
     await store.update(draft => {
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
@@ -925,7 +1127,14 @@ export function createRuntime(deps: Dependencies) {
       }
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
-        if (completed >= 0) draft.jobs.splice(completed, 1);
+        const stoppedDone = draft.jobs.findIndex(j =>
+          isStopped(j) && (j.card === null || j.card.closed));
+        const stopped = draft.jobs.findIndex(isStopped);
+        const evict = completed >= 0 ? completed : stoppedDone >= 0 ? stoppedDone : stopped;
+        if (evict >= 0) {
+          const [removed] = draft.jobs.splice(evict, 1);
+          if (stopLatches.has(removed.id) || stopCleanups.has(removed.id)) evictedStop = removed.id;
+        }
       }
       const job = core.createJob(message, agent, now);
       job.boundAt = binding?.boundAt ?? null;
@@ -954,6 +1163,7 @@ export function createRuntime(deps: Dependencies) {
     if (statusRequest && token === generation) void groupStatus.run(statusRequest);
     if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
+    if (evictedStop !== undefined) await releaseStopIntent(evictedStop, token);
   }
   function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
     const connection = port;
@@ -968,27 +1178,98 @@ export function createRuntime(deps: Dependencies) {
     const stillCurrent = () => {
       if (!live || !accepting || generation !== token || signal.aborted) return false;
       const fresh = store.get().bindings.find(row => row.chatId === binding.chatId);
-      return fresh !== undefined && fresh.agentId === binding.agentId &&
-        fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
+      return matchesStopBinding(fresh, binding);
     };
     if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
       whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
       return;
     }
+    let cancelInvoked = false;
     const agent: StopAgent = {
       stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
       turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
       ...(turnOrigin ? {
         turnOrigin: (id, after, requestId, active) => turnOrigin.call(connection, id, after, requestId, active),
       } : {}),
-      cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
+      cancelAgent: (id, active) => {
+        cancelInvoked = true;
+        return cancelAgent.call(connection, id, active);
+      },
     };
-    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && jobBindingCurrent(job));
-    void executeStop({ binding, jobs, agent, clock, signal, stillCurrent })
-      .then(result => {
+    let stopOutcome: StopPersistOutcome = "marked";
+    let intent: PendingStop | undefined;
+    function checkTarget(job: Job): StopResult | null {
+      const current = store.get().jobs.find(row => row.id === job.id);
+      if (!current || current.stoppedAt !== undefined || current.legacyResult !== undefined ||
+          current.reply?.state === "failed" || !jobBindingCurrent(current)) return "stopChanged";
+      if (current.reply?.state !== "sent") return null;
+      stopOutcome = "alreadyReplied";
+      return "stopDone";
+    }
+    async function prepareIntent(job: Job, turnId?: string): Promise<StopResult | null> {
+      if (!stillCurrent() || stopPreparing.has(job.id) || stopLatches.has(job.id)) return "stopChanged";
+      const blocked = checkTarget(job);
+      if (blocked) return blocked;
+      stopPreparing.add(job.id);
+      const entry = { jobId: job.id, binding, turnId };
+      try {
+        await savePendingStop(deps.root, entry);
+        if (generation !== token) return "stopChanged";
+        forgetStopCleanup(job.id);
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "stop.journal" });
+        return "stopRecordFailed";
+      } finally {
+        if (generation === token) {
+          stopPreparing.delete(job.id);
+          scheduleStopCleanup(job.id, token);
+        }
+      }
+      stopLatches.set(job.id, "inFlight");
+      intent = entry;
+      return null;
+    }
+    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isStopped(job) && jobBindingCurrent(job));
+    void executeStop({ binding, jobs, agent, clock, signal, stillCurrent,
+      prepareCancel: prepareIntent,
+      checkCancel: checkTarget,
+      onStopped: async job => {
+        if (!intent) {
+          const blocked = await prepareIntent(job);
+          if (blocked) return blocked;
+        }
+        if (!stillCurrent() || !intent) return "stopChanged";
+        const entry = intent;
+        intent = undefined;
+        stopLatches.set(job.id, "terminal");
+        wakeAgent(job.agentId);
+        stopOutcome = await settleStop(job, entry, token);
+        if (stopOutcome === "unpersisted" && stillCurrent()) kickAgentCards(job.agentId, job.id);
+      },
+    })
+      .then(async result => {
+        if (intent && live && generation === token) {
+          if (cancelInvoked && result === "stopUncertain") {
+            await releaseStopIntent(intent.jobId, token);
+          } else if (cancelInvoked) {
+            stopLatches.set(intent.jobId, "terminal");
+            scheduleStopRecovery(intent, token, false);
+            wakeAgent(binding.agentId);
+          } else if (stillCurrent()) {
+            await releaseStopIntent(intent.jobId, token);
+            wakeAgent(binding.agentId);
+          } else {
+            stopLatches.set(intent.jobId, "terminal");
+          }
+        }
         if (!stillCurrent()) return;
+        const text = result === "stopDone"
+          ? stopOutcome === "alreadyReplied" ? texts().stopDoneReplied
+          : stopOutcome === "unpersisted" ? texts().stopDoneUnpersisted
+          : texts().stopDone
+          : texts()[result];
         whenLive(token, active =>
-          active.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent));
+          active.notify(message.chatId, text, "stop:" + message.messageId, stillCurrent));
       })
       .catch(() => {
         if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
@@ -1162,6 +1443,9 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       await store.load();
       if (generation !== token) return;
+      const pendingStops = await loadPendingStops(deps.root);
+      if (generation !== token) return;
+      for (const entry of pendingStops) stopLatches.set(entry.jobId, "terminal");
       loaded = true;
       followDeclaration = await loadFollowDeclaration(deps.root, session.signal);
       if (generation !== token) return;
@@ -1266,6 +1550,7 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       live = true;
       state = ready ? "running" : "starting";
+      for (const entry of pendingStops) void recoverStop(entry, token);
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
       noticeManager.kick();
@@ -1305,9 +1590,10 @@ export function createRuntime(deps: Dependencies) {
           ...(limiter ? { limiter } : {}),
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
+          isStopped,
         });
         for (const job of store.get().jobs) {
-          if (!job.card?.closed) statusLane.kick(job.id);
+          if (!job.card?.closed || core.shouldCollapsePreview(job)) statusLane.kick(job.id);
         }
       }
       if (limiter) {
@@ -1426,9 +1712,15 @@ export function createRuntime(deps: Dependencies) {
     follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
+    for (const timer of stopPersistTimers.values()) clock.clearTimeout(timer);
+    stopPersistTimers.clear();
+    for (const jobId of stopCleanups.keys()) forgetStopCleanup(jobId);
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
     await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, pendingExtensions, startup]), "inflight", 1000);
     generation++;
+    stopPersistAttempts.clear();
+    stopLatches.clear();
+    stopPreparing.clear();
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
     // Keep a short part of the total budget for revoking any rename still in flight.

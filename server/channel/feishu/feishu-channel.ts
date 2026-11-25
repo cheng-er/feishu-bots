@@ -146,6 +146,7 @@ export interface FeishuDeps {
   createDispatcher(): DispatcherLike;
   reconnectDelaysMs?: number[];
   now?(): number;
+  supportsStopGuard?: boolean;
 }
 
 export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDeps {
@@ -303,6 +304,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   return {
     createClient: makeClient,
     createStatusClient: (cred, signal) => makeClient(cred, signal, "statusCard"),
+    supportsStopGuard: supportsWireGuard,
     createWSClient: cred => {
       if (f8Origin) validateF8Credentials(cred.appId, cred.appSecret);
       return new lark.WSClient({ ...cred, ...options, ...socketOptions });
@@ -314,6 +316,11 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
 function stopReceiptUncertain(): SendResult {
   logDiagnostic("SEND_UNCERTAIN", { operation: "stop_receipt", reason: "wire_guard_unavailable" });
   return { kind: "unknown" };
+}
+
+function replyStopGuardMissing(): SendResult {
+  logDiagnostic("INTERNAL", { operation: "reply.stopGuard" });
+  return { kind: "rejected", code: "STOP_GUARD_MISSING" };
 }
 
 export function fields(value: unknown): Record<string, unknown> {
@@ -777,17 +784,21 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     if (session?.socket) await closeSocket(session.socket);
   }
 
-  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean; beforePost?: () => boolean }): Promise<SendResult> {
+  async sendCard(chatId: string, card: object, uuid: string,
+    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply" }): Promise<SendResult> {
+    const replyGuard = options?.guard === "reply";
+    const missingGuard = replyGuard ? replyStopGuardMissing : stopReceiptUncertain;
+    if (replyGuard && (!options.beforePost || this.#deps.supportsStopGuard === false)) return missingGuard();
     const client = options?.beforePost
       ? (this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt"))
       : options?.silent ? this.#status() : this.#client;
-    if (options?.beforePost && !stopGuardedClients.has(client)) return stopReceiptUncertain();
+    if (options?.beforePost && !stopGuardedClients.has(client)) return missingGuard();
     const now = this.#deps.now ?? Date.now;
     try {
       return await this.#postCard(client, chatId, card, uuid, options?.beforePost);
     } catch (error) {
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
-      if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return stopReceiptUncertain();
+      if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
       return classify(error, true, now);
     }
   }

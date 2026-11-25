@@ -323,12 +323,22 @@ test("F4b4-11 retains the accepted body only for an interrupted reply", async t 
     await f.start();
     await f.body("partial");
     await f.flush(2000);
+    const displayed = f.calls().findLast(call => call.method === "updateCardEntity");
+    assert.deepEqual(elements(displayed?.args[1], "body"), [bodyElement("partial")]);
+    const offset = f.calls().length;
     await f.finish(outcome);
     await f.until(() => f.card()?.closed === true, "final card closed");
-    assert.equal(f.methods().at(-1), "updateCardEntity");
-    const put = f.calls().at(-1)!;
-    assert.match(JSON.stringify(put.args[1]), outcome === "interrupted" ? /\*\*Interrupted\*\*/ : /\*\*Failed\*\*/);
-    assert.deepEqual(elements(put.args[1], "body"), outcome === "interrupted" ? [bodyElement("partial")] : []);
+    if (outcome === "interrupted") {
+      const finalCalls = f.calls().slice(offset);
+      assert.equal(finalCalls.length, 1);
+      assert.equal(finalCalls[0].method, "streamCardContent");
+      assert.deepEqual(finalCalls[0].args.slice(0, 3), ["card_1", "st", "**Interrupted**"]);
+    } else {
+      assert.equal(f.methods().at(-1), "updateCardEntity");
+      const put = f.calls().at(-1)!;
+      assert.match(JSON.stringify(put.args[1]), /\*\*Failed\*\*/);
+      assert.deepEqual(elements(put.args[1], "body"), []);
+    }
   }
 });
 

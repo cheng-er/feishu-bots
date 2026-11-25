@@ -34,10 +34,10 @@ export const ReplySchema = z
   })
   .strict();
 
-// F3: one status-card view. endedAt is set only for the final kinds (done, stopped, failed).
+// F3: one status-card view. endedAt is set only for the final kinds (done, stopped, cancelled, failed).
 export const CardViewSchema = z
   .object({
-    kind: z.enum(["queued", "thinking", "tool", "writing", "waiting", "done", "stopped", "failed"]),
+    kind: z.enum(["queued", "thinking", "tool", "writing", "waiting", "done", "stopped", "cancelled", "failed"]),
     endedAt: isoTime.nullable(),
   })
   .strict();
@@ -120,6 +120,15 @@ export const JobSchema = z
     // G5: old-generation started result kept for reconciliation; the cursor
     // and request id stay on the row and are never reused for delivery.
     legacyResult: z.enum(["accepted", "uncertain"]).optional(),
+    // G2b: set when a stop command confirmed this job's turn stopped. Optional so older states load.
+    stoppedAt: isoTime.optional(),
+    // G2c: true after the status card's streamed preview was removed following a delivered normal reply.
+    previewCollapsed: z.boolean().optional(),
+    // G2bc: bounded collapse recovery. attempting may have reached the wire; retry may be repeated; abandoned stops.
+    previewCollapseState: z.enum(["attempting", "retry", "abandoned"]).optional(),
+    previewCollapseFailures: z.number().int().min(0).max(3).optional(),
+    previewCollapseAttempts: z.number().int().min(0).max(3).optional(),
+    previewCollapseAt: isoTime.optional(),
     // G1: absent for text messages and for entries written before media support.
     media: JobMediaSchema.nullable().optional(),
   })

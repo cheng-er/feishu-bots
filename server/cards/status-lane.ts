@@ -12,7 +12,7 @@ import { createRateLimiter, type RateLimiter } from "./rate-gate.ts";
 import { createStatusImages } from "./status-images.ts";
 
 const DIAG_COOLDOWN_MS = 300_000;
-const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "failed"]);
+const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "cancelled", "failed"]);
 
 function sameView(a: CardView | null, b: CardView | null): boolean {
   if (a === null || b === null) return a === b;
@@ -30,6 +30,7 @@ export interface StatusLaneDeps {
   timeZone?: string;
   streaming?: boolean;
   previewOf?: (jobId: string) => string | null;
+  isStopped?: (job: Job) => boolean;
 }
 
 interface JobContext {
@@ -37,6 +38,8 @@ interface JobContext {
   now: string;
   view: CardView;
 }
+
+type CollapseFailure = { cardId: string; nextCard: StatusCard; unknown: boolean };
 
 /** Independent serial lane that creates and patches best-effort Feishu status cards. */
 export function createStatusLane(deps: StatusLaneDeps) {
@@ -47,6 +50,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const laneAbort = new AbortController();
   const pendingEntityViews = new Map<string, CardView>();
   const streams = new Map<string, StreamMemory>();
+  const collapseFailures = new Map<string, CollapseFailure>();
   const channel = deps.channel;
   const entity = deps.streaming === true && channel.createCardEntity && channel.sendCardEntity &&
     channel.updateCardEntity && channel.streamCardContent && channel.setCardStreaming
@@ -103,7 +107,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const job = snapshot.jobs.find(j => j.id === jobId);
     if (!job) return null;
     const forAgent = core.resumable(snapshot)
-      .filter(j => j.agentId === job.agentId)
+      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined && !deps.isStopped?.(j))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const idx = forAgent.findIndex(j => j.id === job.id);
     const ahead = idx > 0;
@@ -113,7 +117,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return { job, now, view };
   }
 
-  async function writeCard(jobId: string, card: StatusCard): Promise<boolean> {
+  async function writeCard(jobId: string, card: StatusCard, collapsed = false): Promise<boolean> {
     if (!active()) return false;
     if (!deps.store.get().jobs.some(j => j.id === jobId)) return false;
     let written = false;
@@ -123,6 +127,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
       if (!target) return;
       // Replace only the card field so concurrent worker reply updates are preserved.
       target.card = card;
+      if (collapsed) {
+        target.previewCollapsed = true;
+        delete target.previewCollapseState;
+        delete target.previewCollapseAt;
+      }
       written = true;
     });
     return written;
@@ -175,12 +184,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
   }
 
   async function finishCardStep(jobId: string, ctx: JobContext, step: "create" | "patch" | "abandon", result: SendResult | null,
-    viewUnconfirmed = false) {
+    viewUnconfirmed = false, collapsed = false) {
     if (!active()) return;
     if (result && result.kind !== "sent") reportFailure(result, step === "create" ? "statusCard.create" : "statusCard.patch");
     const nextCard = core.applyCardStep(ctx.job.card, step, result, ctx.view, step === "abandon" ? ctx.now : deps.clock.now());
     if (viewUnconfirmed) nextCard.shown = null;
-    const wrote = await writeCard(jobId, nextCard);
+    const wrote = await writeCard(jobId, nextCard, collapsed);
     if (!wrote || !active()) return;
     if (nextCard.closed) {
       if (nextCard.cardId !== null) {
@@ -331,6 +340,146 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return result;
   }
 
+  async function partialFinalStatus(jobId: string, ctx: JobContext): Promise<void> {
+    const card = ctx.job.card;
+    if (!card || card.cardId === null) return;
+    if (Date.parse(ctx.now) < Date.parse(card.nextAt)) {
+      scheduleWait(jobId, card.nextAt, ctx.now);
+      return;
+    }
+    await waitForSlot();
+    if (!active()) return;
+    const latest = readContext(jobId);
+    if (!latest || latest.job.card?.cardId !== card.cardId) return;
+    if (!FINAL_KINDS.has(latest.view.kind)) return;
+    const mem = streamMemory(card.cardId);
+    const seq = cardSequence(latest.job.createdAt, latest.now, mem.seq, mem.bump);
+    if (seq === null) return;
+    recordCall();
+    const result = await entity!.streamCardContent(card.cardId, "st", core.finalStatusText(latest.view, deps.texts()), seq);
+    if (!active()) return;
+    streams.set(card.cardId, { ...mem, seq: Math.max(mem.seq, seq) });
+    if (result.kind === "ok") {
+      await finishCardStep(jobId, latest, "patch", { kind: "sent", messageId: card.messageId ?? "" });
+    } else {
+      await finishCardStep(jobId, latest, "patch", result);
+    }
+  }
+
+  async function collapsePreview(jobId: string, initial: JobContext): Promise<void> {
+    const card = initial.job.card;
+    if (!card || card.cardId === null) return;
+    if (Date.parse(initial.now) < Date.parse(card.nextAt)) {
+      scheduleWait(jobId, card.nextAt, initial.now);
+      return;
+    }
+    const badgeKey = await images.badge("done");
+    if (!active()) return;
+    await waitForSlot();
+    if (!active()) return;
+    let reserved = false;
+    let exhausted = false;
+    try {
+      await deps.store.update(draft => {
+        if (!active()) return;
+        const job = draft.jobs.find(row => row.id === jobId);
+        if (!job || job.card?.cardId !== card.cardId || !core.shouldCollapsePreview(job)) return;
+        const used = Math.max(job.previewCollapseAttempts ?? 0, job.previewCollapseFailures ?? 0);
+        if (used >= core.CARD_MAX_FAILURES) {
+          job.previewCollapseState = "abandoned";
+          delete job.previewCollapseAt;
+          exhausted = true;
+          return;
+        }
+        // An unrecorded result may already have reached CardKit. Replays use the remaining wire budget.
+        job.previewCollapseAttempts = used + 1;
+        job.previewCollapseAt ??= job.card.shown?.endedAt ?? deps.clock.now();
+        job.previewCollapseState = "attempting";
+        reserved = true;
+      });
+    } catch {
+      reportDiag("INTERNAL", "statusCard.collapseReserve");
+      const now = deps.clock.now();
+      scheduleWait(jobId, new Date(Date.parse(now) + 1000).toISOString(), now);
+      return;
+    }
+    if (exhausted) {
+      streams.delete(card.cardId);
+      reportDiag("INTERNAL", "statusCard.collapse");
+    }
+    if (!reserved || !active()) return;
+    const latest = readContext(jobId);
+    if (!latest || latest.job.card?.cardId !== card.cardId || !core.shouldCollapsePreview(latest.job) ||
+        latest.view.kind !== "done") return;
+    const collapseView = { ...latest.view, endedAt: latest.job.previewCollapseAt ?? latest.view.endedAt };
+    const options = { texts: deps.texts(), timeZone: deps.timeZone, badgeKey };
+    const mem = streamMemory(card.cardId);
+    const op = core.statusOpFor(mem, latest.view, options.texts, false);
+    if (op.kind === "none" || op.kind === "wait") return;
+    const result = await performStreamOp({ ...latest, view: collapseView }, card.cardId, mem, op, options);
+    if (!result || !active()) return;
+    if (op.kind === "settings_off" && result.kind === "ok") {
+      // Streaming configuration succeeded without attempting the body replacement.
+      try {
+        await deps.store.update(draft => {
+          const target = draft.jobs.find(row => row.id === jobId);
+          if (target?.card?.cardId === card.cardId && target.previewCollapseAttempts !== undefined) {
+            target.previewCollapseAttempts -= 1;
+          }
+        });
+      } catch {
+        reportDiag("INTERNAL", "statusCard.collapseReserve");
+      }
+      kick(jobId);
+      return;
+    }
+    if (op.kind === "put" && result.kind === "ok") {
+      try {
+        await finishCardStep(jobId, { ...latest, view: collapseView }, "patch",
+          { kind: "sent", messageId: latest.job.card!.messageId! }, false, true);
+      } catch {
+        scheduleWait(jobId, new Date(Date.parse(latest.now) + 1000).toISOString(), latest.now);
+      }
+      return;
+    }
+    if (result.kind === "ok") return;
+    reportFailure(result, "statusCard.patch");
+    const nextCard = core.applyCardStep(latest.job.card, "patch", result, collapseView, deps.clock.now());
+    const failure = { cardId: card.cardId, nextCard, unknown: result.kind === "unknown" };
+    collapseFailures.set(jobId, failure);
+    await settleCollapseFailure(jobId, failure);
+  }
+
+  async function settleCollapseFailure(jobId: string, failure: CollapseFailure) {
+    let written = false;
+    let abandoned = false;
+    try {
+      await deps.store.update(draft => {
+        const target = draft.jobs.find(row => row.id === jobId);
+        if (!active() || target?.card?.cardId !== failure.cardId || !core.shouldCollapsePreview(target)) return;
+        target.card = failure.nextCard;
+        target.previewCollapseFailures = Math.min(core.CARD_MAX_FAILURES, (target.previewCollapseFailures ?? 0) + 1);
+        abandoned = (target.previewCollapseAttempts ?? 0) >= core.CARD_MAX_FAILURES;
+        target.previewCollapseState = abandoned ? "abandoned" : failure.unknown ? "attempting" : "retry";
+        if (abandoned) delete target.previewCollapseAt;
+        written = true;
+      });
+    } catch {
+      reportDiag("INTERNAL", "statusCard.collapseSettle");
+      const now = deps.clock.now();
+      scheduleWait(jobId, new Date(Date.parse(now) + 1000).toISOString(), now);
+      return;
+    }
+    collapseFailures.delete(jobId);
+    if (!written || !active()) return;
+    if (abandoned) {
+      streams.delete(failure.cardId);
+      reportDiag("INTERNAL", "statusCard.collapse");
+    } else {
+      scheduleWait(jobId, failure.nextCard.nextAt, deps.clock.now());
+    }
+  }
+
   async function runPatch(jobId: string, initialCtx: JobContext): Promise<void> {
     let spinnerKey: string | null = null;
     let badgeKey: string | null = null;
@@ -375,17 +524,24 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
     // Stay synchronous from the final active/context/step check into the channel call.
     const latest = check.ctx;
+    if (entity && latest.job.card?.cardId != null && FINAL_KINDS.has(latest.view.kind) &&
+        (core.shouldCollapsePreview(latest.job) || core.keepsPreview(latest.job, latest.view) ||
+          latest.job.previewCollapseState === "abandoned")) {
+      kick(jobId);
+      return;
+    }
     const finalBadge = core.badgeFor(latest.view.kind);
     const options = {
       texts: deps.texts(),
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
       badgeKey: finalBadge ? badgeKey : null,
+      keepBody: core.keepsPreview(latest.job, latest.view),
     };
     const card = latest.job.card!;
     if (entity && card.cardId !== null) {
       const mem = streamMemory(card.cardId);
-      const op = statusOpFor(mem, latest.view, options.texts);
+      const op = statusOpFor(mem, latest.view, options.texts, core.keepsPreview(latest.job, latest.view));
       if (op.kind === "none" || op.kind === "wait") return;
       const result = await performStreamOp(latest, card.cardId, mem, op, options);
       if (!result || !active()) return;
@@ -453,8 +609,28 @@ export function createStatusLane(deps: StatusLaneDeps) {
   async function processJob(jobId: string): Promise<void> {
     clearWait(jobId);
     if (!active()) return;
+    const failure = collapseFailures.get(jobId);
+    if (failure) {
+      await settleCollapseFailure(jobId, failure);
+      return;
+    }
     const ctx = readContext(jobId);
     if (!ctx) return;
+    if (ctx.job.previewCollapseState === "abandoned") {
+      if (ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined && FINAL_KINDS.has(ctx.view.kind)) {
+        await partialFinalStatus(jobId, ctx);
+      }
+      return;
+    }
+    if (entity && core.shouldCollapsePreview(ctx.job)) {
+      await collapsePreview(jobId, ctx);
+      return;
+    }
+    if (entity && ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined &&
+        FINAL_KINDS.has(ctx.view.kind) && core.keepsPreview(ctx.job, ctx.view)) {
+      await partialFinalStatus(jobId, ctx);
+      return;
+    }
     const step = decideStep(ctx);
 
     if (step.kind === "none" || step.kind === "wait") {
@@ -515,6 +691,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     lastDiag.clear();
     pendingEntityViews.clear();
     streams.clear();
+    collapseFailures.clear();
     streamOffUntil = null;
     images.clear();
     return running ?? Promise.resolve();
@@ -524,7 +701,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
 }
 
 export interface StatusChannel {
-  sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult>;
+  sendCard(chatId: string, card: object, uuid: string,
+    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply" }): Promise<SendResult>;
   patchCard(messageId: string, card: object): Promise<SendResult>;
   uploadImage(bytes: Uint8Array, name: string): Promise<string | null>;
   createCardEntity?(card: object): Promise<EntityResult>;

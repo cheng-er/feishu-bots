@@ -6,6 +6,7 @@ Feishu Bots is a Paseo plugin that connects Feishu groups and direct chats to lo
 
 - `im:chat:create` (or `im:chat`) enables automatic group creation (`F6`). Post-create member verification reuses the existing `im:chat:readonly` permission and requires no extra long-connection event subscriptions. Permission changes take effect only after publishing a new app version in the Feishu Developer Console.
 - `cardkit:card:write` enables live text previews in status cards. The plugin can operate without this permission and uses plain status cards in that case.
+- Sending and receiving images and files requires `im:resource`; downloading images and files from messages also requires `im:message:readonly` ("Read messages in chats"). `im:resource` is also used for status card images.
 - Interactive approval cards require subscribing to `card.action.trigger` over long connection under "Events & Callbacks" in the Feishu Developer Console.
 
 ## Automatic group creation (F6)

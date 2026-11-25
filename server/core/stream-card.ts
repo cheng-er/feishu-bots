@@ -73,12 +73,13 @@ export function nextBodyOp(mem: StreamMemory, input: { body: string | null; view
   return { kind: "content", element: "body", content: input.body };
 }
 
-export function statusOpFor(mem: StreamMemory, view: CardView, texts: StatusCardTexts): StreamOp {
+export function statusOpFor(mem: StreamMemory, view: CardView, texts: StatusCardTexts, keepPreview = false): StreamOp {
   if (ACTIVE_KINDS.has(view.kind) && mem.mode === "on" && !mem.broken) {
     return { kind: "content", element: "st", content: renderStatusLine(view, texts) };
   }
   if (mem.mode !== "off") return { kind: "settings_off" };
-  if (view.kind === "done" || view.kind === "failed") return { kind: "put", body: null };
+  if (view.kind === "done") return { kind: "put", body: null };
+  if (view.kind === "failed" && !keepPreview) return { kind: "put", body: null };
   return { kind: "put", body: mem.hasBody ? mem.body : null };
 }
 

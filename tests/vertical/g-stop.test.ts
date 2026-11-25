@@ -362,10 +362,13 @@ test("G2-04 stop stays inside its binding and leaves another group's turn alone"
   assert.equal(state.approvals.length, 1);
   assert.deepEqual(state.jobs.map(job => job.id), ["m_active"]);
 
-  // The stopped job still settles through the normal polling path, then the next job proceeds.
+  // The stopped job ends immediately: no final reply is posted, and the next job proceeds.
   f.port.finalReplyResult = { kind: "reply", text: "interrupted" };
   f.clock.advance(2000);
-  await f.waitFor(() => f.lark.sent.some(row => row.uuid === "m_active:0"), "stopped job settles");
+  await delay(30);
+  assert.equal(f.lark.sent.some(row => row.uuid === "m_active:0"), false,
+    "a stopped job must not post a final reply");
+  assert.ok((await f.state()).jobs.find(job => job.id === "m_active")?.stoppedAt);
   await f.message("m_next", "next");
   f.clock.advance(0);
   await f.waitFor(() => f.port.sends.some(row => row.key === "m_next"), "next job sends");
@@ -457,7 +460,11 @@ test("G2-01 the same message ID under a new app is a new stop", async t => {
   await f.message("pair-next-app", pairCode, { sender: "ou_next" });
   assert.deepEqual((await f.state()).bindings.map(row => row.ownerOpenId), ["ou_next"]);
 
-  f.port.snapshots.set(agentId, [busy(), busy(), idle]);
+  await f.patchState(state => {
+    state.jobs.push(activeJob({ id: "m_next_app", createdAt: state.bindings[0].boundAt }));
+  });
+  f.port.turns.set("m_next_app", "turn-next");
+  f.port.snapshots.set(agentId, [busy("turn-next"), busy("turn-next"), idle]);
   await f.message("stop-app", "停止", { sender: "ou_next" });
   await f.waitFor(() => f.stopNotices().length === 2, "new app stop");
   assert.equal(f.port.cancels.length, 2);
@@ -488,15 +495,16 @@ test("G2-01 a stop received before socket startup completes runs exactly once", 
 
 test("G2-01 trailing JS whitespace at ingress is a stop; inner characters are not", async t => {
   const queue: StopSnapshot[] = [];
-  for (let i = 0; i < 3; i++) queue.push(busy(), busy(), idle);
+  for (let i = 0; i < 3; i++) queue.push(busy("turn-" + i), busy("turn-" + i), idle);
   const f = await setup(t, {
-    jobs: [activeJob()],
+    jobs: Array.from({ length: 3 }, (_, i) => activeJob({ id: "m_active_" + i })),
     snapshots: { [agentId]: queue },
-    turns: { m_active: "turn-1" },
+    turns: { m_active_0: "turn-0", m_active_1: "turn-1", m_active_2: "turn-2" },
   });
   for (const [i, text] of ["停止 ", "停止\n", "停止\u2028"].entries()) {
     await f.message("stop-ws-" + i, text);
     await f.waitFor(() => f.stopNotices().length === i + 1, "stop " + i);
+    assert.equal(f.port.cancels.length, i + 1);
   }
   assert.equal(f.port.cancels.length, 3);
 

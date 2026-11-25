@@ -17,7 +17,7 @@ Feishu Bots connects Feishu group chats and direct messages to local Paseo agent
 - One Feishu self-built app with the bot capability enabled, and its App ID and App Secret.
 - For messaging and chat lookup, grant `im:message.p2p_msg:readonly`, `im:message.group_msg`, `im:message:send_as_bot`, and `im:chat:readonly`. Subscribe over a long connection to `im.message.receive_v1`, `im.chat.member.bot.added_v1`, and `im.chat.member.bot.deleted_v1`.
 - For interactive cards, add the `card.action.trigger` callback over a long connection in **Events & Callbacks**.
-- Grant `cardkit:card:write` for live previews and `im:resource` for status card images. Status cards still work without these optional features.
+- Grant `cardkit:card:write` for live previews. Sending and receiving images and files requires `im:resource`; downloading images and files from messages also requires `im:message:readonly` ("Read messages in chats"). `im:resource` is also used for status card images. Status cards still work without live previews.
 - For automatic group creation, grant `im:chat:create` or `im:chat`. The plugin uses `im:chat:readonly` to verify membership and uses the same event subscriptions.
 - Publish a new app version in the Feishu Developer Console for permission changes to take effect.
 
