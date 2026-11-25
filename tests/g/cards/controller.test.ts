@@ -239,9 +239,9 @@ test("G4-06 PATCHes the same message, skips identical content and exposes reject
   const patches = h.sender.patches.length;
   h.advance(60_000);
   await command(h);
-  assert.equal(h.sender.patches.length, patches + 1, "an explicit command reconciles an unknown PATCH");
+  assert.equal(h.sender.patches.length, patches, "an unknown PATCH is not blindly repeated");
   instance = (h.store.state.gCardInstances ?? [])[0];
-  assert.equal(instance.patch, "ok");
+  assert.equal(instance.patch, "unconfirmed");
 });
 
 test("G4-06 a non-Error port throw settles as unknown and keeps the send intent", async () => {

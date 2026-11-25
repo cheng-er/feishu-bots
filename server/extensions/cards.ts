@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import {
+  G_CARD_ACTION_LIMIT,
   G_CARD_ACTION_REPLAY_MS,
+  G_CARD_ACTION_RETENTION_MS,
   G_CARD_DATA_LIMIT,
   G_CARD_INSTANCE_LIMIT,
   G_CARD_PIN_LIMIT,
   G_CARD_SEND_LIMIT,
   G_CARD_VERSION_LIMIT,
+  G_CARD_VERSION_RETENTION_MS,
   GCardActionValueSchema,
   GCardDataEventSchema,
   findGCardView,
@@ -27,7 +30,7 @@ import type { F7SessionSnapshot } from "../f7/send.ts";
 import { WriteChain } from "../store/chain.ts";
 import type { GCardRegistrySnapshot } from "./registry.ts";
 import type { GCardPinList, GCardPinItem } from "./port.ts";
-import type { GCardSendOutcome, GCardSender } from "./send.ts";
+import type { GCardSendOutcome, GCardSender, GCardSessionOps } from "./send.ts";
 
 export type GCardsTexts = {
   cardOpening: string;
@@ -305,9 +308,15 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   }
 
   async function updateVersion(template: GCardTemplateV1, binding: Binding, key: string, revision: number,
-    sentRevision?: number): Promise<void> {
+    sentRevision?: number): Promise<boolean> {
+    let stored = false;
     await deps.store().update(draft => {
       if (!draft.gCardVersions) draft.gCardVersions = [];
+      const now = Date.parse(nowIso());
+      draft.gCardVersions = draft.gCardVersions.filter(entry => {
+        const at = Date.parse(entry.updatedAt);
+        return !Number.isFinite(at) || now - at < G_CARD_VERSION_RETENTION_MS;
+      });
       const id = identityKey(template.appId, binding, template.id, key);
       const row = draft.gCardVersions.find(entry =>
         identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
@@ -315,15 +324,31 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         row.revision = Math.max(row.revision, revision);
         if (sentRevision !== undefined) row.sentRevision = Math.max(row.sentRevision, sentRevision);
         row.updatedAt = nowIso();
+        stored = true;
         return;
       }
-      if (draft.gCardVersions.length >= G_CARD_VERSION_LIMIT) draft.gCardVersions.shift();
+      // A full table must refuse new identities rather than dropping protected floors.
+      if (draft.gCardVersions.length >= G_CARD_VERSION_LIMIT) return;
       draft.gCardVersions.push({
         appId: template.appId, templateId: template.id, instanceKey: key,
         agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
         revision, sentRevision: sentRevision ?? 0, updatedAt: nowIso(),
       });
+      stored = true;
     });
+    return stored;
+  }
+
+  function hasVersionSlot(template: GCardTemplateV1, binding: Binding, key: string): boolean {
+    const current = state();
+    if (!current) return false;
+    if (findVersion(current, template.appId, binding, template.id, key)) return true;
+    const now = Date.parse(nowIso());
+    const live = (current.gCardVersions ?? []).filter(entry => {
+      const at = Date.parse(entry.updatedAt);
+      return !Number.isFinite(at) || now - at < G_CARD_VERSION_RETENTION_MS;
+    });
+    return live.length < G_CARD_VERSION_LIMIT;
   }
 
   async function upsertData(
@@ -331,7 +356,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     binding: Binding,
     key: string,
     event: { revision: number; terminal: boolean; views: GCardViewData[]; expiresAt: string },
-  ): Promise<"accepted" | "ignored" | "invalid"> {
+  ): Promise<"accepted" | "ignored" | "invalid" | "busy"> {
     const current = state();
     if (!current) return "invalid";
     const existing = findData(current, template.appId, binding, template.id, key);
@@ -343,6 +368,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       await updateVersion(template, binding, key, floor);
       return "ignored";
     }
+    if (!hasVersionSlot(template, binding, key)) return "busy";
     if (existing && event.revision === existing.revision) {
       const same = existing.terminal === event.terminal &&
         JSON.stringify(existing.views) === JSON.stringify(event.views);
@@ -375,7 +401,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       }
       accepted = true;
     });
-    if (accepted) await updateVersion(template, binding, key, event.revision);
+    if (accepted) {
+      const stored = await updateVersion(template, binding, key, event.revision);
+      if (!stored) return "busy";
+    }
     return accepted ? "accepted" : "invalid";
   }
 
@@ -421,7 +450,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   }
 
   async function notice(template: GCardTemplateV1, binding: Binding,
-    reason: "cardOutdated" | "pinUncertain"): Promise<void> {
+    reason: "cardOutdated" | "pinUncertain", guard?: Guard): Promise<void> {
     const card = {
       schema: "2.0",
       config: { update_multi: true },
@@ -429,6 +458,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     };
     const outcome = await callSend({
       appId: template.appId, binding, card, uuid: newUuid(["notice", template.id, deps.random()]),
+      ...(guard ? { requestGuard: guard } : {}),
     });
     if (outcome.kind !== "sent") log("FEISHU_REJECTED", { operation: "g4.notice" });
   }
@@ -498,6 +528,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   async function wireSend(
     template: GCardTemplateV1, binding: Binding, key: string, revision: number, terminal: boolean,
     views: readonly GCardViewData[], card: object, token: string, guard: Guard, reserved = false,
+    allowRetry = false,
   ): Promise<{ outcome: SendOutcome; messageId: string | null; revision: number; terminal: boolean;
     views: GCardViewData[]; card: object; token: string }> {
     const current = state();
@@ -508,8 +539,11 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     let pending = findSend(current, template.appId, binding, template.id, key);
 
     if (pending) {
+      // Automatic events only reconcile; an explicit command may replay the same frozen request.
+      if (!allowRetry) return { ...fallback, outcome: "unknown" };
+      if (pending.fingerprint === undefined) return { ...fallback, outcome: "unknown" };
       // Only the frozen request may be retried. A changed body must wait for reconciliation.
-      if (pending.fingerprint !== undefined && pending.fingerprint !== fingerprint) {
+      if (pending.fingerprint !== fingerprint) {
         if (typeof pending.card !== "string" || !pending.views || pending.terminal === undefined) {
           log("G_REQUEST_CONFLICT", { operation: "g4.send" });
           return { ...fallback, outcome: "unknown" };
@@ -547,7 +581,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
     const result = await callSend({
       appId: template.appId, binding, card, uuid: pending.uuid,
-      ...(reserved ? { reserved: true } : {}),
+      ...(reserved ? { reserved: true } : {}), requestGuard: guard,
     });
     if (result.kind === "sent") {
       const settled = await settleSendSuccess(template, binding, key, {
@@ -606,7 +640,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     let outcome: Awaited<ReturnType<GCardSender["patch"]>>;
     try {
       outcome = await deps.sender.patch({
-        appId: template.appId, binding, messageId: instance.messageId, card,
+        appId: template.appId, binding, messageId: instance.messageId, card, requestGuard: guard,
       });
     } catch {
       outcome = { kind: "unknown" };
@@ -648,7 +682,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         }
       });
       log("FEISHU_REJECTED", { operation: "g4.patch" });
-      if (notify) await notice(template, binding, "cardOutdated");
+      if (notify) await notice(template, binding, "cardOutdated", guard);
       return "settled";
     }
     if (outcome.kind === "unknown") {
@@ -683,7 +717,8 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   }
 
   async function confirmPinRecord(template: GCardTemplateV1, binding: Binding, messageId: string,
-    item: GCardPinItem): Promise<void> {
+    item: GCardPinItem): Promise<boolean> {
+    let stored = false;
     await deps.store().update(draft => {
       if (!draft.gCardPins) draft.gCardPins = [];
       const index = draft.gCardPins.findIndex(pin => pin.messageId === messageId);
@@ -693,30 +728,35 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         operatorId: item.operatorId, operatorIdType: item.operatorIdType, createTime: item.createTime,
         state: "confirmed" as const,
       };
-      if (index >= 0) draft.gCardPins[index] = row;
-      else {
-        if (draft.gCardPins.length >= G_CARD_PIN_LIMIT) draft.gCardPins.shift();
+      if (index >= 0) {
+        draft.gCardPins[index] = row;
+        stored = true;
+      } else if (draft.gCardPins.length < G_CARD_PIN_LIMIT) {
         draft.gCardPins.push(row);
+        stored = true;
       }
     });
+    return stored;
   }
 
   async function cleanOwnPins(
     template: GCardTemplateV1, binding: Binding, currentMessageId: string,
-    pinned: readonly GCardPinItem[], records: readonly GCardPin[],
+    records: readonly GCardPin[], pinned: readonly GCardPinItem[], ops: GCardSessionOps, guard: Guard,
   ): Promise<void> {
     for (const record of records) {
       if (record.messageId === currentMessageId) continue;
       const item = pinned.find(entry => entry.messageId === record.messageId);
       // Delete only with unchanged, provable ownership created by this bot.
       if (!item || !sameEvidence(record, item)) continue;
-      const result = await callUnpin(record.messageId);
+      // The final synchronous guard runs inside the captured session port immediately before DELETE.
+      const result = await ops.unpin(record.messageId, guard);
       if (result.kind === "ok") {
         await deps.store().update(draft => {
           draft.gCardPins = (draft.gCardPins ?? []).filter(pin => pin.messageId !== record.messageId);
         });
       } else {
         log("FEISHU_REJECTED", { operation: "g4.unpin" });
+        if (guard()) return;
       }
     }
   }
@@ -735,7 +775,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       await markPinUncertain(template, binding, instance, guard);
       return;
     }
-    const list = await handle.ops.listPins(binding.chatId);
+    const list = await handle.ops.listPins(binding.chatId, guard);
     if (guard()) return;
     if (list.kind !== "ok") {
       await markPinUncertain(template, binding, instance, guard);
@@ -756,9 +796,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "unconfirmed"; });
         return;
       }
-      await confirmPinRecord(template, binding, instance.messageId, currentItem);
+      const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, currentItem);
+      if (!confirmedRecord || guard()) return;
       await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
-      await cleanOwnPins(template, binding, instance.messageId, list.items, records);
+      await cleanOwnPins(template, binding, instance.messageId, records, list.items, handle.ops, guard);
       return;
     }
     if (instance.pin === "pinned" || record?.state === "confirmed") {
@@ -792,7 +833,16 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       }
     });
     if (guard()) return;
-    const created = await handle.ops.pin(instance.messageId);
+    const created = await handle.ops.pin(instance.messageId, guard);
+    if (created.kind === "unknown") {
+      // The platform may have created it; keep the intent for a later list to reconcile.
+      await deps.store().update(draft => {
+        const row = (draft.gCardPins ?? []).find(pin => pin.messageId === instance.messageId);
+        if (row) row.state = "unknown";
+      });
+      await markPinUncertain(template, binding, instance, guard);
+      return;
+    }
     if (created.kind !== "ok") {
       await deps.store().update(draft => {
         draft.gCardPins = (draft.gCardPins ?? []).filter(pin => pin.messageId !== instance.messageId);
@@ -801,7 +851,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       return;
     }
     if (guard()) return;
-    const confirmed = await handle.ops.listPins(binding.chatId);
+    const confirmed = await handle.ops.listPins(binding.chatId, guard);
     if (guard()) return;
     const item = confirmed.kind === "ok" ? itemFor(confirmed, instance.messageId) : undefined;
     if (!confirmed || confirmed.kind !== "ok" || !item || !item.own) {
@@ -812,9 +862,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       await markPinUncertain(template, binding, instance, guard);
       return;
     }
-    await confirmPinRecord(template, binding, instance.messageId, item);
+    const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, item);
+    if (!confirmedRecord || guard()) return;
     await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
-    await cleanOwnPins(template, binding, instance.messageId, confirmed.items, records);
+    await cleanOwnPins(template, binding, instance.messageId, records, confirmed.items, handle.ops, guard);
   }
 
   async function markPinUncertain(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
@@ -828,7 +879,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         notify = true;
       }
     });
-    if (notify) await notice(template, binding, "pinUncertain");
+    if (notify) await notice(template, binding, "pinUncertain", guard);
   }
 
   async function updateInstance(appId: string, binding: Binding, templateId: string, key: string,
@@ -887,7 +938,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
 
     if (!instance || instance.messageId === null) {
       const result = await wireSend(template, binding, key, version, effective.terminal, effective.views,
-        rendered.card, token, guard);
+        rendered.card, token, guard, false, true);
       if (result.outcome === "sent") {
         await maybePinAfterCreate(template, binding, guard);
         await catchUp(template, binding, key, result.revision, guard);
@@ -916,7 +967,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       const fresh = renderView(template, template.instance.view, effective.views, { ...target, token: freshToken });
       if (!fresh.ok) return;
       const result = await wireSend(template, binding, key, version, effective.terminal, effective.views,
-        fresh.card, freshToken, guard);
+        fresh.card, freshToken, guard, false, true);
       if (result.outcome === "sent" && result.messageId !== null) {
         await updateInstance(template.appId, binding, template.id, key, row => {
           row.messageId = result.messageId;
@@ -937,6 +988,8 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       return;
     }
 
+    // An unknown PATCH is reconciled, not blindly repeated for the same accepted revision.
+    if (instance.patch === "unconfirmed" && version <= instance.revision) return;
     const hash = hashViews(template, template.instance.view, effective.views);
     if (instance.hash === hash && instance.patch === "ok" && version <= instance.revision) {
       await updateInstance(template.appId, binding, template.id, key, row => {
@@ -990,25 +1043,26 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     if (!view) return;
     const data = findData(current, template.appId, binding, template.id, match.instanceKey);
     const instance = findInstance(current, template.appId, binding, template.id, match.instanceKey);
-    if (!data && !instance) {
+    // Commands and buttons share the same freshness boundary; stale data never drives a card.
+    if (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso())) {
       await notice(template, binding, "cardOutdated");
       return;
     }
-    if (!instance && (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso()))) {
+    if (instance && data.revision < instance.revision) {
       await notice(template, binding, "cardOutdated");
       return;
     }
+    const guard: Guard = () => operationGuard(signal, template, binding, data.expiresAt);
     if (view.key !== template.instance.view) {
-      const source = data ?? instance;
-      if (!source) return;
-      const rendered = renderView(template, view.key, source.views, null);
+      const rendered = renderView(template, view.key, data.views, null);
       if (!rendered.ok) {
         await notice(template, binding, "cardOutdated");
         return;
       }
       const outcome = await callSend({
         appId: template.appId, binding, card: rendered.card,
-        uuid: newUuid(["detail", template.id, match.instanceKey, data?.revision ?? 0]),
+        uuid: newUuid(["detail", template.id, match.instanceKey, data.revision]),
+        requestGuard: guard,
       });
       if (outcome.kind !== "sent") log("FEISHU_REJECTED", { operation: "g4.detail" });
       return;
@@ -1078,6 +1132,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       });
       if (dataStatus === "invalid") return { outcome: "invalid", effect: "settled" };
       if (dataStatus === "ignored") return { outcome: "ignored", effect: "settled" };
+      if (dataStatus === "busy") return { outcome: "accepted", effect: "retry" };
       const current = state();
       if (!current) return { outcome: "unavailable", effect: "retry" };
       const instance = findInstance(current, template.appId, binding, template.id, payload.instanceKey);
@@ -1198,6 +1253,23 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     if (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso())) {
       return { toast: { type: "error", content: deps.texts().cardOutdated } };
     }
+    // V01: the same guard runs again in the final synchronous segment before the detail POST.
+    const detailGuard: Guard = () => {
+      if (stopped) return "STOPPED";
+      const fresh = state();
+      if (!fresh) return "INTERNAL";
+      if (!findBinding(fresh.bindings, binding)) return "F7_CARD_UNAVAILABLE";
+      const latest = templateFor(template);
+      if (!latest || latest.appId !== template.appId || !sameTriple(latest.binding, template.binding)) {
+        return "F7_CARD_UNAVAILABLE";
+      }
+      const row = findInstance(fresh, template.appId, binding, template.id, instance.instanceKey);
+      if (!row || row.messageId !== actionValue.messageId || row.contentVersion !== value.v ||
+          row.token !== value.x || row.view !== value.r) return "F7_CARD_UNAVAILABLE";
+      const latestData = findData(fresh, template.appId, binding, template.id, instance.instanceKey);
+      if (!latestData || Date.parse(latestData.expiresAt) <= Date.parse(nowIso())) return "G_INVALID_DATA";
+      return null;
+    };
 
     const deliveryId = deliveryIdOf(actionValue);
     const fingerprint = actionFingerprint(template.id, instance.instanceKey, instance.view,
@@ -1245,26 +1317,45 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       return { toast: { type: "error", content: deps.texts().cardRateLimited } };
     }
 
-    if (deliveryId) {
-      try {
-        await deps.store().update(draft => {
-          if (!draft.gCardActions) draft.gCardActions = [];
-          if (draft.gCardActions.some(row => row.appId === appId && row.deliveryId === deliveryId)) return;
-          if (draft.gCardActions.length >= 200) draft.gCardActions.shift();
-          draft.gCardActions.push({
-            appId, deliveryId, fingerprint, messageId: actionValue.messageId, actionId: value.a,
-            version: instance.contentVersion, state: "started", outMessageId: null,
-            ownerOpenId: actionValue.operatorOpenId, token: value.x, at: nowIso(),
-          });
+    let capacityFull = false;
+    try {
+      await deps.store().update(draft => {
+        const row = (draft.gCardInstances ?? []).find(entry =>
+          entry.appId === appId && entry.templateId === template.id &&
+          entry.instanceKey === instance.instanceKey && entry.chatId === instance.chatId);
+        if (row) row.lastAction = { id: value.a, at: nowIso() };
+        if (!deliveryId) return;
+        if (!draft.gCardActions) draft.gCardActions = [];
+        if (draft.gCardActions.some(entry => entry.appId === appId && entry.deliveryId === deliveryId)) return;
+        const now = Date.parse(nowIso());
+        draft.gCardActions = draft.gCardActions.filter(entry => {
+          const at = Date.parse(entry.at);
+          return !Number.isFinite(at) || now - at < G_CARD_ACTION_RETENTION_MS;
         });
-      } catch {
-        reservation.release();
-        pendingDeliveries.delete(deliveryId);
-        return { toast: { type: "error", content: deps.texts().cardOutdated } };
-      }
+        // Protected identities are never evicted; a full table refuses the new delivery.
+        if (draft.gCardActions.length >= G_CARD_ACTION_LIMIT) {
+          capacityFull = true;
+          return;
+        }
+        draft.gCardActions.push({
+          appId, deliveryId, fingerprint, messageId: actionValue.messageId, actionId: value.a,
+          version: instance.contentVersion, state: "started", outMessageId: null,
+          ownerOpenId: actionValue.operatorOpenId, token: value.x, at: nowIso(),
+        });
+      });
+    } catch {
+      reservation.release();
+      if (deliveryId) pendingDeliveries.delete(deliveryId);
+      return { toast: { type: "error", content: deps.texts().cardOutdated } };
+    }
+    if (capacityFull) {
+      reservation.release();
+      if (deliveryId) pendingDeliveries.delete(deliveryId);
+      return { toast: { type: "error", content: deps.texts().cardRateLimited } };
     }
 
     void serialize(async () => {
+      let attempted = false;
       try {
         const fresh = state();
         const row = fresh && findInstance(fresh, template.appId, binding, template.id, instance.instanceKey);
@@ -1280,7 +1371,9 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
           reservation.release();
           return;
         }
-        if (!sameTriple(templateFor(template)?.binding ?? template.binding, row)) {
+        const currentTemplate = templateFor(template);
+        if (!currentTemplate || currentTemplate.appId !== template.appId ||
+            !sameTriple(currentTemplate.binding, row)) {
           await settleActionRecord(appId, deliveryId, "rejected", null);
           reservation.release();
           return;
@@ -1295,14 +1388,17 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
           ? stableUuid(["detail", template.id, instance.instanceKey, actionValue.messageId, value.a,
             instance.contentVersion, deliveryId])
           : newUuid(["detail", template.id, instance.instanceKey, actionValue.messageId, value.a]);
+        attempted = true;
         const outcome = await callSend({
           appId: template.appId, binding, card: rendered.card, uuid, reserved: true,
+          requestGuard: detailGuard,
         });
         const stateName = outcome.kind === "sent" ? "sent" : outcome.kind === "unknown" ? "unknown" : "rejected";
         await settleActionRecord(appId, deliveryId, stateName,
           outcome.kind === "sent" ? outcome.messageId : null);
         if (outcome.kind !== "sent") log("FEISHU_REJECTED", { operation: "g4.detail" });
       } catch {
+        if (!attempted) reservation.release();
         log("INTERNAL", { operation: "g4.action" });
       } finally {
         if (deliveryId) pendingDeliveries.delete(deliveryId);

@@ -286,7 +286,7 @@ function createControllerInternal(
 
       const useBudget = deps.budget !== undefined;
       let acquiredBudget = false;
-      if (!useBudget && inFlight !== null) {
+      if (inFlight !== null) {
         if (inFlight.keyHash === keyHash && inFlight.fingerprint !== fingerprint) return fail("F7_REQUEST_CONFLICT");
         return fail("F7_BUSY");
       }
@@ -299,6 +299,7 @@ function createControllerInternal(
         if (admitted.kind === "busy") return fail("FEISHU_RATE_LIMIT", null);
         if (admitted.kind === "rate_limited") return fail("FEISHU_RATE_LIMIT", admitted.retryAfterMs);
         acquiredBudget = true;
+        inFlight = { keyHash, fingerprint };
       } else {
         const chatLimitKey = JSON.stringify([pinnedAppId, bindingSnapshot.chatId]);
         const globalWait = globalNextAt > now ? globalNextAt - now : 0;
@@ -453,11 +454,8 @@ function createControllerInternal(
         });
         return fail("SEND_UNCERTAIN");
       } finally {
-        if (useBudget) {
-          if (acquiredBudget) deps.budget!.release(pinnedAppId);
-        } else {
-          inFlight = null;
-        }
+        inFlight = null;
+        if (useBudget && acquiredBudget) deps.budget!.release(pinnedAppId);
       }
     } catch {
       return fail("INTERNAL");

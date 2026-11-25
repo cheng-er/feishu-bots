@@ -88,7 +88,10 @@ export async function loadGCardRegistry(
   try {
     const bytes = await readRegistryFile(root, G_CARD_REGISTRY_FILE, G_CARD_REGISTRY_MAX_BYTES, signal);
     if (signal?.aborted || !bytes) return EMPTY_G_CARD_REGISTRY;
-    // A BOM is not part of a strict JSON declaration; fatal decoding plus JSON.parse rejects it.
+    // Strict JSON declarations do not carry a UTF-8 BOM.
+    if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+      throw new Error("Unexpected BOM");
+    }
     const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const registry = GCardRegistryV1Schema.parse(parseRegistryJson(json));
     if (!options?.capabilities) return freezeRegistry(registry);

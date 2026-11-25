@@ -237,13 +237,16 @@ export class FakeSender implements GCardSender {
     return { kind: "ok", release: () => {} };
   }
 
-  session(): { kind: "ok"; ops: { listPins(chatId: string): Promise<GCardPinList>; pin(messageId: string): Promise<CardkitResult>; unpin(messageId: string): Promise<CardkitResult> } } {
+  session(): { kind: "ok"; ops: { listPins(chatId?: string, guard?: () => string | null): Promise<GCardPinList>; pin(messageId: string, guard?: () => string | null): Promise<CardkitResult>; unpin(messageId: string, guard?: () => string | null): Promise<CardkitResult> } } {
     return {
       kind: "ok",
       ops: {
-        listPins: () => this.listPins(),
-        pin: messageId => this.pin(messageId),
-        unpin: messageId => this.unpin(messageId),
+        listPins: (_chatId?: string, guard?: () => string | null) =>
+          guard?.() ? Promise.resolve({ kind: "unknown" as const }) : this.listPins(),
+        pin: (messageId: string, guard?: () => string | null) =>
+          guard?.() ? Promise.resolve({ kind: "unknown" as const }) : this.pin(messageId),
+        unpin: (messageId: string, guard?: () => string | null) =>
+          guard?.() ? Promise.resolve({ kind: "unknown" as const }) : this.unpin(messageId),
       },
     };
   }

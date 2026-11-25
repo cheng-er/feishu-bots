@@ -1,5 +1,6 @@
-import type { CardkitResult, SendResult } from "../core/types.ts";
+import type { CardkitResult, F7ChannelPort, SendResult } from "../core/types.ts";
 import type { Binding } from "../../shared/state.ts";
+import type { ErrorCode } from "../../shared/errors.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { F7_CHAT_INTERVAL_MS, F7_GLOBAL_INTERVAL_MS, type F7SessionSnapshot } from "../f7/send.ts";
 import type { SharedCardBudget } from "./budget.ts";
@@ -15,7 +16,8 @@ export type GCardSendBlocked =
   | "FEISHU_UNAVAILABLE"
   | "F7_CARD_UNAVAILABLE"
   | "F7_GROUP_UNVERIFIED"
-  | "G_NOT_AUTHORIZED";
+  | "G_NOT_AUTHORIZED"
+  | "G_INVALID_DATA";
 
 export type GCardSendOutcome =
   | { kind: "sent"; messageId: string }
@@ -32,6 +34,8 @@ export type GCardNewSend = {
   card: object;
   uuid: string;
   reserved?: boolean;
+  // Final synchronous revalidation just before the wire adapter runs.
+  requestGuard?: () => ErrorCode | null;
 };
 
 export type GCardReservation =
@@ -44,12 +48,13 @@ export type GCardPatch = {
   binding: Binding;
   messageId: string;
   card: object;
+  requestGuard?: () => ErrorCode | null;
 };
 
 export type GCardSessionOps = {
-  listPins(chatId: string): Promise<GCardPinList>;
-  pin(messageId: string): Promise<CardkitResult>;
-  unpin(messageId: string): Promise<CardkitResult>;
+  listPins(chatId: string, requestGuard?: () => ErrorCode | null): Promise<GCardPinList>;
+  pin(messageId: string, requestGuard?: () => ErrorCode | null): Promise<CardkitResult>;
+  unpin(messageId: string, requestGuard?: () => ErrorCode | null): Promise<CardkitResult>;
 };
 
 export type GCardSessionHandle =
@@ -68,8 +73,8 @@ export interface GCardSender {
   reserve(input: { appId: string; binding: Binding }): GCardReservation;
   session(input: { appId: string; binding: Binding }): GCardSessionHandle;
   listPins(chatId: string): Promise<GCardPinList>;
-  pin(messageId: string): Promise<CardkitResult>;
-  unpin(messageId: string): Promise<CardkitResult>;
+  pin(messageId: string, requestGuard?: () => ErrorCode | null): Promise<CardkitResult>;
+  unpin(messageId: string, requestGuard?: () => ErrorCode | null): Promise<CardkitResult>;
   stop(): void;
   counts(): { chatLimits: number; inFlight: boolean };
 }
@@ -95,6 +100,16 @@ function findExactBinding(bindings: readonly Binding[], expected: Binding): Bind
     }
   }
   return match;
+}
+
+type G2GuardedChannel = F7ChannelPort & {
+  sendGuardedCard(chatId: string, card: object, uuid: string, beforePost: () => boolean): Promise<
+    { kind: "cancelled_before_post" } | { kind: "dispatched"; result: SendResult }
+  >;
+};
+
+function isG2GuardedChannel(source: F7ChannelPort): source is G2GuardedChannel {
+  return typeof (source as Partial<G2GuardedChannel>).sendGuardedCard === "function";
 }
 
 function sanitizeRetryMs(value: number | null): number | null {
@@ -200,17 +215,28 @@ function createSenderInternal(
   }
 
   async function send(input: GCardNewSend): Promise<GCardSendOutcome> {
-    if (stopped) return { kind: "blocked", code: "STOPPED" };
+    const reserved = input.reserved === true;
+    const releaseSlot = () => {
+      if (deps.budget) deps.budget.release(input.appId);
+      else inFlight = false;
+    };
+    if (stopped) {
+      if (reserved) releaseSlot();
+      return { kind: "blocked", code: "STOPPED" };
+    }
     const checked = readySession(input);
-    if (!checked.ok) return { kind: "blocked", code: checked.code };
+    if (!checked.ok) {
+      if (reserved) releaseSlot();
+      return { kind: "blocked", code: checked.code };
+    }
     const session = checked.session;
     const binding = checked.binding;
-    const reserved = input.reserved === true;
 
     let now: number;
     try {
       now = readMonotonicMs();
     } catch {
+      if (reserved) releaseSlot();
       return { kind: "unknown" };
     }
     if (!reserved) {
@@ -242,7 +268,12 @@ function createSenderInternal(
       if (current.appId !== input.appId) return "F7_CARD_UNAVAILABLE";
       if (current.generation !== session.generation || current.source !== session.source) return "STOPPED";
       const currentBinding = findExactBinding(current.bindings, input.binding);
-      return currentBinding && sameBinding(currentBinding, binding) ? null : "F7_CARD_UNAVAILABLE";
+      if (!currentBinding || !sameBinding(currentBinding, binding)) return "F7_CARD_UNAVAILABLE";
+      if (input.requestGuard) {
+        const failure = input.requestGuard();
+        if (failure) return failure as GCardSendBlocked;
+      }
+      return null;
     };
 
     try {
@@ -256,8 +287,26 @@ function createSenderInternal(
       if (preFailure !== null) return { kind: "blocked", code: preFailure };
       if (!isGroup) return { kind: "blocked", code: "F7_GROUP_UNVERIFIED" };
 
-      let result: SendResult;
-      if (isGuardedGCardChannel(session.source)) {
+      let result: SendResult = { kind: "unknown" };
+      let finishG2 = false;
+      if (isG2GuardedChannel(session.source)) {
+        let guardFailure: GCardSendBlocked | null = null;
+        const guarded = await session.source.sendGuardedCard(binding.chatId, input.card, input.uuid, () => {
+          guardFailure = validates();
+          return guardFailure === null;
+        });
+        if (guarded.kind === "dispatched") {
+          result = guarded.result;
+          finishG2 = true;
+        } else if (guardFailure !== null) {
+          return { kind: "blocked", code: guardFailure };
+        }
+        // A channel without the G2 wire marker falls through to the F7 guard below.
+      }
+      if (!finishG2 && (isGuardedGCardChannel(session.source) || isG2GuardedChannel(session.source))) {
+        if (!isGuardedGCardChannel(session.source)) {
+          return { kind: "blocked", code: "STOPPED" };
+        }
         let guardFailure: GCardSendBlocked | null = null;
         const wire = await session.source.sendF7Card(binding.chatId, input.card, input.uuid, () => {
           guardFailure = validates();
@@ -274,7 +323,7 @@ function createSenderInternal(
           return { kind: "unknown" };
         }
         result = wire.result;
-      } else {
+      } else if (!finishG2) {
         try {
           result = await session.source.sendCard(binding.chatId, input.card, input.uuid);
         } catch {
@@ -303,8 +352,7 @@ function createSenderInternal(
     } catch {
       return { kind: "unknown" };
     } finally {
-      if (deps.budget) deps.budget.release(input.appId);
-      else inFlight = false;
+      releaseSlot();
     }
   }
 
@@ -314,6 +362,10 @@ function createSenderInternal(
     if (!checked.ok) return { kind: "blocked", code: checked.code };
     const source = checked.session.source;
     if (!isGCardChannelPort(source)) return { kind: "blocked", code: "F7_CARD_UNAVAILABLE" };
+    if (input.requestGuard) {
+      const failure = input.requestGuard();
+      if (failure) return { kind: "blocked", code: failure as GCardSendBlocked };
+    }
     try {
       return await source.patchCard(input.messageId, input.card);
     } catch {
@@ -346,20 +398,18 @@ function createSenderInternal(
     return {
       kind: "ok",
       ops: {
-        async listPins(chatId) {
-          if (check()) return { kind: "unknown" };
+        async listPins(chatId, requestGuard) {
+          if (check() || requestGuard?.()) return { kind: "unknown" };
           const result = await source.listPins(chatId);
-          return check() ? { kind: "unknown" } : result;
+          return check() || requestGuard?.() ? { kind: "unknown" } : result;
         },
-        async pin(messageId) {
-          if (check()) return { kind: "unknown" };
-          const result = await source.pinMessage(messageId);
-          return check() ? { kind: "unknown" } : result;
+        async pin(messageId, requestGuard) {
+          if (check() || requestGuard?.()) return { kind: "unknown" };
+          return source.pinMessage(messageId);
         },
-        async unpin(messageId) {
-          if (check()) return { kind: "unknown" };
-          const result = await source.unpinMessage(messageId);
-          return check() ? { kind: "unknown" } : result;
+        async unpin(messageId, requestGuard) {
+          if (check() || requestGuard?.()) return { kind: "unknown" };
+          return source.unpinMessage(messageId);
         },
       },
     };
@@ -381,7 +431,7 @@ function createSenderInternal(
     }
   }
 
-  async function pin(messageId: string): Promise<CardkitResult> {
+  async function pin(messageId: string, requestGuard?: () => ErrorCode | null): Promise<CardkitResult> {
     if (stopped) return { kind: "unknown" };
     let current: F7SessionSnapshot;
     try {
@@ -390,6 +440,7 @@ function createSenderInternal(
       return { kind: "unknown" };
     }
     if (current.kind !== "ready" || !isGCardChannelPort(current.source)) return { kind: "unknown" };
+    if (requestGuard?.()) return { kind: "unknown" };
     try {
       return await current.source.pinMessage(messageId);
     } catch {
@@ -397,7 +448,7 @@ function createSenderInternal(
     }
   }
 
-  async function unpin(messageId: string): Promise<CardkitResult> {
+  async function unpin(messageId: string, requestGuard?: () => ErrorCode | null): Promise<CardkitResult> {
     if (stopped) return { kind: "unknown" };
     let current: F7SessionSnapshot;
     try {
@@ -406,6 +457,7 @@ function createSenderInternal(
       return { kind: "unknown" };
     }
     if (current.kind !== "ready" || !isGCardChannelPort(current.source)) return { kind: "unknown" };
+    if (requestGuard?.()) return { kind: "unknown" };
     try {
       return await current.source.unpinMessage(messageId);
     } catch {

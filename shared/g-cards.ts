@@ -10,6 +10,9 @@ export const G_CARD_DATA_LIMIT = 200;
 export const G_CARD_PIN_LIMIT = 200;
 export const G_CARD_SEND_LIMIT = 200;
 export const G_CARD_VERSION_LIMIT = 1000;
+export const G_CARD_VERSION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const G_CARD_ACTION_LIMIT = 200;
+export const G_CARD_ACTION_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const G_CARD_ACTION_REPLAY_MS = 30_000;
 export const G_CARD_PIN_PAGE_LIMIT = 5;
 
