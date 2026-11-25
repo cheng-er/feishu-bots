@@ -632,15 +632,16 @@ export function createRuntime(deps: Dependencies) {
       );
       if (generation !== token) return;
       bot = source.botName() ?? bot;
-      live = true;
-      state = ready ? "running" : "starting";
-      f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       try {
         await noticeManager.resume();
       } catch {
         if (generation === token) logDiagnostic("INTERNAL", { operation: "notices.resume" });
       }
       if (generation !== token) return;
+      live = true;
+      state = ready ? "running" : "starting";
+      f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      noticeManager.kick();
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
