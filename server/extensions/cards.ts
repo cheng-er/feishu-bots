@@ -94,10 +94,17 @@ function identityKey(
   return JSON.stringify([appId, binding.agentId, binding.chatId, binding.boundAt, templateId, instanceKey]);
 }
 
-// Callback versions and tokens are deliberately excluded: identical data means no PATCH.
-function hashViews(viewKey: string, views: readonly GCardViewData[]): string {
+// Callback versions and tokens are deliberately excluded; declaration labels and data decide content.
+function hashViews(template: GCardTemplateV1, viewKey: string, views: readonly GCardViewData[]): string {
   return createHash("sha256")
-    .update(JSON.stringify([viewKey, views.find(view => view.key === viewKey)?.sections ?? []]), "utf8")
+    .update(JSON.stringify([
+      template.id,
+      template.title,
+      template.views,
+      template.actions,
+      viewKey,
+      views.find(view => view.key === viewKey)?.sections ?? [],
+    ]), "utf8")
     .digest("hex");
 }
 
@@ -565,7 +572,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       await wireSend(template, binding, instanceKey, revision, card, token);
     if (outcome === "sent" && messageId !== null) {
       const inserted = await pushInstance(buildInstance(template, binding, instanceKey, {
-        messageId, revision, terminal, views, hash: hashViews(template.instance.view, views), token: effectiveToken,
+        messageId, revision, terminal, views, hash: hashViews(template, template.instance.view, views), token: effectiveToken,
       }));
       if (!inserted) return "blocked";
       if (template.pin && instanceKey === template.instance.key) await ensurePinned(template, binding);
@@ -597,7 +604,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         row.contentVersion = revision;
         row.views = cloneViews(views);
         row.terminal = terminal;
-        row.hash = hashViews(template.instance.view, views);
+        row.hash = hashViews(template, template.instance.view, views);
         row.patch = "ok";
         row.updatedAt = nowIso();
       });
@@ -686,7 +693,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
           row.revision = version;
           row.contentVersion = version;
           row.views = cloneViews(data.views);
-          row.hash = hashViews(template.instance.view, data.views);
+          row.hash = hashViews(template, template.instance.view, data.views);
           row.terminal = data.terminal;
           row.token = effectiveToken;
           row.patch = "ok";
@@ -702,7 +709,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       return;
     }
 
-    const hash = hashViews(template.instance.view, data.views);
+    const hash = hashViews(template, template.instance.view, data.views);
     if (instance.hash === hash && instance.patch === "ok") {
       // Identical rendered content: advance the revision but skip the PATCH.
       await updateInstance(template.appId, binding, template.id, data.instanceKey, row => {
@@ -829,7 +836,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         version: payload.revision, token: instance.token,
       });
       if (!rendered.ok) return "invalid";
-      if (instance.hash === hashViews(template.instance.view, views) && instance.patch === "ok") {
+      if (instance.hash === hashViews(template, template.instance.view, views) && instance.patch === "ok") {
         await updateInstance(template.appId, binding, template.id, payload.instanceKey, row => {
           row.revision = payload.revision;
           row.views = cloneViews(views);
