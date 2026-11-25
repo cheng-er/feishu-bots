@@ -12,7 +12,7 @@ $F8Playwright='D:\CCSwitch\_iso\ui-probe\node_modules\playwright-core'
 $F8Browser="$env:LOCALAPPDATA\ms-playwright\chromium_headless_shell-1237\chrome-headless-shell-win64\chrome-headless-shell.exe"
 
 node tests/smoke/preflight.mjs --self-test
-# 预期退出 0，输出 F8c-01 至 F8c-06。
+# 预期退出 0，F8c-01 至 F8c-06 和 F8c-R1-01 至 F8c-R1-05 共 11 项通过。
 
 function Invoke-F8Preflight($Mode, [switch]$InjectFailure) {
     $F8Root='D:\CCSwitch\_iso\f8-'+[guid]::NewGuid().ToString('N').Substring(0,12)
@@ -31,7 +31,7 @@ Invoke-F8Preflight development
 Invoke-F8Preflight development -InjectFailure
 ~~~
 
-生产和开发模式各应退出 0。注入失败应退出 1，输出 F8c-17，并同时报告浏览器、认证 WebSocket、daemon、拒绝代理及 F8c-18 清理成功，以及现网快照一致。其他错误也退出 1，按最后一条场景标识以及错误消息排查。退出非零后应先检查清理结果，再生成新根重跑。出现归属错误时保留证据，由操作者核对进程和锁。
+生产和开发模式各应退出 0。注入失败应退出 1，输出 F8c-17，并同时报告浏览器、认证 WebSocket、daemon、拒绝代理及 F8c-18 清理成功，以及现网快照一致。现网快照有差异时输出 `BLOCKED: production baseline changed` 并退出 1。缺少依赖路径时在启动前输出 `missing dependency path: …` 并退出 1。其他错误也退出 1，按最后一条场景标识以及错误消息排查。退出非零后应先检查清理结果，再生成新根重跑。出现归属错误时保留证据，由操作者核对进程和锁。
 
 ## 隔离与证据
 

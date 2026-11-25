@@ -23,16 +23,19 @@ const quote = value => "'" + value.replaceAll("'", "''") + "'";
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const digest = (value, algorithm = "sha256") => createHash(algorithm).update(value).digest("hex");
 const fileHash = file => digest(fs.readFileSync(file));
-function redact(value) {
+export function redact(value, env = process.env) {
   for (const key of ["USERPROFILE", "COMPUTERNAME"]) {
-    const real = process.env[key];
-    if (real) value = value.replaceAll(real, "%" + key + "%");
+    const real = env[key];
+    if (!real) continue;
+    const pattern = real.split(/[\\/]/).map(part => RegExp.escape(part)).join("[\\\\/]");
+    value = value.replace(new RegExp(pattern, "gi"), "%" + key + "%");
   }
   return value;
 }
 const emit = (step, evidence = {}) => console.log(JSON.stringify({ step, ...evidence },
   (_key, value) => typeof value === "string" ? redact(value) : value));
 const timeout = 120_000;
+const launchClockSkewMs = 1000;
 
 export function guardRoot(root) {
   assert.match(root, /^D:\\CCSwitch\\_iso\\f8-[a-zA-Z0-9][a-zA-Z0-9-]{0,39}$/, "expected a fresh F8 run root");
@@ -77,6 +80,10 @@ export function browserTarget(value, port) {
   const url = new URL(value);
   return ["http:", "ws:"].includes(url.protocol) && url.hostname === "127.0.0.1" &&
     url.port === String(port) && !url.username && !url.password;
+}
+
+export function guardLiveBaseline(before, after) {
+  assert.deepEqual(after, before, "BLOCKED: production baseline changed");
 }
 
 function command(exe, args, options = {}) {
@@ -263,7 +270,12 @@ export async function preflight(opts) {
   assert(!fs.existsSync(lockFile), "existing daemon lock");
   assert(!fs.existsSync(root), "run root already exists");
   for (const input of [npmCache, playwright, browserPath]) assert(path.isAbsolute(input), "dependency path must be absolute");
-  await plainPaths([path.dirname(root), fs.realpathSync(process.execPath), cli, executable, archive, runner, fs.realpathSync(npm), npmCache, playwright, browserPath]);
+  const dependencies = [process.execPath, npm, cli, executable, archive, runner, npmCache, playwright, browserPath];
+  for (const dependency of dependencies) {
+    assert(fs.existsSync(dependency), "missing dependency path: " + redact(dependency));
+  }
+  await plainPaths([path.dirname(root), fs.realpathSync(process.execPath), fs.realpathSync(npm),
+    cli, executable, archive, runner, npmCache, playwright, browserPath]);
   const version = await ps("(Get-Item -LiteralPath " + quote(executable) + ").VersionInfo.FileVersion");
   assert.equal(version, "0.17.4", "unsupported Paseo version");
   const { chromium } = createRequire(import.meta.url)(playwright);
@@ -317,7 +329,7 @@ export async function preflight(opts) {
   const ownedSupervisor = async () => {
     const candidates = (await processes()).filter(proc =>
       proc.parent === launchPid && proc.name === "Paseo.exe" && base.get(proc.pid) !== proc.started &&
-      Date.parse(proc.started) >= launchTime - 1000);
+      Date.parse(proc.started) >= launchTime - launchClockSkewMs);
     assert(candidates.length <= 1, "ambiguous supervisor process ownership");
     if (!candidates.length) return undefined;
     const [proc] = await processes("-Filter 'ProcessId = " + candidates[0].pid + "'");
@@ -350,7 +362,8 @@ export async function preflight(opts) {
       assert(proc?.exe?.toLowerCase() === executable.toLowerCase() &&
         proc.entry?.includes("--paseo-terminal-worker") && proc.entry.includes(recordId) &&
         proc.entry.toLowerCase().includes(home.toLowerCase() + "\\terminal-worker\\") &&
-        base.get(pid) !== proc.started && Date.parse(proc.started) >= launchTime, "detached terminal process ownership is ambiguous");
+        base.get(pid) !== proc.started && Date.parse(proc.started) >= launchTime - launchClockSkewMs,
+        "detached terminal process ownership is ambiguous");
       owned.set(pid, { pid, parent: proc.parent, started: proc.started, name: proc.name });
     }
     return pipes;
@@ -538,7 +551,7 @@ export async function preflight(opts) {
     await attempt("production comparison", async () => {
       const after = await liveIdentity();
       emit("production after", after);
-      assert.deepEqual(after, before, "BLOCKED: production baseline changed");
+      guardLiveBaseline(before, after);
     });
   }
   if (errors.length) throw new Error(errors.map(error => redact(error.message)).join("\n"));

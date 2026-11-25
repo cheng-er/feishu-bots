@@ -6,6 +6,12 @@ const home = root + "\\home";
 async function selfTest() {
   // Load without launching or using the installed Paseo executable.
   const driver = await import("./harness.mjs");
+  const baseline = {
+    supervisor: { pid: 4100, started: "2026-11-24T00:00:00.000Z", listen: "127.0.0.1:18000" },
+    listeners: [{ address: "127.0.0.1", port: 18000, pid: 4101 }],
+    hashes: { "paseo.pid": "a".repeat(64), "config.json": "b".repeat(64) },
+  };
+  const baselineChanged = /BLOCKED: production baseline changed/;
   const tests = [
     ["F8c-01 missing home is rejected", () => assert.throws(
       () => driver.guardCli(["daemon", "stop"], home), /exactly one --home/)],
@@ -46,6 +52,31 @@ async function selfTest() {
       }
       assert.equal(driver.browserTarget("http://127.0.0.1:16891/", 16891), true);
       assert.equal(driver.browserTarget("ws://127.0.0.1:16891/ws", 16891), true);
+    }],
+    ["F8c-R1-01 identical production snapshots are accepted", () => {
+      assert.doesNotThrow(() => driver.guardLiveBaseline(baseline, structuredClone(baseline)));
+    }],
+    ["F8c-R1-02 changed supervisor PID blocks the run", () => {
+      const after = structuredClone(baseline);
+      after.supervisor.pid = 4102;
+      assert.throws(() => driver.guardLiveBaseline(baseline, after), baselineChanged);
+    }],
+    ["F8c-R1-03 changed listener blocks the run", () => {
+      const after = structuredClone(baseline);
+      after.listeners[0].port = 18001;
+      assert.throws(() => driver.guardLiveBaseline(baseline, after), baselineChanged);
+    }],
+    ["F8c-R1-04 changed stable file hash blocks the run", () => {
+      const after = structuredClone(baseline);
+      after.hashes["config.json"] = "c".repeat(64);
+      assert.throws(() => driver.guardLiveBaseline(baseline, after), baselineChanged);
+    }],
+    ["F8c-R1-05 redaction ignores case and accepts either path separator", () => {
+      const env = { USERPROFILE: "C:\\Users\\F8.Test", COMPUTERNAME: "F8-Host" };
+      assert.equal(
+        driver.redact("c:/users/F8.TEST/out C:\\USERS\\f8.test\\out c:/Users\\F8.Test/out f8-HOST C:/Users/F8XTest/out", env),
+        "%USERPROFILE%/out %USERPROFILE%\\out %USERPROFILE%/out %COMPUTERNAME% C:/Users/F8XTest/out",
+      );
     }],
   ];
 
