@@ -48,9 +48,18 @@ export function useDashboard() {
   const list = useReader(useRpc(bindingsList));
   const f6 = useF6Reader(useRpc(f6Get));
   const [revision, setRevision] = useState(0);
+  const prevAppId = useRef<string | null | undefined>(undefined);
   const readAll = useCallback((afterAction = false) => {
     void connection.refresh(afterAction); void credentials.refresh(afterAction); void list.refresh(afterAction); void agents.refresh(afterAction); void f6.refresh(afterAction);
   }, [connection.refresh, credentials.refresh, list.refresh, agents.refresh, f6.refresh]);
+  useEffect(() => {
+    if (!credentials.value) return;
+    const nextAppId = credentials.value.appId;
+    if (prevAppId.current !== undefined && prevAppId.current !== nextAppId) {
+      void f6.refresh(true);
+    }
+    prevAppId.current = nextAppId;
+  }, [credentials.value, f6.refresh]);
   useEffect(() => {
     readAll();
     const interval = setInterval(readAll, 5000);

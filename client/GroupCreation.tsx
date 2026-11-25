@@ -25,6 +25,13 @@ export type LocalIdentityChallenge = {
   baselineRead: F6Read | undefined;
 };
 
+export type AppF6Sync = {
+  loaded: boolean;
+  appId: string | null;
+  pendingBaselineReadId: number | null;
+  pendingBaselineRead: F6Read | undefined;
+};
+
 export type F6ViewInput = {
   f6: F6Read | undefined;
   f6Error?: ErrorCode | null;
@@ -34,6 +41,7 @@ export type F6ViewInput = {
   selectedAgentId: string;
   connected: boolean;
   currentAppId: string | null;
+  appSwitchPending?: boolean;
   localChallenge: LocalIdentityChallenge | null;
   challengeExpired: boolean;
   busy: boolean;
@@ -91,6 +99,7 @@ export type GroupCreationView = {
     labelKey: "f6CreateChat" | "f6Creating" | "f6CheckingMember";
     previousOperationId: string | null;
     reasonCode: ErrorCode | null;
+    reasonCodes: ErrorCode[];
     retryNotBefore: string | null;
     boundNoticeKey: "f6Bound" | null;
     lastFailure: {
@@ -145,6 +154,48 @@ export function isFreshF6Read(
   if (!current) return false;
   if (typeof currentReadId === "number") return currentReadId > baselineReadId;
   return current !== baseline;
+}
+
+/** Advances the app-switch synchronization gate until a fresh `f6.get` read confirms the new app. */
+export function advanceAppSync(
+  prev: AppF6Sync,
+  ctx: {
+    credentialsLoaded: boolean;
+    currentAppId: string | null;
+    f6: F6Read | undefined;
+    f6ReadId?: number;
+    f6StartedReadId?: number;
+  },
+): AppF6Sync {
+  if (!ctx.credentialsLoaded) return prev;
+  if (!prev.loaded) {
+    return {
+      loaded: true,
+      appId: ctx.currentAppId,
+      pendingBaselineReadId: null,
+      pendingBaselineRead: undefined,
+    };
+  }
+  if (prev.appId !== ctx.currentAppId) {
+    return {
+      loaded: true,
+      appId: ctx.currentAppId,
+      pendingBaselineReadId: Math.max(ctx.f6ReadId ?? 0, ctx.f6StartedReadId ?? 0),
+      pendingBaselineRead: ctx.f6,
+    };
+  }
+  if (
+    prev.pendingBaselineReadId !== null &&
+    isFreshF6Read(ctx.f6, ctx.f6ReadId, prev.pendingBaselineRead, prev.pendingBaselineReadId)
+  ) {
+    return {
+      loaded: true,
+      appId: ctx.currentAppId,
+      pendingBaselineReadId: null,
+      pendingBaselineRead: undefined,
+    };
+  }
+  return prev;
 }
 
 /** Reconciles the in-memory verification challenge against expiry, app switches, and fresh reads. */
@@ -252,6 +303,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
     localPairingActive = false,
     selectedAgentId,
     connected,
+    appSwitchPending = false,
     localChallenge,
     challengeExpired,
     busy,
@@ -259,44 +311,47 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
   } = input;
 
   const ops = f6?.operations ?? [];
-  const verifiedAt = f6?.identity?.verifiedAt ?? null;
-  const identityStatus: GroupCreationView["identity"]["status"] = !f6
-    ? f6Error
-      ? "error"
-      : "loading"
-    : verifiedAt
-      ? "verified"
-      : "unverified";
+  const verifiedAt = appSwitchPending ? null : (f6?.identity?.verifiedAt ?? null);
+  const identityStatus: GroupCreationView["identity"]["status"] =
+    appSwitchPending || !f6
+      ? !appSwitchPending && f6Error
+        ? "error"
+        : "loading"
+      : verifiedAt
+        ? "verified"
+        : "unverified";
 
   let challenge: GroupCreationView["identity"]["challenge"] = { kind: "none" };
-  if (localChallenge) {
-    const remaining = secondsLeft(localChallenge.expiresAt, now);
-    if (remaining > 0) {
-      challenge = {
-        kind: "active_local",
-        challengeId: localChallenge.challengeId,
-        codeText: localChallenge.codeText,
-        expiresAt: localChallenge.expiresAt,
-        remainingSeconds: remaining,
-        canCopy: true,
-      };
-    } else {
+  if (!appSwitchPending) {
+    if (localChallenge) {
+      const remaining = secondsLeft(localChallenge.expiresAt, now);
+      if (remaining > 0) {
+        challenge = {
+          kind: "active_local",
+          challengeId: localChallenge.challengeId,
+          codeText: localChallenge.codeText,
+          expiresAt: localChallenge.expiresAt,
+          remainingSeconds: remaining,
+          canCopy: true,
+        };
+      } else {
+        challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
+      }
+    } else if (challengeExpired) {
       challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
-    }
-  } else if (challengeExpired) {
-    challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
-  } else if (f6?.challenge) {
-    const remaining = secondsLeft(f6.challenge.expiresAt, now);
-    if (remaining > 0) {
-      challenge = {
-        kind: "active_remote",
-        challengeId: f6.challenge.id,
-        expiresAt: f6.challenge.expiresAt,
-        remainingSeconds: remaining,
-        canCopy: false,
-      };
-    } else if (!verifiedAt) {
-      challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
+    } else if (f6?.challenge) {
+      const remaining = secondsLeft(f6.challenge.expiresAt, now);
+      if (remaining > 0) {
+        challenge = {
+          kind: "active_remote",
+          challengeId: f6.challenge.id,
+          expiresAt: f6.challenge.expiresAt,
+          remainingSeconds: remaining,
+          canCopy: false,
+        };
+      } else if (!verifiedAt) {
+        challenge = { kind: "expired", messageKey: "f6IdentityExpired" };
+      }
     }
   }
 
@@ -307,10 +362,11 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
   ];
 
   const operationItems: F6OperationItem[] = sortedInFlight.map(op => {
-    const itemRetryNotBefore = op.currentApp ? activeRetryDeadline(op.retryNotBefore, now) : null;
+    const effectiveCurrentApp = !appSwitchPending && op.currentApp;
+    const itemRetryNotBefore = effectiveCurrentApp ? activeRetryDeadline(op.retryNotBefore, now) : null;
     const state = op.state as "creating" | "checking_member" | "needs_reconciliation";
     let retryAction: F6OperationItem["retryAction"] = null;
-    if (op.currentApp && op.state === "needs_reconciliation" && op.retryMode !== null) {
+    if (effectiveCurrentApp && op.state === "needs_reconciliation" && op.retryMode !== null) {
       retryAction = {
         mode: op.retryMode,
         labelKey: op.retryMode === "check_member" ? "f6CheckAgain" : "f6RetrySame",
@@ -320,27 +376,33 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
     return {
       operation: op,
       statusKey: operationStatusKey(state),
-      previousAppKey: op.currentApp ? null : "f6PreviousApp",
+      previousAppKey: effectiveCurrentApp ? null : "f6PreviousApp",
       errorCode: op.code,
       canCopyChatId: op.chatId !== null,
       retryNotBefore: itemRetryNotBefore,
       retryAction,
       canAbandon: op.state === "needs_reconciliation",
-      abandonDisabled: busy,
+      abandonDisabled: appSwitchPending || busy,
     };
   });
 
   const isSelectedAgentBound = !!selectedAgentId && !!bindings?.some(b => b.agentId === selectedAgentId);
-  const selectedCurrentOp = selectedAgentId
-    ? ops.find(op => op.currentApp && op.agentId === selectedAgentId) ?? null
-    : null;
-  const selectedLatestOp = selectedAgentId
-    ? ops.find(op => op.agentId === selectedAgentId) ?? null
-    : null;
+  const f6ReportsBound =
+    !appSwitchPending &&
+    !!selectedAgentId &&
+    ops.some(op => op.agentId === selectedAgentId && op.state === "bound" && op.bindingPresent);
+  const selectedCurrentOp =
+    !appSwitchPending && selectedAgentId
+      ? ops.find(op => op.currentApp && op.agentId === selectedAgentId) ?? null
+      : null;
+  const selectedLatestOp =
+    !appSwitchPending && selectedAgentId
+      ? ops.find(op => op.agentId === selectedAgentId) ?? null
+      : null;
   const selectedAgentInFlight = selectedAgentId
     ? inFlightOps.find(op => op.agentId === selectedAgentId) ?? null
     : null;
-  const currentAppInFlight = inFlightOps.find(op => op.currentApp) ?? null;
+  const currentAppInFlight = appSwitchPending ? null : (inFlightOps.find(op => op.currentApp) ?? null);
   const blockingInFlight = selectedAgentInFlight ?? currentAppInFlight;
 
   const hasActiveF1Pairing =
@@ -357,25 +419,28 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
   if (selectedAgentInFlight?.state === "creating") createLabelKey = "f6Creating";
   else if (selectedAgentInFlight?.state === "checking_member") createLabelKey = "f6CheckingMember";
 
-  let reasonCode: ErrorCode | null = null;
-  if (createVisible && f6 && bindings) {
+  const reasonCodes: ErrorCode[] = [];
+  if (createVisible && f6 && bindings && !appSwitchPending && !f6ReportsBound) {
     if (blockingInFlight) {
       const selectedActivelyCreating =
         selectedAgentInFlight !== null &&
         (selectedAgentInFlight.state === "creating" || selectedAgentInFlight.state === "checking_member");
       if (!selectedActivelyCreating || blockingInFlight !== selectedAgentInFlight) {
-        reasonCode = "F6_ACTIVE";
+        reasonCodes.push("F6_ACTIVE");
       }
     } else if (connected) {
-      if (!verifiedAt) reasonCode = "F6_IDENTITY_REQUIRED";
-      else if (hasActiveF1Pairing) reasonCode = "F6_PAIRING_ACTIVE";
+      if (!verifiedAt) reasonCodes.push("F6_IDENTITY_REQUIRED");
+      if (hasActiveF1Pairing) reasonCodes.push("F6_PAIRING_ACTIVE");
     }
   }
+  const reasonCode = reasonCodes[0] ?? null;
 
   const createDisabled =
+    appSwitchPending ||
     !createVisible ||
     !f6 ||
     !bindings ||
+    f6ReportsBound ||
     blockingInFlight !== null ||
     !connected ||
     !verifiedAt ||
@@ -384,10 +449,12 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
     busy;
 
   const boundNoticeKey =
-    selectedAgentId && isConfirmedBoundOperation(selectedLatestOp, bindings) ? "f6Bound" : null;
+    !appSwitchPending && selectedAgentId && isConfirmedBoundOperation(selectedLatestOp, bindings)
+      ? "f6Bound"
+      : null;
 
   const lastFailure =
-    createVisible && selectedCurrentOp?.state === "failed"
+    !appSwitchPending && createVisible && selectedCurrentOp?.state === "failed"
       ? {
           operationId: selectedCurrentOp.id,
           titleKey: "f6Failed" as const,
@@ -400,7 +467,8 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
     challenge.kind === "active_local" ||
     challenge.kind === "active_remote" ||
     createRateLimit !== null ||
-    operationItems.some(item => item.retryNotBefore !== null);
+    operationItems.some(item => item.retryNotBefore !== null) ||
+    hasActiveF1Pairing;
 
   return {
     identity: {
@@ -410,7 +478,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
       verifiedAt,
       generateButton: {
         labelKey: identityStatus === "verified" ? "f6IdentityVerifyAgain" : "f6IdentityGenerate",
-        disabled: !connected || !f6 || busy,
+        disabled: appSwitchPending || !connected || !f6 || busy,
       },
       challenge,
     },
@@ -420,6 +488,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
       labelKey: createLabelKey,
       previousOperationId: selectedCurrentOp?.id ?? null,
       reasonCode,
+      reasonCodes,
       retryNotBefore: createRateLimit,
       boundNoticeKey,
       lastFailure,
@@ -441,6 +510,7 @@ export function GroupCreation({
   localPairingActive,
   externalBusy,
   onBusyChange,
+  onObservedOperationsChange,
 }: {
   data: Dashboard;
   colors: Colors;
@@ -450,6 +520,7 @@ export function GroupCreation({
   localPairingActive: boolean;
   externalBusy: boolean;
   onBusyChange?: (busy: boolean) => void;
+  onObservedOperationsChange?: (ops: readonly F6OperationView[]) => void;
 }) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
@@ -459,40 +530,66 @@ export function GroupCreation({
   const abandonOp = useRpc(f6Abandon);
   const { busy, error, run } = useAction(data);
 
-  const [now, setNow] = useState(Date.now);
-  const [localChallenge, setLocalChallenge] = useState<LocalIdentityChallenge | null>(null);
-  const [challengeExpired, setChallengeExpired] = useState(false);
-  const [observedOps, setObservedOps] = useState<ObservedOperation[]>([]);
-  const [abandonTarget, setAbandonTarget] = useState<{ operationId: string; revision: number } | null>(null);
-
-  const trackedOpsRef = useRef(new Set<string>());
-  const toastedOpsRef = useRef(new Set<string>());
-
   const connected = data.connection.value?.state === "running";
+  const credentialsLoaded = data.credentials.value !== undefined;
   const currentAppId = data.credentials.value?.appId ?? null;
   const f6Value = data.f6?.value;
   const f6ReadId = data.f6?.readId;
   const bindings = data.list.value?.bindings;
   const pairings = data.list.value?.pairings;
 
-  const prevAppIdRef = useRef(currentAppId);
-  const prevVerifiedAtRef = useRef(f6Value?.identity?.verifiedAt ?? null);
+  const [now, setNow] = useState(Date.now);
+  const [localChallenge, setLocalChallenge] = useState<LocalIdentityChallenge | null>(null);
+  const [challengeExpired, setChallengeExpired] = useState(false);
+  const [observedOps, setObservedOps] = useState<ObservedOperation[]>([]);
+  const [abandonTarget, setAbandonTarget] = useState<{ operationId: string; revision: number } | null>(null);
+  const [appSync, setAppSync] = useState<AppF6Sync>(() => ({
+    loaded: credentialsLoaded,
+    appId: currentAppId,
+    pendingBaselineReadId: null,
+    pendingBaselineRead: undefined,
+  }));
 
-  const activeObserved = observedOps
-    .filter(item => !isFreshF6Read(f6Value, f6ReadId, item.baselineRead, item.baselineReadId))
-    .map(item => item.operation);
+  const trackedOpsRef = useRef(new Set<string>());
+  const toastedOpsRef = useRef(new Set<string>());
+  const lastReportedSigRef = useRef("");
+  const prevVerifiedAtRef = useRef(f6Value?.identity?.verifiedAt ?? null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  const onObservedRef = useRef(onObservedOperationsChange);
+  onObservedRef.current = onObservedOperationsChange;
+
+  const nextAppSync = advanceAppSync(appSync, {
+    credentialsLoaded,
+    currentAppId,
+    f6: f6Value,
+    f6ReadId,
+    f6StartedReadId: data.f6?.startedReadId?.(),
+  });
+  const appSwitchPending = nextAppSync.pendingBaselineReadId !== null;
+  const appChangedNow = appSync.loaded && nextAppSync.appId !== appSync.appId;
+
+  const activeObserved =
+    appSwitchPending || appChangedNow
+      ? []
+      : observedOps
+          .filter(item => !isFreshF6Read(f6Value, f6ReadId, item.baselineRead, item.baselineReadId))
+          .map(item => item.operation);
 
   const effectiveOps = mergeObservedOperations(f6Value?.operations, activeObserved);
   const effectiveF6: F6Read | undefined = f6Value
     ? { ...f6Value, operations: effectiveOps }
     : undefined;
 
-  const reconciled = reconcileLocalChallenge(localChallenge, {
-    f6: effectiveF6,
-    f6ReadId,
-    currentAppId,
-    now,
-  });
+  const reconciled = reconcileLocalChallenge(
+    appSwitchPending || appChangedNow ? null : localChallenge,
+    {
+      f6: effectiveF6,
+      f6ReadId,
+      currentAppId,
+      now,
+    },
+  );
 
   const view = buildGroupCreationView({
     f6: effectiveF6,
@@ -503,54 +600,79 @@ export function GroupCreation({
     selectedAgentId,
     connected,
     currentAppId,
+    appSwitchPending,
     localChallenge: reconciled.next,
-    challengeExpired: (challengeExpired || reconciled.expired) && currentAppId === prevAppIdRef.current,
+    challengeExpired:
+      !appSwitchPending && !appChangedNow && (challengeExpired || reconciled.expired),
     busy: !!busy || externalBusy,
     now,
   });
 
   useEffect(() => {
-    onBusyChange?.(!!busy);
-  }, [busy, onBusyChange]);
+    onBusyChangeRef.current?.(!!busy);
+  }, [busy]);
 
-  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
+  useEffect(() => () => onBusyChangeRef.current?.(false), []);
+
+  const observedSig = activeObserved.map(op => `${op.id}:${op.revision}:${op.state}`).join("|");
+  useEffect(() => {
+    if (lastReportedSigRef.current === observedSig) return;
+    lastReportedSigRef.current = observedSig;
+    onObservedRef.current?.(activeObserved);
+  }, [observedSig, activeObserved]);
+
+  useEffect(() => () => onObservedRef.current?.([]), []);
 
   useEffect(() => {
-    if (prevAppIdRef.current !== currentAppId) {
-      prevAppIdRef.current = currentAppId;
-      setLocalChallenge(null);
-      setChallengeExpired(false);
+    if (
+      nextAppSync.loaded !== appSync.loaded ||
+      nextAppSync.appId !== appSync.appId ||
+      nextAppSync.pendingBaselineReadId !== appSync.pendingBaselineReadId ||
+      nextAppSync.pendingBaselineRead !== appSync.pendingBaselineRead
+    ) {
+      const switched = appSync.loaded && nextAppSync.appId !== appSync.appId;
+      setAppSync(nextAppSync);
+      if (switched) {
+        setLocalChallenge(null);
+        setChallengeExpired(false);
+        setObservedOps([]);
+        setAbandonTarget(null);
+        void data.f6?.refresh(true);
+      }
     }
-  }, [currentAppId]);
+  }, [appSync, nextAppSync, data.f6]);
 
   useEffect(() => {
+    if (appSwitchPending) return;
     const nextVerifiedAt = f6Value?.identity?.verifiedAt ?? null;
     if (nextVerifiedAt && nextVerifiedAt !== prevVerifiedAtRef.current) {
       setChallengeExpired(false);
     }
     prevVerifiedAtRef.current = nextVerifiedAt;
-  }, [f6Value?.identity?.verifiedAt]);
+  }, [appSwitchPending, f6Value?.identity?.verifiedAt]);
 
   useEffect(() => {
+    if (appSwitchPending) return;
     if (localChallenge && !reconciled.next) {
       setLocalChallenge(null);
       if (reconciled.expired && currentAppId === localChallenge.appId) {
         setChallengeExpired(true);
       }
     }
-  }, [localChallenge, reconciled.next, reconciled.expired, currentAppId]);
+  }, [appSwitchPending, localChallenge, reconciled.next, reconciled.expired, currentAppId]);
 
   useEffect(() => {
-    if (!f6Value) return;
+    if (!f6Value || appSwitchPending) return;
     const remaining = observedOps.filter(
       item => !isFreshF6Read(f6Value, f6ReadId, item.baselineRead, item.baselineReadId),
     );
     if (remaining.length !== observedOps.length) {
       setObservedOps(remaining);
     }
-  }, [f6Value, f6ReadId, observedOps]);
+  }, [appSwitchPending, f6Value, f6ReadId, observedOps]);
 
   useEffect(() => {
+    if (appSwitchPending) return;
     for (const op of effectiveOps) {
       if (isInFlightF6State(op.state)) trackedOpsRef.current.add(op.id);
     }
@@ -564,7 +686,7 @@ export function GroupCreation({
       trackedOpsRef.current.delete(boundId);
       toast.show(t("f6Bound"), { variant: "success" });
     }
-  }, [effectiveOps, bindings, t, toast]);
+  }, [appSwitchPending, effectiveOps, bindings, t, toast]);
 
   useEffect(() => {
     if (!view.ticking) return;
@@ -720,9 +842,9 @@ export function GroupCreation({
               onPress={handleCreateChat}
             />
           </Actions>
-          {view.create.reasonCode && (
-            <Notice color={colors.foregroundMuted}>{t(errorKey(view.create.reasonCode))}</Notice>
-          )}
+          {view.create.reasonCodes.map(code => (
+            <Notice key={code} color={colors.foregroundMuted}>{t(errorKey(code))}</Notice>
+          ))}
           {view.create.lastFailure && (
             <View style={{ gap: 4 }}>
               <Notice color={colors.statusDanger}>{t(view.create.lastFailure.titleKey)}</Notice>

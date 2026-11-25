@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { copyText, Loading, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
-import { bindingsRemove, pairingCancel, pairingCreate } from "../shared/contracts.ts";
+import { bindingsRemove, pairingCancel, pairingCreate, type F6OperationView } from "../shared/contracts.ts";
 import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
-import { GroupCreation, hasAgentInFlightF6 } from "./GroupCreation.tsx";
+import { GroupCreation, hasAgentInFlightF6, mergeObservedOperations } from "./GroupCreation.tsx";
 import { type Dashboard, useAction } from "./hooks.ts";
 import { messages } from "./messages.ts";
 import { agentOptions, bindingTime, canPair, countdown, errorKey, newestFirst, pairingHint, secondsLeft, shortId } from "./model.ts";
@@ -24,10 +24,12 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
   const [code, setCode] = useState<Code | null>(null), [now, setNow] = useState(Date.now);
   const [target, setTarget] = useState<List["bindings"][number] | null>(null);
   const [f6Busy, setF6Busy] = useState(false);
+  const [f6ObservedOps, setF6ObservedOps] = useState<readonly F6OperationView[]>([]);
   const list = data.list.value, rows = newestFirst(list?.bindings ?? []);
   const create = useRpc(pairingCreate), cancel = useRpc(pairingCancel), remove = useRpc(bindingsRemove);
   const { busy, error, run } = useAction(data);
-  const f6InFlight = hasAgentInFlightF6(data.f6?.value?.operations, selected);
+  const f6Ops = mergeObservedOperations(data.f6?.value?.operations, f6ObservedOps);
+  const f6InFlight = hasAgentInFlightF6(f6Ops, selected);
   const anyBusy = !!busy || f6Busy;
   const ticking = !!code || !!list?.pairings.length;
   useEffect(() => {
@@ -71,7 +73,8 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
       {problem && <Notice color={colors.statusDanger}>{t(errorKey(problem))}</Notice>}
     </View>
     <GroupCreation data={data} colors={colors} compact={compact} selectedAgentId={selected} agentNames={names}
-      localPairingActive={!!current && remaining > 0} externalBusy={!!busy} onBusyChange={setF6Busy} />
+      localPairingActive={!!current && remaining > 0} externalBusy={!!busy} onBusyChange={setF6Busy}
+      onObservedOperationsChange={setF6ObservedOps} />
     </SettingsCard></SettingsSection>
     <SettingsSection title={t("bindingsTitle", { total: list ? rows.length : "—" })}><SettingsCard>
       {!list && !data.list.error && <Loading />}
