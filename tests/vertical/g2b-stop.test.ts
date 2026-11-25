@@ -64,6 +64,7 @@ class StopPort implements AgentPort {
   turnOrigin?: (agentId: string, after: { epoch: string; seq: number }, requestId: string) => Promise<StopTurnOrigin>;
   cancels: string[] = [];
   sends: { id: string; text: string; key: string }[] = [];
+  cancelError?: Error;
   finalReplyResult: { kind: "pending" } | { kind: "reply"; text: string } = { kind: "pending" };
   replyCalls = 0;
 
@@ -105,6 +106,7 @@ class StopPort implements AgentPort {
   }
   async cancelAgent(id: string) {
     this.cancels.push(id);
+    if (this.cancelError) throw this.cancelError;
   }
   async close() {}
 }
@@ -115,6 +117,7 @@ type SetupOptions = {
   snapshots?: Record<string, (StopSnapshot | null)[]>;
   turns?: Record<string, string | null>;
   origins?: Record<string, StopTurnOrigin>;
+  cancelError?: Error;
   statusCards?: boolean;
   locale?: "en" | "zh-CN";
 };
@@ -124,6 +127,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   const root = join(home, "plugin-data", "feishu-bots");
   const clock = new FakeClock();
   const port = new StopPort();
+  port.cancelError = options.cancelError;
   for (const [id, queue] of Object.entries(options.snapshots ?? {})) port.snapshots.set(id, [...queue]);
   for (const [key, value] of Object.entries(options.turns ?? {})) port.turns.set(key, value);
   if (options.origins) {
@@ -292,7 +296,28 @@ test("G2b-03 a reply already sent before the stop is left alone", async t => {
   assert.equal(f.replyPosts("m_done").length, 0);
 });
 
-test("G2b-04 uncertainty before cancel keeps the normal reply path", async t => {
+test("G2b-04 stopUncertain keeps the normal reply path", async t => {
+  const f = await setup(t, {
+    jobs: [activeJob()],
+    snapshots: { [agentId]: [busy("turn-1"), busy("turn-1")] },
+    turns: { m_active: "turn-1" },
+    cancelError: new Error("connection lost"),
+  });
+  await f.waitFor(async () => Boolean((await f.state()).jobs[0]?.card?.messageId), "status card");
+
+  await f.message("m_stop_uncertain", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+
+  f.port.finalReplyResult = { kind: "reply", text: "normal answer" };
+  f.clock.advance(5000);
+  await f.advanceFor(() => f.replyPosts("m_active").length === 1, "normal reply");
+  const saved = (await f.state()).jobs[0];
+  assert.equal(saved.stoppedAt, undefined);
+  await f.advanceFor(async () => (await f.state()).jobs[0]?.card?.shown?.kind === "done", "done card");
+});
+
+test("X1 uncertainty before cancel keeps the normal reply path", async t => {
   const f = await setup(t, {
     jobs: [activeJob()],
     turns: { m_active: "turn-1" },

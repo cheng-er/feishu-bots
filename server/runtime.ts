@@ -91,10 +91,10 @@ export function createRuntime(deps: Dependencies) {
   const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
   const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
-  // A durable stop intent fences the reply until confirmation or safe removal.
-  const stopLatches = new Set<string>();
+  // An in-flight stop fences the reply but keeps the job at the head of its queue.
+  const stopLatches = new Map<string, "inFlight" | "terminal">();
   const stopPreparing = new Set<string>();
-  const isStopped = (job: Job) => job.stoppedAt !== undefined || stopLatches.has(job.id);
+  const isStopped = (job: Job) => job.stoppedAt !== undefined || stopLatches.get(job.id) === "terminal";
   const stopPersistTimers = new Map<string, unknown>();
   const stopPersistAttempts = new Map<string, number>();
   const wakeRequested = new Set<string>();
@@ -510,6 +510,10 @@ export function createRuntime(deps: Dependencies) {
           j.agentId === agent && !isStopped(j))
           .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
         if (!job) break;
+        if (stopLatches.get(job.id) === "inFlight") {
+          delay = core.backoff(0);
+          break;
+        }
         delay = await step(job, token);
         if (delay > 0) break;
       }
@@ -581,7 +585,7 @@ export function createRuntime(deps: Dependencies) {
       const i = job.reply.cardsSent;
       const latched = () => {
         const current = store.get().jobs.find(j => j.id === job.id);
-        return !current || isStopped(current);
+        return !current || current.stoppedAt !== undefined || stopLatches.has(current.id);
       };
       if (latched()) return 0;
       const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), {
@@ -595,7 +599,8 @@ export function createRuntime(deps: Dependencies) {
         }
         return 0;
       }
-      if (latched()) return 0;
+      const current = store.get().jobs.find(j => j.id === job.id);
+      if (!current || isStopped(current)) return 0;
       await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
       return 0;
     }
@@ -1000,7 +1005,7 @@ export function createRuntime(deps: Dependencies) {
         stopPreparing.delete(job.id);
       }
       if (generation !== token) return "stopChanged";
-      stopLatches.add(job.id);
+      stopLatches.set(job.id, "inFlight");
       intent = entry;
       return null;
     }
@@ -1015,6 +1020,7 @@ export function createRuntime(deps: Dependencies) {
         if (!stillCurrent() || !intent) return "stopChanged";
         const entry = intent;
         intent = undefined;
+        stopLatches.set(job.id, "terminal");
         wakeAgent(job.agentId);
         stopOutcome = await settleStop(job, entry, token);
         if (stopOutcome === "unpersisted" && stillCurrent()) kickAgentCards(job.agentId, job.id);
@@ -1022,12 +1028,17 @@ export function createRuntime(deps: Dependencies) {
     })
       .then(async result => {
         if (intent && live && generation === token) {
-          if (cancelInvoked) {
+          if (cancelInvoked && result === "stopUncertain") {
+            await releaseStopIntent(intent.jobId, token);
+          } else if (cancelInvoked) {
+            stopLatches.set(intent.jobId, "terminal");
             scheduleStopRecovery(intent, token, false);
             wakeAgent(binding.agentId);
           } else if (stillCurrent()) {
             await releaseStopIntent(intent.jobId, token);
             wakeAgent(binding.agentId);
+          } else {
+            stopLatches.set(intent.jobId, "terminal");
           }
         }
         if (!stillCurrent()) return;
@@ -1208,7 +1219,7 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       const pendingStops = await loadPendingStops(deps.root);
       if (generation !== token) return;
-      for (const entry of pendingStops) stopLatches.add(entry.jobId);
+      for (const entry of pendingStops) stopLatches.set(entry.jobId, "terminal");
       loaded = true;
       try {
         await deps.mediaCapabilities?.load();

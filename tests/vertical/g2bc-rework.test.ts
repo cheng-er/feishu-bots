@@ -238,6 +238,92 @@ test("W1 restart fences an unresolved cancellation until the host confirms it", 
   assert.equal(f.port.cancels.length, 1);
 });
 
+for (const failure of ["cancel error", "verification error"] as const) {
+  test(`X1 a group can retry stopping its busy turn after a ${failure}`, async t => {
+    const f = await setup(t, { jobs: [job()], turns: { m_active: "turn-1" } });
+    let snapshot = busy();
+    let verifyFailed = false;
+    f.port.stopSnapshot = async () => {
+      if (failure === "verification error" && f.port.cancels.length === 1 && !verifyFailed) {
+        verifyFailed = true;
+        throw new Error("verification connection lost");
+      }
+      return snapshot;
+    };
+    f.port.cancelAgent = async id => {
+      f.port.cancels.push(id);
+      if (f.port.cancels.length === 2) snapshot = idle;
+      else if (failure === "cancel error") throw new Error("cancel connection lost");
+    };
+    await f.message("m_first_stop", "停止");
+    await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
+    assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+    assert.deepEqual(f.port.cancels, [agentId]);
+    const firstIntent = await loadPendingStops(f.root);
+    const activeAfterFirst = f.runtime.status().pendingJobs;
+
+    await f.message("m_retry_stop", "停止");
+    await f.waitFor(() => f.stopNotices().length === 2, "second stop receipt");
+    assert.deepEqual(f.port.cancels, [agentId, agentId], "the busy turn must still be attributed to the group");
+    assert.equal(f.noticeText(f.stopNotices()[1]), "Turn stopped");
+    assert.deepEqual(firstIntent, [], "the uncertain stop releases its durable intent");
+    assert.equal(activeAfterFirst, 1, "the group still has an active job after the uncertain stop");
+  });
+}
+
+test("X1 an uncertain stop leaves later work queued behind the busy turn", async t => {
+  const f = await setup(t, { jobs: [job()], turns: { m_active: "turn-1" } });
+  let cancelEntered = false;
+  const cancelRelease = deferred<void>();
+  t.after(() => { cancelRelease.resolve(); });
+  let snapshot = busy();
+  let polls = 0;
+  f.port.stopSnapshot = async () => snapshot;
+  f.port.cancelAgent = async () => {
+    cancelEntered = true;
+    await cancelRelease.promise;
+    throw new Error("cancel connection lost");
+  };
+  f.port.finalReply = async () => {
+    polls += 1;
+    return snapshot.busy ? { kind: "pending" } : { kind: "reply", text: "natural answer" };
+  };
+  await f.advanceFor(() => polls !== 0, "first poll of the active turn");
+  await f.message("m_uncertain_queue", "停止");
+  await f.waitFor(() => cancelEntered, "host received cancel");
+  const activeDuringCancel = f.runtime.status().pendingJobs;
+  await f.message("m_next_while_busy", "new work");
+  cancelRelease.resolve();
+  await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
+  const previousPolls = polls;
+  await f.advanceFor(() => polls > previousPolls || f.port.sends.length > 0, "scheduler checks the busy turn");
+  assert.deepEqual(f.port.sends, [], "the next job must wait for the original turn to finish");
+  assert.equal(activeDuringCancel, 1, "the temporary send latch must not make the active turn terminal");
+
+  snapshot = idle;
+  await f.advanceFor(() => f.port.sends.some(row => row.key === "m_next_while_busy"), "next job after natural completion");
+});
+
+test("X1 natural completion after an uncertain stop posts the reply once without a stop marker", async t => {
+  const f = await setup(t, { jobs: [job()], turns: { m_active: "turn-1" } });
+  let snapshot = busy();
+  f.port.stopSnapshot = async () => snapshot;
+  f.port.cancelError = new Error("cancel connection lost");
+  await f.message("m_uncertain_natural", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+
+  snapshot = idle;
+  f.port.finalReplyResult = { kind: "reply", text: "natural answer" };
+  await f.advanceFor(async () => {
+    const saved = (await f.state()).jobs[0];
+    return saved.reply?.state === "sent" || saved.stoppedAt !== undefined;
+  }, "resolution of the original turn");
+  assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 1, "the original reply still posts once");
+  assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
+  assert.deepEqual(await loadPendingStops(f.root), []);
+});
+
 for (const check of ["cancellation", "group status", "eviction"] as const) {
   test(`W2 a journaled stop stays terminal for ${check}`, async t => {
     const original = StateStore.prototype.update;
