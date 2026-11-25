@@ -144,7 +144,7 @@ test("G5-01 applies an authorized increasing follow and advances the binding gen
   assert.deepEqual(f.controller.resolveSlot("assistant"),
     { slotId: "assistant", agentId: "agent-b", displayName: "Assistant" });
   assert.deepEqual(f.controller.resolveBinding("assistant"),
-    { bindingId: null, agentId: "agent-b", chatId: "oc_assistant", boundAt: T2 });
+    { bindingId: null, agentId: "agent-b", chatId: "oc_assistant", boundAt: T2, appId, revision: 1 });
 });
 
 test("G5-01e updates a following slot without a bound chat and sends no summary", async () => {
@@ -385,7 +385,7 @@ test("G5-06 exposes the same effective incumbent to the slot source and the bind
   assert.equal(f.controller.resolveSlot("missing"), null);
   assert.equal(f.controller.resolveBinding("fixed"), null);
   assert.deepEqual(f.controller.resolveBinding("assistant"), {
-    bindingId: null, agentId: "agent-b", chatId: "oc_assistant", boundAt: T2,
+    bindingId: null, agentId: "agent-b", chatId: "oc_assistant", boundAt: T2, appId, revision: 1,
   });
 });
 

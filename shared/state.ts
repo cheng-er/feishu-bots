@@ -4,6 +4,7 @@ import { errorCodes } from "./errors.ts";
 const id = z.string().min(1).max(128);
 const isoTime = z.string().min(1).max(40);
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
+export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
 
 export const BindingSchema = z
   .object({
@@ -62,6 +63,10 @@ export const JobSchema = z
     card: StatusCardSchema.nullable().default(null),
     // G5: binding generation that created this job. Absent in older state files.
     boundAt: isoTime.nullable().optional(),
+    // G5: App that owns this job and the moment the host send actually began.
+    appId: AppIdSchema.optional(),
+    ownerOpenId: id.optional(),
+    sendStartedAt: isoTime.optional(),
   })
   .strict();
 
@@ -118,12 +123,11 @@ export const ApprovalSchema = z
     createdAt: isoTime,
     // G5: binding generation that opened this approval. Absent in older state files.
     boundAt: isoTime.nullable().optional(),
+    appId: AppIdSchema.optional(),
   })
   .strict();
 
-export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
-const f6Time = z.iso.datetime();
-const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+const f6Time = z.iso.datetime();const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
 export const VerifiedFeishuIdentitySchema = z
   .object({
@@ -198,36 +202,71 @@ function unique<T>(items: T[], key: (item: T) => string, path: string, ctx: z.Re
 }
 
 const roleSlotId = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+const roleText60 = z.string().min(1).refine(value => [...value].length <= 60);
 
-// G5: the effective incumbent and already-consumed role-follow events.
+// G5: the effective incumbent, its authorization evidence and consumed events.
 export const RoleFollowSlotSchema = z
   .object({
     slotId: roleSlotId,
     agentId: id,
-    revision: z.number().int().positive(),
+    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    updatedAt: isoTime,
+  })
+  .strict();
+
+export const RoleFollowAuthorizationSchema = z
+  .object({
+    slotId: roleSlotId,
+    appId: AppIdSchema,
+    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    chatId: id.optional(),
+    ownerOpenId: id.optional(),
+    agentId: id.optional(),
+    boundAt: isoTime.optional(),
     updatedAt: isoTime,
   })
   .strict();
 
 export const RoleFollowEventSchema = z
   .object({
-    key: z.string().min(1).max(200),
+    key: z.string().min(1).max(320),
     slotId: roleSlotId,
-    revision: z.number().int().positive(),
+    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    previousAgentId: id.optional(),
     newAgentId: id,
+    appId: AppIdSchema.optional(),
     at: isoTime,
+  })
+  .strict();
+
+export const RoleFollowSummarySchema = z
+  .object({
+    key: z.string().min(1).max(400),
+    appId: AppIdSchema,
+    chatId: id,
+    ownerOpenId: id,
+    agentId: id,
+    boundAt: isoTime,
+    displayName: roleText60,
+    count: z.number().int().nonnegative().max(200),
+    attempts: z.number().int().nonnegative().max(10),
+    nextAt: isoTime,
+    createdAt: isoTime,
+    status: z.enum(["pending", "uncertain"]),
   })
   .strict();
 
 export const RoleFollowStateSchema = z
   .object({
-    slots: z.array(RoleFollowSlotSchema).max(200).default([]),
-    events: z.array(RoleFollowEventSchema).max(1000).default([]),
+    slots: z.array(RoleFollowSlotSchema).max(200).optional(),
+    events: z.array(RoleFollowEventSchema).max(1000).optional(),
+    authorizations: z.array(RoleFollowAuthorizationSchema).max(200).optional(),
+    summaries: z.array(RoleFollowSummarySchema).max(500).optional(),
   })
   .strict();
 
 export function emptyRoleFollowState(): RoleFollowState {
-  return { slots: [], events: [] };
+  return { slots: [], events: [], authorizations: [], summaries: [] };
 }
 
 const bindingLimit = 500;
@@ -260,6 +299,8 @@ export const PluginStateSchema = z
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
     unique(state.roleFollow?.slots ?? [], slot => slot.slotId, "roleFollow", ctx);
     unique(state.roleFollow?.events ?? [], event => event.key, "roleFollow", ctx);
+    unique(state.roleFollow?.authorizations ?? [], entry => entry.slotId, "roleFollow", ctx);
+    unique(state.roleFollow?.summaries ?? [], entry => entry.key, "roleFollow", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -292,7 +333,9 @@ export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSche
 export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
 export type RoleFollowSlot = z.infer<typeof RoleFollowSlotSchema>;
+export type RoleFollowAuthorization = z.infer<typeof RoleFollowAuthorizationSchema>;
 export type RoleFollowEvent = z.infer<typeof RoleFollowEventSchema>;
+export type RoleFollowSummary = z.infer<typeof RoleFollowSummarySchema>;
 export type RoleFollowState = z.infer<typeof RoleFollowStateSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 

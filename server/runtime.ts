@@ -117,12 +117,46 @@ export function createRuntime(deps: Dependencies) {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
   }
 
+  function followTracked(chatId: string): boolean {
+    try {
+      return (store.get().roleFollow?.authorizations ?? []).some(entry => entry.chatId === chatId);
+    } catch {
+      return false;
+    }
+  }
+
   // G5: a job may only start or continue new work while its binding generation
-  // is still current. Legacy jobs without boundAt keep the old behaviour.
+  // and App are current. Chats outside a followed slot keep F1's move semantics;
+  // followed chats are fenced by the persisted authorization generation.
   function jobBindingCurrent(job: Job): boolean {
-    if (job.boundAt == null) return true;
+    if (!followTracked(job.chatId)) return job.appId === undefined || job.appId === channelAppId;
+    if (job.boundAt == null || channelAppId === undefined) return false;
+    if (job.appId !== undefined && job.appId !== channelAppId) return false;
     const binding = store.get().bindings.find(entry => entry.chatId === job.chatId);
-    return binding !== undefined && binding.boundAt === job.boundAt;
+    return binding !== undefined && binding.agentId === job.agentId && binding.boundAt === job.boundAt &&
+      (job.ownerOpenId === undefined || binding.ownerOpenId === job.ownerOpenId);
+  }
+
+  function approvalBindingCurrent(approval: Approval): boolean {
+    if (!followTracked(approval.chatId)) return approval.appId === undefined || approval.appId === channelAppId;
+    if (approval.boundAt == null || channelAppId === undefined) return false;
+    if (approval.appId !== undefined && approval.appId !== channelAppId) return false;
+    const binding = store.get().bindings.find(entry => entry.chatId === approval.chatId);
+    return binding !== undefined && binding.agentId === approval.agentId && binding.boundAt === approval.boundAt;
+  }
+
+  async function terminalizeLegacyJob(jobId: string, code = "BINDING_CHANGED"): Promise<void> {
+    const now = clock.now();
+    await store.update(draft => {
+      const row = draft.jobs.find(entry => entry.id === jobId);
+      if (!row || row.reply?.state === "sent") return;
+      row.dispatch = "failed";
+      row.after = null;
+      row.reply = {
+        text: "", state: "failed", attempts: 0, cardsSent: 0, nextAt: now,
+        code, messageId: null, outcome: "error",
+      };
+    });
   }
 
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
@@ -137,10 +171,7 @@ export function createRuntime(deps: Dependencies) {
         case "forbidden": return { toast: { type: "error", content: texts().approvalForbidden } };
         case "settled": return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
         case "accept": {
-          const binding = store.get().bindings.find(item => item.chatId === verdict.approval.chatId);
-          const generation = verdict.approval.boundAt;
-          if (!binding || binding.agentId !== verdict.approval.agentId ||
-              (generation != null && generation !== binding.boundAt)) {
+          if (!approvalBindingCurrent(verdict.approval)) {
             return { toast: { type: "error", content: texts().approvalStale } };
           }
           return await approvalLane.accept(verdict.approval.id, verdict.choice.id);
@@ -225,10 +256,8 @@ export function createRuntime(deps: Dependencies) {
     const agent = port!;
     const signal = session.signal;
     if (!store.get().jobs.some(entry => entry.id === job.id)) return 0;
-    if ((job.dispatch === "pending" || job.dispatch === "sending") && !jobBindingCurrent(job)) {
-      // A follow, unbind or rebind may remove the binding while this job waits.
-      // Drop it before any external effect instead of spinning on the same row.
-      await store.update(draft => { draft.jobs = draft.jobs.filter(entry => entry.id !== job.id); });
+    if (!jobBindingCurrent(job)) {
+      await terminalizeLegacyJob(job.id);
       return 0;
     }
     const update = async (next: Job) => {
@@ -253,15 +282,27 @@ export function createRuntime(deps: Dependencies) {
     if (job.reply) {
       const now = clock.now();
       if (!core.dueReplies(store.get(), now).some(j => j.id === job.id)) return Date.parse(job.reply.nextAt) - Date.parse(now);
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
       const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i));
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
       const snapshot = await agent.snapshot(job.agentId, signal);
       if (generation !== token || !live) return 0;
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       code = null;
       if (!snapshot || snapshot.archived) {
         retries.delete(job.id);
@@ -269,14 +310,34 @@ export function createRuntime(deps: Dependencies) {
         return 0;
       }
       if (job.dispatch === "pending") {
-        await update(core.markSending(job, await agent.tail(job.agentId, signal)));
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
+        const cursor = await agent.tail(job.agentId, signal);
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
+        await update(core.markSending(job, cursor));
         return 0;
       }
-      // The follow transaction removes unstarted jobs; this recheck covers a
-      // dispatch that observed the old generation before the swap committed.
-      if (generation !== token || !live || !jobBindingCurrent(job)) return 0;
+      // Persist the send intent immediately before the host call so a follow
+      // can distinguish an in-flight row from one that never started.
+      await store.update(draft => {
+        const row = draft.jobs.find(entry => entry.id === job.id);
+        if (row) row.sendStartedAt = clock.now();
+      });
+      if (generation !== token || !live || !jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal);
       if (generation !== token) return 0;
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id, result === "uncertain" ? "SEND_UNCERTAIN" : "BINDING_CHANGED");
+        return 0;
+      }
       if (result === "uncertain") return retry(false);
       retries.delete(job.id);
       await update(core.markSent(job));
@@ -313,13 +374,25 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (generation !== token) return 0;
+    if (!jobBindingCurrent(job)) {
+      await terminalizeLegacyJob(job.id);
+      return 0;
+    }
     code = null;
     replyFailures.delete(job.id);
     const lane = approvalLane;
     if (reply.kind === "pending") {
       if (lane && hasActiveApprovals(job.agentId)) {
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
         try {
           const pending = await agent.permissions(job.agentId, signal);
+          if (!jobBindingCurrent(job)) {
+            await terminalizeLegacyJob(job.id);
+            return 0;
+          }
           if (live && generation === token) {
             await lane.reconcile(job.agentId, pending.map(r => r.requestId));
           }
@@ -341,13 +414,17 @@ export function createRuntime(deps: Dependencies) {
         return retry(false);
       }
       if (!live || generation !== token) return 0;
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       const pendingIds = requests.map(r => r.requestId);
       const pendingSet = new Set(pendingIds);
       const created: string[] = [];
       let fallback = false;
       let activeJob = false;
       await store.update(draft => {
-        if (!live || generation !== token) return;
+        if (!live || generation !== token || !jobBindingCurrent(job)) return;
         const current = draft.jobs.find(j => j.id === job.id);
         if (!current || current.reply !== null) return;
         activeJob = true;
@@ -368,6 +445,7 @@ export function createRuntime(deps: Dependencies) {
           }
           const approval = core.newApproval(current, request, texts(), clock.now(), random);
           approval.boundAt = current.boundAt ?? null;
+          approval.appId = channelAppId;
           draft.approvals.push(approval);
           created.push(approval.id);
         }
@@ -436,7 +514,10 @@ export function createRuntime(deps: Dependencies) {
         if (completed >= 0) draft.jobs.splice(completed, 1);
       }
       const job = core.createJob(message, agent, now);
-      job.boundAt = draft.bindings.find(entry => entry.chatId === message.chatId)?.boundAt ?? null;
+      const binding = draft.bindings.find(entry => entry.chatId === message.chatId);
+      job.boundAt = binding?.boundAt ?? null;
+      job.appId = channelAppId;
+      job.ownerOpenId = binding?.ownerOpenId;
       draft.jobs.push(job);
     });
     if (agent && token === generation) {
@@ -613,6 +694,25 @@ export function createRuntime(deps: Dependencies) {
       await f6.onSessionStart(token, store, cred?.appId ?? null);
       if (generation !== token) return;
       if (!cred) { state = "not_configured"; return; }
+      // G5: adopt legacy rows into the current binding generation so effects
+      // can always be fenced. Legacy approvals with no generation stay closed.
+      await store.update(draft => {
+        for (const job of draft.jobs) {
+          if (job.boundAt == null) {
+            const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
+            if (binding) job.boundAt = binding.boundAt;
+          }
+          if (job.appId == null) job.appId = cred.appId;
+          if (job.ownerOpenId == null) {
+            const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
+            if (binding) job.ownerOpenId = binding.ownerOpenId;
+          }
+        }
+        for (const approval of draft.approvals) {
+          if (approval.boundAt != null && approval.appId == null) approval.appId = cred.appId;
+        }
+      });
+      if (generation !== token) return;
       for (const job of core.resumable(store.get())) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
       const connection = await connectWithRetry(session.signal);
@@ -653,6 +753,7 @@ export function createRuntime(deps: Dependencies) {
       live = true;
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -691,8 +792,12 @@ export function createRuntime(deps: Dependencies) {
           store,
           channel: source,
           port: {
-            respondPermission: (agentId, requestId, reply, signal) =>
-              connection.respondPermission(agentId, requestId, reply, signal),
+            respondPermission: async (agentId, requestId, reply, signal) => {
+              const approval = store.get().approvals.find(entry =>
+                entry.agentId === agentId && entry.requestId === requestId);
+              if (!approval || !approvalBindingCurrent(approval)) return { kind: "gone" };
+              return connection.respondPermission(agentId, requestId, reply, signal);
+            },
           },
           clock,
           logic: {
@@ -794,11 +899,15 @@ export function createRuntime(deps: Dependencies) {
   const prefs = watchPreferences(deps.preferences);
   const texts = () => messages(prefs.locale());
   const follow = createFollowController({
-    store,
+    store: () => store,
     clock,
     texts,
     declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
-    session: () => live && accepting && state === "running" && channelAppId ? { appId: channelAppId } : null,
+    session: () => live && accepting && state === "running" && channelAppId ? {
+      appId: channelAppId,
+      generation,
+      check: () => live && accepting && state === "running" && channelAppId !== undefined ? null : "STOPPED",
+    } : null,
     inspect: async agentId => {
       const active = port;
       if (!active || !live) return null;
@@ -808,15 +917,32 @@ export function createRuntime(deps: Dependencies) {
       const token = generation;
       whenLive(token, active => active.notify(chatId, text, key));
     },
+    notifyBlocked: (chatId, text, key) => {
+      const token = generation;
+      whenLive(token, active => active.notify(chatId, text, key));
+    },
+    deliver: async (record, text) => {
+      const source = channel;
+      if (!live || !accepting || !source || channelAppId !== record.appId) return "rejected";
+      if (!follow.isCurrentBinding(record)) return "rejected";
+      const card = core.renderReply(text)[0];
+      const uuid = core.cardUuid(record.key, 0);
+      const guard = () => live && accepting && channelAppId === record.appId && follow.isCurrentBinding(record);
+      try {
+        const wire = await source.sendF7Card(record.chatId, card, uuid, guard);
+        if (wire.kind === "cancelled_before_post") return "rejected";
+        if (!live || !accepting || channelAppId !== record.appId) return "unknown";
+        const result = wire.result;
+        if (result.kind === "sent") return "sent";
+        if (result.kind === "rejected") return "rejected";
+        if (result.kind === "rate_limited") return "rate_limited";
+        return "unknown";
+      } catch {
+        return "unknown";
+      }
+    },
     isActive: () => !lifetime.signal.aborted && !session.signal.aborted && !stopping,
   });
-  function isBoundAgent(agentId: string): boolean {
-    try {
-      return loaded && store.get().bindings.some(entry => entry.agentId === agentId);
-    } catch {
-      return false;
-    }
-  }
   let groups: ReturnType<typeof chatNames> | undefined;
   let bot: string | null = null;
   let credentialVersion = 0;
@@ -901,7 +1027,7 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose,
-    follow: { ...follow, status: () => followDeclaration.status }, isBoundAgent };
+    follow: { ...follow, status: () => followDeclaration.status } };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;

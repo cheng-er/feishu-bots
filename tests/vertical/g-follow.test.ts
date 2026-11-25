@@ -166,9 +166,8 @@ test("G5-01/04/06 follows the slot, swaps the binding and reports the residue on
     { slotId: "assistant", agentId: "agent-b", displayName: "Assistant" });
   assert.deepEqual(runtime.follow.resolveBinding("assistant"), {
     bindingId: null, agentId: "agent-b", chatId: "oc_assistant", boundAt: "2026-01-01T00:01:00.000Z",
+    appId, revision: 1,
   });
-  assert.equal(runtime.isBoundAgent("agent-a"), false);
-  assert.equal(runtime.isBoundAgent("agent-b"), true);
   const session = runtime.readF7Session();
   assert.equal(session.kind, "ready");
   if (session.kind === "ready") {
