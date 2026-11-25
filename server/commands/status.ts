@@ -165,7 +165,8 @@ function phrase(template: string, value: string): string {
 }
 
 // Everything here comes from the persisted local state for one chat. Null numbers mean unknown.
-export function readGroupStatusLocal(state: PluginState | null, chatId: string): GroupStatusLocal {
+export function readGroupStatusLocal(state: PluginState | null, chatId: string,
+  isStopped: (job: Job) => boolean = job => job.stoppedAt !== undefined): GroupStatusLocal {
   if (state === null) {
     return { approvals: null, sending: null, pending: null, lastReply: { kind: "unknown" }, activeStartedAt: null };
   }
@@ -179,7 +180,7 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
   let active: Job | null = null;
   for (const job of state.jobs) {
     if (job.chatId !== chatId) continue;
-    const stopped = job.stoppedAt !== undefined;
+    const stopped = isStopped(job);
     if (!stopped && (job.dispatch === "pending" || job.dispatch === "sending")) pending += 1;
     if (!stopped && job.reply?.state === "pending") sending += 1;
     if (job.reply?.state === "sent") {
@@ -233,6 +234,7 @@ export function renderGroupStatus(facts: GroupStatusFacts, texts: GroupStatusTex
 }
 
 export type GroupStatusDeps = {
+  isStopped?: (job: Job) => boolean;
   now: () => number;
   clock: TimerClock & { now(): string };
   active: () => boolean;
@@ -298,7 +300,7 @@ export function createGroupStatus(deps: GroupStatusDeps) {
     try {
       if (!deps.active()) return;
       const { scope } = request;
-      const local = readGroupStatusLocal(deps.state(), scope.chatId);
+      const local = readGroupStatusLocal(deps.state(), scope.chatId, deps.isStopped);
       const connection = deps.connection();
       const turn = await readTurn(deps, connection, scope.agentId, local.activeStartedAt);
       const text = renderGroupStatus({

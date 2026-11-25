@@ -132,6 +132,8 @@ test("V4 a failed collapse marker write replays the idempotent PATCH and settles
   await f.add(job());
   await f.run();
   assert.equal(f.updates(), 2, "unknown marker outcome is resolved by replaying the idempotent update");
+  const [first, replay] = f.fake.calls.filter(call => call.method === "updateCardEntity");
+  assert.deepEqual(replay.args.slice(0, 2), first.args.slice(0, 2), "replay keeps the target and rendered collapse payload");
   await f.flush(10_000);
   await f.restartLane();
   f.lane.kick("job");
@@ -180,6 +182,62 @@ test("V3 collapse 429s consume three attempts then preserve the preview", async 
   await f.add(job());
   await f.run(30);
   assert.equal(f.updates(), 3);
+  assert.equal(f.saved()?.previewCollapseState, "abandoned");
+  assert.notEqual(f.saved()?.previewCollapsed, true);
+});
+
+test("W3 collapse requires a durable reservation before a full update", async t => {
+  const f = await setup(t);
+  const original = f.store.update.bind(f.store);
+  let blockReservation = true;
+  f.store.update = mutate => original(draft => {
+    const before = draft.jobs[0]?.previewCollapseAttempts;
+    mutate(draft);
+    if (blockReservation && draft.jobs[0]?.previewCollapseAttempts !== before) throw new Error("disk full");
+  });
+  await f.add(job());
+  await f.run();
+  assert.equal(f.updates(), 0, "a collapse without durable quota must never reach CardKit");
+  assert.equal(f.saved()?.previewCollapseAttempts, undefined);
+  blockReservation = false;
+  await f.run();
+  assert.equal(f.updates(), 1);
+  assert.equal(f.saved()?.previewCollapsed, true);
+});
+
+test("W3 a rejected collapse settlement rolls back card state and failure count together", async t => {
+  const f = await setup(t);
+  const original = f.store.update.bind(f.store);
+  f.store.update = mutate => original(draft => {
+    const before = draft.jobs[0]?.previewCollapseFailures;
+    mutate(draft);
+    if (draft.jobs[0]?.previewCollapseFailures !== before) throw new Error("disk full");
+  });
+  f.fake.put.push(...Array.from({ length: 10 }, () => ({ kind: "rate_limited" as const, retryAfterMs: 5000 })));
+  await f.add(job({ card: { ...openCard, closed: true } }));
+  await f.run();
+  assert.equal(f.saved()?.card?.nextAt, NOW, "the failed transaction must also roll back the card cooldown");
+  assert.equal(f.saved()?.previewCollapseFailures, undefined);
+});
+
+test("W3 repeated restarts after 429 settlement failures cannot refill the wire budget", async t => {
+  const f = await setup(t);
+  const original = f.store.update.bind(f.store);
+  f.store.update = mutate => original(draft => {
+    const before = draft.jobs[0]?.previewCollapseFailures;
+    mutate(draft);
+    if (draft.jobs[0]?.previewCollapseFailures !== before) throw new Error("disk full");
+  });
+  f.fake.put.push(...Array.from({ length: 10 }, () => ({ kind: "rate_limited" as const, retryAfterMs: 5000 })));
+  await f.add(job({ card: { ...openCard, closed: true } }));
+  await f.run();
+  for (let restart = 0; restart < 3; restart++) {
+    await f.restartLane();
+    await f.store.load();
+    f.lane.kick("job");
+    await f.run();
+  }
+  assert.equal(f.updates(), 3, "a missing settlement must not refund a reserved request");
   assert.equal(f.saved()?.previewCollapseState, "abandoned");
   assert.notEqual(f.saved()?.previewCollapsed, true);
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -8,6 +8,7 @@ import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import type { AgentPort } from "../../server/paseo/agents.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
+import { loadPendingStops } from "../../server/store/pending-stops.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import type { AgentProgress, RespondResult, TurnRead } from "../../server/core/types.ts";
 import type { StopSnapshot, StopTurnOrigin } from "../../server/commands/stop.ts";
@@ -140,7 +141,7 @@ async function setup(t: TestContext, options: {
     }
   }
   return {
-    lark, port, clock, message, state, stopNotices, noticeText, until,
+    root, lark, port, clock, message, state, stopNotices, noticeText, until,
     waitFor: (condition: () => boolean | Promise<boolean>, label: string) => until(condition, label),
     advanceFor: (condition: () => boolean | Promise<boolean>, label: string, stepMs = 1000) => until(condition, label, stepMs),
     get runtime() { return runtime; },
@@ -179,6 +180,108 @@ test("V2 restart before marker retry never posts the stopped reply", async t => 
   fail = false;
   await f.advanceFor(async () => Boolean((await f.state()).jobs[0].stoppedAt), "recovered stop marker", 2000);
 });
+
+test("W1 the stop intent is durable before the host can cancel", async t => {
+  const f = await setup(t, {
+    jobs: [job({ reply: pendingReply })],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  let recorded: string[] = [];
+  f.port.cancelAgent = async () => {
+    recorded = (await loadPendingStops(f.root)).map(row => row.jobId);
+  };
+  await f.message("m_stop_intent", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "stop receipt");
+  assert.deepEqual(recorded, ["m_active"], "host cancellation requires a durable job intent");
+});
+
+test("W1 a failed intent write refuses cancellation and reports it", async t => {
+  const f = await setup(t, {
+    jobs: [job({ reply: pendingReply })],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  await writeFile(join(f.root, "pending-stops"), "block journal directory");
+  await f.message("m_stop_intent_error", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "stop receipt");
+  assert.deepEqual(f.port.cancels, [], "a failed intent write must prevent host cancellation");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not stop: the record could not be saved. Please try again.");
+});
+
+test("W1 restart fences an unresolved cancellation until the host confirms it", async t => {
+  const f = await setup(t, {
+    jobs: [job({ reply: pendingReply })],
+    snapshots: { [agentId]: [busy(), busy()] },
+    turns: { m_active: "turn-1" },
+  });
+  const release = deferred<void>();
+  t.after(() => { release.resolve(); });
+  f.port.cancelAgent = async id => {
+    f.port.cancels.push(id);
+    await release.promise;
+  };
+  await f.message("m_stop_unresolved", "停止");
+  await f.waitFor(() => f.port.cancels.length === 1, "host received cancel");
+  let checks = 0;
+  let stopped = false;
+  f.port.stopSnapshot = async () => { checks += 1; return stopped ? idle : busy(); };
+  await f.restart();
+  f.clock.advance(70_000);
+  await delay(200);
+  assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 0,
+    "startup must fence a reply even while the host result is still unresolved");
+  assert.ok(checks > 0, "startup must query the host before marking an intent stopped");
+  assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
+  stopped = true;
+  await f.advanceFor(async () => Boolean((await f.state()).jobs[0].stoppedAt), "recovered stop marker");
+  assert.equal(f.port.cancels.length, 1);
+});
+
+for (const check of ["cancellation", "group status", "eviction"] as const) {
+  test(`W2 a journaled stop stays terminal for ${check}`, async t => {
+    const original = StateStore.prototype.update;
+    t.mock.method(StateStore.prototype, "update", function (this: StateStore, mutator: Parameters<StateStore["update"]>[0]) {
+      if (/target\.stoppedAt\s*=/.test(mutator.toString())) return Promise.reject(new Error("disk full"));
+      return original.call(this, mutator);
+    });
+    const jobs = [job({ reply: pendingReply }), ...Array.from({ length: 199 }, (_, i) =>
+      job({ id: "queued-" + i, reply: pendingReply }))];
+    const f = await setup(t, {
+      jobs, snapshots: { [agentId]: [busy(), busy(), idle, busy(), busy(), idle] },
+      turns: { m_active: "turn-1" },
+    });
+    await f.message("m_stop_terminal", "停止");
+    await f.waitFor(() => f.stopNotices().length === 1, "first stop receipt");
+    if (check === "cancellation") {
+      await f.message("m_stop_again", "停止");
+      await f.waitFor(() => f.stopNotices().length === 2, "second stop receipt");
+      assert.equal(f.port.cancels.length, 1, "a durable stop is excluded from cancellation candidates");
+      return;
+    }
+
+    await f.patchState(state => {
+      state.bindings[0].boundAt = "2026-01-01T00:00:02.000Z";
+      state.bindings[0].groupStatusAuthorization = { appId, generation: 1 };
+      state.groupStatusAppAnchor = appId;
+    });
+    await f.restart();
+    if (check === "group status") {
+      await f.message("m_status_terminal", "状态");
+      const receipt = () => f.lark.sent.find(row => JSON.stringify(row.card).includes("Queued for Feishu:"));
+      await f.waitFor(() => !!receipt(), "group status");
+      assert.match(JSON.stringify(receipt()?.card), /Queued for Feishu: 199/,
+        "group status excludes the old stop after rebinding");
+      return;
+    }
+    await f.message("m_new_terminal", "new work").catch(() => {});
+    const saved = (await f.state()).jobs;
+    assert.ok(saved.some(row => row.id === "m_new_terminal"), "new work must be admitted at archive capacity");
+    assert.equal(saved.some(row => row.id === "m_active"), false);
+    assert.equal(saved.length, 200);
+    assert.deepEqual(await loadPendingStops(f.root), [], "eviction reclaims the obsolete journal entry");
+  });
+}
 
 test("V2 a changed binding cannot discard a pending stop across two restarts", async t => {
   const original = StateStore.prototype.update;

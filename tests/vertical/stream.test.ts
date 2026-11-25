@@ -279,6 +279,8 @@ test("F4b5-06 retains the accepted preview when the turn is interrupted", async 
   assert.equal(last.elementId, "st");
   assert.match(JSON.stringify(last.body), /Interrupted/);
   assert.ok(terminal.every(call => call.op !== "update"));
+  assert.ok(terminal.every(call => call.op !== "content" || call.elementId !== "body"),
+    "interruption must not overwrite the accepted preview body");
   assert.deepEqual(f.replySent(id).map(sent => sent.card), [replyCard("Turn interrupted without a reply.")]);
 });
 

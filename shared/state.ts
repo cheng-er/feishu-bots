@@ -118,6 +118,8 @@ export const JobSchema = z
     // G2bc: bounded collapse recovery. attempting may have reached the wire; retry may be repeated; abandoned stops.
     previewCollapseState: z.enum(["attempting", "retry", "abandoned"]).optional(),
     previewCollapseFailures: z.number().int().min(0).max(3).optional(),
+    previewCollapseAttempts: z.number().int().min(0).max(3).optional(),
+    previewCollapseAt: isoTime.optional(),
     // G1: absent for text messages and for entries written before media support.
     media: JobMediaSchema.nullable().optional(),
   })

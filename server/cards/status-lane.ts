@@ -39,6 +39,8 @@ interface JobContext {
   view: CardView;
 }
 
+type CollapseFailure = { cardId: string; nextCard: StatusCard; unknown: boolean };
+
 /** Independent serial lane that creates and patches best-effort Feishu status cards. */
 export function createStatusLane(deps: StatusLaneDeps) {
   const queue = new Set<string>();
@@ -48,6 +50,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const laneAbort = new AbortController();
   const pendingEntityViews = new Map<string, CardView>();
   const streams = new Map<string, StreamMemory>();
+  const collapseFailures = new Map<string, CollapseFailure>();
   const channel = deps.channel;
   const entity = deps.streaming === true && channel.createCardEntity && channel.sendCardEntity &&
     channel.updateCardEntity && channel.streamCardContent && channel.setCardStreaming
@@ -127,6 +130,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       if (collapsed) {
         target.previewCollapsed = true;
         delete target.previewCollapseState;
+        delete target.previewCollapseAt;
       }
       written = true;
     });
@@ -336,22 +340,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return result;
   }
 
-  async function setCollapseState(jobId: string,
-    state: "attempting" | "retry" | "abandoned"): Promise<boolean> {
-    let written = false;
-    try {
-      await deps.store.update(draft => {
-        const job = draft.jobs.find(row => row.id === jobId);
-        if (!job) return;
-        job.previewCollapseState = state;
-        written = true;
-      });
-    } catch {
-      return false;
-    }
-    return written;
-  }
-
   async function partialFinalStatus(jobId: string, ctx: JobContext): Promise<void> {
     const card = ctx.job.card;
     if (!card || card.cardId === null) return;
@@ -385,42 +373,69 @@ export function createStatusLane(deps: StatusLaneDeps) {
       scheduleWait(jobId, card.nextAt, initial.now);
       return;
     }
-    const state = initial.job.previewCollapseState;
-    if (state !== "attempting" && state !== "retry") {
-      const written = await setCollapseState(jobId, "attempting");
-      if (!written) {
-        scheduleWait(jobId, new Date(Date.parse(initial.now) + 1000).toISOString(), initial.now);
-        return;
-      }
-    } else if (state === "retry") {
-      const written = await setCollapseState(jobId, "attempting");
-      if (!written) {
-        scheduleWait(jobId, new Date(Date.parse(initial.now) + 1000).toISOString(), initial.now);
-        return;
-      }
-    }
     const badgeKey = await images.badge("done");
     if (!active()) return;
     await waitForSlot();
     if (!active()) return;
+    let reserved = false;
+    let exhausted = false;
+    try {
+      await deps.store.update(draft => {
+        if (!active()) return;
+        const job = draft.jobs.find(row => row.id === jobId);
+        if (!job || job.card?.cardId !== card.cardId || !core.shouldCollapsePreview(job)) return;
+        const used = Math.max(job.previewCollapseAttempts ?? 0, job.previewCollapseFailures ?? 0);
+        if (used >= core.CARD_MAX_FAILURES) {
+          job.previewCollapseState = "abandoned";
+          delete job.previewCollapseAt;
+          exhausted = true;
+          return;
+        }
+        // An unrecorded result may already have reached CardKit. Replays use the remaining wire budget.
+        job.previewCollapseAttempts = used + 1;
+        job.previewCollapseAt ??= job.card.shown?.endedAt ?? deps.clock.now();
+        job.previewCollapseState = "attempting";
+        reserved = true;
+      });
+    } catch {
+      reportDiag("INTERNAL", "statusCard.collapseReserve");
+      const now = deps.clock.now();
+      scheduleWait(jobId, new Date(Date.parse(now) + 1000).toISOString(), now);
+      return;
+    }
+    if (exhausted) {
+      streams.delete(card.cardId);
+      reportDiag("INTERNAL", "statusCard.collapse");
+    }
+    if (!reserved || !active()) return;
     const latest = readContext(jobId);
-    if (!latest || !latest.job || latest.job.stoppedAt !== undefined ||
-        latest.job.previewCollapsed === true || latest.job.card?.cardId !== card.cardId ||
-        latest.view.kind !== "done" || latest.job.reply?.state !== "sent" ||
-        latest.job.reply.outcome !== "reply") return;
+    if (!latest || latest.job.card?.cardId !== card.cardId || !core.shouldCollapsePreview(latest.job) ||
+        latest.view.kind !== "done") return;
+    const collapseView = { ...latest.view, endedAt: latest.job.previewCollapseAt ?? latest.view.endedAt };
     const options = { texts: deps.texts(), timeZone: deps.timeZone, badgeKey };
     const mem = streamMemory(card.cardId);
     const op = core.statusOpFor(mem, latest.view, options.texts, false);
     if (op.kind === "none" || op.kind === "wait") return;
-    const result = await performStreamOp(latest, card.cardId, mem, op, options);
+    const result = await performStreamOp({ ...latest, view: collapseView }, card.cardId, mem, op, options);
     if (!result || !active()) return;
     if (op.kind === "settings_off" && result.kind === "ok") {
-      await collapsePreview(jobId, latest);
+      // Streaming configuration succeeded without attempting the body replacement.
+      try {
+        await deps.store.update(draft => {
+          const target = draft.jobs.find(row => row.id === jobId);
+          if (target?.card?.cardId === card.cardId && target.previewCollapseAttempts !== undefined) {
+            target.previewCollapseAttempts -= 1;
+          }
+        });
+      } catch {
+        reportDiag("INTERNAL", "statusCard.collapseReserve");
+      }
+      kick(jobId);
       return;
     }
     if (op.kind === "put" && result.kind === "ok") {
       try {
-        await finishCardStep(jobId, latest, "patch",
+        await finishCardStep(jobId, { ...latest, view: collapseView }, "patch",
           { kind: "sent", messageId: latest.job.card!.messageId! }, false, true);
       } catch {
         scheduleWait(jobId, new Date(Date.parse(latest.now) + 1000).toISOString(), latest.now);
@@ -428,21 +443,41 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     if (result.kind === "ok") return;
-    await finishCardStep(jobId, latest, "patch", result);
-    let failures = 0;
-    await deps.store.update(draft => {
-      const target = draft.jobs.find(row => row.id === jobId);
-      if (!target) return;
-      failures = Math.min(core.CARD_MAX_FAILURES, (target.previewCollapseFailures ?? 0) + 1);
-      target.previewCollapseFailures = failures;
-      target.previewCollapseState = failures >= core.CARD_MAX_FAILURES ? "abandoned" : "retry";
-    });
-    const next = readContext(jobId);
-    if (failures >= core.CARD_MAX_FAILURES) {
-      reportDiag("INTERNAL", "statusCard.collapse");
+    reportFailure(result, "statusCard.patch");
+    const nextCard = core.applyCardStep(latest.job.card, "patch", result, collapseView, deps.clock.now());
+    const failure = { cardId: card.cardId, nextCard, unknown: result.kind === "unknown" };
+    collapseFailures.set(jobId, failure);
+    await settleCollapseFailure(jobId, failure);
+  }
+
+  async function settleCollapseFailure(jobId: string, failure: CollapseFailure) {
+    let written = false;
+    let abandoned = false;
+    try {
+      await deps.store.update(draft => {
+        const target = draft.jobs.find(row => row.id === jobId);
+        if (!active() || target?.card?.cardId !== failure.cardId || !core.shouldCollapsePreview(target)) return;
+        target.card = failure.nextCard;
+        target.previewCollapseFailures = Math.min(core.CARD_MAX_FAILURES, (target.previewCollapseFailures ?? 0) + 1);
+        abandoned = (target.previewCollapseAttempts ?? 0) >= core.CARD_MAX_FAILURES;
+        target.previewCollapseState = abandoned ? "abandoned" : failure.unknown ? "attempting" : "retry";
+        if (abandoned) delete target.previewCollapseAt;
+        written = true;
+      });
+    } catch {
+      reportDiag("INTERNAL", "statusCard.collapseSettle");
+      const now = deps.clock.now();
+      scheduleWait(jobId, new Date(Date.parse(now) + 1000).toISOString(), now);
       return;
     }
-    if (next && next.job.card !== null) scheduleWait(jobId, next.job.card.nextAt, next.now);
+    collapseFailures.delete(jobId);
+    if (!written || !active()) return;
+    if (abandoned) {
+      streams.delete(failure.cardId);
+      reportDiag("INTERNAL", "statusCard.collapse");
+    } else {
+      scheduleWait(jobId, failure.nextCard.nextAt, deps.clock.now());
+    }
   }
 
   async function runPatch(jobId: string, initialCtx: JobContext): Promise<void> {
@@ -574,6 +609,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
   async function processJob(jobId: string): Promise<void> {
     clearWait(jobId);
     if (!active()) return;
+    const failure = collapseFailures.get(jobId);
+    if (failure) {
+      await settleCollapseFailure(jobId, failure);
+      return;
+    }
     const ctx = readContext(jobId);
     if (!ctx) return;
     if (ctx.job.previewCollapseState === "abandoned") {
@@ -651,6 +691,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     lastDiag.clear();
     pendingEntityViews.clear();
     streams.clear();
+    collapseFailures.clear();
     streamOffUntil = null;
     images.clear();
     return running ?? Promise.resolve();
