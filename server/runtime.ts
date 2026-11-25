@@ -27,6 +27,8 @@ import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
+import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
+import type { GEventConsumer, GSlotBindingResolver } from "../shared/g-events.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -99,6 +101,14 @@ export function createRuntime(deps: Dependencies) {
     isStopping: () => !!stopping,
     hasChannel: () => !!channel,
   });
+  const noticeManager = createNoticeManager({
+    root: deps.root,
+    clock,
+    readSession: readNoticeSession,
+    consumers: deps.eventConsumers ?? [],
+    resolveSlot: deps.slotResolver,
+    ...(deps.noticePollMs === undefined ? {} : { pollMs: deps.noticePollMs }),
+  });
 
   function readF7Session(): F7SessionSnapshot {
     if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
@@ -141,6 +151,17 @@ export function createRuntime(deps: Dependencies) {
       return active.transfer(agentId, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal);
     },
   };
+
+  function readNoticeSession(): NoticeSessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId) {
+      return { kind: "unavailable" };
+    }
+    return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
+  }
 
   function hasActiveApprovals(agentId: string): boolean {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
@@ -645,9 +666,16 @@ export function createRuntime(deps: Dependencies) {
       );
       if (generation !== token) return;
       bot = source.botName() ?? bot;
+      try {
+        await noticeManager.resume();
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "notices.resume" });
+      }
+      if (generation !== token) return;
       live = true;
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      noticeManager.kick();
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -757,6 +785,7 @@ export function createRuntime(deps: Dependencies) {
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;
+    const pendingG6 = noticeManager.suspend();
     const pendingCards = statusLane?.stop();
     statusLane = undefined;
     const pendingPreview = previewReader?.stop();
@@ -769,7 +798,7 @@ export function createRuntime(deps: Dependencies) {
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -867,13 +896,14 @@ export function createRuntime(deps: Dependencies) {
   async function dispose() {
     lifetime.abort();
     await Promise.all([mutations.drain(), stop()]);
+    await noticeManager.close();
   }
   function stop() {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
   return {
-    status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose,
+    status, pairing, credentials, f6: f6.api, readF7Session, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     transfer: {
       readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
       agent: transferAgent, locale: prefs.locale,
@@ -893,6 +923,9 @@ interface Dependencies {
   streaming?: boolean;
   approvals?: boolean;
   random?: () => string;
+  eventConsumers?: readonly GEventConsumer[];
+  slotResolver?: GSlotBindingResolver;
+  noticePollMs?: number;
 }
 
 export type RuntimeStatus = {

@@ -133,6 +133,12 @@ Windows 插件数据目录位于 UNC 网络共享路径时，专用卡片功能�
 { "requestId": "50000000-0000-4000-8000-000000000001", "routeId": "to-assistant", "text": "请处理这段用户原话" }
 ```
 
+## 主动通知与本机事件（G6）
+
+已授权 agent 可用 `feishu_bots_notify` 向自己的绑定群发通知；本机进程可把有限 JSON 事件原子投递到数据根下的 `events/` 收件目录，由操作者声明解析目标。每个绑定最多 200 条待发，超限丢最旧待发项并记诊断；同一事件只结算一次。
+
+生产、投递、淘汰、重启行为与信任边界见 [docs/g-events.md](docs/g-events.md)。该机制不接管助理迁移前的守望提醒；守望仍走旧路径。
+
 ## Development
 
 Use Node.js 24.22.2 and its bundled npm. From this directory:
