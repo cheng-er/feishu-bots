@@ -24,6 +24,7 @@ import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
+import { createGroupStatus, isGroupStatusCommand, type GroupStatusRequest } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -56,6 +57,7 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
+  const monotonic = deps.monotonic ?? (() => performance.now());
   const random = deps.random ?? (() => randomBytes(16).toString("hex"));
   let state: RuntimeStatus["state"] = "stopped";
   let code: ErrorCode | null = null;
@@ -96,6 +98,30 @@ export function createRuntime(deps: Dependencies) {
     isLive: () => live,
     isStopping: () => !!stopping,
     hasChannel: () => !!channel,
+  });
+  const groupStatus = createGroupStatus({
+    now: monotonic,
+    clock,
+    active: () => live && accepting,
+    connection: () => {
+      if (state === "starting") return "connecting";
+      if (state !== "running") return "unknown";
+      const connected = port?.connected?.();
+      return connected === true ? "connected" : connected === false ? "disconnected" : "unknown";
+    },
+    refresh: async agentId => {
+      if (!port) return null;
+      const snapshot = await port.snapshot(agentId, session.signal);
+      return snapshot === null ? null : { busy: snapshot.busy };
+    },
+    state: () => loaded ? store.get() : null,
+    texts: () => texts(),
+    timeZone: deps.timeZone,
+    send: async (chatId, text, key) => {
+      const source = channel;
+      if (!source) return { kind: "unknown" };
+      return source.sendCard(chatId, core.renderReply(text)[0], core.cardUuid(key, 0));
+    },
   });
 
   function readF7Session(): F7SessionSnapshot {
@@ -377,6 +403,8 @@ export function createRuntime(deps: Dependencies) {
     let agent: string | undefined;
     let outcome: Outcome | undefined;
     let hint = false;
+    let statusRequest: GroupStatusRequest | null = null;
+    let statusLimited = false;
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
@@ -399,6 +427,14 @@ export function createRuntime(deps: Dependencies) {
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
+      if (isGroupStatusCommand(message.text)) {
+        if (groupStatus.allow(message.chatId)) {
+          statusRequest = { chatId: message.chatId, agentId: route.agentId, messageId: message.messageId };
+        } else {
+          statusLimited = true;
+        }
+        return;
+      }
       agent = route.agentId;
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
@@ -410,6 +446,8 @@ export function createRuntime(deps: Dependencies) {
       schedule(agent);
       statusLane?.kick(m.messageId);
     }
+    if (statusRequest && token === generation) void groupStatus.run(statusRequest);
+    if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
   }
   let notices: ReturnType<typeof createNotices> | undefined;
@@ -845,6 +883,7 @@ interface Dependencies {
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
   channel?: (cred: Credentials) => FeishuChannel;
   clock?: Clock;
+  monotonic?: () => number;
   preferences?: PreferenceSource;
   feishu?: FeishuDeps;
   timeZone?: string;
