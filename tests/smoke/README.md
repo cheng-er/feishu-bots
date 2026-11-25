@@ -66,3 +66,57 @@ Invoke-F8Preflight full -InjectFailure
 - 驱动每次生成符合 F8 格式的合成凭据，等真实设置页显示「未配置」，再填入并点击「保存并连接」。F8c-25 记录假服务成功处理的 token、Bot 信息和 WS 发现请求序号，以及 WS 升级、SDK ping 和 WebUI「运行中」。失败诊断隐藏合成 Secret。
 - `mock` 和 `full` 要求 `PASEO_NODE_ENV=development`。F8c-22 记录两个由真实 daemon 创建并读回的 `mock` agent。F8c-23 记录 `ten-second-stream` 的实时文本增量和完成事件。F8c-24 记录待审批、API 响应及审批清空。
 - 先关闭浏览器与认证 client，再停止 daemon。假服务在 daemon 停机前保持在线，以独立记录 SDK WebSocket 关闭。随后关闭假服务并核对其 TCP、WS 和等待器归零。隔离凭据文件在清理确认后移除。
+
+## F8d 端到端冒烟
+
+在 Windows PowerShell 中进入插件根目录，复用上述环境准备与端口约定（daemon `127.0.0.1:16891`、假飞书 `127.0.0.1:16892`），从新隔离 home 依次验证设置页测试保存、F1 配对进群、文本收发与重投幂等、CardKit 流式状态卡、审批卡按钮回调、F6 自动建群及退群解绑。
+
+~~~powershell
+$env:PATH='D:\CCSwitch\paseo-qq\work\reviews\sol-feishu-baseline\runtime\node-v24.22.2-win-x64;'+$env:PATH
+$env:NODE_OPTIONS=''
+$F8Cli='C:\Program Files\Paseo\resources\bin\paseo.cmd'
+$F8Rev=(git rev-parse HEAD)
+$F8NpmCache='C:\Program Files\nodejs\node_cache'
+$F8Playwright='D:\CCSwitch\_iso\ui-probe\node_modules\playwright-core'
+$F8Browser="$env:LOCALAPPDATA\ms-playwright\chromium_headless_shell-1237\chrome-headless-shell-win64\chrome-headless-shell.exe"
+
+node tests/smoke/run.mjs --self-test
+# 预期退出 0，共 10 项离线契约自测通过。
+
+function Invoke-F8Smoke($Model='ten-second-stream', [switch]$InjectFailure) {
+    $F8Root='D:\CCSwitch\_iso\f8-d-'+[guid]::NewGuid().ToString('N').Substring(0,10)
+    $F8Args=@(
+        '--cli', $F8Cli, '--run-root', $F8Root, '--source', "$F8Root\src\feishu-bots",
+        '--commit', $F8Rev, '--npm-cache', $F8NpmCache, '--playwright', $F8Playwright,
+        '--browser', $F8Browser, '--port', '16891', '--lark-port', '16892',
+        '--model', $Model
+    )
+    if ($InjectFailure) { $F8Args+='--inject-failure' }
+    node tests/smoke/run.mjs @F8Args 2>&1 | Tee-Object -Variable F8Output
+    $F8Exit=$LASTEXITCODE
+    Write-Host "F8d smoke exit=$F8Exit"
+    $F8Lines=@($F8Output | ForEach-Object { "$_" })
+    if ($F8Lines -cnotcontains '{"step":"production comparison","result":"pass"}') {
+        throw 'Missing evidence that the production comparison ran and passed'
+    }
+    if ($F8Lines -cnotcontains '{"step":"F8c-18 isolated cleanup verified","result":"pass"}') {
+        throw 'Missing evidence that isolated cleanup passed'
+    }
+    $SummaryLine = $F8Lines | Where-Object { $_ -match '"step":"F8d-07 summary"' } | Select-Object -Last 1
+    if (-not $SummaryLine) { throw 'Missing F8d-07 summary record' }
+    if ($InjectFailure) {
+        if ($F8Exit -ne 1 -or @($F8Lines -match 'F8d-07 injected failure').Count -lt 1) {
+            throw 'Expected injected failure exit 1 after cleanup'
+        }
+    } elseif ($F8Exit -ne 0) {
+        throw "Unexpected smoke exit $F8Exit"
+    }
+}
+
+Invoke-F8Smoke
+Invoke-F8Smoke
+Invoke-F8Smoke -InjectFailure
+~~~
+
+- 若快回合未能产生 CardKit 预览更新，判据 4（`F8d-04`）会显式失败；可通过 `--model one-minute-stream` 调长合成流式窗口后复跑。
+- 每趟保留脱敏后的 `<run-root>/evidence/summary.json` 及截图（`01-unconfigured.png` 至 `05-unbound.png`）；日志与摘要均不包含合成 App Secret、配对码、本地认证凭据、tenant token 或 WS ticket 原文。
