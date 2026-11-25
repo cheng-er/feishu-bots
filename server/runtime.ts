@@ -373,14 +373,19 @@ export function createRuntime(deps: Dependencies) {
         return 0;
       }
       const media = job.media;
-      if (media && (!mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now()))) {
+      if (media && (
+        !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
+      )) {
         return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
       }
       const recoveringMedia = media != null && !mediaFirstSend.has(job.id);
-      let result: Awaited<ReturnType<AgentPort["send"]>> = "uncertain";
-      if (!recoveringMedia) {
+      let result: Awaited<ReturnType<AgentPort["send"]>>;
+      if (recoveringMedia) {
+        // A durable sending job without a first-send permit must reconcile.
+        result = "uncertain";
+      } else {
         if (media) {
-          if (signal.aborted) return 0;
+          if (generation !== token || !live || signal.aborted) return 0;
           // The durable sending state survives restart. Consume the current
           // runtime's one-shot permit before calling the host.
           mediaFirstSend.delete(job.id);
@@ -401,7 +406,9 @@ export function createRuntime(deps: Dependencies) {
         }
         if (generation !== token || !live) return 0;
         if (reconciled !== "found") {
-          if (recoveringMedia && (!mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now()))) {
+          if (recoveringMedia && (
+            !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
+          )) {
             return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
           }
           // An empty or unreadable timeline cannot rule out a host submit.
