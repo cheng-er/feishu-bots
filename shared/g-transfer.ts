@@ -60,6 +60,8 @@ export const GTransferRecordSchema = z.object({
   state: z.union([z.object({ status: z.literal("started") }).strict(), GTransferResultSchema]),
   // Frozen at the first write so a replay keeps its original target and display label.
   target: GTransferTargetSchema.optional(),
+  // Present only for a definite host refusal; preserves the daemon reason across replays.
+  refusal: boundedText(128).optional(),
 }).strict();
 
 export type GTransferResult = z.infer<typeof GTransferResultSchema>;

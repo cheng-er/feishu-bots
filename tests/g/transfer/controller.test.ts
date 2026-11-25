@@ -329,7 +329,8 @@ test("G3-03j a settled request replays before the current target slot is resolve
   const h = harness({ store, slots: { resolve: () => null } });
   const out = await h.run();
   assert.deepEqual(out.result, { status: "confirmed" });
-  assert.equal(out.text, "已转给 助理");
+  // A legacy row without the frozen target must not borrow any current label.
+  assert.equal(out.text, "转交已确认");
   assert.equal(h.port.sends.length, 0);
   assert.equal(h.cards.sent.length, 0);
 });

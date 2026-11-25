@@ -28,6 +28,7 @@ export interface TransferPort {
     sourceAgentId: string,
     beforeSend: () => boolean,
     signal?: AbortSignal,
+    onRefusal?: (reason: string) => void,
   ): Promise<TransferSendOutcome>;
 }
 

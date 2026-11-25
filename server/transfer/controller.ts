@@ -16,7 +16,7 @@ import {
 import { UserFacingError } from "../core/errors.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { isConnectionError } from "../paseo/agents.ts";
-import { authorizeSource, checkSession, currentBinding, resolveTarget, slotLabel, type TransferRejectionCode } from "./plan.ts";
+import { authorizeSource, checkSession, currentBinding, resolveTarget, type TransferRejectionCode } from "./plan.ts";
 import { declaredRoleSlots, type ResolvedSlot, type RoleSlotSource } from "./slots.ts";
 import { transferResultText } from "./result.ts";
 import type {
@@ -62,7 +62,7 @@ export interface TransferControllerDeps {
 
 type Admission =
   | { kind: "new" }
-  | { kind: "reuse"; state: GTransferState; target?: GTransferTarget }
+  | { kind: "reuse"; state: GTransferState; target?: GTransferTarget; refusal?: string }
   | { kind: "conflict" }
   | { kind: "busy" }
   | { kind: "unavailable" };
@@ -98,11 +98,16 @@ export function createTransferController(deps: TransferControllerDeps) {
     }
   }
 
-  function reuseOutcome(state: GTransferState, label: string): TransferOutcome {
+  function reuseOutcome(state: GTransferState, label: string | null, refusal?: string): TransferOutcome {
     switch (state.status) {
-      case "confirmed": return outcome({ status: "confirmed" }, label);
+      case "confirmed":
+        // A legacy row has no frozen label; never borrow the current slot name.
+        return label === null
+          ? outcome({ status: "confirmed" }, null, deps.texts().transferConfirmed)
+          : outcome({ status: "confirmed" }, label);
       case "rejected":
-        return outcome({ status: "rejected", code: state.code, retryAfterMs: state.retryAfterMs }, null);
+        return outcome({ status: "rejected", code: state.code, retryAfterMs: state.retryAfterMs }, null,
+          refusal !== undefined ? deps.texts().transferFailed : undefined);
       case "uncertain": return outcome(UNCERTAIN, null);
       case "queued": return outcome({ status: "queued" }, null);
       // The caller settles an abandoned intent before returning.
@@ -110,13 +115,14 @@ export function createTransferController(deps: TransferControllerDeps) {
     }
   }
 
-  async function settle(key: string, fingerprint: string, state: GTransferState): Promise<void> {
+  async function settle(key: string, fingerprint: string, state: GTransferState, refusal?: string): Promise<void> {
     try {
       await deps.store.update(draft => {
         const rows = draft.gTransferRequests ?? (draft.gTransferRequests = []);
         const row = rows.find(entry => gRequestKey(entry.scope) === key);
         if (!row || row.fingerprint !== fingerprint) return;
         row.state = state;
+        if (refusal !== undefined) row.refusal = refusal;
       });
     } catch {
       // The truthful transfer outcome was already obtained; never turn a late state
@@ -133,7 +139,11 @@ export function createTransferController(deps: TransferControllerDeps) {
         const existing = rows.find(row => gRequestKey(row.scope) === key);
         if (existing) {
           admission = existing.fingerprint === fingerprint
-            ? { kind: "reuse", state: existing.state, ...(existing.target ? { target: existing.target } : {}) }
+            ? {
+              kind: "reuse", state: existing.state,
+              ...(existing.target ? { target: existing.target } : {}),
+              ...(existing.refusal !== undefined ? { refusal: existing.refusal } : {}),
+            }
             : { kind: "conflict" };
           return;
         }
@@ -203,12 +213,13 @@ export function createTransferController(deps: TransferControllerDeps) {
     }
   }
 
-  function replay(existing: GTransferRecord, key: string, fingerprint: string, fallbackLabel: string): TransferOutcome | null {
+  function replay(existing: GTransferRecord, key: string, fingerprint: string): TransferOutcome | null {
     const match = matchGRequest(existing, key, fingerprint);
     if (match.status === "conflict") return outcome(rejected("G_REQUEST_CONFLICT"), null);
     if (match.status !== "reuse") return null;
     if (match.state.status !== "started") {
-      return reuseOutcome(match.state, existing.target?.label ?? fallbackLabel);
+      // A legacy row has no frozen label; a null label selects the generic confirmation.
+      return reuseOutcome(match.state, existing.target?.label ?? null, existing.refusal);
     }
     return null;
   }
@@ -216,7 +227,7 @@ export function createTransferController(deps: TransferControllerDeps) {
   async function executeAdmitted(
     call: TransferCall, declaration: GCapabilitiesV1, slots: RoleSlotSource,
     scope: GTransferScope, key: string, fingerprint: string, digest: string,
-    route: { targetSlotId: string }, fallbackLabel: string, generation: number, ownerOpenId: string,
+    route: { targetSlotId: string }, generation: number, ownerOpenId: string,
   ): Promise<TransferOutcome> {
     if (call.signal?.aborted) return outcome(rejected("STOPPED"), null);
     const records = readRecords();
@@ -231,7 +242,7 @@ export function createTransferController(deps: TransferControllerDeps) {
         await settle(key, fingerprint, UNCERTAIN);
         return outcome(UNCERTAIN, null);
       }
-      const replayed = replay(existing, key, fingerprint, fallbackLabel);
+      const replayed = replay(existing, key, fingerprint);
       if (replayed) return replayed;
     }
 
@@ -266,7 +277,7 @@ export function createTransferController(deps: TransferControllerDeps) {
         await settle(key, fingerprint, UNCERTAIN);
         return outcome(UNCERTAIN, null);
       }
-      return reuseOutcome(admission.state, admission.target?.label ?? fallbackLabel);
+      return reuseOutcome(admission.state, admission.target?.label ?? null, admission.refusal);
     }
 
     let blocked: TransferRejectionCode | null = null;
@@ -281,9 +292,11 @@ export function createTransferController(deps: TransferControllerDeps) {
 
     let sent: TransferSendOutcome;
     let thrown: unknown;
+    let refused: string | null = null;
     try {
       sent = await deps.agent.transfer(target.slot.agentId, call.input.text,
-        transferMessageId(digest, scope.requestId), call.agentId, beforeSend, call.signal);
+        transferMessageId(digest, scope.requestId), call.agentId, beforeSend, call.signal,
+        reason => { refused = reason; });
     } catch (error) {
       thrown = error;
       sent = "uncertain";
@@ -297,9 +310,9 @@ export function createTransferController(deps: TransferControllerDeps) {
       return outcome(result, null);
     }
     if (sent === "rejected") {
-      // The daemon answered accepted=false; keep the refusal and its failure copy.
+      // The daemon answered accepted=false; persist its reason and keep its failure copy.
       const result = rejected("INTERNAL");
-      await settle(key, fingerprint, result);
+      await settle(key, fingerprint, result, refused ?? "sendAgentMessage rejected");
       return outcome(result, null, deps.texts().transferFailed);
     }
     const result: GTransferResult = thrown !== undefined
@@ -327,7 +340,6 @@ export function createTransferController(deps: TransferControllerDeps) {
     const liveBinding = currentBinding(checked.session, binding);
     if (!liveBinding) return outcome(rejected("G_NOT_AUTHORIZED"), null);
     const slots = deps.slots ?? declaredRoleSlots(declaration);
-    const fallbackLabel = slotLabel(declaration, route, deps.slots);
     const scope: GTransferScope = {
       agentId: call.agentId, chatId: binding.chatId, boundAt: binding.boundAt, appId: declaration.appId,
       operation: G_TRANSFER_OPERATION, requestId: call.input.requestId,
@@ -350,7 +362,7 @@ export function createTransferController(deps: TransferControllerDeps) {
         await settle(key, fingerprint, UNCERTAIN);
         return outcome(UNCERTAIN, null);
       }
-      const replayed = replay(existing, key, fingerprint, fallbackLabel);
+      const replayed = replay(existing, key, fingerprint);
       if (replayed) return replayed;
     }
 
@@ -364,7 +376,7 @@ export function createTransferController(deps: TransferControllerDeps) {
     inFlight.set(key, { fingerprint });
     try {
       return await executeAdmitted(call, declaration, slots, scope, key, fingerprint, digest,
-        route, fallbackLabel, checked.session.generation, liveBinding.ownerOpenId);
+        route, checked.session.generation, liveBinding.ownerOpenId);
     } finally {
       inFlight.delete(key);
     }

@@ -112,7 +112,7 @@ export interface AgentPort {
   // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
   // beforeSend runs synchronously at the dispatch boundary; false means no request.
   transfer?(agentId: string, text: string, requestKey: string, sourceAgentId: string,
-    beforeSend: () => boolean, signal?: AbortSignal):
+    beforeSend: () => boolean, signal?: AbortSignal, onRefusal?: (reason: string) => void):
     Promise<"accepted" | "duplicate" | "uncertain" | "rejected" | "cancelled_before_send">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
@@ -219,7 +219,7 @@ export function createAgentPort(conn: {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
       }
     },
-    async transfer(id, text, requestKey, sourceAgentId, beforeSend, signal) {
+    async transfer(id, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal) {
       // The guard and the SDK request stay in one synchronous block: no await between
       // the final session/binding/cancel check and the dispatch.
       if (signal?.aborted || !beforeSend()) return "cancelled_before_send";
@@ -229,8 +229,16 @@ export function createAgentPort(conn: {
         return "accepted";
       } catch (error) {
         if (error instanceof Error && error.message === "agent_request_key_conflict") return "duplicate";
-        // The locked client throws this exact message when the daemon answered accepted=false.
-        if (error instanceof Error && error.message === "sendAgentMessage rejected") return "rejected";
+        // A local wrapper timeout/abort or a transport failure cannot prove acceptance.
+        if (error instanceof UserFacingError || isConnectionError(error) || !(error instanceof Error)) {
+          return "uncertain";
+        }
+        // The locked client throws here only for an accepted=false response: the default
+        // text or the daemon's code-like error (for example agent_archived).
+        if (error.message === "sendAgentMessage rejected" || /^[a-z][a-z0-9_.:-]{2,63}$/.test(error.message)) {
+          onRefusal?.(error.message);
+          return "rejected";
+        }
         return "uncertain";
       }
     },

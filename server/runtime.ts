@@ -135,10 +135,10 @@ export function createRuntime(deps: Dependencies) {
       if (!port) throw new UserFacingError("PASEO_UNAVAILABLE");
       return port.snapshot(agentId, signal);
     },
-    transfer: (agentId, text, requestKey, sourceAgentId, beforeSend, signal) => {
+    transfer: (agentId, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal) => {
       const active = port;
       if (!active?.transfer) throw new UserFacingError("PASEO_UNAVAILABLE");
-      return active.transfer(agentId, text, requestKey, sourceAgentId, beforeSend, signal);
+      return active.transfer(agentId, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal);
     },
   };
 
