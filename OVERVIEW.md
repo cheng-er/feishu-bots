@@ -8,7 +8,7 @@ Feishu Bots connects Feishu group chats and direct messages to local Paseo agent
 - Send text from Feishu to the paired agent and receive its reply as cards in the same chat.
 - Test and save your Feishu app credentials, check the connection, and reconnect from plugin settings.
 - Follow the agent’s progress in a status card, from the queue through completion.
-- Enable a live text preview in the status card while the agent writes its reply.
+- See the reply as the agent writes it: the status card shows a live text preview when the Feishu app has `cardkit:card:write`.
 - Approve tool requests, confirm plans, and answer supported single-choice questions from buttons in Feishu. The person who paired the chat can use these buttons.
 - Create a private internal Feishu group for an unpaired, unarchived agent. Paseo invites one verified recipient and pairs the group after confirming they’ve joined.
 
