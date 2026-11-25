@@ -118,6 +118,16 @@ export const ApprovalSchema = z
   .strict();
 
 export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
+
+// G2: one persisted stop intent. The key is (appId, messageId).
+export const StopRequestRecordSchema = z
+  .object({
+    appId: AppIdSchema,
+    messageId: id,
+    createdAt: isoTime,
+  })
+  .strict();
+
 const f6Time = z.iso.datetime();
 const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
@@ -210,6 +220,7 @@ export const PluginStateSchema = z
     verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
     feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
+    stopRequests: z.array(StopRequestRecordSchema).max(200).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -220,6 +231,7 @@ export const PluginStateSchema = z
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
     unique(state.approvals, a => a.id, "approvals", ctx);
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
+    unique(state.stopRequests ?? [], request => JSON.stringify([request.appId, request.messageId]), "stopRequests", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -251,11 +263,13 @@ export type VerifiedFeishuIdentity = z.infer<typeof VerifiedFeishuIdentitySchema
 export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSchema>;
 export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
+export type StopRequestRecord = z.infer<typeof StopRequestRecordSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
   return {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
+    stopRequests: [],
   };
 }

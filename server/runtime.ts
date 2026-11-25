@@ -10,7 +10,9 @@ import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
 import type { Approval, Binding, Job } from "../shared/state.ts";
-import { executeStop, isStopCommand, type StopAgent } from "./commands/stop.ts";
+import {
+  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, type StopAgent,
+} from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
@@ -65,6 +67,7 @@ export function createRuntime(deps: Dependencies) {
   let live = false;
   let accepting = false;
   const waitingAgents = new Set<string>();
+  const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
@@ -371,8 +374,16 @@ export function createRuntime(deps: Dependencies) {
   }
   async function receive(m: NormalizedMessage, token: number, source: FeishuChannel, appId: string) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
-    if (core.isSeen(store.get().seen, m.messageId)) return;
     const message = { ...m, text: core.stripMentions(m.text, m.mentions, source.botOpenId()) };
+    const stopCommand = isStopCommand(message.text);
+    const currentState = store.get();
+    const boundOwner = stopCommand && currentState.bindings.some(row =>
+      row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+    if (stopCommand && boundOwner) {
+      if (hasStopRequest(currentState.stopRequests ?? [], appId, m.messageId, clock.now())) return;
+    } else if (core.isSeen(currentState.seen, m.messageId)) {
+      return;
+    }
     const candidate = core.pairCandidate(message.text);
     const candidateHash = candidate === null ? null : hashPairCode(candidate);
     const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
@@ -381,9 +392,12 @@ export function createRuntime(deps: Dependencies) {
     let hint = false;
     let stopRequest: StopRequest | null = null;
     await store.update(draft => {
-      if (core.isSeen(draft.seen, m.messageId)) return;
-      draft.seen = core.remember(draft.seen, m.messageId);
       const now = clock.now();
+      const bypassSeen = stopCommand && draft.bindings.some(row =>
+        row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+      if (!bypassSeen && core.isSeen(draft.seen, m.messageId)) return;
+      if (stopCommand && hasStopRequest(draft.stopRequests ?? [], appId, m.messageId, now)) return;
+      draft.seen = core.remember(draft.seen, m.messageId);
       if (f6.handleInboundIdentity(draft, appId, m, now)) return;
       const result = core.attemptPairing(draft, {
         chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
@@ -399,8 +413,10 @@ export function createRuntime(deps: Dependencies) {
       const route = core.route(message, draft.bindings);
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
-      if (route.kind === "dispatch" && isStopCommand(message.text)) {
+      if (route.kind === "dispatch" && stopCommand) {
+        if (isStopEventExpired(message.createdAt, now)) return;
         const binding = draft.bindings.find(row => row.chatId === message.chatId)!;
+        draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, m.messageId, now);
         stopRequest = { agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
         return;
       }
@@ -415,7 +431,11 @@ export function createRuntime(deps: Dependencies) {
       draft.jobs.push(core.createJob(message, agent, now));
     });
     if (stopRequest !== null) {
-      void runStop(message, stopRequest, token);
+      if (!live) {
+        if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
+        return;
+      }
+      if (generation === token) void runStop(message, stopRequest, token);
       return;
     }
     if (agent && token === generation) {
@@ -451,7 +471,8 @@ export function createRuntime(deps: Dependencies) {
     void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })
       .then(result => {
         if (!stillCurrent()) return;
-        whenLive(token, active => active.notify(message.chatId, texts()[result], "stop:" + message.messageId));
+        whenLive(token, active =>
+          active.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent));
       })
       .catch(() => {
         if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
@@ -660,6 +681,9 @@ export function createRuntime(deps: Dependencies) {
       live = true;
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      for (const item of earlyStops.splice(0)) {
+        if (item.token === generation && live) runStop(item.message, item.request, item.token);
+      }
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -719,6 +743,7 @@ export function createRuntime(deps: Dependencies) {
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
+      earlyStops.length = 0;
       code = error instanceof UserFacingError ? error.code : failure;
       if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
       else logDiagnostic(code);
@@ -739,6 +764,7 @@ export function createRuntime(deps: Dependencies) {
       loaded = false;
       state = "starting";
       code = null;
+      earlyStops.length = 0;
       f6.onSessionReset();
       startup = startSession(++generation);
     }
@@ -765,6 +791,7 @@ export function createRuntime(deps: Dependencies) {
     }
     live = false;
     accepting = false;
+    earlyStops.length = 0;
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;

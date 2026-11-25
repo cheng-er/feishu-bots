@@ -63,6 +63,9 @@ function approval(): Approval {
   };
 }
 
+const busy = (turnId: string | null = "turn-1"): StopSnapshot => ({ archived: false, busy: true, activeTurnId: turnId });
+const idle: StopSnapshot = { archived: false, busy: false, activeTurnId: null };
+
 class StopPort implements AgentPort {
   online = true;
   connected = () => this.online;
@@ -123,6 +126,11 @@ async function until(condition: () => boolean | Promise<boolean>, label: string)
   assert.fail(label);
 }
 
+function deferred<T>() {
+  const { promise, resolve } = Promise.withResolvers<T>();
+  return { promise, resolve };
+}
+
 type SetupOptions = {
   jobs?: Job[];
   approvals?: Approval[];
@@ -131,6 +139,9 @@ type SetupOptions = {
   snapshots?: Record<string, (StopSnapshot | null)[]>;
   turns?: Record<string, string | null>;
   cancelError?: Error;
+  initialSocketStop?: boolean;
+  approvalLane?: boolean;
+  locale?: "en" | "zh-CN";
 };
 
 async function setup(t: TestContext, options: SetupOptions = {}) {
@@ -144,7 +155,28 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
   const lark = new FakeLarkHttp();
   const feishu = await lark.install(t);
   lark.chat = () => groupResponse;
-  const settings = new FakeSettings();
+  if (options.initialSocketStop) {
+    port.snapshots.set(agentId, [busy(), busy(), idle]);
+    port.turns.set("m_active", "turn-1");
+    const original = feishu.createWSClient;
+    feishu.createWSClient = (...args) => {
+      const socket = original(...args);
+      return {
+        ...socket,
+        async start(input) {
+          await socket.start(input);
+          await lark.invoke(wireEvent({
+            sender: { sender_id: { open_id: ownerOpenId }, sender_type: "user" },
+            message: {
+              message_id: "early-stop", chat_id: chatId, chat_type: "group", message_type: "text",
+              create_time: "0", content: JSON.stringify({ text: "停止" }),
+            },
+          }));
+        },
+      };
+    };
+  }
+  const settings = new FakeSettings(options.locale);
 
   await writeAppSecret(root, { appId, appSecret: "fixture" });
   const seed = new StateStore({ root });
@@ -166,7 +198,7 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
       feishu,
       clock,
       statusCards: false,
-      approvals: false,
+      approvals: options.approvalLane ?? false,
     });
     await runtime.start();
     return runtime;
@@ -209,6 +241,14 @@ async function setup(t: TestContext, options: SetupOptions = {}) {
       await runtime.stop();
       runtime = await start();
     },
+    patchState: async (mutate: (state: PluginState) => void) => {
+      await runtime.stop();
+      const store = new StateStore({ root });
+      await store.load();
+      await store.update(mutate);
+      await store.close();
+      runtime = await start();
+    },
     get runtime() { return runtime; },
   };
 }
@@ -219,6 +259,7 @@ test("G2-01 a bound owner's exact stop is deduped, creates no job, and preserves
     approvals: [approval()],
     snapshots: {
       [agentId]: [
+        { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: false, activeTurnId: null },
       ],
@@ -252,6 +293,7 @@ test("G2-02 a running turn recorded by this binding is cancelled exactly once", 
     jobs: [activeJob()],
     snapshots: {
       [agentId]: [
+        { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: false, activeTurnId: null },
       ],
@@ -298,6 +340,7 @@ test("G2-04 stop stays inside its binding and leaves another group's turn alone"
     snapshots: {
       [agentId]: [
         { archived: false, busy: true, activeTurnId: "turn-1" },
+        { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: false, activeTurnId: null },
       ],
       [other.agentId]: [{ archived: false, busy: false, activeTurnId: null }],
@@ -330,7 +373,10 @@ test("G2-04 stop stays inside its binding and leaves another group's turn alone"
 test("G2-05 a failed cancel is reported as uncertain and is not retried", async t => {
   const f = await setup(t, {
     jobs: [activeJob()],
-    snapshots: { [agentId]: [{ archived: false, busy: true, activeTurnId: "turn-1" }] },
+    snapshots: { [agentId]: [
+      { archived: false, busy: true, activeTurnId: "turn-1" },
+      { archived: false, busy: true, activeTurnId: "turn-1" },
+    ] },
     turns: { m_active: "turn-1" },
     cancelError: new Error("connection lost"),
   });
@@ -345,11 +391,127 @@ test("G2-05 a failed cancel is reported as uncertain and is not retried", async 
   assert.deepEqual(f.port.cancels, [agentId]);
 });
 
+test("G2-02 a turn change during the ownership query does not cancel the new turn", async t => {
+  const f = await setup(t, { jobs: [activeJob()] });
+  const query = deferred<string>();
+  const entered = deferred<void>();
+  let liveTurn = "turn-1";
+  f.port.stopSnapshot = async () => busy(liveTurn);
+  f.port.turnOf = async () => {
+    entered.resolve();
+    return query.promise;
+  };
+  const cancelled: string[] = [];
+  f.port.cancelAgent = async () => {
+    cancelled.push(liveTurn);
+  };
+  await f.message("stop-race", "停止");
+  await entered.promise;
+  liveTurn = "turn-other";
+  query.resolve("turn-1");
+  await f.waitFor(() => f.stopNotices().length === 1, "race notice");
+  assert.deepEqual(cancelled, []);
+  assert.equal(f.noticeText(f.stopNotices()[0]), "The active turn does not belong to this group.");
+});
+
+test("G2-01 a stop receipt survives removal of the ordinary seen entry", async t => {
+  const f = await setup(t, {
+    jobs: [activeJob()],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  await f.message("stop-evicted", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "first stop");
+  assert.deepEqual(f.port.cancels, [agentId]);
+
+  await f.patchState(state => {
+    state.seen = state.seen.filter(id => id !== "stop-evicted");
+  });
+  f.port.snapshots.set(agentId, [busy(), busy(), idle]);
+  await f.message("stop-evicted", "停止");
+  await delay(40);
+  assert.deepEqual(f.port.cancels, [agentId]);
+  assert.equal(f.stopNotices().length, 1);
+});
+
+test("G2-01 the same message ID under a new app is a new stop", async t => {
+  const f = await setup(t, {
+    jobs: [activeJob()],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  await f.message("stop-app", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "old app stop");
+  assert.deepEqual(f.port.cancels, [agentId]);
+
+  await f.runtime.pairing.remove(chatId);
+  const newAppId = "cli_00000000000000a2";
+  await f.runtime.credentials.save({ appId: newAppId, appSecret: "fixture-next" });
+  await f.waitFor(() => {
+    const session = f.runtime.readF7Session();
+    return session.kind === "ready" && session.appId === newAppId;
+  }, "new app live");
+  f.clock.advance(33);
+  const { pairCode } = await f.runtime.pairing.create(agentId);
+  await f.message("pair-next-app", pairCode, { sender: "ou_next" });
+  assert.deepEqual((await f.state()).bindings.map(row => row.ownerOpenId), ["ou_next"]);
+
+  f.port.snapshots.set(agentId, [busy(), busy(), idle]);
+  await f.message("stop-app", "停止", { sender: "ou_next" });
+  await f.waitFor(() => f.stopNotices().length === 2, "new app stop");
+  assert.equal(f.port.cancels.length, 2);
+});
+
+test("G2-05 a retried stop notice stops after the binding is removed", async t => {
+  const f = await setup(t, {
+    jobs: [activeJob()],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  f.lark.send = () => ({ body: { code: 230020 } });
+  await f.message("stop-notice", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "first notice attempt");
+  await f.runtime.pairing.remove(chatId);
+  f.clock.advance(10_000);
+  await delay(60);
+  assert.equal(f.stopNotices().length, 1);
+});
+
+test("G2-01 a stop received before socket startup completes runs exactly once", async t => {
+  const f = await setup(t, { jobs: [activeJob()], initialSocketStop: true });
+  await f.message("early-stop", "停止");
+  await delay(40);
+  assert.deepEqual(f.port.cancels, [agentId]);
+  assert.equal(f.stopNotices().length, 1);
+});
+
+test("G2-01 trailing JS whitespace at ingress is a stop; inner characters are not", async t => {
+  const queue: StopSnapshot[] = [];
+  for (let i = 0; i < 3; i++) queue.push(busy(), busy(), idle);
+  const f = await setup(t, {
+    jobs: [activeJob()],
+    snapshots: { [agentId]: queue },
+    turns: { m_active: "turn-1" },
+  });
+  for (const [i, text] of ["停止 ", "停止\n", "停止\u2028"].entries()) {
+    await f.message("stop-ws-" + i, text);
+    await f.waitFor(() => f.stopNotices().length === i + 1, "stop " + i);
+  }
+  assert.equal(f.port.cancels.length, 3);
+
+  await f.message("stop-inner", "停 止");
+  await f.message("stop-zwsp", "停\u200B止");
+  await delay(30);
+  assert.equal(f.port.cancels.length, 3);
+  assert.equal(f.stopNotices().length, 3);
+});
+
 test("G2-05 a restart and replay neither cancel again nor send a second notice", async t => {
   const f = await setup(t, {
     jobs: [activeJob()],
     snapshots: {
       [agentId]: [
+        { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: true, activeTurnId: "turn-1" },
         { archived: false, busy: false, activeTurnId: null },
       ],

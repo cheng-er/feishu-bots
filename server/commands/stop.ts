@@ -1,12 +1,14 @@
-import type { Binding, Job } from "../../shared/state.ts";
+import type { Binding, Job, StopRequestRecord } from "../../shared/state.ts";
 import { stopCommand } from "../../shared/i18n/zh-CN.ts";
-import { wait, within, type TimerClock } from "../paseo/deadline.ts";
+import { wait, type TimerClock } from "../paseo/deadline.ts";
 
 // G2 section B: stop is a local command. It never prompts the agent.
 export const STOP_COMMAND = stopCommand;
 export const STOP_CANCEL_TIMEOUT_MS = 15_000;
 export const STOP_VERIFY_TIMEOUT_MS = 15_000;
 export const STOP_VERIFY_POLL_MS = 250;
+export const STOP_REQUEST_LIMIT = 200;
+export const STOP_REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type StopResult = "stopIdle" | "stopChanged" | "stopDone" | "stopUncertain";
 
@@ -32,7 +34,48 @@ export type StopDecision =
   | { kind: "result"; result: StopResult };
 
 export function isStopCommand(text: string): boolean {
-  return text === STOP_COMMAND;
+  return text.trim() === STOP_COMMAND;
+}
+
+export function stopRequestKey(appId: string, messageId: string): string {
+  return JSON.stringify([appId, messageId]);
+}
+
+export function hasStopRequest(
+  records: readonly StopRequestRecord[],
+  appId: string,
+  messageId: string,
+  now: string,
+): boolean {
+  const current = Date.parse(now);
+  return records.some(record => record.appId === appId && record.messageId === messageId &&
+    (!Number.isFinite(current) || !Number.isFinite(Date.parse(record.createdAt)) ||
+      current - Date.parse(record.createdAt) < STOP_REQUEST_TTL_MS));
+}
+
+export function rememberStopRequest(
+  records: readonly StopRequestRecord[],
+  appId: string,
+  messageId: string,
+  now: string,
+): StopRequestRecord[] {
+  const current = Date.parse(now);
+  const kept = records.filter(record => {
+    if (record.appId === appId && record.messageId === messageId) return false;
+    const createdAt = Date.parse(record.createdAt);
+    return !Number.isFinite(current) || !Number.isFinite(createdAt) ||
+      current - createdAt < STOP_REQUEST_TTL_MS;
+  });
+  kept.push({ appId, messageId, createdAt: now });
+  return kept.slice(Math.max(0, kept.length - STOP_REQUEST_LIMIT));
+}
+
+export function isStopEventExpired(createdAt: string, now: string): boolean {
+  // Feishu create_time is epoch milliseconds; "0" means unknown, not 1970.
+  const eventTime = /^\d+$/.test(createdAt) ? Number(createdAt) : Date.parse(createdAt);
+  const current = Date.parse(now);
+  if (!Number.isFinite(eventTime) || eventTime <= 0 || !Number.isFinite(current)) return false;
+  return current - eventTime > STOP_REQUEST_TTL_MS;
 }
 
 // A turn can be attributed only to jobs this binding generation recorded and actually started.
@@ -56,7 +99,11 @@ export function decideStop(
 ): StopDecision {
   const candidates = stopCandidates(binding, jobs);
   if (!snapshot || snapshot.archived) return { kind: "result", result: "stopChanged" };
-  if (!snapshot.busy) return { kind: "result", result: candidates.length > 0 ? "stopDone" : "stopIdle" };
+  if (!snapshot.busy) {
+    // A sending job is only an intent; without host evidence it never started a turn.
+    const proven = candidates.some(job => job.dispatch === "sent");
+    return { kind: "result", result: proven ? "stopDone" : "stopIdle" };
+  }
   if (!snapshot.activeTurnId) return { kind: "result", result: "stopChanged" };
   for (const job of candidates) {
     const turnId = turnIds.get(job.id) ?? null;
@@ -70,6 +117,30 @@ const DEFAULT_TIMEOUTS = {
   verifyMs: STOP_VERIFY_TIMEOUT_MS,
   pollMs: STOP_VERIFY_POLL_MS,
 };
+
+type Expired = { kind: "expired" };
+type Timed<T> = { kind: "value"; value: T } | Expired;
+
+function timerDeadline(ms: number, clock: TimerClock, signal?: AbortSignal) {
+  let handle: unknown;
+  let abort: (() => void) | undefined;
+  const expired = new Promise<Expired>(resolve => {
+    if (signal?.aborted) {
+      resolve({ kind: "expired" });
+      return;
+    }
+    handle = clock.setTimeout(() => resolve({ kind: "expired" }), Math.max(0, ms));
+    abort = () => resolve({ kind: "expired" });
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+  return {
+    expired,
+    cancel() {
+      clock.clearTimeout(handle);
+      if (abort) signal?.removeEventListener("abort", abort);
+    },
+  };
+}
 
 export async function executeStop(input: {
   binding: Binding;
@@ -106,32 +177,63 @@ export async function executeStop(input: {
   const decision = decideStop(binding, input.jobs, snapshot, turnIds);
   if (decision.kind === "result") return decision.result;
 
+  // R2: refresh after attribution, then check binding, running state and turn id in one
+  // synchronous block immediately before the cancel request.
+  let current: StopSnapshot | null;
   try {
-    // Exactly one cancel request. The host interface has no conditional cancel.
-    await within(agent.cancelAgent(binding.agentId, signal), timeouts.cancelMs, signal);
+    current = await agent.stopSnapshot(binding.agentId, signal);
   } catch {
     return stillCurrent() ? "stopUncertain" : "stopChanged";
   }
   if (!stillCurrent()) return "stopChanged";
+  if (!current) return "stopUncertain";
+  if (!current.busy) return "stopDone";
+  if (current.archived) return "stopUncertain";
+  if (current.activeTurnId !== decision.turnId) return "stopChanged";
 
-  const deadline = Date.parse(input.clock.now()) + timeouts.verifyMs;
-  for (;;) {
-    let live: StopSnapshot | null;
-    try {
-      live = await agent.stopSnapshot(binding.agentId, signal);
-    } catch {
-      return stillCurrent() ? "stopUncertain" : "stopChanged";
+  // No await between the checks above and this call.
+  const cancelDeadline = timerDeadline(timeouts.cancelMs, input.clock, signal);
+  try {
+    const outcome: Timed<void> = await Promise.race([
+      agent.cancelAgent(binding.agentId, signal).then(() => ({ kind: "value" as const, value: undefined })),
+      cancelDeadline.expired,
+    ]);
+    if (outcome.kind === "expired") return stillCurrent() ? "stopUncertain" : "stopChanged";
+  } catch {
+    return stillCurrent() ? "stopUncertain" : "stopChanged";
+  } finally {
+    cancelDeadline.cancel();
+  }
+  if (!stillCurrent()) return "stopChanged";
+
+  // R5/R8: the whole verification budget runs on the injected timers.
+  const budget = timerDeadline(timeouts.verifyMs, input.clock, signal);
+  try {
+    for (;;) {
+      let outcome: Timed<StopSnapshot | null>;
+      try {
+        outcome = await Promise.race([
+          agent.stopSnapshot(binding.agentId, signal).then(value => ({ kind: "value" as const, value })),
+          budget.expired,
+        ]);
+      } catch {
+        return stillCurrent() ? "stopUncertain" : "stopChanged";
+      }
+      if (outcome.kind === "expired") return stillCurrent() ? "stopUncertain" : "stopChanged";
+      if (!stillCurrent()) return "stopChanged";
+      const live = outcome.value;
+      if (!live) return "stopUncertain";
+      if (!live.busy) return "stopDone";
+      // A different live turn is the documented check-to-host race; it is not cancelled here.
+      if (live.activeTurnId !== null && live.activeTurnId !== decision.turnId) return "stopDone";
+      // Running with no turn id (or still the checked turn) is not proof that this turn stopped.
+      const waited: Timed<void> = await Promise.race([
+        wait(Math.max(1, timeouts.pollMs), signal, input.clock).then(() => ({ kind: "value" as const, value: undefined })),
+        budget.expired,
+      ]);
+      if (waited.kind === "expired") return stillCurrent() ? "stopUncertain" : "stopChanged";
     }
-    if (!stillCurrent()) return "stopChanged";
-    if (!live) return "stopUncertain";
-    // A new turn is the documented check-to-host race; it is not cancelled here.
-    if (!live.busy || live.activeTurnId !== decision.turnId) return "stopDone";
-    const remaining = deadline - Date.parse(input.clock.now());
-    if (remaining <= 0) return "stopUncertain";
-    try {
-      await wait(Math.min(timeouts.pollMs, remaining), signal, input.clock);
-    } catch {
-      return stillCurrent() ? "stopUncertain" : "stopChanged";
-    }
+  } finally {
+    budget.cancel();
   }
 }

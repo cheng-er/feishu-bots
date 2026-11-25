@@ -202,6 +202,65 @@ export function createAgentPort(conn: {
     return { kind: "reply", text };
   }
   const cancelAgent = conn.cancelAgent;
+  async function initiatorByForwardScan(
+    agent: ReturnType<typeof ref>,
+    epoch: string,
+    turnId: string,
+    requestKey: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    let cursor: Cursor = { epoch, seq: 0 };
+    for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
+      const page = await within(
+        agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
+        timeout,
+        signal,
+      );
+      if (page.epoch !== epoch || page.gap || page.reset || page.staleCursor) return null;
+      for (const entry of page.entries) {
+        if (entry.turnId !== turnId) continue;
+        const item = entry.item;
+        if (item.type === "user_message" &&
+            (item.messageId === requestKey || item.clientMessageId === requestKey)) return turnId;
+        return null;
+      }
+      if (!page.hasNewer) return null;
+      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return null;
+      cursor = page.endCursor;
+    }
+    return null;
+  }
+  async function initiatorOf(
+    agent: ReturnType<typeof ref>,
+    epoch: string,
+    turnId: string,
+    requestKey: string,
+    seqStart: number,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const before = await within(
+      agent.timeline.refetch({
+        direction: "before", projection: "canonical", limit: 100, cursor: { epoch, seq: seqStart }, wholeTurns: true,
+      }),
+      timeout,
+      signal,
+    );
+    if (before.epoch !== epoch || before.gap || before.reset || before.staleCursor) return null;
+    const earlier = before.entries
+      .filter(entry => entry.turnId === turnId && entry.seqStart < seqStart)
+      .sort((a, b) => a.seqStart - b.seqStart);
+    if (earlier.length > 0) {
+      const first = earlier[0];
+      if (first.item.type === "user_message" &&
+          (first.item.messageId === requestKey || first.item.clientMessageId === requestKey)) return turnId;
+      return null;
+    }
+    // Older hosts keep item paging and ignore "before"; scan from the start instead of guessing.
+    const beforeSupported = before.hasOlder !== undefined &&
+      !before.entries.some(entry => entry.seqStart >= seqStart);
+    if (beforeSupported) return turnId;
+    return initiatorByForwardScan(agent, epoch, turnId, requestKey, signal);
+  }
   async function turnOf(id: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null> {
     const agent = ref(id);
     let cursor = after;
@@ -216,7 +275,8 @@ export function createAgentPort(conn: {
         if (entry.seqStart <= after.seq) continue;
         const item = entry.item;
         if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
-          return entry.turnId ?? null;
+          if (!entry.turnId) return null;
+          return initiatorOf(agent, after.epoch, entry.turnId, requestKey, entry.seqStart, signal);
         }
       }
       if (!page.hasNewer) return null;
