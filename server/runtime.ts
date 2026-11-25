@@ -308,10 +308,10 @@ export function createRuntime(deps: Dependencies) {
       await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error"));
       return 0;
     };
-    const retryMedia = async (retryAfterMs?: number | null): Promise<number> => {
+    const retryMedia = async (exhaustedText: string, retryAfterMs?: number | null): Promise<number> => {
       const count = (mediaAttempts.get(job.id) ?? 0) + 1;
       mediaAttempts.set(job.id, count);
-      if (count > MEDIA_MAX_ATTEMPTS) return failMedia(texts().mediaUncertain);
+      if (count > MEDIA_MAX_ATTEMPTS) return failMedia(exhaustedText);
       return Math.max(core.backoff(count - 1), Math.min(60_000, Math.max(0, retryAfterMs ?? 0)));
     };
     if (job.reply) {
@@ -336,7 +336,7 @@ export function createRuntime(deps: Dependencies) {
           if (acquired.kind === "rejected") return failMedia(mediaFailureText(acquired.reason));
           if (acquired.kind === "retry") {
             logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
-            return retryMedia(acquired.retryAfterMs);
+            return retryMedia(texts().errFEISHU_UNAVAILABLE, acquired.retryAfterMs);
           }
           await update({ ...job, media: {
             ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
@@ -353,7 +353,7 @@ export function createRuntime(deps: Dependencies) {
           if (uploaded.kind === "rejected") return failMedia(texts().mediaRejected);
           if (uploaded.kind === "retry") {
             logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
-            return retryMedia();
+            return retryMedia(texts().errPASEO_UNAVAILABLE);
           }
           await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
           return 0;
@@ -369,53 +369,46 @@ export function createRuntime(deps: Dependencies) {
       }
       if (job.dispatch === "pending") {
         await update(core.markSending(job, await agent.tail(job.agentId, signal)));
-        if (job.media) mediaFirstSend.add(job.id);
+        if (job.media && generation === token && live && !signal.aborted) mediaFirstSend.add(job.id);
         return 0;
       }
-      if (job.media && (!mediaStillCurrent(job.media) || !mediaGrantActive(job.media) || mediaExpired(job.media, clock.now()))) {
-        return failMedia(mediaExpired(job.media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+      const media = job.media;
+      if (media && (!mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now()))) {
+        return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
       }
-      if (job.media && !mediaFirstSend.has(job.id)) {
-        const reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
-        if (generation !== token || !live) return 0;
-        if (reconciled === "found") {
-          retries.delete(job.id);
+      const recoveringMedia = media != null && !mediaFirstSend.has(job.id);
+      let result: Awaited<ReturnType<AgentPort["send"]>> = "uncertain";
+      if (!recoveringMedia) {
+        if (media) {
+          if (signal.aborted) return 0;
+          // The durable sending state survives restart. Consume the current
+          // runtime's one-shot permit before calling the host.
           mediaFirstSend.delete(job.id);
-          await update(core.markSent(job));
-          return 0;
         }
-        if (!mediaStillCurrent(job.media) || !mediaGrantActive(job.media) || mediaExpired(job.media, clock.now())) {
-          return failMedia(mediaExpired(job.media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
-        }
-        // An empty or unreadable timeline cannot prove that the first host
-        // submit was absent, so freeze for the user to check.
-        return failMedia(texts().mediaUncertain);
+        const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
+        result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
+        if (generation !== token) return 0;
       }
-      if (job.media) {
-        if (generation !== token || !live || signal.aborted) return 0;
-        if (!mediaStillCurrent(job.media) || !mediaGrantActive(job.media) || mediaExpired(job.media, clock.now())) {
-          return failMedia(mediaExpired(job.media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
-        }
-      }
-      const attachments = job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined;
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
-      if (generation !== token) return 0;
       if (result === "uncertain") {
-        if (job.media) {
-          const reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
-          if (generation !== token) return 0;
-          if (reconciled === "found") {
-            retries.delete(job.id);
-            mediaFirstSend.delete(job.id);
-            await update(core.markSent(job));
-            return 0;
-          }
-          return failMedia(texts().mediaUncertain);
+        if (!media) return retry(false);
+        let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;
+        try {
+          reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
+        } catch {
+          if (generation !== token || !live) return 0;
+          logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.reconcile" });
+          return failMedia(texts().mediaInboundUncertain);
         }
-        return retry(false);
+        if (generation !== token || !live) return 0;
+        if (reconciled !== "found") {
+          if (recoveringMedia && (!mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now()))) {
+            return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+          }
+          // An empty or unreadable timeline cannot rule out a host submit.
+          return failMedia(texts().mediaInboundUncertain);
+        }
       }
       retries.delete(job.id);
-      mediaFirstSend.delete(job.id);
       await update(core.markSent(job));
       return 0;
     }

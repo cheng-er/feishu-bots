@@ -29,10 +29,13 @@ export function createMediaAgentTool(
   locale: () => Locale,
   now: () => string,
 ) {
-  const requests = new MediaRequestStore({ root });
-  const outbound = createMediaOutbound({ readSession, capabilities, requests, now });
-  let ready = false;
-  void requests.load().then(() => { ready = true; }).catch(() => {
+  let requests: MediaRequestStore | undefined;
+  let outbound: ReturnType<typeof createMediaOutbound> | undefined;
+  void (async () => {
+    requests = new MediaRequestStore({ root });
+    await requests.load();
+    outbound = createMediaOutbound({ readSession, capabilities, requests, now });
+  })().catch(() => {
     logDiagnostic("INTERNAL", { operation: "media.requests" });
   });
 
@@ -45,7 +48,7 @@ export function createMediaAgentTool(
       let texts = messages();
       try {
         texts = messages(locale());
-        if (!ready) return toolResult({ status: "rejected", code: "INTERNAL", retryAfterMs: null }, texts);
+        if (!outbound) return toolResult({ status: "rejected", code: "INTERNAL", retryAfterMs: null }, texts);
         const result = await outbound.send({ agentId: context.agent.id, input, signal: context.signal });
         return toolResult(result, texts);
       } catch {
@@ -57,9 +60,9 @@ export function createMediaAgentTool(
 
   return {
     tool,
-    approved: (agentId: string) => ready && outbound.authorized(agentId),
-    stop() {
-      return requests.close();
+    approved: (agentId: string) => outbound?.authorized(agentId) ?? false,
+    async stop() {
+      await requests?.close();
     },
   };
 }

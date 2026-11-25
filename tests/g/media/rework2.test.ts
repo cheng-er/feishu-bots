@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -118,4 +118,49 @@ test("G1-R2-02 two loaded stores for the same root share one in-flight request",
   assert.deepEqual(firstResult, { status: "confirmed" });
   assert.deepEqual(secondResult, { status: "confirmed" });
   assert.equal(f.uploads.length, 1);
+});
+
+test("G1-R3-01 aliases of a missing data root share one POST and persist confirmation", async t => {
+  const base = await temp(t);
+  const parent = join(base, "parent");
+  const alias = join(base, "alias");
+  await mkdir(parent);
+  await symlink(parent, alias, process.platform === "win32" ? "junction" : "dir");
+  const f = await outbound(t, base);
+  const root = join(parent, "new-data");
+  const firstStore = new MediaRequestStore({ root, now: () => boundAt });
+  const secondStore = new MediaRequestStore({ root: join(alias, "new-data"), now: () => boundAt });
+  await Promise.all([firstStore.load(), secondStore.load()]);
+
+  const entered = deferred(), respond = deferred(), firstSettled = deferred();
+  f.session.source.sendMediaMessage = async (_chat, _kind, _key, uuid) => {
+    f.sends.push({ uuid });
+    if (f.sends.length === 1) {
+      entered.resolve();
+      await respond.promise;
+      return { kind: "sent", messageId: "m" };
+    }
+    await firstSettled.promise;
+    return { kind: "unknown" };
+  };
+  const send = (requests: MediaRequestStore) => createMediaOutbound({
+    readSession: () => f.session, capabilities: f.capabilities as never, requests, now: () => boundAt,
+  }).send({ agentId: binding.agentId, input: { requestId, relativePath: "note.txt" } });
+
+  const first = send(firstStore).finally(() => firstSettled.resolve());
+  await entered.promise;
+  const second = send(secondStore);
+  respond.resolve();
+  const results = await Promise.all([first, second]);
+  const stored = JSON.parse(await readFile(join(root, "media", "outbound.json"), "utf8"));
+  assert.deepEqual({ posts: f.sends.length, uploads: f.uploads.length, results, stored: stored.records[0].state }, {
+    posts: 1, uploads: 1, results: [{ status: "confirmed" }, { status: "confirmed" }], stored: { status: "confirmed" },
+  });
+});
+
+test("G1-R3-02 an uncreatable data root is rejected during request store construction", async t => {
+  const base = await temp(t);
+  const file = join(base, "ordinary.txt");
+  await writeFile(file, bytes);
+  assert.throws(() => new MediaRequestStore({ root: join(file, "new-data") }));
 });

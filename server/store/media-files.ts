@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { lstat, open, readdir, rename, rm, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   GOperationResultSchema,
@@ -346,14 +346,6 @@ type StoredRecord = z.infer<typeof StoredRecordSchema>;
 type SharedRequestState = { records: StoredRecord[] | null; chain: WriteChain };
 const sharedRequestStates = new Map<string, SharedRequestState>();
 
-function canonicalRootKey(root: string): string {
-  try {
-    return realpathSync.native(root);
-  } catch {
-    return resolve(root);
-  }
-}
-
 function terminal(state: MediaStoredStage): boolean {
   return state.status === "confirmed" || state.status === "rejected" || state.status === "uncertain";
 }
@@ -363,7 +355,6 @@ function terminal(state: MediaStoredStage): boolean {
 // restart recovery safe without asking Feishu again.
 export class MediaRequestStore {
   readonly key: string;
-  private readonly root: string;
   private readonly path: string;
   private readonly shared: SharedRequestState;
   private readonly now: () => string;
@@ -376,9 +367,9 @@ export class MediaRequestStore {
     maxRecords?: number;
     ttlMs?: number;
   }) {
-    this.root = root;
-    this.key = canonicalRootKey(root);
-    this.path = join(root, MEDIA_ROOT_NAME, MEDIA_REQUEST_FILE);
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    this.key = realpathSync.native(root);
+    this.path = join(this.key, MEDIA_ROOT_NAME, MEDIA_REQUEST_FILE);
     const existing = sharedRequestStates.get(this.key);
     if (existing) {
       this.shared = existing;
@@ -430,7 +421,7 @@ export class MediaRequestStore {
   }
 
   private async persist(records: StoredRecord[]): Promise<void> {
-    await ensureDir(join(this.root, MEDIA_ROOT_NAME));
+    await ensureDir(join(this.key, MEDIA_ROOT_NAME));
     await atomicWrite(this.path, JSON.stringify({ version: 2, records }));
     this.records = records;
   }

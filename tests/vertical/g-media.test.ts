@@ -10,6 +10,7 @@ import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { MediaFileStore } from "../../server/store/media-files.ts";
 import type { GCapabilitiesV1 } from "../../shared/g-common.ts";
+import type { Locale } from "../../shared/settings.ts";
 import type { PluginState } from "../../shared/state.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
@@ -45,14 +46,14 @@ async function until(condition: () => boolean | Promise<boolean>, label: string,
   assert.fail(label);
 }
 
-async function setup(t: TestContext, options: { capabilities?: GCapabilitiesV1 | null } = {}) {
+async function setup(t: TestContext, options: { capabilities?: GCapabilitiesV1 | null; locale?: Locale } = {}) {
   const { home, root } = await tempHome(t);
   const clock = new FakeClock();
   const binding = { agentId: "agent-question", chatId: "oc_question", boundAt, ownerOpenId };
   const paseo = new MediaPaseo(clock, home);
   const lark = new FakeMediaLarkHttp();
   const feishu = await lark.installMedia(t);
-  const settings = new FakeSettings();
+  const settings = new FakeSettings(options.locale);
   await writeAppSecret(root, { appId, appSecret: "fixture" });
   const seeded = new StateStore({ root });
   await seeded.load();
@@ -532,4 +533,76 @@ test("G1-R2-04 an empty timeline after a lost ACK never resubmits", async t => {
   assert.equal(calls, 1);
   assert.equal((await f.state()).jobs[0].dispatch, "failed");
   assert.match(JSON.stringify((await f.state()).jobs[0].reply?.text), /unconfirmed/i);
+});
+
+test("G1-R3-03 a reconciliation exception after a lost ACK settles without another send", async t => {
+  const f = await setup(t);
+  const original = f.paseo.send.bind(f.paseo);
+  let checks = 0;
+  f.paseo.send = async (...args) => {
+    const result = await original(...args);
+    return f.paseo.mediaSends.length === 1 ? "uncertain" : result;
+  };
+  f.paseo.submitted = async () => {
+    if (++checks === 1) throw new Error("agent reference unavailable");
+    return "found";
+  };
+  await f.start();
+  const id = "om_lost_ack_exception";
+  f.lark.resource(id, imageKey, "image", { kind: "bytes", chunks: [PNG] });
+  await f.send("image", id, { image_key: imageKey });
+  await f.waitFor(async () => {
+    const dispatch = (await f.state()).jobs[0]?.dispatch;
+    return dispatch === "failed" || dispatch === "sent";
+  }, "submit settles after reconciliation exception");
+  assert.equal(f.paseo.received.size, 1);
+  const job = (await f.state()).jobs[0];
+  assert.deepEqual({ sends: f.paseo.mediaSends.length, checks, dispatch: job.dispatch, reply: job.reply?.text }, {
+    sends: 1, checks: 1, dispatch: "failed",
+    reply: "Attachment delivery is unconfirmed. Check the agent before sending again.",
+  });
+});
+
+test("G1-R3-04 a restored submit with a reconciliation exception settles unconfirmed in Chinese", async t => {
+  const f = await setup(t, { locale: "zh-CN" });
+  let checks = 0;
+  f.paseo.submitted = async () => {
+    if (++checks === 1) throw new Error("agent reference unavailable");
+    return "found";
+  };
+  await f.seedJob({
+    id: "om_restored_exception", chatId: f.binding.chatId, agentId: f.binding.agentId, text: "", createdAt: boundAt,
+    dispatch: "sending", after: { epoch: "e", seq: 0 }, reply: null, card: null,
+    media: {
+      kind: "file", fileKey: "file_key", fileName: "note.txt", appId, binding: f.binding, stage: "uploaded",
+      path: "media/abcd/abcd.txt", savedAt: boundAt, mimeType: "text/plain",
+      upload: { id: "uf_old", fileName: "note.txt", mimeType: "text/plain", size: TEXT.length, path: join(f.home, "ref") },
+    },
+  });
+  await f.start();
+  await f.waitFor(async () => (await f.state()).jobs[0].dispatch !== "sending", "restored submit settles");
+  const job = (await f.state()).jobs[0];
+  assert.deepEqual({ sends: f.paseo.mediaSends.length, checks, dispatch: job.dispatch, reply: job.reply?.text }, {
+    sends: 0, checks: 1, dispatch: "failed", reply: "附件发送结果未确认，请查看 agent 后再决定是否重发。",
+  });
+});
+
+test("G1-R3-05 an unconfirmed outbound tool result directs the user to the original group", async t => {
+  for (const [locale, text] of [
+    ["en", "Attachment delivery is unconfirmed. Check the original group before sending again."],
+    ["zh-CN", "附件发送结果未确认，请回原群核对后再决定是否重发。"],
+  ] as const) {
+    await t.test(locale, async t => {
+      const f = await setup(t, { locale });
+      await writeFile(join(f.home, "note.txt"), TEXT);
+      await f.start();
+      const definition = await f.tool();
+      f.lark.mediaResults.push(new Error("Feishu ACK lost"));
+      const result = await f.invoke(definition, { requestId, relativePath: "note.txt" });
+      assert.equal(f.lark.mediaMessages.length, 1);
+      assert.deepEqual(result, {
+        structuredContent: { status: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null }, text, isError: true,
+      });
+    });
+  }
 });
