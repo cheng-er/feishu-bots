@@ -1,4 +1,3 @@
-import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
 import {
@@ -54,9 +53,7 @@ async function readRegistry(root: string, signal?: AbortSignal) {
   if (fileBefore.size > F7_REGISTRY_MAX_BYTES) throw new Error("Registry exceeds size limit");
 
   signal?.throwIfAborted();
-  const flags = process.platform === "win32" ? constants.O_RDONLY :
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-  const handle = await open(path, flags);
+  const handle = await open(path, "r");
   try {
     const opened = await handle.stat({ bigint: true });
     if (!opened.isFile() || opened.size > F7_REGISTRY_MAX_BYTES || !sameFile(opened, fileBefore)) {
