@@ -41,6 +41,8 @@ interface WSClientLike {
   start(options: { eventDispatcher: DispatcherLike }): Promise<void>;
   close(options: { force: boolean }): void | Promise<void>;
 }
+const F7_REQUEST_GUARD = Symbol("f7RequestGuard");
+
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
   im: { v1: {
@@ -66,7 +68,13 @@ interface ClientLike {
     message: {
       create(options: {
         params: { receive_id_type: "chat_id" };
-        data: { receive_id: string; msg_type: "interactive"; content: string; uuid: string };
+        data: {
+          receive_id: string;
+          msg_type: "interactive";
+          content: string;
+          uuid: string;
+          [F7_REQUEST_GUARD]?: () => boolean;
+        };
       }): Promise<unknown>;
       patch(options: {
         path: { message_id: string };
@@ -103,12 +111,7 @@ interface ClientLike {
 }
 export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card";
 export interface FeishuDeps {
-  createClient(
-    cred: Credentials,
-    signal?: AbortSignal,
-    purpose?: FeishuClientPurpose,
-    beforeRequest?: () => boolean,
-  ): ClientLike;
+  createClient(cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose): ClientLike;
   createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
   createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void; onReconnecting?(): void; onReconnected?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
@@ -125,11 +128,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  const transport = (
-    signal?: AbortSignal,
-    purpose?: FeishuClientPurpose,
-    beforeRequest?: () => boolean,
-  ): HttpInstance => {
+  const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
     if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
@@ -144,10 +143,16 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       };
     }
     if (purpose === "f7Card") {
-      const limits = { signal, timeout: timeoutMs, ...f8Limits };
+      const limits = { signal, timeout: timeoutMs, maxRedirects: 0, ...f8Limits };
       return {
         request: ((opts: Parameters<HttpInstance["request"]>[0]) => {
-          if (beforeRequest && !beforeRequest()) {
+          const rawData = isRecord(opts) && isRecord(opts.data) ? (opts.data as Record<PropertyKey, unknown>) : null;
+          const guard = rawData?.[F7_REQUEST_GUARD];
+          if (!rawData || typeof guard !== "function") {
+            return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
+          }
+          delete rawData[F7_REQUEST_GUARD];
+          if (!(guard as () => boolean)()) {
             return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
           }
           return http.request({ ...opts, ...limits, $return_headers: true }).then(res => {
@@ -217,16 +222,11 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
   };
   const silent = { ...options, logger: { ...options.logger, error: () => {} } };
-  const makeClient = (
-    cred: Credentials,
-    signal?: AbortSignal,
-    purpose?: FeishuClientPurpose,
-    beforeRequest?: () => boolean,
-  ) => {
+  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose) => {
     if (f8Origin) validateF8Credentials(cred.appId, cred.appSecret);
     const client = new lark.Client({
       ...cred, ...(purpose ? silent : options), ...domain,
-      cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose, beforeRequest),
+      cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose),
     });
     if (purpose === "f7Card") Object.assign(client, { [F7_GUARDED_CLIENT]: true });
     return client;
@@ -340,6 +340,19 @@ function classifyFailure(error: unknown, now: () => number): SendResult {
   } catch {
     return { kind: "unknown" };
   }
+}
+
+function httpStatus(value: unknown): number | undefined {
+  const { outer, response } = responseBody(value);
+  if (typeof response.status === "number") return response.status;
+  if (typeof outer.status === "number") return outer.status;
+  return undefined;
+}
+
+function classifyF7Failure(error: unknown, now: () => number): SendResult {
+  const status = httpStatus(error);
+  if (status !== undefined && status >= 300 && status < 400) return { kind: "unknown" };
+  return classifyFailure(error, now);
 }
 
 function cardkitFailure(error: unknown, now: () => number): CardkitResult {
@@ -513,7 +526,6 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
   #statusClient?: ClientLike;
   #groupClient?: ClientLike;
   #f7Client?: ClientLike;
-  #f7BeforePost?: () => boolean;
   #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
@@ -683,7 +695,6 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     this.#statusClient = undefined;
     this.#groupClient = undefined;
     this.#f7Client = undefined;
-    this.#f7BeforePost = undefined;
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
@@ -702,7 +713,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     }
   }
 
-  /** Sends an F7 extension card, running `beforePost` synchronously at the wire dispatch boundary and preserving 2xx rate-limit headers. */
+  /** Sends an F7 extension card, binding `beforePost` to this request at the wire dispatch boundary and preserving 2xx rate-limit headers. */
   async sendF7Card(
     chatId: string,
     card: object,
@@ -715,14 +726,8 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
   > {
     const signal = this.#requests.signal;
     if (signal.aborted || !beforePost()) return { kind: "cancelled_before_post" };
-    const data = { receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid };
     const now = this.#deps.now ?? Date.now;
-    this.#f7Client ??= this.#deps.createClient(
-      this.#cred,
-      signal,
-      "f7Card",
-      () => (this.#f7BeforePost ? this.#f7BeforePost() : true),
-    );
+    this.#f7Client ??= this.#deps.createClient(this.#cred, signal, "f7Card");
     const guarded = F7_GUARDED_CLIENT in this.#f7Client;
     let wireDispatched = !guarded;
     const guard = () => {
@@ -730,7 +735,13 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
       wireDispatched = true;
       return true;
     };
-    this.#f7BeforePost = guard;
+    const data = {
+      receive_id: chatId,
+      msg_type: "interactive" as const,
+      content: JSON.stringify(card),
+      uuid,
+      [F7_REQUEST_GUARD]: guard,
+    };
     try {
       const { body, headers } = unwrapF7Response(
         await this.#f7Client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data }),
@@ -747,11 +758,9 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
             result: classify(tokenEnv.body, true, now, undefined, tokenEnv.headers),
           };
         }
-        return { kind: "not_dispatched", result: classifyFailure(error, now) };
+        return { kind: "not_dispatched", result: classifyF7Failure(error, now) };
       }
-      return { kind: "dispatched", result: classifyFailure(error, now) };
-    } finally {
-      if (this.#f7BeforePost === guard) this.#f7BeforePost = undefined;
+      return { kind: "dispatched", result: classifyF7Failure(error, now) };
     }
   }
 

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import http from "node:http";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import { createFeishuDeps, FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import type { F7ChannelPort, RenderExtensionCard, SendResult } from "../../server/core/types.ts";
 import * as f7Send from "../../server/f7/send.ts";
 import type { F7SendControllerDeps, F7SessionSnapshot } from "../../server/f7/send.ts";
@@ -187,6 +189,70 @@ async function createWireHarness(t: TestContext, opts?: { clock?: MonotonicClock
     session,
     setSession(next: F7SessionSnapshot) { session = next; },
   };
+}
+
+async function createLocalhostChannel(
+  t: TestContext,
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+) {
+  const prevLower = process.env.no_proxy;
+  const prevUpper = process.env.NO_PROXY;
+  process.env.no_proxy = "127.0.0.1";
+  process.env.NO_PROXY = "127.0.0.1";
+  t.after(() => {
+    if (prevLower === undefined) delete process.env.no_proxy;
+    else process.env.no_proxy = prevLower;
+    if (prevUpper === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = prevUpper;
+  });
+
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.setHeader("Content-Type", "application/json");
+    const reqPath = (req.url ?? "/").split("?")[0];
+    if (reqPath === "/open-apis/auth/v3/tenant_access_token/internal") {
+      res.end(JSON.stringify({ code: 0, tenant_access_token: "fake-token", expire: 7200 }));
+      return;
+    }
+    if (reqPath.startsWith("/open-apis/im/v1/chats/")) {
+      res.end(JSON.stringify({ code: 0, data: { chat_mode: "group", name: "Ops" } }));
+      return;
+    }
+    handler(req, res);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const sdk = await loadLark();
+  const FEISHU_ORIGIN = "https://open.feishu.cn";
+  const intercept = sdk.defaultHttpInstance.interceptors.request.use(
+    config => {
+      assert.ok(config.url?.startsWith(FEISHU_ORIGIN + "/"), `unexpected url: ${config.url}`);
+      config.url = origin + config.url.slice(FEISHU_ORIGIN.length);
+      config.proxy = false;
+      return config;
+    },
+    undefined,
+    { synchronous: true },
+  );
+  t.after(() => sdk.defaultHttpInstance.interceptors.request.eject(intercept));
+
+  const clock = new MonotonicClock();
+  const channel = new FeishuChannel(
+    { appId: APP_1, appSecret: "s3cr3t" },
+    { ...createFeishuDeps(sdk, 1000), now: clock.nowMs },
+  );
+  t.after(() => channel.stop());
+  return { channel, clock };
 }
 
 test("F7b-01d sender rejects non-group, missing chat_mode, non-zero, string zero, missing code, disconnect, and timeout via real FeishuChannel with zero POSTs", async t => {
@@ -744,53 +810,322 @@ test("F7b-03e unbind during real SDK token fetch before message POST returns F7_
 });
 
 test("F7b-03f zero await between final wire-level guard and real SDK Axios message POST dispatch", async t => {
-  const lark = new FakeLarkHttp();
-  const clock = new MonotonicClock();
-  const baseDeps = await lark.install(t);
-  const channel = new FeishuChannel(
-    { appId: APP_1, appSecret: "s3cr3t" },
-    { ...baseDeps, now: clock.nowMs },
-  );
-  lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group" } } });
+  await t.test("real Axios Node adapter dispatches http.request before guard microtask", async st => {
+    let messageCount = 0;
+    const { channel, clock } = await createLocalhostChannel(st, (req, res) => {
+      const reqPath = (req.url ?? "/").split("?")[0];
+      assert.equal(reqPath, "/open-apis/im/v1/messages");
+      assert.equal(req.method, "POST");
+      messageCount++;
+      res.end(JSON.stringify({ code: 0, data: { message_id: `om_${messageCount}` } }));
+    });
 
-  let microtaskRanSinceLastRead = false;
-  const observedInWireSend: boolean[] = [];
-  lark.send = () => {
-    observedInWireSend.push(microtaskRanSinceLastRead);
-    return { body: { code: 0, data: { message_id: `om_${observedInWireSend.length}` } } };
-  };
+    let microtaskRanSinceLastRead = false;
+    const observedInNodeHttp: boolean[] = [];
+    const nodeRequest = http.request;
+    st.mock.method(http, "request", (function (this: unknown, ...args: unknown[]) {
+      const options = args[0];
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        "method" in options &&
+        (options as { method?: unknown }).method === "POST" &&
+        "path" in options &&
+        typeof (options as { path?: unknown }).path === "string" &&
+        (options as { path: string }).path.split("?")[0] === "/open-apis/im/v1/messages"
+      ) {
+        observedInNodeHttp.push(microtaskRanSinceLastRead);
+      }
+      return Reflect.apply(nodeRequest, this, args);
+    }) as typeof http.request);
 
-  const session: F7SessionSnapshot = {
-    kind: "ready",
-    appId: APP_1,
-    generation: 1,
-    source: channel,
-    bindings: [makeBinding()],
-  };
-  const controller = f7Send.createF7SendController({
-    nowMs: clock.nowMs,
-    getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
-    readSession: () => {
-      microtaskRanSinceLastRead = false;
-      queueMicrotask(() => { microtaskRanSinceLastRead = true; });
-      return session;
-    },
-    renderCard: stubRender,
+    const session: F7SessionSnapshot = {
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: channel,
+      bindings: [makeBinding()],
+    };
+    const controller = f7Send.createF7SendController({
+      nowMs: clock.nowMs,
+      getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
+      readSession: () => {
+        microtaskRanSinceLastRead = false;
+        queueMicrotask(() => { microtaskRanSinceLastRead = true; });
+        return session;
+      },
+      renderCard: stubRender,
+    });
+
+    // 1. Fresh token path (token exchange happens asynchronously before wire guard + POST).
+    assert.deepEqual(
+      await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+      { ok: true },
+    );
+    // 2. Cached token path.
+    clock.advance(f7Send.F7_CHAT_INTERVAL_MS);
+    assert.deepEqual(
+      await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(2) }) }),
+      { ok: true },
+    );
+
+    assert.deepEqual(observedInNodeHttp, [false, false]);
+    assert.equal(messageCount, 2);
   });
 
-  // 1. Fresh token path (token exchange happens asynchronously before wire guard + POST).
-  assert.deepEqual(
-    await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
-    { ok: true },
-  );
-  // 2. Cached token path.
-  clock.advance(f7Send.F7_CHAT_INTERVAL_MS);
-  assert.deepEqual(
-    await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(2) }) }),
-    { ok: true },
-  );
+  await t.test("FakeLarkHttp explicit synchronous mode dispatches adapter before guard microtask", async st => {
+    const lark = new FakeLarkHttp();
+    const clock = new MonotonicClock();
+    const baseDeps = await lark.install(st, undefined, { synchronous: true });
+    const channel = new FeishuChannel(
+      { appId: APP_1, appSecret: "s3cr3t" },
+      { ...baseDeps, now: clock.nowMs },
+    );
+    lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group" } } });
 
-  assert.deepEqual(observedInWireSend, [false, false]);
+    let microtaskRanSinceLastRead = false;
+    const observedInWireSend: boolean[] = [];
+    lark.send = () => {
+      observedInWireSend.push(microtaskRanSinceLastRead);
+      return { body: { code: 0, data: { message_id: `om_${observedInWireSend.length}` } } };
+    };
+
+    const session: F7SessionSnapshot = {
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: channel,
+      bindings: [makeBinding()],
+    };
+    const controller = f7Send.createF7SendController({
+      nowMs: clock.nowMs,
+      getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
+      readSession: () => {
+        microtaskRanSinceLastRead = false;
+        queueMicrotask(() => { microtaskRanSinceLastRead = true; });
+        return session;
+      },
+      renderCard: stubRender,
+    });
+
+    assert.deepEqual(
+      await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+      { ok: true },
+    );
+    clock.advance(f7Send.F7_CHAT_INTERVAL_MS);
+    assert.deepEqual(
+      await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(2) }) }),
+      { ok: true },
+    );
+
+    assert.deepEqual(observedInWireSend, [false, false]);
+  });
+});
+
+test("F7b-03h per-request wire guard isolates overlapping controllers on shared FeishuChannel and rejects unguarded F7 requests", async t => {
+  await t.test("superseded controller stopped during token fetch stays STOPPED with zero POSTs while replacement proceeds", async st => {
+    const lark = new FakeLarkHttp();
+    const clock = new MonotonicClock();
+    const baseDeps = await lark.install(st);
+    const channel = new FeishuChannel(
+      { appId: APP_1, appSecret: "s3cr3t" },
+      { ...baseDeps, now: clock.nowMs },
+    );
+
+    const waitingOld = Promise.withResolvers<void>();
+    const allowOld = Promise.withResolvers<void>();
+    const waitingReplacement = Promise.withResolvers<void>();
+    const allowReplacement = Promise.withResolvers<void>();
+    lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group" } } });
+    let tokenCalls = 0;
+    lark.token = async () => {
+      const idx = ++tokenCalls;
+      if (idx === 2) {
+        waitingOld.resolve();
+        await allowOld.promise;
+      } else if (idx === 3) {
+        waitingReplacement.resolve();
+        await allowReplacement.promise;
+      }
+      return { body: { code: 0, tenant_access_token: "fake-token", expire: 7200 } };
+    };
+
+    const makectl = () => {
+      const session: F7SessionSnapshot = {
+        kind: "ready",
+        appId: APP_1,
+        generation: 1,
+        source: channel,
+        bindings: [makeBinding()],
+      };
+      return f7Send.createF7SendController({
+        nowMs: clock.nowMs,
+        getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
+        readSession: () => session,
+        renderCard: stubRender,
+      });
+    };
+
+    const oldCtl = makectl();
+    const pendingOld = oldCtl.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) });
+    await waitingOld.promise;
+    oldCtl.stop();
+
+    const replacementCtl = makectl();
+    const pendingReplacement = replacementCtl.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(2) }) });
+    await waitingReplacement.promise;
+
+    const messagePosts = () => lark.requests.filter(r => r.method === "POST" && r.path.includes("/im/v1/messages"));
+    assert.equal(messagePosts().length, 0);
+
+    allowOld.resolve();
+    const oldResult = await pendingOld;
+    assert.deepEqual(oldResult, { ok: false, code: "STOPPED", retryAfterMs: null });
+    assert.equal(messagePosts().length, 0);
+    assert.equal(oldCtl.counts().settled, 0);
+
+    allowReplacement.resolve();
+    const replacementResult = await pendingReplacement;
+    assert.deepEqual(replacementResult, { ok: true });
+    assert.equal(messagePosts().length, 1);
+  });
+
+  await t.test("f7Card client rejects message.create without attached per-request guard and issues zero POSTs", async st => {
+    const lark = new FakeLarkHttp();
+    const baseDeps = await lark.install(st);
+    const f7Client = baseDeps.createClient({ appId: APP_1, appSecret: "s3cr3t" }, undefined, "f7Card");
+
+    await assert.rejects(
+      f7Client.im.v1.message.create({
+        params: { receive_id_type: "chat_id" },
+        data: { receive_id: CHAT_1, msg_type: "interactive", content: "{}", uuid: "f7:unguarded" },
+      }),
+    );
+    assert.equal(lark.requests.filter(r => r.path.includes("/im/v1/messages")).length, 0);
+  });
+});
+
+test("F7b-03i F7 transport disables auto-redirect on 3xx and settles SEND_UNCERTAIN while legacy sendCard keeps redirect behavior", async t => {
+  await t.test("307 after unbind during first POST sends only 1 POST and settles SEND_UNCERTAIN", async st => {
+    let sessionRef: F7SessionSnapshot;
+    const paths: Array<[string | undefined, string]> = [];
+    const { channel, clock } = await createLocalhostChannel(st, (req, res) => {
+      const reqPath = (req.url ?? "/").split("?")[0];
+      paths.push([req.method, reqPath]);
+      if (reqPath === "/open-apis/im/v1/messages") {
+        sessionRef = { ...sessionRef, kind: "ready", appId: APP_1, generation: 1, source: channel, bindings: [] };
+        res.writeHead(307, { Location: "/redirected-message" });
+        res.end();
+        return;
+      }
+      res.end(JSON.stringify({ code: 0, data: { message_id: "om_redirected" } }));
+    });
+    sessionRef = {
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: channel,
+      bindings: [makeBinding()],
+    };
+    const controller = f7Send.createF7SendController({
+      nowMs: clock.nowMs,
+      getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
+      readSession: () => sessionRef,
+      renderCard: stubRender,
+    });
+
+    const result = await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) });
+    assert.deepEqual(paths, [["POST", "/open-apis/im/v1/messages"]]);
+    assert.deepEqual(result, { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null });
+    assert.equal(controller.counts().settled, 1);
+
+    // Restoring binding and replaying same requestId reads cached SEND_UNCERTAIN with zero extra POSTs.
+    sessionRef = { kind: "ready", appId: APP_1, generation: 1, source: channel, bindings: [makeBinding()] };
+    assert.deepEqual(
+      await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+      { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null },
+    );
+    assert.deepEqual(paths, [["POST", "/open-apis/im/v1/messages"]]);
+  });
+
+  await t.test("307 with business error code body still settles SEND_UNCERTAIN rather than FEISHU_REJECTED", async st => {
+    const paths: string[] = [];
+    const { channel, clock } = await createLocalhostChannel(st, (req, res) => {
+      const reqPath = (req.url ?? "/").split("?")[0];
+      paths.push(reqPath);
+      if (reqPath === "/open-apis/im/v1/messages") {
+        res.writeHead(307, { Location: "/redirected-message" });
+        res.end(JSON.stringify({ code: 230001, msg: "moved" }));
+        return;
+      }
+      res.end(JSON.stringify({ code: 0, data: { message_id: "om_redirected" } }));
+    });
+    const controller = f7Send.createF7SendController({
+      nowMs: clock.nowMs,
+      getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
+      readSession: () => ({
+        kind: "ready",
+        appId: APP_1,
+        generation: 1,
+        source: channel,
+        bindings: [makeBinding()],
+      }),
+      renderCard: stubRender,
+    });
+
+    const result = await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(2) }) });
+    assert.deepEqual(paths, ["/open-apis/im/v1/messages"]);
+    assert.deepEqual(result, { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null });
+    assert.equal(controller.counts().settled, 1);
+  });
+
+  await t.test("legacy sendCard still follows 307 redirect unchanged", async st => {
+    const paths: string[] = [];
+    const { channel } = await createLocalhostChannel(st, (req, res) => {
+      const reqPath = (req.url ?? "/").split("?")[0];
+      paths.push(reqPath);
+      if (reqPath === "/open-apis/im/v1/messages") {
+        res.writeHead(307, { Location: "/redirected-message" });
+        res.end();
+        return;
+      }
+      res.end(JSON.stringify({ code: 0, data: { message_id: "om_redirected" } }));
+    });
+
+    const legacy = await channel.sendCard(CHAT_1, { schema: "2.0" }, "legacy-uuid-1");
+    assert.deepEqual(legacy, { kind: "sent", messageId: "om_redirected" });
+    assert.deepEqual(paths, ["/open-apis/im/v1/messages", "/redirected-message"]);
+  });
+});
+
+test("F7b-03j FakeLarkHttp preserves default async scheduling unless synchronous opt-in is passed", async t => {
+  await t.test("default install runs queued microtask before adapter", async st => {
+    const fake = new FakeLarkHttp();
+    await fake.install(st);
+    const sdk = await loadLark();
+    const events: string[] = [];
+    fake.token = () => {
+      events.push("adapter");
+      return { body: { code: 0, tenant_access_token: "fake-token", expire: 7200 } };
+    };
+    queueMicrotask(() => events.push("microtask"));
+    await sdk.defaultHttpInstance.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {});
+    assert.deepEqual(events, ["microtask", "adapter"]);
+  });
+
+  await t.test("explicit synchronous option runs adapter before queued microtask", async st => {
+    const fake = new FakeLarkHttp();
+    await fake.install(st, undefined, { synchronous: true });
+    const sdk = await loadLark();
+    const events: string[] = [];
+    fake.token = () => {
+      events.push("adapter");
+      return { body: { code: 0, tenant_access_token: "fake-token", expire: 7200 } };
+    };
+    queueMicrotask(() => events.push("microtask"));
+    await sdk.defaultHttpInstance.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {});
+    assert.deepEqual(events, ["adapter", "microtask"]);
+  });
 });
 
 test("F7b-04 wire POST uses interactive type, single card, scoped SHA-256 uuid, canonical section order, and no callback or disclosure fields", async t => {
