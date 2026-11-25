@@ -156,6 +156,16 @@ export function isFreshF6Read(
   return current !== baseline;
 }
 
+/** Checks whether an in-flight RPC callback still belongs to the active app session. */
+export function isCurrentAppAction(
+  startEpoch: number,
+  currentEpoch: number,
+  startAppId: string | null,
+  currentAppId: string | null,
+): boolean {
+  return startEpoch === currentEpoch && startAppId === currentAppId;
+}
+
 /** Advances the app-switch synchronization gate until a fresh `f6.get` read confirms the new app. */
 export function advanceAppSync(
   prev: AppF6Sync,
@@ -314,7 +324,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
   const verifiedAt = appSwitchPending ? null : (f6?.identity?.verifiedAt ?? null);
   const identityStatus: GroupCreationView["identity"]["status"] =
     appSwitchPending || !f6
-      ? !appSwitchPending && f6Error
+      ? f6Error
         ? "error"
         : "loading"
       : verifiedAt
@@ -554,10 +564,31 @@ export function GroupCreation({
   const toastedOpsRef = useRef(new Set<string>());
   const lastReportedSigRef = useRef("");
   const prevVerifiedAtRef = useRef(f6Value?.identity?.verifiedAt ?? null);
+  const prevTrackedAppRef = useRef<string | null | undefined>(credentialsLoaded ? currentAppId : undefined);
+  const appEpochRef = useRef(0);
+  const latestAppIdRef = useRef<string | null>(currentAppId);
+  const latestF6Ref = useRef({
+    value: f6Value,
+    readId: f6ReadId,
+    startedReadId: data.f6?.startedReadId,
+  });
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
   const onObservedRef = useRef(onObservedOperationsChange);
   onObservedRef.current = onObservedOperationsChange;
+
+  if (credentialsLoaded) {
+    if (prevTrackedAppRef.current !== undefined && prevTrackedAppRef.current !== currentAppId) {
+      appEpochRef.current += 1;
+    }
+    prevTrackedAppRef.current = currentAppId;
+  }
+  latestAppIdRef.current = currentAppId;
+  latestF6Ref.current = {
+    value: f6Value,
+    readId: f6ReadId,
+    startedReadId: data.f6?.startedReadId,
+  };
 
   const nextAppSync = advanceAppSync(appSync, {
     credentialsLoaded,
@@ -637,10 +668,10 @@ export function GroupCreation({
         setChallengeExpired(false);
         setObservedOps([]);
         setAbandonTarget(null);
-        void data.f6?.refresh(true);
+        trackedOpsRef.current.clear();
       }
     }
-  }, [appSync, nextAppSync, data.f6]);
+  }, [appSync, nextAppSync]);
 
   useEffect(() => {
     if (appSwitchPending) return;
@@ -705,10 +736,16 @@ export function GroupCreation({
   }
 
   async function refreshOnStale<Result extends { ok: true } | { ok: false; code: ErrorCode }>(
+    startEpoch: number,
+    startAppId: string | null,
     call: () => Promise<Result>,
   ): Promise<Result> {
     const result = await call();
-    if (!result.ok && staleRefreshCodes.has(result.code)) {
+    if (
+      !result.ok &&
+      staleRefreshCodes.has(result.code) &&
+      isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)
+    ) {
       void data.f6?.refresh(true);
       void data.list.refresh(true);
     }
@@ -716,8 +753,9 @@ export function GroupCreation({
   }
 
   function recordObserved(operation: F6OperationView) {
-    const baselineReadId = Math.max(data.f6?.readId ?? 0, data.f6?.startedReadId?.() ?? 0);
-    const baselineRead = data.f6?.value;
+    const current = latestF6Ref.current;
+    const baselineReadId = Math.max(current.readId ?? 0, current.startedReadId?.() ?? 0);
+    const baselineRead = current.value;
     setObservedOps(prev => [
       ...prev.filter(item => item.operation.id !== operation.id),
       { operation, baselineReadId, baselineRead },
@@ -725,21 +763,24 @@ export function GroupCreation({
   }
 
   function handleStartIdentity() {
-    const appIdAtStart = currentAppId;
+    const startEpoch = appEpochRef.current;
+    const startAppId = latestAppIdRef.current;
     void run(
       "identityStart",
-      () => refreshOnStale(() => startIdentity({})),
+      () => refreshOnStale(startEpoch, startAppId, () => startIdentity({})),
       result => {
-        const baselineReadId = Math.max(data.f6?.readId ?? 0, data.f6?.startedReadId?.() ?? 0);
+        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
+        const current = latestF6Ref.current;
+        const baselineReadId = Math.max(current.readId ?? 0, current.startedReadId?.() ?? 0);
         setNow(Date.now());
         setChallengeExpired(false);
         setLocalChallenge({
           challengeId: result.challengeId,
           codeText: result.codeText,
           expiresAt: result.expiresAt,
-          appId: appIdAtStart,
+          appId: startAppId,
           baselineReadId,
-          baselineRead: data.f6?.value,
+          baselineRead: current.value,
         });
       },
     );
@@ -747,11 +788,14 @@ export function GroupCreation({
 
   function handleCreateChat() {
     if (!selectedAgentId) return;
+    const startEpoch = appEpochRef.current;
+    const startAppId = latestAppIdRef.current;
     const previousOperationId = view.create.previousOperationId;
     void run(
       "f6Create",
-      () => refreshOnStale(() => createChat({ agentId: selectedAgentId, previousOperationId })),
+      () => refreshOnStale(startEpoch, startAppId, () => createChat({ agentId: selectedAgentId, previousOperationId })),
       result => {
+        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
         trackedOpsRef.current.add(result.operation.id);
         recordObserved(result.operation);
       },
@@ -759,10 +803,13 @@ export function GroupCreation({
   }
 
   function handleRetry(operation: F6OperationView) {
+    const startEpoch = appEpochRef.current;
+    const startAppId = latestAppIdRef.current;
     void run(
       "f6Retry",
-      () => refreshOnStale(() => retryOp({ operationId: operation.id, revision: operation.revision })),
+      () => refreshOnStale(startEpoch, startAppId, () => retryOp({ operationId: operation.id, revision: operation.revision })),
       result => {
+        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
         trackedOpsRef.current.add(result.operation.id);
         recordObserved(result.operation);
       },
@@ -770,21 +817,25 @@ export function GroupCreation({
   }
 
   function handleAbandon(target: { operationId: string; revision: number }) {
+    const startEpoch = appEpochRef.current;
+    const startAppId = latestAppIdRef.current;
     void run(
       "f6Abandon",
-      () => refreshOnStale(() => abandonOp(target)),
+      () => refreshOnStale(startEpoch, startAppId, () => abandonOp(target)),
       result => {
+        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
         recordObserved(result.operation);
       },
     );
   }
 
   const ch = view.identity.challenge;
+  const actionOrReadError = error ?? (view.identity.status !== "error" ? data.f6?.error : null);
 
   return (
     <View style={{ width: "100%", padding: 14, gap: 12 }}>
       <View style={{ gap: 8 }}>
-        {view.identity.status === "loading" && !data.f6?.error && <Loading />}
+        {view.identity.status === "loading" && <Loading />}
         {view.identity.status === "error" && data.f6?.error && (
           <Notice color={colors.statusDanger}>{t(errorKey(data.f6.error))}</Notice>
         )}
@@ -861,7 +912,7 @@ export function GroupCreation({
         </View>
       )}
 
-      {error && <Notice color={colors.statusDanger}>{t(errorKey(error))}</Notice>}
+      {actionOrReadError && <Notice color={colors.statusDanger}>{t(errorKey(actionOrReadError))}</Notice>}
 
       {view.operations.map(item => (
         <View

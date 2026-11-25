@@ -1676,7 +1676,6 @@ test("F6e-17 app switch hides stale verified identity and executable retry until
   assert.equal(surface.findButton(en.f6RetrySame), undefined);
   assert.equal(surface.findButton(en.f6CheckAgain), undefined);
   assert.equal(surface.findButton(en.f6CreateChat).props.disabled, true);
-  assert.ok(data._f6RefreshCalls.includes(true));
 
   // Deliver fresh App B snapshot
   data.f6 = {
@@ -2002,4 +2001,382 @@ test("F6e-22 unverified identity with active f1 pairing shows both identity prom
   assert.ok(texts.includes(en.errF6_PAIRING_ACTIVE));
   assert.ok(surface.findButton(en.revoke));
   assert.equal(surface.findButton(en.f6CreateChat).props.disabled, true);
+});
+
+test("F6e-23 app switch first f6 read failure shows error keeps gates and recovers on success", async t => {
+  const surface = await createSurface();
+  t.after(() => surface.unmount());
+  const { exports } = surface;
+  const staleOp = makeOp({
+    state: "needs_reconciliation",
+    currentApp: true,
+    retryMode: "same_request",
+    code: "F6_CREATE_UNCERTAIN",
+    revision: 1,
+  });
+
+  const pureError = exports.buildGroupCreationView({
+    f6: makeRead({ identity: { verifiedAt: verifiedIso }, operations: [staleOp] }),
+    f6Error: "STORE_CORRUPT",
+    bindings: [],
+    pairings: [],
+    selectedAgentId: "agent-a",
+    connected: true,
+    currentAppId: "cli_appB",
+    appSwitchPending: true,
+    localChallenge: null,
+    challengeExpired: false,
+    busy: false,
+    now: nowMs,
+  });
+  assert.equal(pureError.identity.status, "error");
+  assert.equal(pureError.identity.labelKey, null);
+  assert.equal(pureError.identity.verifiedAt, null);
+  assert.equal(pureError.identity.generateButton.disabled, true);
+  assert.equal(pureError.create.disabled, true);
+  assert.equal(pureError.operations[0].retryAction, null);
+  assert.equal(pureError.operations[0].abandonDisabled, true);
+
+  const colors = {
+    foreground: "#111",
+    foregroundMuted: "#666",
+    surface1: "#fff",
+    surface2: "#eee",
+    border: "#ccc",
+    accent: "#00f",
+    accentForeground: "#fff",
+    statusDanger: "#f00",
+    statusWarning: "#fa0",
+    statusSuccess: "#0a0",
+    surface0: "#fff",
+  };
+  for (const [locale, dict] of [["en", en], ["zh-CN", zhCN]]) {
+    surface.setLocale(locale);
+    const data = makeDashboardData({
+      credentials: {
+        value: { ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot 1" },
+        error: null,
+        refresh: async () => {},
+      },
+      f6: {
+        value: makeRead({ identity: { verifiedAt: verifiedIso }, operations: [staleOp] }),
+        error: null,
+        readId: 1,
+        startedReadId: () => 1,
+        refresh: async () => {},
+      },
+    });
+    surface.render(exports.GroupCreation, {
+      data,
+      colors,
+      compact: false,
+      selectedAgentId: "agent-a",
+      agentNames: new Map([["agent-a", "Alpha Agent"]]),
+      localPairingActive: false,
+      externalBusy: false,
+    });
+    assert.ok(surface.findButton(dict.f6IdentityVerifyAgain));
+    assert.ok(surface.findButton(dict.f6RetrySame));
+
+    // Switch to cli_appB and first f6.get fails with STORE_CORRUPT (retaining old value & readId)
+    data.credentials = {
+      ...data.credentials,
+      value: { ok: true, configured: true, appId: "cli_appB", secretHint: "5678", botName: "Bot 2" },
+    };
+    data.f6 = {
+      ...data.f6,
+      error: "STORE_CORRUPT",
+    };
+    surface.rerender();
+    await surface.flush();
+
+    const failTexts = surface.allTexts();
+    assert.ok(failTexts.includes(dict.errSTORE_CORRUPT));
+    assert.ok(!failTexts.some(line => line.includes(dict.f6IdentityVerified)));
+    assert.equal(surface.findButton(dict.f6IdentityVerifyAgain), undefined);
+    assert.equal(surface.findButton(dict.f6RetrySame), undefined);
+    assert.equal(surface.findButton(dict.f6CheckAgain), undefined);
+    assert.equal(surface.findButton(dict.f6CreateChat).props.disabled, true);
+    assert.equal(surface.findButton(dict.f6IdentityGenerate).props.disabled, true);
+
+    // Subsequent fresh f6.get succeeds
+    data.f6 = {
+      ...data.f6,
+      error: null,
+      readId: 2,
+      startedReadId: () => 2,
+      value: makeRead({
+        identity: null,
+        operations: [{ ...staleOp, currentApp: false, code: "F6_APP_CHANGED", retryMode: null, revision: 2 }],
+      }),
+    };
+    surface.rerender();
+    await surface.flush();
+
+    const okTexts = surface.allTexts();
+    assert.ok(!okTexts.includes(dict.errSTORE_CORRUPT));
+    assert.ok(okTexts.includes(dict.f6VerifyRequired));
+    assert.equal(surface.findButton(dict.f6IdentityGenerate).props.disabled, false);
+    assert.equal(surface.findButton(dict.f6RetrySame), undefined);
+    assert.equal(surface.findButton(dict.f6Abandon).props.disabled, false);
+    surface.unmount();
+  }
+});
+
+test("F6e-24 late create retry and abandon responses from previous app are ignored after switch", async t => {
+  const colors = {
+    foreground: "#111",
+    foregroundMuted: "#666",
+    surface1: "#fff",
+    surface2: "#eee",
+    border: "#ccc",
+    accent: "#00f",
+    accentForeground: "#fff",
+    statusDanger: "#f00",
+    statusWarning: "#fa0",
+    statusSuccess: "#0a0",
+    surface0: "#fff",
+  };
+  const findF1Section = surface =>
+    surface.collectNodes().find(n => n.type === "View" && surface.findButton(en.generate, n));
+
+  // Case 1: late f6.create response after switching app and settling new app read
+  let resolveCreate;
+  const s1 = await createSurface({
+    rpcHandlers: {
+      "f6.create": () => new Promise(resolve => { resolveCreate = resolve; }),
+    },
+  });
+  t.after(() => s1.unmount());
+  const d1 = makeDashboardData({
+    credentials: {
+      value: { ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot 1" },
+      error: null,
+      refresh: async () => {},
+    },
+    f6: { value: makeRead({ operations: [] }), error: null, readId: 1, startedReadId: () => 1, refresh: async () => {} },
+  });
+  s1.render(s1.exports.Bindings, { data: d1, colors, compact: false });
+  s1.findButton(en.f6CreateChat).props.onPress();
+  s1.rerender();
+
+  d1.credentials = {
+    ...d1.credentials,
+    value: { ok: true, configured: true, appId: "cli_appB", secretHint: "5678", botName: "Bot 2" },
+  };
+  d1.f6 = {
+    ...d1.f6,
+    readId: 2,
+    startedReadId: () => 2,
+    value: makeRead({
+      identity: null,
+      operations: [makeOp({ id: opId1, agentId: "agent-a", state: "needs_reconciliation", currentApp: false, code: "F6_APP_CHANGED" })],
+    }),
+  };
+  s1.rerender();
+  await s1.flush();
+
+  d1.f6 = {
+    ...d1.f6,
+    readId: 3,
+    startedReadId: () => 3,
+    value: makeRead({ identity: { verifiedAt: nowIso }, operations: [] }),
+  };
+  s1.rerender();
+  await s1.flush();
+
+  resolveCreate({
+    ok: true,
+    operation: makeOp({ id: opId1, agentId: "agent-a", state: "creating", currentApp: true }),
+  });
+  await s1.flush();
+
+  assert.ok(!s1.allTexts().includes(en.f6Creating));
+  assert.equal(s1.findButton(en.generate).props.disabled, false);
+  assert.ok(!s1.allTexts(findF1Section(s1)).includes(en.errF6_ACTIVE));
+  assert.equal(s1.findButton(en.f6CreateChat).props.disabled, false);
+  s1.unmount();
+
+  // Case 2: late f6.retry response after switching app
+  let resolveRetry;
+  const s2 = await createSurface({
+    rpcHandlers: {
+      "f6.retry": () => new Promise(resolve => { resolveRetry = resolve; }),
+    },
+  });
+  t.after(() => s2.unmount());
+  const d2 = makeDashboardData({
+    credentials: {
+      value: { ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot 1" },
+      error: null,
+      refresh: async () => {},
+    },
+    f6: {
+      value: makeRead({
+        operations: [makeOp({ id: opId1, agentId: "agent-a", state: "needs_reconciliation", currentApp: true, retryMode: "same_request", code: "F6_CREATE_UNCERTAIN" })],
+      }),
+      error: null,
+      readId: 1,
+      startedReadId: () => 1,
+      refresh: async () => {},
+    },
+  });
+  s2.render(s2.exports.Bindings, { data: d2, colors, compact: false });
+  s2.findButton(en.f6RetrySame).props.onPress();
+  s2.rerender();
+
+  d2.credentials = {
+    ...d2.credentials,
+    value: { ok: true, configured: true, appId: "cli_appB", secretHint: "5678", botName: "Bot 2" },
+  };
+  d2.f6 = {
+    ...d2.f6,
+    readId: 2,
+    startedReadId: () => 2,
+    value: makeRead({ identity: { verifiedAt: nowIso }, operations: [] }),
+  };
+  s2.rerender();
+  await s2.flush();
+
+  resolveRetry({
+    ok: true,
+    operation: makeOp({ id: opId1, agentId: "agent-a", state: "checking_member", chatId: "oc_old", currentApp: true, revision: 2 }),
+  });
+  await s2.flush();
+
+  assert.ok(!s2.allTexts().includes(en.f6CheckingMember));
+  assert.equal(s2.findButton(en.generate).props.disabled, false);
+  assert.ok(!s2.allTexts(findF1Section(s2)).includes(en.errF6_ACTIVE));
+  s2.unmount();
+
+  // Case 3: late f6.abandon response from A must not erase B's old-app needs_reconciliation row
+  let resolveAbandon;
+  const s3 = await createSurface({
+    rpcHandlers: {
+      "f6.abandon": () => new Promise(resolve => { resolveAbandon = resolve; }),
+    },
+  });
+  t.after(() => s3.unmount());
+  const d3 = makeDashboardData({
+    credentials: {
+      value: { ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot 1" },
+      error: null,
+      refresh: async () => {},
+    },
+    f6: {
+      value: makeRead({
+        operations: [makeOp({ id: opId1, agentId: "agent-a", state: "needs_reconciliation", currentApp: true, retryMode: "same_request", code: "F6_CREATE_UNCERTAIN", revision: 1 })],
+      }),
+      error: null,
+      readId: 1,
+      startedReadId: () => 1,
+      refresh: async () => {},
+    },
+  });
+  s3.render(s3.exports.Bindings, { data: d3, colors, compact: false });
+  s3.findButton(en.f6Abandon).props.onPress();
+  await s3.flush();
+  const modal = s3.collectNodes().find(n => String(n.type) === "Modal");
+  s3.findButton(en.f6Abandon, modal).props.onPress();
+  s3.rerender();
+
+  d3.credentials = {
+    ...d3.credentials,
+    value: { ok: true, configured: true, appId: "cli_appB", secretHint: "5678", botName: "Bot 2" },
+  };
+  d3.f6 = {
+    ...d3.f6,
+    readId: 2,
+    startedReadId: () => 2,
+    value: makeRead({
+      identity: null,
+      operations: [makeOp({ id: opId1, agentId: "agent-a", state: "needs_reconciliation", currentApp: false, code: "F6_APP_CHANGED", revision: 2 })],
+    }),
+  };
+  s3.rerender();
+  await s3.flush();
+
+  resolveAbandon({
+    ok: true,
+    operation: makeOp({ id: opId1, agentId: "agent-a", state: "abandoned", currentApp: true, revision: 2 }),
+  });
+  await s3.flush();
+
+  const texts3 = s3.allTexts();
+  assert.ok(texts3.includes(en.f6Reconciliation));
+  assert.ok(texts3.includes(en.f6PreviousApp));
+  assert.equal(s3.findButton(en.generate).props.disabled, true);
+  s3.unmount();
+});
+
+test("F6e-25 mounted dashboard and bindings refresh f6 once per app switch", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  let currentApp = "cli_appA";
+  let f6Calls = 0;
+  const surface = await createSurface({
+    rpcHandlers: {
+      status: () => ({ ok: true, state: "running", code: null, bindings: 0, pendingJobs: 0 }),
+      "credentials.get": () => ({ ok: true, configured: true, appId: currentApp, secretHint: "1234", botName: "Bot" }),
+      "agents.list": () => ({ ok: true, agents: [{ agentId: "agent-a", title: "Alpha Agent", cwd: null }], truncated: false }),
+      "bindings.list": () => ({ ok: true, bindings: [], pairings: [] }),
+      "f6.get": () => {
+        f6Calls++;
+        return {
+          ok: true,
+          ...makeRead({
+            identity: currentApp === "cli_appA" ? { verifiedAt: verifiedIso } : null,
+          }),
+        };
+      },
+    },
+  });
+  t.after(() => surface.unmount());
+
+  const colors = {
+    foreground: "#111",
+    foregroundMuted: "#666",
+    surface1: "#fff",
+    surface2: "#eee",
+    border: "#ccc",
+    accent: "#00f",
+    accentForeground: "#fff",
+    statusDanger: "#f00",
+    statusWarning: "#fa0",
+    statusSuccess: "#0a0",
+    surface0: "#fff",
+  };
+  let dashboard;
+  function Host() {
+    dashboard = surface.exports.useDashboard();
+    return {
+      type: surface.exports.Bindings,
+      key: null,
+      props: { data: dashboard, colors, compact: false },
+    };
+  }
+
+  surface.render(Host, {});
+  await surface.flush();
+  const counts = [f6Calls];
+  assert.ok(surface.allTexts().some(line => line.includes(en.f6IdentityVerified)));
+
+  currentApp = "cli_appB";
+  void dashboard.credentials.refresh(true);
+  await surface.flush();
+  counts.push(f6Calls);
+  assert.ok(surface.allTexts().includes(en.f6VerifyRequired));
+
+  t.mock.timers.tick(4999);
+  await surface.flush();
+  counts.push(f6Calls);
+
+  t.mock.timers.tick(1);
+  await surface.flush();
+  counts.push(f6Calls);
+
+  t.mock.timers.tick(5000);
+  await surface.flush();
+  counts.push(f6Calls);
+
+  assert.deepEqual(counts, [1, 2, 2, 3, 4]);
 });
