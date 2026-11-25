@@ -257,7 +257,7 @@ export class FakeLarkHttp extends FakeLark {
         return response;
       };
       return config;
-    });
+    }, undefined, { synchronous: true });
     t.after(() => http.interceptors.request.eject(interceptor));
     const real = createFeishuDeps(sdk, timeoutMs);
     return {

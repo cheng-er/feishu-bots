@@ -18,8 +18,6 @@ export const F7_CHAT_INTERVAL_MS = 60_000;
 export const F7_RESULT_TTL_MS = 600_000;
 export const F7_MAX_RESULTS = 64;
 
-export type F7Clock = { now(): number | string };
-
 export type F7SessionReady = {
   kind: "ready";
   appId: string;
@@ -40,19 +38,11 @@ export type F7SendCall = {
   signal?: AbortSignal;
 };
 
-export type F7SendLimits = {
-  globalIntervalMs?: number;
-  chatIntervalMs?: number;
-  resultTtlMs?: number;
-  maxResults?: number;
-};
-
 export interface F7SendControllerDeps {
-  clock: F7Clock;
+  nowMs(): number;
   getRegistry(): CardTemplateRegistryV1;
   readSession(): F7SessionSnapshot;
   renderCard: RenderExtensionCard;
-  limits?: F7SendLimits;
 }
 
 export interface F7SendController {
@@ -60,6 +50,15 @@ export interface F7SendController {
   stop(): void;
   counts(): { settled: number; chatLimits: number; inFlight: boolean };
 }
+
+type F7WireOutcome =
+  | { kind: "cancelled_before_post" }
+  | { kind: "not_dispatched"; result: SendResult }
+  | { kind: "dispatched"; result: SendResult };
+
+type GuardedF7ChannelPort = F7ChannelPort & {
+  sendF7Card(chatId: string, card: object, uuid: string, beforePost: () => boolean): Promise<F7WireOutcome>;
+};
 
 type SettledOutcome =
   | { kind: "sent" }
@@ -78,23 +77,27 @@ type InFlightEntry = {
   fingerprint: string;
 };
 
+function isGuardedChannelPort(source: F7ChannelPort): source is GuardedF7ChannelPort {
+  return typeof (source as Partial<GuardedF7ChannelPort>).sendF7Card === "function";
+}
+
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function nowMs(clock: F7Clock): number {
-  const raw = clock.now();
-  const ms = typeof raw === "number" ? raw : Date.parse(raw);
-  if (!Number.isFinite(ms)) throw new Error("Invalid clock time");
-  return ms;
+function sanitizeInterval(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error("Invalid F7 interval");
+  }
+  return value;
 }
 
-function safeNowMs(clock: F7Clock, fallback: number): number {
-  try {
-    return nowMs(clock);
-  } catch {
-    return fallback;
+function sanitizeRetryMs(value: number | null): number | null {
+  if (value !== null && Number.isFinite(value)) {
+    return Math.max(0, Math.ceil(value));
   }
+  return null;
 }
 
 function canonicalize(value: unknown): unknown {
@@ -139,18 +142,35 @@ export function f7MessageUuid(appId: string, agentId: string, cardId: string, re
   return "f7:" + sha256(JSON.stringify([appId, agentId, cardId, requestId])).slice(0, 40);
 }
 
-/** Creates the isolated in-memory send controller enforcing F7 admission, group checks, dedupe, and rate limits. */
-export function createF7SendController(deps: F7SendControllerDeps): F7SendController {
-  const globalIntervalMs = deps.limits?.globalIntervalMs ?? F7_GLOBAL_INTERVAL_MS;
-  const chatIntervalMs = deps.limits?.chatIntervalMs ?? F7_CHAT_INTERVAL_MS;
-  const resultTtlMs = deps.limits?.resultTtlMs ?? F7_RESULT_TTL_MS;
-  const maxResults = deps.limits?.maxResults ?? F7_MAX_RESULTS;
-
+function createControllerInternal(
+  deps: F7SendControllerDeps,
+  globalIntervalMs: number,
+  chatIntervalMs: number,
+): F7SendController {
   let stopped = false;
+  let lastNowMs = -Infinity;
   let globalNextAt = -Infinity;
   let inFlight: InFlightEntry | null = null;
   const chatLimits = new Map<string, number>();
   const settled = new Map<string, SettledEntry>();
+
+  function readMonotonicMs(): number {
+    const raw = deps.nowMs();
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      throw new Error("Invalid monotonic clock time");
+    }
+    const effective = raw < lastNowMs ? lastNowMs : raw;
+    lastNowMs = effective;
+    return effective;
+  }
+
+  function safeMonotonicMs(fallback: number): number {
+    try {
+      return readMonotonicMs();
+    } catch {
+      return Math.max(lastNowMs, fallback);
+    }
+  }
 
   function fail(code: F7FailureCode, retryAfterMs: number | null = null): F7SendOutput {
     logDiagnostic(code, { op: "f7.send" });
@@ -200,7 +220,13 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
 
       if (session.kind === "not_configured") return fail("NOT_CONFIGURED");
       if (session.kind === "unavailable") return fail("FEISHU_UNAVAILABLE");
-      if (template.appId !== session.appId) return fail("F7_CARD_UNAVAILABLE");
+
+      const pinnedAppId = session.appId;
+      const pinnedGeneration = session.generation;
+      const pinnedSource = session.source;
+      const pinnedCardId = template.id;
+
+      if (template.appId !== pinnedAppId) return fail("F7_CARD_UNAVAILABLE");
 
       const matchedBinding = findExactBinding(session.bindings, template.binding);
       if (!matchedBinding) return fail("F7_CARD_UNAVAILABLE");
@@ -234,7 +260,7 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
         return fail("F7_INVALID_DATA");
       }
 
-      const keyHash = sha256(JSON.stringify([session.appId, call.agentId, template.id, validInput.requestId]));
+      const keyHash = sha256(JSON.stringify([pinnedAppId, call.agentId, pinnedCardId, validInput.requestId]));
       const messageUuid = "f7:" + keyHash.slice(0, 40);
       const canonicalCardJson = JSON.stringify(canonicalize(JSON.parse(serializedCard)));
       const fingerprint = sha256(JSON.stringify([
@@ -246,7 +272,7 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
         canonicalCardJson,
       ]));
 
-      const now = nowMs(deps.clock);
+      const now = readMonotonicMs();
       prune(now);
 
       const cached = settled.get(keyHash);
@@ -260,9 +286,9 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
         return fail("F7_BUSY");
       }
 
-      if (settled.size >= maxResults) return fail("F7_BUSY");
+      if (settled.size >= F7_MAX_RESULTS) return fail("F7_BUSY");
 
-      const chatLimitKey = JSON.stringify([session.appId, bindingSnapshot.chatId]);
+      const chatLimitKey = JSON.stringify([pinnedAppId, bindingSnapshot.chatId]);
       const globalWait = globalNextAt > now ? globalNextAt - now : 0;
       const chatNextAt = chatLimits.get(chatLimitKey) ?? -Infinity;
       const chatWait = chatNextAt > now ? chatNextAt - now : 0;
@@ -273,47 +299,83 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
       globalNextAt = now + globalIntervalMs;
       chatLimits.set(chatLimitKey, now + chatIntervalMs);
 
-      try {
-        let isGroup = false;
-        try {
-          isGroup = await session.source.isCardGroup(bindingSnapshot.chatId);
-        } catch {
-          isGroup = false;
-        }
-
-        // Synchronous guard through POST invocation: zero awaits permitted below before sendCard.
-        if (stopped || call.signal?.aborted) return fail("STOPPED");
+      function validateBeforePost(): F7FailureCode | null {
+        if (stopped || call.signal?.aborted) return "STOPPED";
         const current = deps.readSession();
-        if (current.kind === "stopped") return fail("STOPPED");
-        if (current.kind === "not_configured") return fail("NOT_CONFIGURED");
-        if (current.kind === "unavailable") return fail("FEISHU_UNAVAILABLE");
-        if (current.appId !== session.appId) return fail("F7_CARD_UNAVAILABLE");
-        if (current.generation !== session.generation || current.source !== session.source) return fail("STOPPED");
+        if (current.kind === "stopped") return "STOPPED";
+        if (current.kind === "not_configured") return "NOT_CONFIGURED";
+        if (current.kind === "unavailable") return "FEISHU_UNAVAILABLE";
+        if (current.appId !== pinnedAppId) return "F7_CARD_UNAVAILABLE";
+        if (current.generation !== pinnedGeneration || current.source !== pinnedSource) return "STOPPED";
 
-        const currentCard = deps.getRegistry().cards.find(card => card.id === template.id);
+        const currentCard = deps.getRegistry().cards.find(card => card.id === pinnedCardId);
         if (
           !currentCard ||
-          currentCard.appId !== session.appId ||
+          currentCard.appId !== pinnedAppId ||
           currentCard.binding.agentId !== call.agentId ||
           currentCard.binding.chatId !== bindingSnapshot.chatId ||
           currentCard.binding.boundAt !== bindingSnapshot.boundAt
         ) {
-          return fail("F7_CARD_UNAVAILABLE");
+          return "F7_CARD_UNAVAILABLE";
         }
         const currentBinding = findExactBinding(current.bindings, currentCard.binding);
         if (!currentBinding || !sameFullBinding(currentBinding, bindingSnapshot)) {
-          return fail("F7_CARD_UNAVAILABLE");
+          return "F7_CARD_UNAVAILABLE";
         }
+        return null;
+      }
+
+      try {
+        let isGroup = false;
+        try {
+          isGroup = await pinnedSource.isCardGroup(bindingSnapshot.chatId);
+        } catch {
+          isGroup = false;
+        }
+
+        // Synchronous guard before POST or guarded wire dispatch: zero awaits before starting send.
+        const preFailure = validateBeforePost();
+        if (preFailure !== null) return fail(preFailure);
         if (!isGroup) return fail("F7_GROUP_UNVERIFIED");
 
         let sendResult: SendResult;
-        try {
-          sendResult = await current.source.sendCard(bindingSnapshot.chatId, rendered.card, messageUuid);
-        } catch {
-          sendResult = { kind: "unknown" };
+        if (isGuardedChannelPort(pinnedSource)) {
+          let preSendFailure: F7FailureCode | null = null;
+          const checkPrePost = (): boolean => {
+            const failure = validateBeforePost();
+            if (failure !== null) {
+              preSendFailure = failure;
+              return false;
+            }
+            return true;
+          };
+          const wireOutcome = await pinnedSource.sendF7Card(
+            bindingSnapshot.chatId,
+            rendered.card,
+            messageUuid,
+            checkPrePost,
+          );
+          if (wireOutcome.kind === "cancelled_before_post") {
+            return fail(preSendFailure ?? validateBeforePost() ?? "STOPPED");
+          }
+          if (wireOutcome.kind === "not_dispatched") {
+            const failure = wireOutcome.result;
+            if (failure.kind === "rate_limited") {
+              return fail("FEISHU_RATE_LIMIT", sanitizeRetryMs(failure.retryAfterMs));
+            }
+            if (failure.kind === "rejected") return fail("FEISHU_REJECTED");
+            return fail("FEISHU_UNAVAILABLE");
+          }
+          sendResult = wireOutcome.result;
+        } else {
+          try {
+            sendResult = await pinnedSource.sendCard(bindingSnapshot.chatId, rendered.card, messageUuid);
+          } catch {
+            sendResult = { kind: "unknown" };
+          }
         }
 
-        const settledAt = safeNowMs(deps.clock, now);
+        const settledAt = safeMonotonicMs(now);
         prune(settledAt);
 
         let afterPost: F7SessionSnapshot | null = null;
@@ -327,14 +389,14 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
           Boolean(call.signal?.aborted) ||
           afterPost === null ||
           afterPost.kind !== "ready" ||
-          afterPost.appId !== session.appId ||
-          afterPost.generation !== session.generation ||
-          afterPost.source !== session.source;
+          afterPost.appId !== pinnedAppId ||
+          afterPost.generation !== pinnedGeneration ||
+          afterPost.source !== pinnedSource;
 
         if (invalidated) {
           settled.set(keyHash, {
             fingerprint,
-            expiresAt: settledAt + resultTtlMs,
+            expiresAt: settledAt + F7_RESULT_TTL_MS,
             outcome: { kind: "uncertain" },
           });
           return fail("SEND_UNCERTAIN");
@@ -343,7 +405,7 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
         if (sendResult.kind === "sent" && typeof sendResult.messageId === "string" && sendResult.messageId.length > 0) {
           settled.set(keyHash, {
             fingerprint,
-            expiresAt: settledAt + resultTtlMs,
+            expiresAt: settledAt + F7_RESULT_TTL_MS,
             outcome: { kind: "sent" },
           });
           return { ok: true };
@@ -352,20 +414,17 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
         if (sendResult.kind === "rejected") {
           settled.set(keyHash, {
             fingerprint,
-            expiresAt: settledAt + resultTtlMs,
+            expiresAt: settledAt + F7_RESULT_TTL_MS,
             outcome: { kind: "rejected" },
           });
           return fail("FEISHU_REJECTED");
         }
 
         if (sendResult.kind === "rate_limited") {
-          const retryAfterMs =
-            sendResult.retryAfterMs !== null && Number.isFinite(sendResult.retryAfterMs)
-              ? Math.max(0, Math.ceil(sendResult.retryAfterMs))
-              : null;
+          const retryAfterMs = sanitizeRetryMs(sendResult.retryAfterMs);
           settled.set(keyHash, {
             fingerprint,
-            expiresAt: settledAt + resultTtlMs,
+            expiresAt: settledAt + F7_RESULT_TTL_MS,
             outcome: {
               kind: "rate_limited",
               retryAtMs: retryAfterMs === null ? null : settledAt + retryAfterMs,
@@ -376,7 +435,7 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
 
         settled.set(keyHash, {
           fingerprint,
-          expiresAt: settledAt + resultTtlMs,
+          expiresAt: settledAt + F7_RESULT_TTL_MS,
           outcome: { kind: "uncertain" },
         });
         return fail("SEND_UNCERTAIN");
@@ -401,4 +460,21 @@ export function createF7SendController(deps: F7SendControllerDeps): F7SendContro
   }
 
   return { send, stop, counts };
+}
+
+/** Creates the isolated in-memory send controller enforcing fixed F7 admission, group checks, dedupe, and rate limits. */
+export function createF7SendController(deps: F7SendControllerDeps): F7SendController {
+  return createControllerInternal(deps, F7_GLOBAL_INTERVAL_MS, F7_CHAT_INTERVAL_MS);
+}
+
+/** Test-only constructor allowing shorter rate intervals while keeping contract TTL and capacity fixed. */
+export function createF7SendControllerForTest(
+  deps: F7SendControllerDeps,
+  intervals?: { globalIntervalMs?: number; chatIntervalMs?: number },
+): F7SendController {
+  return createControllerInternal(
+    deps,
+    sanitizeInterval(intervals?.globalIntervalMs, F7_GLOBAL_INTERVAL_MS),
+    sanitizeInterval(intervals?.chatIntervalMs, F7_CHAT_INTERVAL_MS),
+  );
 }
