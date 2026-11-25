@@ -72,10 +72,10 @@ async function selfTest() {
       assert.throws(() => driver.guardLiveBaseline(baseline, after), baselineChanged);
     }],
     ["F8c-R1-05 redaction ignores case and accepts either path separator", () => {
-      const env = { USERPROFILE: "C:\\Users\\F8.Test", COMPUTERNAME: "F8-Host" };
+      const env = { USERPROFILE: "C:\\Profiles\\F8.Test", COMPUTERNAME: "F8-Host" };
       assert.equal(
-        driver.redact("c:/users/F8.TEST/out C:\\USERS\\f8.test\\out c:/Users\\F8.Test/out f8-HOST C:/Users/F8XTest/out", env),
-        "%USERPROFILE%/out %USERPROFILE%\\out %USERPROFILE%/out %COMPUTERNAME% C:/Users/F8XTest/out",
+        driver.redact("c:/profiles/F8.TEST/out C:\\PROFILES\\f8.test\\out c:/Profiles\\F8.Test/out f8-HOST C:/Profiles/F8XTest/out", env),
+        "%USERPROFILE%/out %USERPROFILE%\\out %USERPROFILE%/out %COMPUTERNAME% C:/Profiles/F8XTest/out",
       );
     }],
   ];
