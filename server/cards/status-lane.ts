@@ -12,7 +12,7 @@ import { createRateLimiter, type RateLimiter } from "./rate-gate.ts";
 import { createStatusImages } from "./status-images.ts";
 
 const DIAG_COOLDOWN_MS = 300_000;
-const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "failed"]);
+const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "cancelled", "failed"]);
 
 function sameView(a: CardView | null, b: CardView | null): boolean {
   if (a === null || b === null) return a === b;
@@ -103,7 +103,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const job = snapshot.jobs.find(j => j.id === jobId);
     if (!job) return null;
     const forAgent = core.resumable(snapshot)
-      .filter(j => j.agentId === job.agentId)
+      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const idx = forAgent.findIndex(j => j.id === job.id);
     const ahead = idx > 0;

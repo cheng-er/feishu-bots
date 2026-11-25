@@ -360,7 +360,8 @@ export function createRuntime(deps: Dependencies) {
     const data = loaded ? store.get() : null;
     const currentCode = state === "running" && port?.connected
       ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
-    return { state, code: currentCode, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
+    return { state, code: currentCode, bindings: data?.bindings.length ?? 0,
+      pendingJobs: data ? core.resumable(data).filter(job => job.stoppedAt === undefined).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
     if (!live) { waitingAgents.add(agent); return; }
@@ -376,7 +377,7 @@ export function createRuntime(deps: Dependencies) {
     let delay = 0;
     try {
       while (live && generation === token) {
-        const job = core.resumable(store.get()).filter(j => j.agentId === agent)
+        const job = core.resumable(store.get()).filter(j => j.agentId === agent && j.stoppedAt === undefined)
           .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
         if (!job) break;
         delay = await step(job, token);
@@ -393,7 +394,7 @@ export function createRuntime(deps: Dependencies) {
     } finally {
       if (generation === token) {
         workers.delete(agent);
-        if (live && core.resumable(store.get()).some(j => j.agentId === agent)) schedule(agent, delay);
+        if (live && core.resumable(store.get()).some(j => j.agentId === agent && j.stoppedAt === undefined)) schedule(agent, delay);
       }
     }
   }
@@ -404,7 +405,7 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       await store.update(draft => {
         const index = draft.jobs.findIndex(j => j.id === job.id);
-        if (index >= 0) draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+        if (index >= 0) draft.jobs[index] = { ...next, stoppedAt: draft.jobs[index].stoppedAt, card: draft.jobs[index].card };
       });
       if (generation === token) {
         if (next.reply !== null) {
@@ -437,6 +438,7 @@ export function createRuntime(deps: Dependencies) {
       if (!core.dueReplies(store.get(), now).some(j => j.id === job.id)) return Date.parse(job.reply.nextAt) - Date.parse(now);
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
+      if (store.get().jobs.find(j => j.id === job.id)?.stoppedAt !== undefined) return 0;
       const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i));
       await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
       return 0;
@@ -570,6 +572,7 @@ export function createRuntime(deps: Dependencies) {
     if (generation !== token) return 0;
     code = null;
     replyFailures.delete(job.id);
+    if (store.get().jobs.find(j => j.id === job.id)?.stoppedAt !== undefined) return 0;
     const lane = approvalLane;
     if (reply.kind === "pending") {
       if (lane && hasActiveApprovals(job.agentId)) {
@@ -804,7 +807,21 @@ export function createRuntime(deps: Dependencies) {
       } : {}),
       cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
     };
-    void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })
+    void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent,
+      onStopped: async stopped => {
+        let marked = false;
+        await store.update(draft => {
+          const target = draft.jobs.find(j => j.id === stopped.id);
+          if (!target || target.stoppedAt !== undefined) return;
+          target.stoppedAt = clock.now();
+          marked = true;
+        });
+        if (!marked || !stillCurrent()) return;
+        progressMap.delete(stopped.id);
+        previewReader?.unwatch(stopped.id);
+        statusLane?.kick(stopped.id);
+      },
+    })
       .then(result => {
         if (!stillCurrent()) return;
         whenLive(token, active =>
@@ -998,7 +1015,9 @@ export function createRuntime(deps: Dependencies) {
       await f6.onSessionStart(token, store, cred?.appId ?? null);
       if (generation !== token) return;
       if (!cred) { state = "not_configured"; return; }
-      for (const job of core.resumable(store.get())) waitingAgents.add(job.agentId);
+      for (const job of core.resumable(store.get())) {
+        if (job.stoppedAt === undefined) waitingAgents.add(job.agentId);
+      }
       failure = "PASEO_UNAVAILABLE";
       const connection = await connectWithRetry(session.signal);
       if (generation !== token) { await connection.close(); return; }

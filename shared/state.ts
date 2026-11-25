@@ -34,10 +34,10 @@ export const ReplySchema = z
   })
   .strict();
 
-// F3: one status-card view. endedAt is set only for the final kinds (done, stopped, failed).
+// F3: one status-card view. endedAt is set only for the final kinds (done, stopped, cancelled, failed).
 export const CardViewSchema = z
   .object({
-    kind: z.enum(["queued", "thinking", "tool", "writing", "waiting", "done", "stopped", "failed"]),
+    kind: z.enum(["queued", "thinking", "tool", "writing", "waiting", "done", "stopped", "cancelled", "failed"]),
     endedAt: isoTime.nullable(),
   })
   .strict();
@@ -111,6 +111,8 @@ export const JobSchema = z
     after: z.object({ epoch: z.string().max(128), seq: z.number().int().min(0) }).strict().nullable(),
     reply: ReplySchema.nullable(),
     card: StatusCardSchema.nullable().default(null),
+    // G2b: set when a stop command confirmed this job's turn stopped. Optional so older states load.
+    stoppedAt: isoTime.optional(),
     // G1: absent for text messages and for entries written before media support.
     media: JobMediaSchema.nullable().optional(),
   })

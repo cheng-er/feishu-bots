@@ -92,7 +92,9 @@ export function stopCandidates(binding: Binding, jobs: readonly Job[]): Job[] {
   return jobs.filter(job => {
     if (job.chatId !== binding.chatId || job.agentId !== binding.agentId) return false;
     if (job.dispatch !== "sending" && job.dispatch !== "sent") return false;
-    if (job.reply !== null || job.after === null) return false;
+    // A queued final reply is still stoppable; sent or failed replies are settled.
+    if (job.reply !== null && job.reply.state !== "pending") return false;
+    if (job.after === null) return false;
     const createdAt = Date.parse(job.createdAt);
     return Number.isFinite(createdAt) && createdAt >= boundAt;
   }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
@@ -157,6 +159,8 @@ export async function executeStop(input: {
   signal?: AbortSignal;
   stillCurrent: () => boolean;
   timeouts?: Partial<typeof DEFAULT_TIMEOUTS>;
+  // G2b: called only after the host has positively confirmed this job's turn stopped.
+  onStopped?: (job: Job) => void | Promise<void>;
 }): Promise<StopResult> {
   const timeouts = { ...DEFAULT_TIMEOUTS, ...input.timeouts };
   const { binding, agent, signal, stillCurrent } = input;
@@ -199,6 +203,18 @@ export async function executeStop(input: {
     return decision.result;
   }
 
+  // G2b: only a positively confirmed stop reports its job to the caller. The cancel
+  // path names the job directly; an idle "done" uses the newest attributed turn.
+  const stoppedJob = (): Job | null => {
+    if (decision.kind === "cancel") return decision.job;
+    return stopCandidates(binding, input.jobs).find(job => turnIds.get(job.id) != null) ?? null;
+  };
+  const confirmStopped = async (): Promise<StopResult> => {
+    const job = stoppedJob();
+    if (job !== null && input.onStopped) await input.onStopped(job);
+    return "stopDone";
+  };
+
   // Refresh after attribution before confirming completion or checking whether cancel is safe.
   let current: StopSnapshot | null;
   try {
@@ -208,10 +224,10 @@ export async function executeStop(input: {
   }
   if (!stillCurrent()) return "stopChanged";
   if (!current || current.archived) return "stopUncertain";
-  if (!current.busy) return "stopDone";
+  if (!current.busy) return confirmStopped();
   if (decision.kind === "result") {
     const liveTurn = current.activeTurnId;
-    return liveTurn !== null && ![...turnIds.values()].includes(liveTurn) ? "stopDone" : "stopUncertain";
+    return liveTurn !== null && ![...turnIds.values()].includes(liveTurn) ? confirmStopped() : "stopUncertain";
   }
   if (current.activeTurnId !== decision.turnId) return "stopChanged";
 
@@ -247,9 +263,9 @@ export async function executeStop(input: {
       if (!stillCurrent()) return "stopChanged";
       const live = outcome.value;
       if (!live) return "stopUncertain";
-      if (!live.busy) return "stopDone";
+      if (!live.busy) return confirmStopped();
       // A different live turn is the documented check-to-host race; it is not cancelled here.
-      if (live.activeTurnId !== null && live.activeTurnId !== decision.turnId) return "stopDone";
+      if (live.activeTurnId !== null && live.activeTurnId !== decision.turnId) return confirmStopped();
       // Running with no turn id (or still the checked turn) is not proof that this turn stopped.
       const pollAbort = new AbortController();
       const pollSignal = signal ? AbortSignal.any([signal, pollAbort.signal]) : pollAbort.signal;

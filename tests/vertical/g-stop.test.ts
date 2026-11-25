@@ -362,10 +362,13 @@ test("G2-04 stop stays inside its binding and leaves another group's turn alone"
   assert.equal(state.approvals.length, 1);
   assert.deepEqual(state.jobs.map(job => job.id), ["m_active"]);
 
-  // The stopped job still settles through the normal polling path, then the next job proceeds.
+  // The stopped job ends immediately: no final reply is posted, and the next job proceeds.
   f.port.finalReplyResult = { kind: "reply", text: "interrupted" };
   f.clock.advance(2000);
-  await f.waitFor(() => f.lark.sent.some(row => row.uuid === "m_active:0"), "stopped job settles");
+  await delay(30);
+  assert.equal(f.lark.sent.some(row => row.uuid === "m_active:0"), false,
+    "a stopped job must not post a final reply");
+  assert.ok((await f.state()).jobs.find(job => job.id === "m_active")?.stoppedAt);
   await f.message("m_next", "next");
   f.clock.advance(0);
   await f.waitFor(() => f.port.sends.some(row => row.key === "m_next"), "next job sends");

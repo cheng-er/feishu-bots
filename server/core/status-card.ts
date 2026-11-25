@@ -2,7 +2,7 @@ import type { CardView, Job, StatusCard } from "../../shared/state.ts";
 import type { AgentProgress, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
 
-const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "failed"]);
+const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "cancelled", "failed"]);
 const ACTIVE_KINDS = new Set<CardView["kind"]>(["thinking", "tool", "writing", "waiting"]);
 
 function isFinal(kind: CardView["kind"]): boolean {
@@ -14,6 +14,8 @@ function isActive(kind: CardView["kind"]): boolean {
 }
 
 export function desiredView(job: Job, ctx: { ahead: boolean; progress: AgentProgress | null; now: string }): CardView {
+  // G2b: a confirmed stop is terminal and wins over any earlier shown view.
+  if (job.stoppedAt !== undefined) return { kind: "cancelled", endedAt: job.stoppedAt };
   const shown = job.card?.shown ?? null;
   if (shown !== null && isFinal(shown.kind)) return shown;
   if (job.reply !== null) {
@@ -38,7 +40,7 @@ export function desiredView(job: Job, ctx: { ahead: boolean; progress: AgentProg
 
 export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWorking" | "cardThinking" |
   "cardTool" | "cardWriting" | "cardWaiting" | "cardWaitingDetail" | "cardDone" | "cardStopped" |
-  "cardFailed", string>;
+  "cardCancelled" | "cardFailed", string>;
 
 export function cardTime(iso: string, timeZone?: string): string {
   const time = Date.parse(iso);
@@ -48,7 +50,7 @@ export function cardTime(iso: string, timeZone?: string): string {
 
 export function badgeFor(kind: CardView["kind"]): "done" | "stopped" | "error" | null {
   if (kind === "done") return "done";
-  if (kind === "stopped") return "stopped";
+  if (kind === "stopped" || kind === "cancelled") return "stopped";
   if (kind === "failed") return "error";
   return null;
 }
@@ -90,8 +92,11 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
     return { schema: "2.0", config, body };
   }
   if (view.endedAt === null) throw new Error("INVALID_VIEW");
-  const label = view.kind === "done" ? opts.texts.cardDone : view.kind === "stopped" ? opts.texts.cardStopped : opts.texts.cardFailed;
-  const icon = view.kind === "done" ? "✓" : view.kind === "stopped" ? "■" : "✕";
+  const label = view.kind === "done" ? opts.texts.cardDone
+    : view.kind === "stopped" ? opts.texts.cardStopped
+    : view.kind === "cancelled" ? opts.texts.cardCancelled
+    : opts.texts.cardFailed;
+  const icon = view.kind === "done" ? "✓" : view.kind === "failed" ? "✕" : "■";
   const badgeKey = opts.badgeKey ?? "";
   const iconElement = badgeKey !== "" ? img(badgeKey, label) : plain(icon);
   const body: { padding: string; elements: object[] } = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
@@ -104,7 +109,8 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
         ] },
       ] },
     ] }] };
-  if (entity && view.kind === "stopped" && typeof opts.body === "string" && opts.body.trim() !== "") {
+  if (entity && (view.kind === "stopped" || view.kind === "cancelled") &&
+      typeof opts.body === "string" && opts.body.trim() !== "") {
     body.elements.push(bodyMarkdown(opts.body));
   }
   return { schema: "2.0", config, body };
