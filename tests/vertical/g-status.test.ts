@@ -147,8 +147,10 @@ test("G7-S06 two 状态 inside ten seconds answer once, the tenth second answers
 test("G7-S07 replaying the same message ID answers once", async t => {
   const f = await fixture(t);
   const raw = statusEvent("st7");
+  f.setMonotonic(0);
   await f.emit(raw);
   await f.until(() => f.summaries().length === 1, "summary");
+  f.setMonotonic(20_000);
   await f.emit(raw);
   await f.settle();
   assert.equal(f.summaries().length, 1);
@@ -195,6 +197,21 @@ test("G7-S09 a refresh over two seconds does not hold the summary", async t => {
   f.clock.advance(1000);
   await tick();
   assert.equal(f.summaries().length, 1);
+});
+
+test("G7-S13 two bound groups each answer within ten seconds", async t => {
+  const f = await fixture(t);
+  f.setMonotonic(0);
+  await f.emit(statusEvent("st13a", "@_bot 状态", "owner", "chat"));
+  await f.until(() => f.summaries().length === 1, "first group");
+  f.setMonotonic(1000);
+  await f.emit(statusEvent("st13b", "@_bot 状态", "owner", "other"));
+  await f.until(() => f.summaries().length === 2, "second group");
+  assert.deepEqual(f.summaries().map(item => item.chatId), ["chat", "other"]);
+  f.setMonotonic(1500);
+  await f.emit(statusEvent("st13c", "@_bot 状态", "owner", "chat"));
+  await f.settle();
+  assert.equal(f.summaries().length, 2);
 });
 
 test("G7-S14 ordinary messages and their inbox cards work around a summary", async t => {
