@@ -25,6 +25,7 @@ import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
+import type { F7SessionSnapshot } from "./f7/send.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -65,6 +66,7 @@ export function createRuntime(deps: Dependencies) {
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
+  let channelAppId: string | undefined;
   let port: Port | undefined;
   let generation = 0;
   let session = new AbortController();
@@ -95,6 +97,17 @@ export function createRuntime(deps: Dependencies) {
     isStopping: () => !!stopping,
     hasChannel: () => !!channel,
   });
+
+  function readF7Session(): F7SessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId) {
+      return { kind: "unavailable" };
+    }
+    return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
+  }
 
   function hasActiveApprovals(agentId: string): boolean {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
@@ -574,6 +587,7 @@ export function createRuntime(deps: Dependencies) {
       const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps());
       if (generation !== token) return;
       channel = source;
+      channelAppId = cred.appId;
       groups = chatNames(source, clock);
       accepting = true;
       notices = createNotices(source, clock, () => live && token === generation, texts);
@@ -732,6 +746,7 @@ export function createRuntime(deps: Dependencies) {
     replyFailures.clear();
     waitingAgents.clear();
     channel = undefined;
+    channelAppId = undefined;
     port = undefined;
     startup = undefined;
     state = "stopped";
@@ -822,7 +837,7 @@ export function createRuntime(deps: Dependencies) {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, start, stop, dispose };
+  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;

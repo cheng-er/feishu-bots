@@ -6,6 +6,7 @@ import { dirname } from "node:path";
 import { createRuntime } from "./server/runtime.ts";
 import { dataRoot } from "./server/store/paths.ts";
 import { logDiagnostic } from "./server/diag/log.ts";
+import { createF7AgentTool } from "./server/f7/agent-tool.ts";
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
@@ -15,6 +16,32 @@ export default function contribute(server: PluginServerContext) {
   const unregisterPairing = registerPairing(server, runtime.pairing);
   const unregisterCredentials = registerCredentials(server, runtime.credentials);
   const unregisterF6 = registerF6(server, runtime.f6);
+  const f7 = createF7AgentTool(root, runtime.readF7Session, runtime.locale);
+  let unregisterF7: (() => void) | undefined;
+  try {
+    unregisterF7 = server.addHook("agent.open.before", async ({ request }, { signal }) => {
+      if (!signal.aborted && request.purpose === "interactive" && request.background === false &&
+          f7.approved(request.agentId)) {
+        return { ...request, tools: [...request.tools, f7.tool] };
+      }
+    });
+  } catch {
+    f7.stop();
+    logDiagnostic("INTERNAL", { operation: "f7.register" });
+  }
   void runtime.start().catch(() => logDiagnostic("INTERNAL"));
-  return () => { unregisterAgents(); unregister(); unregisterPairing(); unregisterCredentials(); unregisterF6(); return runtime.dispose(); };
+  return () => {
+    f7.stop();
+    try {
+      unregisterF7?.();
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "f7.unregister" });
+    }
+    unregisterAgents();
+    unregister();
+    unregisterPairing();
+    unregisterCredentials();
+    unregisterF6();
+    return runtime.dispose();
+  };
 }
