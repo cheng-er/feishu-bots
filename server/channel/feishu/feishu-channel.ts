@@ -50,6 +50,10 @@ const F7_REQUEST_GUARD = Symbol("f7RequestGuard");
 const STOP_REQUEST_GUARD_MISSING = Symbol("stopRequestGuardMissing");
 const stopGuardedClients = new WeakSet<ClientLike>();
 
+type GuardedWrite<T> =
+  | { kind: "cancelled_before_post" }
+  | { kind: "dispatched"; result: T };
+
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
   im: { v1: {
@@ -85,7 +89,7 @@ interface ClientLike {
       }): Promise<unknown>;
       patch(options: {
         path: { message_id: string };
-        data: { content: string };
+        data: { content: string; [F7_REQUEST_GUARD]?: () => boolean };
       }): Promise<unknown>;
     };
     messageResource: {
@@ -100,11 +104,11 @@ interface ClientLike {
       }): Promise<unknown>;
     };
     pin?: {
-      create?(options: { data: { message_id: string } }): Promise<unknown>;
+      create?(options: { data: { message_id: string; [F7_REQUEST_GUARD]?: () => boolean } }): Promise<unknown>;
       list?(options: {
         params: { chat_id: string; page_size: number; page_token?: string };
       }): Promise<unknown>;
-      delete?(options: { path: { message_id: string } }): Promise<unknown>;
+      delete?(options: { path: { message_id: string }; data: { [F7_REQUEST_GUARD]: () => boolean } }): Promise<unknown>;
     };
     file: {
       create(options: {
@@ -170,7 +174,9 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       }
       return body;
     }];
-    const guarded = { ...opts, maxRedirects: 0, transformRequest };
+    // Pin DELETE carries the guard through the SDK's data field but has no wire body.
+    const guarded = { ...opts, data: opts.method === "DELETE" && Object.keys(data).length === 0 ? undefined : data,
+      maxRedirects: 0, transformRequest };
     return http.request(guarded);
   };
   const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
@@ -813,24 +819,31 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     card: object,
     uuid: string,
     beforePost: () => boolean,
-  ): Promise<
-    | { kind: "cancelled_before_post" }
-    | { kind: "dispatched"; result: SendResult }
-  > {
-    if (this.#requests.signal.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+  ): Promise<GuardedWrite<SendResult>> {
+    return this.#guardedWrite("follow.card", beforePost,
+      client => this.#postCard(client, chatId, card, uuid, beforePost), classifyFailure);
+  }
+
+  async #guardedWrite<T>(
+    operation: string,
+    beforeWrite: () => boolean,
+    write: (client: ClientLike) => Promise<T>,
+    onFailure: (error: unknown, now: () => number) => T,
+  ): Promise<GuardedWrite<T>> {
+    if (this.#requests.signal.aborted || !beforeWrite()) return { kind: "cancelled_before_post" };
     const client = this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt");
     const missingGuard = () => {
-      logDiagnostic("SEND_UNCERTAIN", { operation: "follow.card", reason: "wire_guard_unavailable" });
+      logDiagnostic("SEND_UNCERTAIN", { operation, reason: "wire_guard_unavailable" });
       return { kind: "cancelled_before_post" } as const;
     };
     if (!stopGuardedClients.has(client)) return missingGuard();
     try {
-      const result = await this.#postCard(client, chatId, card, uuid, beforePost);
+      const result = await write(client);
       return { kind: "dispatched", result };
     } catch (error) {
       if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
-      return { kind: "dispatched", result: classifyFailure(error, this.#deps.now ?? Date.now) };
+      return { kind: "dispatched", result: onFailure(error, this.#deps.now ?? Date.now) };
     }
   }
 
@@ -888,14 +901,24 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   async patchCard(messageId: string, card: object): Promise<SendResult> {
     const now = this.#deps.now ?? Date.now;
     try {
-      const result = await this.#status().im.v1.message.patch({
-        path: { message_id: messageId },
-        data: { content: JSON.stringify(card) },
-      });
-      return classify(result, false, now, messageId);
+      return await this.#patchCard(this.#status(), messageId, card);
     } catch (error) {
       return rateLimitResult(error, now) ?? { kind: "unknown" };
     }
+  }
+
+  async patchGuardedCard(messageId: string, card: object, beforeWrite: () => boolean): Promise<GuardedWrite<SendResult>> {
+    return this.#guardedWrite<SendResult>("g4.patch", beforeWrite,
+      client => this.#patchCard(client, messageId, card, beforeWrite),
+      (error, now) => rateLimitResult(error, now) ?? { kind: "unknown" });
+  }
+
+  async #patchCard(client: ClientLike, messageId: string, card: object, beforeWrite?: () => boolean): Promise<SendResult> {
+    const result = await client.im.v1.message.patch({
+      path: { message_id: messageId },
+      data: { content: JSON.stringify(card), ...(beforeWrite ? { [F7_REQUEST_GUARD]: beforeWrite } : {}) },
+    });
+    return classify(result, false, this.#deps.now ?? Date.now, messageId);
   }
 
   /** Lists every pin in the chat in order; an incomplete or malformed page list fails closed. */
@@ -956,26 +979,17 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     return { kind: "unknown" };
   }
 
-  async pinMessage(messageId: string): Promise<CardkitResult> {
-    const now = this.#deps.now ?? Date.now;
-    const api = this.#status().im.v1.pin;
-    if (!api?.create) return { kind: "unknown" };
-    try {
-      return classifyCardkit(await api.create({ data: { message_id: messageId } }), false, now);
-    } catch (error) {
-      return cardkitFailure(error, now);
-    }
-  }
-
-  async unpinMessage(messageId: string): Promise<CardkitResult> {
-    const now = this.#deps.now ?? Date.now;
-    const api = this.#status().im.v1.pin;
-    if (!api?.delete) return { kind: "unknown" };
-    try {
-      return classifyCardkit(await api.delete({ path: { message_id: messageId } }), false, now);
-    } catch (error) {
-      return cardkitFailure(error, now);
-    }
+  async writeGuardedPin(
+    operation: "create" | "delete", messageId: string, beforeWrite: () => boolean,
+  ): Promise<GuardedWrite<CardkitResult>> {
+    return this.#guardedWrite<CardkitResult>(`g4.pin.${operation}`, beforeWrite, async client => {
+      const api = client.im.v1.pin;
+      const data = { [F7_REQUEST_GUARD]: beforeWrite };
+      const response = operation === "create"
+        ? await api?.create?.({ data: { ...data, message_id: messageId } })
+        : await api?.delete?.({ path: { message_id: messageId }, data });
+      return classifyCardkit(response, false, this.#deps.now ?? Date.now);
+    }, cardkitFailure);
   }
 
   async uploadImage(bytes: Uint8Array, _name: string): Promise<string | null> {

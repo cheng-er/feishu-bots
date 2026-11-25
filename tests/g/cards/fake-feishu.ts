@@ -1,4 +1,6 @@
-import type { FeishuDeps } from "../../../server/channel/feishu/feishu-channel.ts";
+import axios, { type InternalAxiosRequestConfig } from "axios";
+import { createFeishuDeps, type FeishuDeps } from "../../../server/channel/feishu/feishu-channel.ts";
+import type { LarkModule } from "../../../server/channel/feishu/runtime-loader.ts";
 import type { FakeClock } from "../../fakes/fake-clock.ts";
 
 type Handler = (raw: unknown) => Promise<unknown>;
@@ -8,16 +10,39 @@ export class FakeG4Feishu {
   readonly patched: { messageId: string; card: any }[] = [];
   readonly pinOps: ("list" | "create" | "delete")[] = [];
   readonly pins = new Map<string, Set<string>>();
-  sendGate?: Promise<void>;
-  sendError?: unknown;
-  patchResults: unknown[] = [];
   readonly handlers?: Record<string, Handler>;
   private currentChat = "";
   private messageCount = 0;
   private readonly clock?: FakeClock;
+  private readonly guarded: FeishuDeps;
 
-  constructor(clock?: FakeClock) {
+  constructor(clock: FakeClock, sdk: LarkModule) {
     this.clock = clock;
+    const http = axios.create({ adapter: async config => ({
+      status: 200, statusText: "OK", headers: {}, config, data: await this.dispatch(config),
+    }) });
+    http.interceptors.response.use(response => response.data);
+    this.guarded = createFeishuDeps({ ...sdk, defaultHttpInstance: http });
+  }
+
+  private async dispatch(config: InternalAxiosRequestConfig) {
+    const url = config.url ?? "";
+    if (url.includes("/auth/")) return { code: 0, tenant_access_token: "fixture-token", expire: 7200 };
+    const { message, pin } = this.client().im.v1;
+    if (config.method === "post" && url.endsWith("/im/v1/messages")) {
+      return message.create({ data: JSON.parse(config.data) });
+    }
+    if (config.method === "post" && url.endsWith("/im/v1/pins")) {
+      return pin.create({ data: JSON.parse(config.data) });
+    }
+    const id = url.split("/").at(-1)!;
+    if (config.method === "patch" && url.includes("/im/v1/messages/")) {
+      return message.patch({ path: { message_id: id }, data: JSON.parse(config.data) });
+    }
+    if (config.method === "delete" && url.includes("/im/v1/pins/")) {
+      return pin.delete({ path: { message_id: id } });
+    }
+    throw new Error("Unexpected guarded fixture request");
   }
 
   private chatPins(chatId: string): Set<string> {
@@ -44,14 +69,12 @@ export class FakeG4Feishu {
             create: async ({ data }: { data: { receive_id: string; content: string; uuid: string } }) => {
               fake.currentChat = data.receive_id;
               fake.sent.push({ chatId: data.receive_id, card: JSON.parse(data.content), uuid: data.uuid });
-              if (fake.sendGate) await fake.sendGate;
-              if (fake.sendError !== undefined) throw fake.sendError;
               fake.messageCount++;
               return { code: 0, data: { message_id: `om_${fake.messageCount}` } };
             },
             patch: async ({ path, data }: { path: { message_id: string }; data: { content: string } }) => {
               fake.patched.push({ messageId: path.message_id, card: JSON.parse(data.content) });
-              return fake.patchResults.length ? fake.patchResults.shift() : { code: 0, data: {} };
+              return { code: 0, data: {} };
             },
           },
           image: { create: async () => ({ code: 0, data: { image_key: "img" } }) },
@@ -97,7 +120,9 @@ export class FakeG4Feishu {
   }
 
   readonly deps: FeishuDeps = {
-    createClient: () => this.client() as never,
+    createClient: (cred, signal, purpose) => purpose === "stopReceipt"
+      ? this.guarded.createClient(cred, signal, purpose)
+      : this.client() as never,
     createDispatcher: () => ({
       register: (handlers: Record<string, Handler>) => {
         this.handlers = handlers;

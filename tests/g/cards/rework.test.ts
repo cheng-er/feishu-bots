@@ -156,21 +156,23 @@ test("G4-R05 a rate-limited detail click reports busy instead of opening", async
   assert.equal(h.sender.sends.length, 1);
 });
 
-test("G4-R06 a retry after an unknown send reuses the frozen card and token", async () => {
+test("G4-R06 a newer revision leaves the frozen unknown send available for reconciliation", async () => {
   const h = harness();
   await h.controller.deliver(roadmapEvent(1), signal);
   h.sender.sendOutcomes.push({ kind: "unknown" });
   await command(h);
   const intent = (h.store.state.gCardSends ?? [])[0];
   assert.ok(intent);
-  assert.equal(typeof (intent as any).card, "string", "intent freezes the rendered card");
+  assert.equal(typeof intent.card, "string", "intent freezes the rendered card");
   await h.controller.deliver(changed(2), signal);
   const next = h.restart();
   await command(h, next);
-  const retry = h.sender.sends.at(-1)!;
-  assert.equal(retry.uuid, intent.uuid);
-  assert.equal(JSON.stringify(retry.card), (intent as any).card);
-  assert.equal(buttonValue(retry.card).x, (intent as any).token);
+  assert.equal(h.sender.sends.length, 1);
+  const [first] = h.sender.sends;
+  assert.equal(first.uuid, intent.uuid);
+  assert.equal(JSON.stringify(first.card), intent.card);
+  assert.equal(buttonValue(first.card).x, intent.token);
+  assert.deepEqual(h.store.state.gCardSends, [intent]);
 });
 
 test("G4-R07 stale data after eviction never lowers the instance version", async () => {
@@ -257,6 +259,11 @@ test("G4-R11 F7 and G4 share one App send admission", async () => {
         sends.push(uuid);
         await sleep(30);
         return { kind: "sent" as const, messageId: `om_${sends.length}` };
+      },
+      sendGuardedCard: async (_chat: string, _card: object, uuid: string, guard: () => boolean) => {
+        assert.ok(guard(), "authorized request");
+        sends.push(uuid);
+        return { kind: "dispatched" as const, result: { kind: "sent" as const, messageId: "om_g4" } };
       },
     },
   };

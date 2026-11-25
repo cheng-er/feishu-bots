@@ -256,9 +256,9 @@ test("G4-06 a non-Error port throw settles as unknown and keeps the send intent"
   delete (h.sender as { send?: unknown }).send;
   h.advance(60_000);
   await command(h);
-  assert.equal(h.sender.sends.at(-1)!.uuid, intent.uuid, "the explicit retry reuses the recorded UUID");
-  assert.equal((h.store.state.gCardInstances ?? []).length, 1);
-  assert.equal((h.store.state.gCardSends ?? []).length, 0);
+  assert.equal(h.sender.sends.length, 0, "the explicit command does not repeat an unknown POST");
+  assert.equal((h.store.state.gCardInstances ?? []).length, 0);
+  assert.deepEqual(h.store.state.gCardSends, [intent]);
 });
 
 test("G4-06 ignores events after rebinding or changing the app", async () => {
@@ -305,7 +305,7 @@ test("G4-07 pins only after a full list, confirms the new pin, then removes only
   h.advance(60_000);
   h.sender.resetCalls();
   await command(h);
-  assert.deepEqual(h.sender.calls, ["list", "send", "list", "pin", "list", "unpin", "unpin"]);
+  assert.deepEqual(h.sender.calls, ["list", "send", "list", "pin", "list", "list", "unpin", "list", "unpin"]);
   assert.deepEqual([...h.sender.unpinCalls].sort(), ["om_old", first.messageId!].sort());
   const replacement = (h.store.state.gCardInstances ?? [])[0];
   assert.notEqual(replacement.messageId, first.messageId);

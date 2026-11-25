@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
@@ -51,7 +52,7 @@ async function setup(t: TestContext) {
 
   const clock = new FakeClock();
   const paseo = new FakePaseo(clock);
-  const feishu = new FakeG4Feishu(clock);
+  const feishu = new FakeG4Feishu(clock, await loadLark());
   const settings = new FakeSettings();
   let monotonic = 0;
   t.mock.method(performance, "now", () => monotonic);

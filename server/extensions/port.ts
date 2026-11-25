@@ -16,29 +16,19 @@ export type GCardPinList =
   | { kind: "unknown" };
 
 export interface GCardChannelPort extends F7ChannelPort {
-  patchCard(messageId: string, card: object): Promise<SendResult>;
+  patchGuardedCard(messageId: string, card: object, beforeWrite: () => boolean): Promise<GCardWireOutcome<SendResult>>;
   listPins(chatId: string): Promise<GCardPinList>;
-  pinMessage(messageId: string): Promise<CardkitResult>;
-  unpinMessage(messageId: string): Promise<CardkitResult>;
+  writeGuardedPin(operation: "create" | "delete", messageId: string, beforeWrite: () => boolean):
+    Promise<GCardWireOutcome<CardkitResult>>;
 }
 
 export function isGCardChannelPort(source: F7ChannelPort): source is GCardChannelPort {
   const candidate = source as Partial<GCardChannelPort>;
-  return typeof candidate.patchCard === "function" &&
+  return typeof candidate.patchGuardedCard === "function" &&
     typeof candidate.listPins === "function" &&
-    typeof candidate.pinMessage === "function" &&
-    typeof candidate.unpinMessage === "function";
+    typeof candidate.writeGuardedPin === "function";
 }
 
-export type GCardWireOutcome =
+export type GCardWireOutcome<T> =
   | { kind: "cancelled_before_post" }
-  | { kind: "not_dispatched"; result: SendResult }
-  | { kind: "dispatched"; result: SendResult };
-
-export type GuardedGCardChannel = GCardChannelPort & {
-  sendF7Card(chatId: string, card: object, uuid: string, beforePost: () => boolean): Promise<GCardWireOutcome>;
-};
-
-export function isGuardedGCardChannel(source: F7ChannelPort): source is GuardedGCardChannel {
-  return typeof (source as Partial<GuardedGCardChannel>).sendF7Card === "function";
-}
+  | { kind: "dispatched"; result: T };

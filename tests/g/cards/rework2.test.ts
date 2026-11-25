@@ -112,7 +112,7 @@ test("G4-V01 detail POST rechecks the current template at the final synchronous 
       posts.push(uuid);
       return { kind: "sent" as const, messageId: "om_detail" };
     },
-    sendF7Card: async (_chat: string, _card: object, uuid: string, beforePost: () => boolean) => {
+    sendGuardedCard: async (_chat: string, _card: object, uuid: string, beforePost: () => boolean) => {
       if (!beforePost()) return { kind: "cancelled_before_post" as const };
       posts.push(uuid);
       return { kind: "dispatched" as const, result: { kind: "sent" as const, messageId: "om_detail" } };
@@ -339,7 +339,7 @@ test("G4-V10 G6 session and expiry are rechecked after the awaited group lookup"
       sessionValid = false;
       return true;
     },
-    sendF7Card: async (_chat: string, _card: object, uuid: string, beforePost: () => boolean) => {
+    sendGuardedCard: async (_chat: string, _card: object, uuid: string, beforePost: () => boolean) => {
       if (!beforePost()) return { kind: "cancelled_before_post" as const };
       posts.push(uuid);
       return { kind: "dispatched" as const, result: { kind: "sent" as const, messageId: "om_v10" } };

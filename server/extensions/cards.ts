@@ -23,7 +23,7 @@ import type {
 } from "../../shared/state.ts";
 import type { ErrorCode } from "../../shared/errors.ts";
 import type { GEventConsumption, GEventDelivery } from "../../shared/g-events.ts";
-import type { CardAction, CardActionResponse, CardkitResult } from "../core/types.ts";
+import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { cardDeliveryId } from "../channel/feishu/card-action.ts";
 import { renderGCard, type GCardRenderTarget, type RenderGCard } from "../core/extension-view.ts";
 import type { F7SessionSnapshot } from "../f7/send.ts";
@@ -196,30 +196,6 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   async function callSend(input: Parameters<GCardSender["send"]>[0]): Promise<GCardSendOutcome> {
     try {
       return await deps.sender.send(input);
-    } catch {
-      return { kind: "unknown" };
-    }
-  }
-
-  async function callListPins(chatId: string): Promise<GCardPinList> {
-    try {
-      return await deps.sender.listPins(chatId);
-    } catch {
-      return { kind: "unknown" };
-    }
-  }
-
-  async function callPin(messageId: string): Promise<CardkitResult> {
-    try {
-      return await deps.sender.pin(messageId);
-    } catch {
-      return { kind: "unknown" };
-    }
-  }
-
-  async function callUnpin(messageId: string): Promise<CardkitResult> {
-    try {
-      return await deps.sender.unpin(messageId);
     } catch {
       return { kind: "unknown" };
     }
@@ -408,39 +384,6 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     return accepted ? "accepted" : "invalid";
   }
 
-  async function recordSendIntent(
-    template: GCardTemplateV1, binding: Binding, key: string, revision: number, uuid: string, token: string,
-    fingerprint: string, card: object, views: readonly GCardViewData[], terminal: boolean,
-  ): Promise<void> {
-    await deps.store().update(draft => {
-      if (!draft.gCardSends) draft.gCardSends = [];
-      const id = identityKey(template.appId, binding, template.id, key);
-      draft.gCardSends = draft.gCardSends.filter(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== id);
-      if (draft.gCardSends.length >= G_CARD_SEND_LIMIT) {
-        let oldest = 0;
-        for (let i = 1; i < draft.gCardSends.length; i++) {
-          if (draft.gCardSends[i].at < draft.gCardSends[oldest].at) oldest = i;
-        }
-        draft.gCardSends.splice(oldest, 1);
-      }
-      draft.gCardSends.push({
-        appId: template.appId, templateId: template.id, instanceKey: key,
-        agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
-        ownerOpenId: binding.ownerOpenId, revision, uuid, token, fingerprint,
-        card: JSON.stringify(card), views: cloneViews(views), terminal, at: nowIso(),
-      });
-    });
-  }
-
-  async function clearSendIntent(template: GCardTemplateV1, binding: Binding, key: string): Promise<void> {
-    await deps.store().update(draft => {
-      const id = identityKey(template.appId, binding, template.id, key);
-      draft.gCardSends = (draft.gCardSends ?? []).filter(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== id);
-    });
-  }
-
   function renderView(template: GCardTemplateV1, viewKey: string, views: readonly GCardViewData[],
     target: GCardRenderTarget | null): { ok: true; card: object } | { ok: false; code: "G_INVALID_DATA" } {
     const view = findGCardView(template, viewKey);
@@ -481,14 +424,15 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   async function settleSendSuccess(
     template: GCardTemplateV1, binding: Binding, key: string,
     input: { messageId: string; revision: number; terminal: boolean; views: GCardViewData[]; hash: string; token: string },
+    uuid: string,
   ): Promise<boolean> {
     let settled = false;
     try {
       await deps.store().update(draft => {
+        if (!draft.gCardSends?.some(entry => entry.uuid === uuid)) return;
+        draft.gCardSends = draft.gCardSends.filter(entry => entry.uuid !== uuid);
         if (!draft.gCardInstances) draft.gCardInstances = [];
         const id = identityKey(template.appId, binding, template.id, key);
-        draft.gCardSends = (draft.gCardSends ?? []).filter(entry =>
-          identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== id);
         const index = draft.gCardInstances.findIndex(entry =>
           identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
         if (index >= 0) {
@@ -527,100 +471,68 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
 
   async function wireSend(
     template: GCardTemplateV1, binding: Binding, key: string, revision: number, terminal: boolean,
-    views: readonly GCardViewData[], card: object, token: string, guard: Guard, reserved = false,
-    allowRetry = false,
-  ): Promise<{ outcome: SendOutcome; messageId: string | null; revision: number; terminal: boolean;
-    views: GCardViewData[]; card: object; token: string }> {
-    const current = state();
-    const fallback = { outcome: "blocked" as SendOutcome, messageId: null, revision, terminal,
-      views: cloneViews(views), card, token };
-    if (!current) return fallback;
-    const fingerprint = hashJson([revision, card]);
-    let pending = findSend(current, template.appId, binding, template.id, key);
-
-    if (pending) {
-      // Automatic events only reconcile; an explicit command may replay the same frozen request.
-      if (!allowRetry) return { ...fallback, outcome: "unknown" };
-      if (pending.fingerprint === undefined) return { ...fallback, outcome: "unknown" };
-      // Only the frozen request may be retried. A changed body must wait for reconciliation.
-      if (pending.fingerprint !== fingerprint) {
-        if (typeof pending.card !== "string" || !pending.views || pending.terminal === undefined) {
-          log("G_REQUEST_CONFLICT", { operation: "g4.send" });
-          return { ...fallback, outcome: "unknown" };
-        }
-        let frozen: unknown;
-        try {
-          frozen = JSON.parse(pending.card);
-        } catch {
-          return { ...fallback, outcome: "unknown" };
-        }
-        // Send the frozen request instead of the new one.
-        return wireSendFrozen(template, binding, key, pending, frozen as object, guard, reserved,
-          views, terminal);
-      }
-    } else {
-      await recordSendIntent(template, binding, key, revision, newUuid(["send", template.id, key, revision]),
-        token, fingerprint, card, views, terminal);
-      const latest = state();
-      pending = latest ? findSend(latest, template.appId, binding, template.id, key) : undefined;
-    }
-    if (!pending) return { ...fallback, outcome: "unknown" };
-    return wireSendFrozen(template, binding, key, pending, card, guard, reserved, views, terminal);
-  }
-
-  async function wireSendFrozen(
-    template: GCardTemplateV1, binding: Binding, key: string, pending: GCardSend, card: object,
-    guard: Guard, reserved: boolean, fallbackViews: readonly GCardViewData[], fallbackTerminal: boolean,
-  ): Promise<{ outcome: SendOutcome; messageId: string | null; revision: number; terminal: boolean;
-    views: GCardViewData[]; card: object; token: string }> {
-    const frozenRevision = pending.revision;
-    const frozenViews = (pending.views ?? []).length > 0 ? cloneViews(pending.views!) : cloneViews(fallbackViews);
-    const frozenTerminal = pending.terminal ?? fallbackTerminal;
+    views: readonly GCardViewData[], card: object, token: string, guard: Guard,
+  ): Promise<SendOutcome> {
     const failure = guard();
-    if (failure) return { outcome: "blocked", messageId: null, revision: frozenRevision,
-      terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
-    const result = await callSend({
-      appId: template.appId, binding, card, uuid: pending.uuid,
-      ...(reserved ? { reserved: true } : {}), requestGuard: guard,
-    });
+    if (failure) {
+      log(failure, { operation: "g4.send" });
+      return "blocked";
+    }
+
+    const uuid = newUuid(["send", template.id, key, revision]);
+    const admission: { status: "recorded" | "pending" | "full" } = { status: "pending" };
+    try {
+      await deps.store().update(draft => {
+        if (findSend(draft, template.appId, binding, template.id, key)) return;
+        if (!draft.gCardSends) draft.gCardSends = [];
+        if (draft.gCardSends.length >= G_CARD_SEND_LIMIT) {
+          admission.status = "full";
+          return;
+        }
+        draft.gCardSends.push({
+          appId: template.appId, templateId: template.id, instanceKey: key,
+          agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
+          ownerOpenId: binding.ownerOpenId, revision, uuid, token,
+          fingerprint: hashJson([revision, card]), card: JSON.stringify(card),
+          views: cloneViews(views), terminal, at: nowIso(),
+        });
+        admission.status = "recorded";
+      });
+    } catch {
+      log("INTERNAL", { operation: "g4.intent" });
+      return "blocked";
+    }
+    if (admission.status === "pending") return "unknown";
+    if (admission.status === "full") {
+      log("FEISHU_RATE_LIMIT", { operation: "g4.intent", reason: "capacity" });
+      return "rate_limited";
+    }
+
+    const beforeSend = guard();
+    const result = beforeSend ? { kind: "blocked" as const, code: beforeSend }
+      : await callSend({ appId: template.appId, binding, card, uuid, requestGuard: guard });
     if (result.kind === "sent") {
       const settled = await settleSendSuccess(template, binding, key, {
-        messageId: result.messageId, revision: frozenRevision, terminal: frozenTerminal,
-        views: frozenViews, hash: hashViews(template, template.instance.view, frozenViews), token: pending.token,
+        messageId: result.messageId, revision, terminal,
+        views: cloneViews(views), hash: hashViews(template, template.instance.view, views), token,
+      }, uuid);
+      return settled ? "sent" : "unknown";
+    }
+    if (result.kind === "unknown") return "unknown";
+
+    const code = result.kind === "blocked" ? result.code
+      : result.kind === "rate_limited" ? "FEISHU_RATE_LIMIT" : "FEISHU_REJECTED";
+    log(code, { operation: "g4.send" });
+    try {
+      // Clear only this request's intent, including when the adapter was never reached.
+      await deps.store().update(draft => {
+        draft.gCardSends = (draft.gCardSends ?? []).filter(entry => entry.uuid !== uuid);
       });
-      if (!settled) return { outcome: "unknown", messageId: null, revision: frozenRevision,
-        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
-      return { outcome: "sent", messageId: result.messageId, revision: frozenRevision,
-        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    } catch {
+      log("INTERNAL", { operation: "g4.intent" });
+      return "unknown";
     }
-    if (result.kind === "rejected") {
-      try {
-        await clearSendIntent(template, binding, key);
-      } catch {
-        log("INTERNAL", { operation: "g4.intent" });
-      }
-      log("FEISHU_REJECTED", { operation: "g4.send" });
-      return { outcome: "rejected", messageId: null, revision: frozenRevision,
-        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
-    }
-    if (result.kind === "rate_limited") {
-      try {
-        await clearSendIntent(template, binding, key);
-      } catch {
-        log("INTERNAL", { operation: "g4.intent" });
-      }
-      log("FEISHU_RATE_LIMIT", { operation: "g4.send" });
-      return { outcome: "rate_limited", messageId: null, revision: frozenRevision,
-        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
-    }
-    if (result.kind === "blocked") {
-      log(result.code, { operation: "g4.send" });
-      return { outcome: "blocked", messageId: null, revision: frozenRevision,
-        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
-    }
-    // Unknown: keep the frozen intent for an explicit retry.
-    return { outcome: "unknown", messageId: null, revision: frozenRevision,
-      terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    return result.kind;
   }
 
   function effectOf(outcome: SendOutcome): Effect {
@@ -699,7 +611,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       });
       return "uncertain";
     }
-    log("FEISHU_RATE_LIMIT", { operation: "g4.patch" });
+    log(outcome.kind === "blocked" ? outcome.code : "FEISHU_RATE_LIMIT", { operation: "g4.patch" });
     return "retry";
   }
 
@@ -740,15 +652,22 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   }
 
   async function cleanOwnPins(
-    template: GCardTemplateV1, binding: Binding, currentMessageId: string,
-    records: readonly GCardPin[], pinned: readonly GCardPinItem[], ops: GCardSessionOps, guard: Guard,
+    binding: Binding, currentMessageId: string,
+    records: readonly GCardPin[], ops: GCardSessionOps, guard: Guard,
   ): Promise<void> {
     for (const record of records) {
       if (record.messageId === currentMessageId) continue;
-      const item = pinned.find(entry => entry.messageId === record.messageId);
-      // Delete only with unchanged, provable ownership created by this bot.
+      if (guard()) return;
+      // Fetch a complete list after recording the new Pin and before each DELETE.
+      const list = await ops.listPins(binding.chatId, guard);
+      if (list.kind !== "ok") {
+        log("SEND_UNCERTAIN", { operation: "g4.unpin", reason: "pin_list_unavailable" });
+        return;
+      }
+      const item = itemFor(list, record.messageId);
+      const replacement = itemFor(list, currentMessageId);
+      if (!replacement?.own) return;
       if (!item || !sameEvidence(record, item)) continue;
-      // The final synchronous guard runs inside the captured session port immediately before DELETE.
       const result = await ops.unpin(record.messageId, guard);
       if (result.kind === "ok") {
         await deps.store().update(draft => {
@@ -772,6 +691,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
 
     const handle = deps.sender.session({ appId: template.appId, binding });
     if (handle.kind !== "ok") {
+      log(handle.code, { operation: "g4.pin.session" });
       await markPinUncertain(template, binding, instance, guard);
       return;
     }
@@ -799,7 +719,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, currentItem);
       if (!confirmedRecord || guard()) return;
       await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
-      await cleanOwnPins(template, binding, instance.messageId, records, list.items, handle.ops, guard);
+      await cleanOwnPins(binding, instance.messageId, records, handle.ops, guard);
       return;
     }
     if (instance.pin === "pinned" || record?.state === "confirmed") {
@@ -865,7 +785,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, item);
     if (!confirmedRecord || guard()) return;
     await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
-    await cleanOwnPins(template, binding, instance.messageId, records, confirmed.items, handle.ops, guard);
+    await cleanOwnPins(binding, instance.messageId, records, handle.ops, guard);
   }
 
   async function markPinUncertain(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
@@ -938,10 +858,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
 
     if (!instance || instance.messageId === null) {
       const result = await wireSend(template, binding, key, version, effective.terminal, effective.views,
-        rendered.card, token, guard, false, true);
-      if (result.outcome === "sent") {
+        rendered.card, token, guard);
+      if (result === "sent") {
         await maybePinAfterCreate(template, binding, guard);
-        await catchUp(template, binding, key, result.revision, guard);
+        await catchUp(template, binding, key, version, guard);
       }
       return;
     }
@@ -949,7 +869,8 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     // A confirmed pin that disappeared without our action is a manual unpin.
     if (template.pin && instance.pin === "pinned") {
       const handle = deps.sender.session({ appId: template.appId, binding });
-      const list = handle.kind === "ok" ? await handle.ops.listPins(binding.chatId) : { kind: "unknown" as const };
+      const list = handle.kind === "ok" ? await handle.ops.listPins(binding.chatId, guard) : { kind: "unknown" as const };
+      if (guard()) return;
       if (list.kind === "ok" && !itemFor(list, instance.messageId)) {
         await updateInstance(template.appId, binding, template.id, key, row => {
           row.pin = "none";
@@ -967,23 +888,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       const fresh = renderView(template, template.instance.view, effective.views, { ...target, token: freshToken });
       if (!fresh.ok) return;
       const result = await wireSend(template, binding, key, version, effective.terminal, effective.views,
-        fresh.card, freshToken, guard, false, true);
-      if (result.outcome === "sent" && result.messageId !== null) {
-        await updateInstance(template.appId, binding, template.id, key, row => {
-          row.messageId = result.messageId;
-          row.revision = Math.max(row.revision, result.revision);
-          row.contentVersion = result.revision;
-          row.views = cloneViews(result.views);
-          row.hash = hashViews(template, template.instance.view, result.views);
-          row.terminal = result.terminal;
-          row.token = result.token;
-          row.patch = "ok";
-          row.pending = null;
-          row.pin = "none";
-          row.updatedAt = nowIso();
-        });
+        fresh.card, freshToken, guard);
+      if (result === "sent") {
         if (rowManual(instance) !== instance.contentVersion) await ensurePinned(template, binding, guard);
-        await catchUp(template, binding, key, result.revision, guard);
+        await catchUp(template, binding, key, version, guard);
       }
       return;
     }
@@ -1152,11 +1060,11 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         if (!rendered.ok) return { outcome: "invalid", effect: "settled" };
         const result = await wireSend(template, binding, payload.instanceKey, payload.revision,
           payload.terminal, views, rendered.card, token, guard);
-        if (result.outcome === "sent") {
+        if (result === "sent") {
           await maybePinAfterCreate(template, binding, guard);
-          await catchUp(template, binding, payload.instanceKey, result.revision, guard);
+          await catchUp(template, binding, payload.instanceKey, payload.revision, guard);
         }
-        return { outcome: "accepted", effect: effectOf(result.outcome) };
+        return { outcome: "accepted", effect: effectOf(result) };
       }
       if (payload.revision <= instance.revision) return { outcome: "ignored", effect: "settled" };
       const rendered = renderView(template, template.instance.view, views, {
