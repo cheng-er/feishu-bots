@@ -316,6 +316,15 @@ test("G5-03 removes unstarted jobs and drops active approvals for the previous g
   assert.deepEqual(state.approvals.map(row => [row.id, row.state]), [["ap_0123456789abcdef01234567", "dropped"], ["ap_answered", "answered"]]);
 });
 
+test("G5-03b removes an unstarted attachment job before its upload phase", async () => {
+  const initial = baseState();
+  initial.jobs = [job("job-media", { text: "[synthetic attachment]" })];
+  const f = harness(initial);
+  const outcome = await f.controller.apply(event());
+  assert.equal(outcome.status, "applied");
+  assert.deepEqual(f.store.raw().jobs, []);
+});
+
 test("G5-04 counts started and pending residue accurately and bounds the summary", async () => {
   const initial = baseState();
   const jobs: Job[] = [];
