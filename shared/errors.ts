@@ -28,6 +28,12 @@ export const errorCodes = [
   "F6_FEISHU_SCOPE",
   "F6_NAME_REJECTED",
   "F6_BINDING_CONFLICT",
+  "F7_CONFIG_INVALID",
+  "F7_INVALID_DATA",
+  "F7_CARD_UNAVAILABLE",
+  "F7_GROUP_UNVERIFIED",
+  "F7_REQUEST_CONFLICT",
+  "F7_BUSY",
 ] as const;
 
 export type ErrorCode = (typeof errorCodes)[number];

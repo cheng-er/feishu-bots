@@ -1,4 +1,5 @@
 import type { ErrorCode } from "../../shared/errors.ts";
+import type { CardTemplateV1, F7SendInput } from "../../shared/f7-cards.ts";
 
 export type Mention = {
   key: string;
@@ -100,3 +101,13 @@ export interface GroupCreatePort {
   createChat(input: CreateChatInput, signal?: AbortSignal): Promise<CreateChatResult>;
   chatHasMember(chatId: string, openId: string, signal?: AbortSignal): Promise<ChatHasMemberResult>;
 }
+
+export interface F7ChannelPort {
+  isCardGroup(chatId: string): Promise<boolean>;
+  sendCard(chatId: string, card: object, uuid: string): Promise<SendResult>;
+}
+
+export type RenderExtensionCard = (
+  template: CardTemplateV1,
+  input: F7SendInput,
+) => { ok: true; card: object } | { ok: false; code: "F7_INVALID_DATA" };
