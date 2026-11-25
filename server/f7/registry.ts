@@ -1,5 +1,5 @@
 import { lstat, open, realpath } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import {
   CardTemplateRegistryV1Schema,
   F7_REGISTRY_MAX_BYTES,
@@ -42,8 +42,12 @@ function sameFile(first: { dev: bigint; ino: bigint }, second: { dev: bigint; in
 }
 
 async function readRegistry(root: string, signal?: AbortSignal) {
+  if (!isAbsolute(root) || (process.platform === "win32" && !/^(?:\\\\\?\\)?[a-z]:[\\/]/i.test(root))) {
+    throw new Error("Registry root must be absolute");
+  }
   const canonicalRoot = await ifPresent(realpath(root));
   if (!canonicalRoot) return;
+  if (!(await lstat(canonicalRoot)).isDirectory()) throw new Error("Registry root must be a directory");
   const directory = join(canonicalRoot, "extensions");
   const directoryBefore = await inspectPath(directory, "directory");
   if (!directoryBefore) return;
@@ -82,6 +86,29 @@ async function readRegistry(root: string, signal?: AbortSignal) {
   }
 }
 
+function parseRegistryJson(json: string): unknown {
+  const parsed: unknown = JSON.parse(json);
+  const objects: Set<string>[] = [];
+  // Native parsing checks syntax first. Scan complete string tokens and object
+  // boundaries to check decoded names before relying on the parsed object.
+  for (const [token, quoted, colon] of json.matchAll(/("(?:[^"\\]|\\.)*")([ \t\r\n]*:)?|[{}]/g)) {
+    if (token === "{") {
+      objects.push(new Set());
+    } else if (token === "}") {
+      objects.pop();
+    } else {
+      const text: string = JSON.parse(quoted);
+      if (!text.isWellFormed()) throw new Error("Unpaired JSON surrogate");
+      if (colon) {
+        const keys = objects.at(-1)!;
+        if (keys.has(text)) throw new Error("Duplicate JSON key");
+        keys.add(text);
+      }
+    }
+  }
+  return parsed;
+}
+
 function freezeRegistry(registry: CardTemplateRegistryV1): CardRegistrySnapshot {
   for (const template of registry.cards) {
     Object.freeze(template.binding);
@@ -100,7 +127,7 @@ export async function loadRegistry(root: string, signal?: AbortSignal): Promise<
     const bytes = await readRegistry(root, signal);
     if (signal?.aborted || !bytes) return EMPTY_CARD_REGISTRY;
     const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    const registry = CardTemplateRegistryV1Schema.parse(JSON.parse(json));
+    const registry = CardTemplateRegistryV1Schema.parse(parseRegistryJson(json));
     return freezeRegistry(registry);
   } catch {
     if (!signal?.aborted) logDiagnostic("F7_CONFIG_INVALID", { operation: "loadRegistry" });

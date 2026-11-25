@@ -186,3 +186,30 @@ test("F7a-07c successful and invalid renders preserve template, payload and stat
   assert.deepEqual(newsInput, inputBefore);
   assert.equal(await readFile(statePath, "utf8"), state);
 });
+
+test("F7a-06c rejects lone high and low surrogates in tool items and template text", async () => {
+  const { renderExtensionCard } = await import("../../server/core/extension-card.ts");
+  for (const invalidText of ["before\uD800", "\uDC00after"]) {
+    const [watch, ...others] = newsInput.sections;
+    const input = { ...newsInput, sections: [{ ...watch, items: [invalidText] }, ...others] };
+    assert.deepEqual(renderExtensionCard(news, input), invalid);
+    assert.deepEqual(renderExtensionCard({ ...news, title: invalidText }, newsInput), invalid);
+    assert.deepEqual(renderExtensionCard({
+      ...news, sections: [{ ...news.sections[0], label: invalidText }, ...news.sections.slice(1)],
+    }, newsInput), invalid);
+  }
+});
+
+test("F7a-06d preserves zero-width and BiDi-only text and valid supplementary characters", async () => {
+  const { renderExtensionCard } = await import("../../server/core/extension-card.ts");
+  const template = { ...news, title: "\u200B", sections: [{ key: "watch", label: "\u202E", maxItems: 3 }] };
+  const input = { ...newsInput, sections: [{ key: "watch", items: ["\u200D", "\u202E", "🧪"] }] };
+  assert.deepEqual(renderExtensionCard(template, input), {
+    ok: true,
+    card: {
+      schema: "2.0",
+      header: { title: { tag: "plain_text", content: "\u200B" } },
+      body: { elements: [{ tag: "div", text: { tag: "plain_text", content: "\u202E\n• \u200D\n• \u202E\n• 🧪" } }] },
+    },
+  });
+});

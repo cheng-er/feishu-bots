@@ -26,6 +26,12 @@ export const renderExtensionCard: RenderExtensionCard = (template, input) => {
   }
   const matching = validateSendAgainstTemplate(declaration.data, payload.data);
   if (!matching.ok) return matching;
+  if (!declaration.data.title.isWellFormed() ||
+      Object.values(declaration.data.binding).some(value => !value.isWellFormed()) ||
+      declaration.data.sections.some(({ label }) => !label.isWellFormed()) ||
+      payload.data.sections.some(({ items }) => items.some(item => !item.isWellFormed()))) {
+    return { ok: false, code: "F7_INVALID_DATA" };
+  }
 
   const itemsByKey = new Map(payload.data.sections.map(({ key, items }) => [key, items]));
   const elements = declaration.data.sections.map(({ key, label }) => {

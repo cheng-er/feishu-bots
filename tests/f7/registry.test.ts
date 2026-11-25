@@ -194,3 +194,88 @@ test("F7a-07b discards a successful read if the contribution is aborted before t
   assert.equal(read.mock.callCount(), 2);
   assert.deepEqual(diagnostics(), []);
 });
+
+const registryJson = JSON.stringify(installed);
+for (const [name, json] of [
+  ["version", registryJson.replace('"version":1', '"version":2,"version":1')],
+  ["cards", registryJson.replace('"cards":[', '"cards":[{"privateField":"reviewed"}],"cards":[')],
+  ["template title", registryJson.replace('"title":', '"title":"earlier title","title":')],
+  ["binding chatId", registryJson.replace('"chatId":"chat-test"', '"chatId":"chat-reviewed","chatId":"chat-attacker"')],
+  ["escaped binding chatId", registryJson.replace('"chatId":"chat-test"', '"chatId":"chat-reviewed","\\u0063hatId":"chat-attacker"')],
+  ["section label", registryJson.replace('"label":', '"label":"earlier label","label":')],
+]) {
+  test("F7a-03d rejects a duplicate JSON member: " + name, async t => {
+    const { loadRegistry, root, directory, file, diagnostics } = await fixture(t);
+    await mkdir(directory, { recursive: true });
+    await writeFile(file, json);
+    assert.deepEqual({ snapshot: await loadRegistry(root), diagnostics: diagnostics() }, {
+      snapshot: empty, diagnostics: [configInvalid],
+    });
+  });
+}
+
+test("F7a-03e accepts escaped unique keys, repeated names across objects and punctuation inside strings", async t => {
+  const { loadRegistry, root, directory, file, diagnostics } = await fixture(t);
+  const first = { ...declaration, title: 'A { "version": [1] } \\ B' };
+  const second = { ...declaration, id: "news.other" };
+  const registry = { version: 1, cards: [first, second] };
+  await mkdir(directory, { recursive: true });
+  await writeFile(file, JSON.stringify(registry).replaceAll('"chatId":', '"\\u0063hatId":'));
+  assert.deepEqual(await loadRegistry(root), registry);
+  assert.deepEqual(diagnostics(), []);
+});
+
+test("F7a-01a rejects a relative or empty registry root with a fixed diagnostic", async t => {
+  const { loadRegistry, diagnostics } = await fixture(t);
+  for (const root of [".", ""]) assert.deepEqual(await loadRegistry(root), empty);
+  assert.deepEqual(diagnostics(), [configInvalid, configInvalid]);
+});
+
+test("F7a-01b rejects a Windows drive-less root that resolves to an installed registry", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const { loadRegistry, root, directory, file, diagnostics } = await fixture(t);
+  await mkdir(directory, { recursive: true });
+  await writeFile(file, registryJson);
+  const driveLess = root.replace(/^[a-z]:/i, "");
+  assert.match(driveLess, /^[\\/](?![\\/])/);
+  assert.deepEqual({ snapshot: await loadRegistry(driveLess), diagnostics: diagnostics() }, {
+    snapshot: empty, diagnostics: [configInvalid],
+  });
+});
+
+test("F7a-01c diagnoses a regular file used as the registry root", async t => {
+  const { loadRegistry, home, root, diagnostics } = await fixture(t);
+  const regularFile = join(home, "not-a-directory");
+  await writeFile(regularFile, registryJson);
+  assert.deepEqual(await loadRegistry(root), empty);
+  assert.deepEqual(diagnostics(), []);
+  assert.deepEqual(await loadRegistry(regularFile), empty);
+  assert.deepEqual(diagnostics(), [configInvalid]);
+});
+
+for (const [name, invalidDeclaration] of [
+  ["high in binding", { ...declaration, binding: { ...declaration.binding, chatId: "chat-\uD800" } }],
+  ["low in title", { ...declaration, title: "\uDC00!" }],
+] as const) {
+  test("F7a-03f rejects an escaped lone surrogate in the registry: " + name, async t => {
+    const { loadRegistry, root, directory, file, diagnostics } = await fixture(t);
+    const json = JSON.stringify({ version: 1, cards: [declaration, { ...invalidDeclaration, id: "news.other" }] });
+    await mkdir(directory, { recursive: true });
+    await writeFile(file, json);
+    assert.deepEqual({ snapshot: await loadRegistry(root), diagnostics: diagnostics() }, {
+      snapshot: empty, diagnostics: [configInvalid],
+    });
+  });
+}
+
+test("F7a-03g preserves escaped surrogate pairs and zero-width or BiDi-only text", async t => {
+  const { loadRegistry, root, directory, file, diagnostics } = await fixture(t);
+  await mkdir(directory, { recursive: true });
+  for (const text of ["\u200B", "\u202E", "🧪"]) {
+    const registry = { version: 1, cards: [{ ...declaration, title: text }] };
+    await writeFile(file, JSON.stringify(registry).replace("🧪", "\\uD83E\\uDDEA"));
+    assert.deepEqual(await loadRegistry(root), registry);
+  }
+  assert.deepEqual(diagnostics(), []);
+});
