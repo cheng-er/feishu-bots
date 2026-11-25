@@ -1,16 +1,27 @@
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, parse, relative, resolve } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { UserFacingError } from "../../core/errors.ts";
+
+function isOutside(base: string, path: string) {
+  const difference = relative(base, path);
+  return difference === ".." || difference.startsWith(".." + sep) || isAbsolute(difference);
+}
 
 function isIsolatedHome(home: string | undefined) {
   if (!home || !isAbsolute(home) || (process.platform === "win32" && parse(home).root.length === 1)) return false;
   const path = resolve(home);
-  const userHome = homedir();
-  if (!relative(join(userHome, ".paseo"), path)) return false;
+  const defaultHome = join(homedir(), ".paseo");
+  if (!isOutside(defaultHome, path)) return false;
   try {
+    let actualDefault = defaultHome;
+    try {
+      actualDefault = realpathSync.native(defaultHome);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
     const actual = realpathSync.native(path);
-    return !!relative(join(realpathSync.native(userHome), ".paseo"), actual) && statSync(actual).isDirectory();
+    return isOutside(actualDefault, actual) && statSync(actual).isDirectory();
   } catch {
     return false;
   }

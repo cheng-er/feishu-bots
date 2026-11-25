@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test, { type TestContext } from "node:test";
 import { WebSocketServer } from "ws";
+import { readF8Origin } from "../../server/channel/feishu/f8-origin.ts";
 import { createFeishuDeps, FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { loadLark, type LarkModule } from "../../server/channel/feishu/runtime-loader.ts";
 import { createRuntime } from "../../server/runtime.ts";
@@ -61,6 +62,9 @@ async function listener(t: TestContext, respond: (req: IncomingMessage, res: Ser
 async function setup(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), "feishu-f8-"));
   t.after(() => rm(home, { recursive: true, force: true }));
+  const userHome = join(home, "profile");
+  await mkdir(userHome);
+  environment(t, { [process.platform === "win32" ? "USERPROFILE" : "HOME"]: userHome });
   const trap = await listener(t, (_req, res) => res.writeHead(502).end());
   // Even the pre-change default Feishu domain can only reach this local proxy.
   environment(t, { HTTP_PROXY: trap.origin, HTTPS_PROXY: trap.origin, NO_PROXY: "" });
@@ -69,7 +73,7 @@ async function setup(t: TestContext) {
   };
   const runtime = createRuntime({ home, root: join(home, "plugin-data", "feishu-bots") });
   t.after(() => runtime.dispose());
-  return { home, trap, useOrigin, runtime };
+  return { home, userHome, trap, useOrigin, runtime };
 }
 
 function json(res: ServerResponse, body: unknown) {
@@ -158,12 +162,13 @@ for (const [label, origin] of Object.entries({
 }
 
 for (const [label, home] of [
-  ["missing", undefined], ["relative", "isolated"], ["default", join(homedir(), ".paseo")],
-  ["default alias", join(homedir(), ".paseo") + sep + "."],
+  ["missing", () => undefined], ["relative", () => "isolated"],
+  ["default", (userHome: string) => join(userHome, ".paseo")],
+  ["default alias", (userHome: string) => join(userHome, ".paseo") + sep + "."],
 ] as const) {
   test(`F8b-03 rejects non-isolated Paseo home (${label}) before transport`, async t => {
     const f = await setup(t);
-    environment(t, { FEISHU_BOTS_F8_ORIGIN: f.trap.origin, PASEO_HOME: home });
+    environment(t, { FEISHU_BOTS_F8_ORIGIN: f.trap.origin, PASEO_HOME: home(f.userHome) });
     await assert.rejects(f.runtime.credentials.test(credentials),
       { name: "UserFacingError", code: "INTERNAL", message: "F8 Feishu requires an isolated PASEO_HOME" });
     assert.deepEqual(f.trap.routes, []);
@@ -296,3 +301,23 @@ for (const label of ["redirect", "cross-port", "cross-host", "wrong protocol", "
     assert.deepEqual(f.trap.routes, []);
   });
 }
+
+test("F8b-08 rejects a descendant of the default Paseo home", async t => {
+  const f = await setup(t);
+  const nested = join(f.userHome, ".paseo", "nested");
+  await mkdir(nested, { recursive: true });
+  const defaultName = process.platform === "win32" ? ".PASEO" : ".paseo";
+  f.useOrigin(f.trap.origin, join(f.userHome, defaultName, "nested"));
+  assert.throws(readF8Origin,
+    { name: "UserFacingError", code: "INTERNAL", message: "F8 Feishu requires an isolated PASEO_HOME" });
+});
+
+test("F8b-09 rejects the real target of a linked default Paseo home", async t => {
+  const f = await setup(t);
+  const target = join(f.home, "paseo-target");
+  await mkdir(target);
+  await symlink(target, join(f.userHome, ".paseo"), process.platform === "win32" ? "junction" : "dir");
+  f.useOrigin(f.trap.origin, target);
+  assert.throws(readF8Origin,
+    { name: "UserFacingError", code: "INTERNAL", message: "F8 Feishu requires an isolated PASEO_HOME" });
+});
