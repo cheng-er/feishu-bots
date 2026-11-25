@@ -2,6 +2,7 @@
   "id": "feishu-bots",
   "name": "Feishu Bots",
   "description": "Connect Feishu groups to Paseo bots.",
+  "icon": "assets/icon.png",
   "translations": {
     "zh-CN": {
       "name": "飞书机器人",
