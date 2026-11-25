@@ -66,11 +66,18 @@ test("G6-05c notice data survives a write and reload, defaults fill older files 
   const reopened = new NoticeStore({ root: home });
   await reopened.load();
   assert.deepEqual(reopened.get(), {
-    ...emptyNoticeData(), seq: 2, events: ["cli_example:scheduler:1"],
+    ...emptyNoticeData(), seq: 2,
+    events: [{
+      key: "cli_example:scheduler:1", expiresAt: "9999-12-31T23:59:59.999Z",
+      status: "settled", startedAt: "1970-01-01T00:00:00.000Z",
+    }],
   });
   await reopened.close();
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-    version: 1, seq: 2, items: [], requests: [], events: ["cli_example:scheduler:1"],
+    version: 1, seq: 2, items: [], requests: [], events: [{
+      key: "cli_example:scheduler:1", expiresAt: "9999-12-31T23:59:59.999Z",
+      status: "settled", startedAt: "1970-01-01T00:00:00.000Z",
+    }],
   });
 
   await writeFile(path, JSON.stringify({ version: 1 }));

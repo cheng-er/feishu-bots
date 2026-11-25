@@ -180,6 +180,7 @@ async function setup(t: TestContext, options: { consumers?: readonly GEventConsu
     elapsed: (ms: number) => { monotonic += ms; },
     waitFor: (condition: () => boolean | Promise<boolean>, label: string) =>
       until(condition, label, () => clock.advance(1000)),
+    unloadNow: async () => { await unload?.(); unload = undefined; },
     get runtime() { return runtime; },
   };
 }
@@ -339,4 +340,29 @@ test("G6-05a a rate-limited notice retries on the injected clock and then confir
   const requests = JSON.parse(await readFile(join(f.root, "notices.json"), "utf8")).requests;
   assert.equal(requests[0].result, "confirmed");
   assert.equal(f.sent().length, 2);
+});
+
+test("G6-R09 plugin unload returns within 2100 ms while a notice POST hangs", async t => {
+  const pending = Promise.withResolvers<void>();
+  const f = await setup(t, {
+    send: async () => {
+      await pending.promise;
+      return { body: { code: 0, data: { message_id: "om_synthetic" } } };
+    },
+  });
+  f.load();
+  const tool = await f.tool();
+  await f.waitFor(() => f.runtime.status().state === "running", "runtime running");
+  const queued = await f.invoke(tool, { requestId, text: "synthetic delayed POST" });
+  assert.equal((queued as { structuredContent: { status: string } }).structuredContent.status, "queued");
+  await f.waitFor(() => f.sent().length === 1, "notice POST reached the fake");
+  const closing = f.unloadNow();
+  let early = false;
+  try {
+    early = await Promise.race([closing.then(() => true), delay(2100).then(() => false)]);
+  } finally {
+    pending.resolve();
+    await closing;
+  }
+  assert.equal(early, true);
 });

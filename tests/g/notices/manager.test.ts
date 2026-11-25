@@ -197,6 +197,7 @@ test("G6-03d card and role-follow events reach their own ports once and never th
     expiresAt: "2026-01-01T01:00:00.000Z", receivedAt: "2026-01-01T00:00:00.000Z",
     destinationAlias: "card-sync", target: { kind: "binding", bindingId: "question" },
     binding: { bindingId: "question", agentId: "agent-q", chatId: "chat-q", boundAt },
+    session: { appId, generation: 1 },
     payload: { key: "roadmap", version: 2 },
   });
   assert.deepEqual(JSON.parse(JSON.stringify(deliveries[1].target)), { kind: "slot", slotId: "assistant" });

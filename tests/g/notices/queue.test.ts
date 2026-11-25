@@ -51,23 +51,24 @@ test("G6-04b an in-flight notice is never evicted and a full all-sending queue r
   assert.equal(sendingOnly.items.length, G_NOTICE_MAX_PENDING);
 });
 
-test("G6-04c settled requests are pruned before the request table reports itself full", () => {
+test("G6-04c expired requests are pruned while live results are never forgotten for capacity", () => {
+  const now = Date.parse("2026-01-01T00:00:00.000Z");
   const data = emptyNoticeData();
-  const request = (index: number, result: "queued" | "confirmed") => ({
+  const request = (index: number, expiresAt: string, result: "queued" | "confirmed" = "confirmed") => ({
     ...scope, requestId: "10000000-0000-4000-8000-" + String(index).padStart(12, "0"),
-    fingerprint: "a".repeat(64), result, code: null, retryAfterMs: null,
+    fingerprint: "a".repeat(64), result, code: null, retryAfterMs: null, expiresAt,
   });
-  for (let index = 0; index < 500; index++) data.requests.push(request(index, "confirmed"));
-  assert.equal(pruneRequests(data), true);
-  assert.equal(data.requests.length, 499);
-  assert.equal(data.requests.some(row => row.requestId.endsWith("000000000000")), false);
-  data.requests.push(request(500, "queued"));
-  assert.equal(pruneRequests(data), true);
-  assert.equal(data.requests.length, 499);
-  assert.equal(data.requests.filter(row => row.result === "queued").length, 1);
+  const live = "2026-01-02T00:00:00.000Z";
+  const expired = "2025-12-31T23:59:59.000Z";
+  for (let index = 0; index < 1999; index++) data.requests.push(request(index, live));
+  assert.equal(pruneRequests(data, now), true);
+  assert.equal(data.requests.length, 1999);
+  data.requests.push(request(1999, live));
+  assert.equal(pruneRequests(data, now), false, "full live table refuses the new request");
+  assert.equal(data.requests.length, 2000);
 
-  const allQueued = emptyNoticeData();
-  for (let index = 0; index < 500; index++) allQueued.requests.push(request(1000 + index, "queued"));
-  assert.equal(pruneRequests(allQueued), false);
-  assert.equal(allQueued.requests.length, 500);
+  data.requests.push(request(3000, expired));
+  assert.equal(pruneRequests(data, now), false);
+  assert.equal(data.requests.length, 2000);
+  assert.equal(data.requests.some(row => row.expiresAt === expired), false);
 });

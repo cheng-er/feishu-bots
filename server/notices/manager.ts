@@ -16,13 +16,18 @@ import {
 import type { ErrorCode } from "../../shared/errors.ts";
 import {
   GEventProbeSchema,
-  G_NOTICE_EVENT_LIMIT,
+  G_EVENT_CLAIM_STALE_MS,
+  G_NOTICE_CLAIM_RETRIES,
+  G_NOTICE_CLOSE_BUDGET_MS,
   G_NOTICE_EVENT_TYPE,
   G_NOTICE_MAX_PENDING,
+  G_NOTICE_MAX_RETRY_MS,
+  G_NOTICE_RETENTION_MS,
   G_NOTICE_RETRY_BUDGET,
   GNoticePayloadSchema,
   emptyNoticeData,
   type GEventBindingTarget,
+  type GEventConsumption,
   type GEventConsumer,
   type GEventDelivery,
   type GNoticeData,
@@ -34,11 +39,20 @@ import type { SendResult } from "../core/types.ts";
 import { backoff } from "../core/backoff.ts";
 import { renderReply } from "../core/render.ts";
 import { logDiagnostic } from "../diag/log.ts";
-import { ensureEventInbox, listEventFiles, NoticeStore, readEventFile, removeEventFile } from "../store/event-inbox.ts";
-import { enqueueNotice, findRequest, pruneRequests, type NoticeScope } from "./queue.ts";
+import { ensureEventInbox, claimEventFile, listEventFiles, NoticeStore, type ClaimedEvent } from "../store/event-inbox.ts";
+import { enqueueNotice, findEventJournal, findRequest, pruneEventJournal, pruneRequests, settleEvicted,
+  type NoticeScope } from "./queue.ts";
 
 export interface GNoticeChannelPort {
   sendCard(chatId: string, card: object, uuid: string): Promise<SendResult>;
+  // The Feishu channel exposes F7's request-level guard. G6 reuses it so the
+  // final App/binding/group/cancellation check runs in the same synchronous
+  // segment as the wire dispatch.
+  sendF7Card?(chatId: string, card: object, uuid: string, beforePost: () => boolean): Promise<
+    | { kind: "cancelled_before_post" }
+    | { kind: "not_dispatched"; result: SendResult }
+    | { kind: "dispatched"; result: SendResult }
+  >;
 }
 
 export type NoticeSessionSnapshot =
@@ -61,7 +75,7 @@ export interface NoticeManager {
   kick(): void;
   resume(): Promise<void>;
   suspend(): Promise<void>;
-  close(): Promise<void>;
+  close(budgetMs?: number): Promise<void>;
   scan(): Promise<void>;
   counts(): { items: number; requests: number; events: number };
 }
@@ -114,15 +128,6 @@ function requestResult(request: { result: "queued" | "confirmed" | "rejected" | 
   }
 }
 
-function hasGrant(declaration: GCapabilitiesV1, agentId: string): boolean {
-  for (const binding of declaration.bindings) {
-    if (binding.agentId !== agentId) continue;
-    if (declaration.capabilities.some(grant =>
-      grant.bindingId === binding.bindingId && grant.capability === "notify")) return true;
-  }
-  return false;
-}
-
 function exactBinding(bindings: readonly Binding[], expected: { agentId: string; chatId: string; boundAt: string }):
   Binding | undefined {
   return bindings.find(binding => binding.agentId === expected.agentId && binding.chatId === expected.chatId &&
@@ -134,6 +139,8 @@ function validTarget(value: GEventBindingTarget | null): GEventBindingTarget | n
   const fields = [value.agentId, value.chatId, value.boundAt];
   if (!fields.every(field => typeof field === "string" && field.length > 0 && field.length <= 128)) return null;
   if (value.bindingId !== null && (typeof value.bindingId !== "string" || value.bindingId.length > 24)) return null;
+  if (value.appId !== undefined && !/^cli_[A-Za-z0-9]{1,60}$/.test(value.appId)) return null;
+  if (value.revision !== undefined && (!Number.isInteger(value.revision) || value.revision < 0)) return null;
   return value;
 }
 
@@ -180,6 +187,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   let scanning: Promise<void> | null = null;
   let pollTimer: unknown;
   let wakeTimer: unknown;
+  let scanCursor: string | null = null;
 
   function declaration(): GCapabilitiesV1 | null {
     return deps.declaration ? deps.declaration() : declared;
@@ -212,7 +220,16 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   function approved(agentId: string): boolean {
     void ensureDeclaration();
     const current = declaration();
-    return current !== null && hasGrant(current, agentId);
+    const session = deps.readSession();
+    if (!current || session.kind !== "ready") return false;
+    if (current.appId !== session.appId) return false;
+    for (const binding of current.bindings) {
+      if (binding.agentId !== agentId) continue;
+      if (!current.capabilities.some(grant =>
+        grant.bindingId === binding.bindingId && grant.capability === "notify")) continue;
+      if (exactBinding(session.bindings, binding)) return true;
+    }
+    return false;
   }
 
   function nowMs(): number {
@@ -284,12 +301,33 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     logDiagnostic("SEND_UNCERTAIN", { operation: "notices.recover", count: recovered });
   }
 
+  function eventTargetDeclared(current: GCapabilitiesV1, item: GNoticeQueueItem): boolean {
+    const meta = item.event;
+    if (!meta) return false;
+    const producer = current.producers.find(entry => entry.producerId === meta.producerId);
+    const destination = producer?.destinations.find(entry =>
+      entry.destinationAlias === meta.destinationAlias && entry.type === meta.type);
+    if (!destination) return false;
+    const target = destination.target;
+    if ("bindingId" in target) {
+      const binding = current.bindings.find(entry => entry.bindingId === target.bindingId);
+      return !!binding && binding.agentId === item.agentId && binding.chatId === item.chatId &&
+        binding.boundAt === item.boundAt;
+    }
+    return current.roleSlots.some(entry => entry.slotId === target.slotId);
+  }
+
   function authorize(item: GNoticeQueueItem, session: Extract<NoticeSessionSnapshot, { kind: "ready" }>):
     ErrorCode | null {
     if (item.appId !== session.appId) return "G_NOT_AUTHORIZED";
     if (!exactBinding(session.bindings, item)) return "G_NOT_AUTHORIZED";
-    if (item.origin === "event") return null;
     const current = declaration();
+    if (item.origin === "event") {
+      if (!item.event || Date.parse(item.event.expiresAt) <= nowMs()) return "G_INVALID_DATA";
+      if (!current || current.appId !== session.appId) return "G_NOT_AUTHORIZED";
+      if (!eventTargetDeclared(current, item)) return "G_NOT_AUTHORIZED";
+      return null;
+    }
     if (!current || current.appId !== session.appId) return "G_NOT_AUTHORIZED";
     const binding = current.bindings.find(entry =>
       entry.agentId === item.agentId && entry.chatId === item.chatId && entry.boundAt === item.boundAt);
@@ -299,8 +337,13 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     return null;
   }
 
-  async function claim(id: string): Promise<GNoticeQueueItem | null> {
-    if (!store) return null;
+  type ClaimAttempt =
+    | { kind: "claimed"; item: GNoticeQueueItem }
+    | { kind: "missing" }
+    | { kind: "error" };
+
+  async function claim(id: string): Promise<ClaimAttempt> {
+    if (!store) return { kind: "missing" };
     let claimed: GNoticeQueueItem | null = null;
     try {
       await store.update(draft => {
@@ -310,13 +353,13 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         claimed = { ...item };
       });
     } catch {
-      return null;
+      return { kind: "error" };
     }
-    return claimed;
+    return claimed ? { kind: "claimed", item: claimed } : { kind: "missing" };
   }
 
-  async function settle(item: GNoticeQueueItem, result: DeliveryResult) {
-    if (!store || closed) return;
+  async function settle(item: GNoticeQueueItem, result: DeliveryResult): Promise<boolean> {
+    if (!store || closed) return false;
     try {
       await store.update(draft => {
         draft.items = draft.items.filter(row => row.id !== item.id);
@@ -327,8 +370,10 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         request.code = result.code;
         request.retryAfterMs = result.retryAfterMs;
       });
+      return true;
     } catch {
       if (!closed) logDiagnostic("INTERNAL", { operation: "notices.settle" });
+      return false;
     }
   }
 
@@ -348,17 +393,55 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     }
   }
 
+  function prePostFailure(item: GNoticeQueueItem,
+    pinned: Extract<NoticeSessionSnapshot, { kind: "ready" }>): ErrorCode | null {
+    if (closed || suspended) return "STOPPED";
+    const current = deps.readSession();
+    if (current.kind === "stopped") return "STOPPED";
+    if (current.kind === "not_configured") return "NOT_CONFIGURED";
+    if (current.kind === "unavailable") return "FEISHU_UNAVAILABLE";
+    if (current.generation !== pinned.generation) return "G_NOT_AUTHORIZED";
+    if (current.appId !== item.appId) return "G_NOT_AUTHORIZED";
+    if (!exactBinding(current.bindings, item)) return "G_NOT_AUTHORIZED";
+    return authorize(item, current);
+  }
+
+  function retryDelay(item: GNoticeQueueItem, requested: number | null): number {
+    if (requested !== null && Number.isFinite(requested) && requested >= 0) {
+      return Math.min(Math.ceil(requested), G_NOTICE_MAX_RETRY_MS);
+    }
+    return backoff(item.attempts);
+  }
+
   async function sendOnce(item: GNoticeQueueItem, session: Extract<NoticeSessionSnapshot, { kind: "ready" }>,
     failure: ErrorCode | null): Promise<DeliveryOutcome> {
     if (failure) return { kind: "done", result: { result: "rejected", code: failure, retryAfterMs: null } };
     if (closed || suspended) return { kind: "wait", delayMs: 0 };
+    const card = renderReply(item.text)[0];
+    const uuid = noticeUuid(item);
     let raw: SendResult;
+    let guardFailure: ErrorCode | null = null;
     try {
-      raw = await session.source.sendCard(item.chatId, renderReply(item.text)[0], noticeUuid(item));
+      if (typeof session.source.sendF7Card === "function") {
+        const wire = await session.source.sendF7Card(item.chatId, card, uuid, () => {
+          guardFailure = prePostFailure(item, session);
+          return guardFailure === null;
+        });
+        if (wire.kind === "cancelled_before_post") {
+          return { kind: "done", result: {
+            result: "rejected", code: guardFailure ?? "STOPPED", retryAfterMs: null,
+          } };
+        }
+        raw = wire.result;
+      } else {
+        const guard = prePostFailure(item, session);
+        if (guard) return { kind: "done", result: { result: "rejected", code: guard, retryAfterMs: null } };
+        raw = await session.source.sendCard(item.chatId, card, uuid);
+      }
     } catch {
       raw = { kind: "unknown" };
     }
-    if (suspended || closed) {
+    if (closed || suspended) {
       return { kind: "done", result: { result: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null } };
     }
     const after = deps.readSession();
@@ -376,13 +459,13 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       if (attempts >= retryBudget) {
         return { kind: "done", result: { result: "rejected", code: "FEISHU_RATE_LIMIT", retryAfterMs: null } };
       }
-      const delayMs = raw.retryAfterMs ?? backoff(item.attempts);
-      return { kind: "retry", delayMs: Math.max(0, delayMs), attempts };
+      return { kind: "retry", delayMs: retryDelay(item, raw.retryAfterMs), attempts };
     }
     return { kind: "done", result: { result: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null } };
   }
 
   async function runLoop() {
+    let claimFailures = 0;
     while (!closed && !suspended) {
       if (!store) return;
       const session = deps.readSession();
@@ -401,14 +484,31 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       }
       const failure = authorize(item, session);
       if (failure) {
-        await settle(item, { result: "rejected", code: failure, retryAfterMs: null });
+        if (!await settle(item, { result: "rejected", code: failure, retryAfterMs: null })) {
+          scheduleWake(backoff(claimFailures));
+          return;
+        }
         continue;
       }
-      const claimed = await claim(item.id);
-      if (!claimed) continue;
+      const attempt = await claim(item.id);
+      if (attempt.kind === "error") {
+        claimFailures++;
+        logDiagnostic("INTERNAL", { operation: "notices.claim" });
+        if (claimFailures >= G_NOTICE_CLAIM_RETRIES) {
+          scheduleWake(backoff(0));
+          return;
+        }
+        continue;
+      }
+      claimFailures = 0;
+      if (attempt.kind === "missing") continue;
+      const claimed = attempt.item;
       const outcome = await sendOnce(claimed, session, authorize(claimed, session));
       if (outcome.kind === "done") {
-        await settle(claimed, outcome.result);
+        if (!await settle(claimed, outcome.result)) {
+          scheduleWake(backoff(0));
+          return;
+        }
       } else if (outcome.kind === "retry") {
         await reschedule(claimed, outcome.delayMs, outcome.attempts);
       } else {
@@ -447,64 +547,140 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     const slot = declaration.roleSlots.find(entry => entry.slotId === target.slotId);
     if (!slot) return null;
     const resolved = validTarget(deps.resolveSlot?.(slot.slotId) ?? null);
-    if (resolved && resolved.agentId !== slot.agentId) return null;
+    if (resolved?.appId !== undefined && resolved.appId !== session.appId) return null;
     const binding = resolved ? exactBinding(session.bindings, resolved) : undefined;
     return {
       target: { kind: "slot", slotId: slot.slotId },
       binding: binding ? { bindingId: resolved!.bindingId, agentId: binding.agentId, chatId: binding.chatId,
-        boundAt: binding.boundAt } : null,
+        boundAt: binding.boundAt, ...(resolved!.revision === undefined ? {} : { revision: resolved!.revision }) } : null,
     };
   }
 
-  async function rememberEvent(key: string): Promise<boolean> {
-    if (!store) return false;
-    let fresh = false;
+  async function commitEventNotice(key: string, expiresAt: string, item: Omit<GNoticeQueueItem, "seq">):
+    Promise<"queued" | "duplicate" | "busy" | "error"> {
+    if (!store) return "error";
+    const box: { outcome: "queued" | "duplicate" | "busy"; evicted: GNoticeQueueItem | null } = {
+      outcome: "busy", evicted: null,
+    };
     try {
       await store.update(draft => {
-        if (draft.events.includes(key)) return;
-        fresh = true;
-        draft.events.push(key);
-        if (draft.events.length > G_NOTICE_EVENT_LIMIT) {
-          draft.events.splice(0, draft.events.length - G_NOTICE_EVENT_LIMIT);
+        if (closed || suspended) {
+          box.outcome = "busy";
+          return;
         }
+        if (findEventJournal(draft, key)) {
+          box.outcome = "duplicate";
+          return;
+        }
+        if (!pruneEventJournal(draft, nowMs())) return;
+        const enqueued = enqueueNotice(draft, item, maxPending);
+        if (!enqueued.ok) return;
+        settleEvicted(draft, enqueued.evicted);
+        box.evicted = enqueued.evicted;
+        draft.events.push({ key, expiresAt, status: "settled", startedAt: clock.now() });
+        box.outcome = "queued";
       });
+    } catch {
+      return "error";
+    }
+    if (box.evicted) logDiagnostic("G_BUSY", { operation: "notices.evict" });
+    if (box.outcome === "queued") kick();
+    return box.outcome;
+  }
+
+  async function reserveJournal(key: string, expiresAt: string):
+    Promise<"reserved" | "duplicate" | "busy" | "error"> {
+    if (!store) return "error";
+    const box: { outcome: "reserved" | "duplicate" | "busy" } = { outcome: "busy" };
+    try {
+      await store.update(draft => {
+        if (closed || suspended) {
+          box.outcome = "busy";
+          return;
+        }
+        const existing = findEventJournal(draft, key);
+        if (existing) {
+          if (existing.status === "processing" &&
+              nowMs() - Date.parse(existing.startedAt) > G_EVENT_CLAIM_STALE_MS) {
+            existing.startedAt = clock.now();
+            existing.expiresAt = expiresAt;
+            box.outcome = "reserved";
+          } else {
+            box.outcome = "duplicate";
+          }
+          return;
+        }
+        if (!pruneEventJournal(draft, nowMs())) return;
+        draft.events.push({ key, expiresAt, status: "processing", startedAt: clock.now() });
+        box.outcome = "reserved";
+      });
+    } catch {
+      return "error";
+    }
+    return box.outcome;
+  }
+
+  async function settleJournal(key: string): Promise<boolean> {
+    if (!store) return false;
+    try {
+      await store.update(draft => {
+        const entry = findEventJournal(draft, key);
+        if (entry) entry.status = "settled";
+      });
+      return true;
     } catch {
       return false;
     }
-    return fresh;
   }
 
-  async function enqueueEventNotice(item: Omit<GNoticeQueueItem, "seq">) {
+  async function releaseJournal(key: string) {
     if (!store) return;
-    const state: { queued: boolean; evicted: GNoticeQueueItem | null } = { queued: false, evicted: null };
     try {
       await store.update(draft => {
-        const enqueued = enqueueNotice(draft, item, maxPending);
-        if (!enqueued.ok) return;
-        state.queued = true;
-        state.evicted = enqueued.evicted;
+        draft.events = draft.events.filter(entry => !(entry.key === key && entry.status === "processing"));
       });
     } catch {
       logDiagnostic("INTERNAL", { operation: "notices.event" });
-      return;
     }
-    if (state.evicted) logDiagnostic("G_BUSY", { operation: "notices.evict" });
-    if (state.queued) kick();
   }
 
-  async function processEvent(bytes: Buffer, declaration: GCapabilitiesV1,
+  function freshEventFailure(event: { producerId: string; destinationAlias: string; type: string;
+    expiresAt: string }, session: Extract<NoticeSessionSnapshot, { kind: "ready" }>): ErrorCode | null {
+    if (closed || suspended) return "STOPPED";
+    const currentSession = deps.readSession();
+    if (currentSession.kind !== "ready") return "G_NOT_AUTHORIZED";
+    if (currentSession.appId !== session.appId || currentSession.generation !== session.generation) {
+      return "G_NOT_AUTHORIZED";
+    }
+    const current = declaration();
+    if (!current || current.appId !== currentSession.appId) return "G_NOT_AUTHORIZED";
+    const producer = current.producers.find(entry => entry.producerId === event.producerId);
+    const destination = producer?.destinations.find(entry =>
+      entry.destinationAlias === event.destinationAlias && entry.type === event.type);
+    if (!destination) return "G_NOT_AUTHORIZED";
+    if (Date.parse(event.expiresAt) <= nowMs()) return "G_INVALID_DATA";
+    return null;
+  }
+
+  async function processClaimed(claimed: ClaimedEvent, declaration: GCapabilitiesV1,
     session: Extract<NoticeSessionSnapshot, { kind: "ready" }>) {
-    const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (closed || suspended) {
+      await claimed.abandon();
+      return;
+    }
+    const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(claimed.bytes);
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(json);
     } catch {
       logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+      await claimed.remove();
       return;
     }
     const probe = GEventProbeSchema.safeParse(parsedJson);
     if (!probe.success) {
       logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+      await claimed.remove();
       return;
     }
     const consumer = consumers.find(entry => entry.type === probe.data.type);
@@ -515,28 +691,74 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       : null;
     if (!schema) {
       logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+      await claimed.remove();
       return;
     }
     const parsed = parseGEvent(json, schema);
     if (!parsed.ok) {
       logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+      await claimed.remove();
       return;
     }
     const event = parsed.event;
     if (Date.parse(event.expiresAt) <= nowMs()) {
       logDiagnostic("G_INVALID_DATA", { operation: "notices.expired" });
+      await claimed.remove();
       return;
     }
-    const key = JSON.stringify([session.appId, event.producerId, event.eventId]);
-    if (!await rememberEvent(key)) return;
     const resolved = resolveTarget(declaration, event, session);
     if (!resolved) {
       logDiagnostic("G_NOT_AUTHORIZED", { operation: "notices.event" });
+      await claimed.remove();
       return;
     }
+    const key = sha256(JSON.stringify([session.appId, event.producerId, event.eventId]));
     const notice = probe.data.type === G_NOTICE_EVENT_TYPE;
-    if (notice ? !resolved.binding : false) {
-      logDiagnostic("G_NOT_AUTHORIZED", { operation: "notices.event" });
+    if (notice) {
+      if (!resolved.binding) {
+        logDiagnostic("G_NOT_AUTHORIZED", { operation: "notices.event" });
+        await claimed.remove();
+        return;
+      }
+      const disposition = await commitEventNotice(key, event.expiresAt, {
+        id: random(), appId: session.appId,
+        agentId: resolved.binding.agentId, chatId: resolved.binding.chatId, boundAt: resolved.binding.boundAt,
+        origin: "event", originId: event.producerId + ":" + event.eventId,
+        event: { producerId: event.producerId, type: event.type, destinationAlias: event.destinationAlias,
+          version: event.version, expiresAt: event.expiresAt },
+        text: (event.payload as { text: string }).text,
+        status: "pending", attempts: 0, nextAt: clock.now(), createdAt: clock.now(),
+      });
+      if (disposition === "queued" || disposition === "duplicate") {
+        await claimed.remove();
+      } else {
+        if (disposition === "busy") logDiagnostic("G_BUSY", { operation: "notices.event" });
+        else logDiagnostic("INTERNAL", { operation: "notices.event" });
+        await claimed.abandon();
+      }
+      return;
+    }
+    if (!store) return;
+    if (findEventJournal(store.get(), key)) {
+      await claimed.remove();
+      return;
+    }
+    const reserved = await reserveJournal(key, event.expiresAt);
+    if (reserved === "duplicate") {
+      await claimed.remove();
+      return;
+    }
+    if (reserved !== "reserved") {
+      if (reserved === "busy") logDiagnostic("G_BUSY", { operation: "notices.event" });
+      else logDiagnostic("INTERNAL", { operation: "notices.event" });
+      await claimed.abandon();
+      return;
+    }
+    const failure = freshEventFailure(event, session);
+    if (failure) {
+      await releaseJournal(key);
+      await claimed.abandon();
+      logDiagnostic(failure, { operation: "notices.event" });
       return;
     }
     const delivery: GEventDelivery = {
@@ -550,32 +772,34 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       destinationAlias: event.destinationAlias,
       target: resolved.target,
       binding: resolved.binding,
+      session: {
+        appId: session.appId,
+        generation: session.generation,
+        check: () => freshEventFailure(event, session),
+      },
       payload: event.payload,
     };
-    if (probe.data.type === G_NOTICE_EVENT_TYPE) {
-      const binding = resolved.binding!;
-      await enqueueEventNotice({
-        id: random(),
-        appId: session.appId,
-        agentId: binding.agentId,
-        chatId: binding.chatId,
-        boundAt: binding.boundAt,
-        origin: "event",
-        originId: event.producerId + ":" + event.eventId,
-        text: (event.payload as { text: string }).text,
-        status: "pending",
-        attempts: 0,
-        nextAt: clock.now(),
-        createdAt: clock.now(),
-      });
+    let consumption: GEventConsumption | void;
+    try {
+      const consume = consumer!.consume as (value: GEventDelivery) =>
+        GEventConsumption | void | Promise<GEventConsumption | void>;
+      consumption = await consume(delivery);
+    } catch {
+      await releaseJournal(key);
+      await claimed.abandon();
+      logDiagnostic("INTERNAL", { operation: "notices.event" });
       return;
     }
-    try {
-      const consume = consumer!.consume as (event: GEventDelivery) => void | Promise<void>;
-      await consume(delivery);
-    } catch {
-      logDiagnostic("INTERNAL", { operation: "notices.event" });
+    if (consumption === "retry") {
+      await releaseJournal(key);
+      await claimed.abandon();
+      return;
     }
+    if (!await settleJournal(key)) {
+      logDiagnostic("INTERNAL", { operation: "notices.event" });
+      return;
+    }
+    await claimed.remove();
   }
 
   async function runScan(): Promise<void> {
@@ -596,25 +820,27 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       logDiagnostic("INTERNAL", { operation: "notices.inbox" });
       return;
     }
+    if (scanCursor) {
+      const index = files.indexOf(scanCursor);
+      if (index >= 0) files = [...files.slice(index + 1), ...files.slice(0, index + 1)];
+    }
     for (const name of files) {
       if (closed || suspended) return;
-      let bytes: Buffer | null = null;
+      let claimed: ClaimedEvent | null = null;
       try {
-        bytes = await readEventFile(deps.root, name, declarationLoader.signal);
+        claimed = await claimEventFile(deps.root, name, random, declarationLoader.signal);
       } catch {
         logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
       }
-      if (bytes) {
-        try {
-          await processEvent(bytes, current, session);
-        } catch {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
-        }
-      }
+      if (!claimed) continue;
+      scanCursor = name;
       try {
-        await removeEventFile(deps.root, name);
+        await processClaimed(claimed, current, session);
       } catch {
-        logDiagnostic("INTERNAL", { operation: "notices.inbox" });
+        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+        await claimed.abandon();
+      } finally {
+        await claimed.release();
       }
     }
   }
@@ -657,13 +883,17 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     };
     try {
       await store.update(draft => {
+        if (closed || suspended || call.signal?.aborted) {
+          box.outcome = STOPPED;
+          return;
+        }
         const existing = findRequest(draft, scope, parsed.data.requestId);
         if (existing) {
           box.outcome = existing.fingerprint === fingerprint ? requestResult(existing) :
             { status: "rejected", code: "G_REQUEST_CONFLICT", retryAfterMs: null };
           return;
         }
-        if (!pruneRequests(draft)) {
+        if (!pruneRequests(draft, nowMs())) {
           box.outcome = BUSY;
           return;
         }
@@ -672,6 +902,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
           ...scope,
           origin: "tool",
           originId: parsed.data.requestId,
+          event: null,
           text: parsed.data.text,
           status: "pending",
           attempts: 0,
@@ -682,14 +913,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
           box.outcome = BUSY;
           return;
         }
-        if (enqueued.evicted?.origin === "tool") {
-          const dropped = findRequest(draft, enqueued.evicted, enqueued.evicted.originId);
-          if (dropped) {
-            dropped.result = "rejected";
-            dropped.code = "G_BUSY";
-            dropped.retryAfterMs = null;
-          }
-        }
+        settleEvicted(draft, enqueued.evicted);
         box.evicted = enqueued.evicted;
         draft.requests.push({
           ...scope,
@@ -698,6 +922,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
           result: "queued",
           code: null,
           retryAfterMs: null,
+          expiresAt: isoAfter(G_NOTICE_RETENTION_MS),
         });
         box.outcome = { status: "queued" };
         box.queued = true;
@@ -705,7 +930,8 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     } catch {
       return INTERNAL;
     }
-    if (box.evicted) logDiagnostic("G_BUSY", { operation: "notices.evict" });    if (box.queued) kick();
+    if (box.evicted) logDiagnostic("G_BUSY", { operation: "notices.evict" });
+    if (box.queued) kick();
     return box.outcome;
   }
 
@@ -741,27 +967,44 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     if (store && store.get().items.some(item => item.status === "pending")) kick();
   }
 
+  function bounded(promise: Promise<unknown>, ms: number): Promise<void> {
+    return new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, Math.max(0, ms));
+      promise.then(() => {
+        clearTimeout(timer);
+        resolve();
+      }, () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
   async function suspend() {
     if (suspended) return;
     suspended = true;
     clearPoll();
     clearWake();
     const current = loop;
-    if (current) await current.catch(() => {});
+    if (current) await bounded(current, G_NOTICE_CLOSE_BUDGET_MS);
   }
 
-  async function close() {
+  async function close(budgetMs = G_NOTICE_CLOSE_BUDGET_MS) {
     if (closed) return;
-    await suspend();
     closed = true;
+    suspended = true;
     declarationLoader.abort();
     clearPoll();
     clearWake();
+    const deadline = performance.now() + budgetMs;
     const current = loop;
-    if (current) await current.catch(() => {});
+    if (current) await bounded(current, budgetMs);
     const currentStore = store;
     store = null;
-    if (currentStore) await currentStore.close().catch(() => {});
+    if (currentStore) {
+      const remaining = Math.max(0, deadline - performance.now());
+      await bounded(currentStore.close(), remaining);
+    }
   }
 
   function counts() {

@@ -1,4 +1,5 @@
 import {
+  G_NOTICE_EVENT_LIMIT,
   G_NOTICE_MAX_PENDING,
   G_NOTICE_REQUEST_LIMIT,
   type GNoticeData,
@@ -26,15 +27,31 @@ export function pendingCount(data: GNoticeData, scope: NoticeScope): number {
   return data.items.filter(item => sameScope(item, scope)).length;
 }
 
-// Removes the oldest settled request record until there is room for one more.
-// Returns false when every retained request is still queued.
-export function pruneRequests(data: GNoticeData, limit = G_NOTICE_REQUEST_LIMIT): boolean {
-  while (data.requests.length >= limit) {
-    const index = data.requests.findIndex(request => request.result !== "queued");
-    if (index < 0) return false;
-    data.requests.splice(index, 1);
-  }
-  return true;
+// Drops only expired request results. Live results are never forgotten for
+// capacity; a full table rejects the new request instead.
+export function pruneRequests(data: GNoticeData, nowMs: number, limit = G_NOTICE_REQUEST_LIMIT): boolean {
+  data.requests = data.requests.filter(request => Date.parse(request.expiresAt) > nowMs);
+  return data.requests.length < limit;
+}
+
+export function findEventJournal(data: GNoticeData, key: string) {
+  return data.events.find(entry => entry.key === key);
+}
+
+// Expired event IDs may be forgotten. Live IDs stay until their event expiry;
+// a full table refuses the new event rather than evicting a live ID.
+export function pruneEventJournal(data: GNoticeData, nowMs: number, limit = G_NOTICE_EVENT_LIMIT): boolean {
+  data.events = data.events.filter(entry => Date.parse(entry.expiresAt) > nowMs);
+  return data.events.length < limit;
+}
+
+export function settleEvicted(data: GNoticeData, evicted: GNoticeQueueItem | null) {
+  if (!evicted || evicted.origin !== "tool") return;
+  const request = findRequest(data, evicted, evicted.originId);
+  if (!request) return;
+  request.result = "rejected";
+  request.code = "G_BUSY";
+  request.retryAfterMs = null;
 }
 
 export type EnqueueNoticeResult =

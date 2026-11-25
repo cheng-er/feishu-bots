@@ -33,7 +33,11 @@ async function setup(t: TestContext) {
   const manager = () => createNoticeManager({
     root: home,
     clock: new FakeClock(),
-    readSession: (): NoticeSessionSnapshot => ({ kind: "stopped" }),
+    readSession: (): NoticeSessionSnapshot => ({
+      kind: "ready", appId, generation: 1,
+      source: { async sendCard() { return { kind: "sent", messageId: "om" } as const; } },
+      bindings: [{ agentId: "agent-q", chatId: "chat-q", ownerOpenId: "owner", boundAt: "2026-01-01T00:00:00.000Z" }],
+    }),
     pollMs: 5000,
   });
   t.after(async () => {

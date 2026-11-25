@@ -1,17 +1,25 @@
 import { z } from "zod";
 import { errorCodes } from "./errors.ts";
+import type { ErrorCode } from "./errors.ts";
 import { AppIdSchema } from "./state.ts";
 import { GNotifyInputSchema } from "./g-common.ts";
 
 export const G_NOTICE_EVENT_TYPE = "notice";
 export const G_EVENT_INBOX_DIR = "events";
+export const G_EVENT_PROCESSING_DIR = "event-processing";
 export const G_EVENT_FILE_SUFFIX = ".json";
-export const G_EVENT_MAX_FILES = 100;
+export const G_EVENT_BATCH = 100;
 export const G_NOTICE_MAX_PENDING = 200;
 export const G_NOTICE_RETRY_BUDGET = 3;
-export const G_NOTICE_REQUEST_LIMIT = 500;
+export const G_NOTICE_MAX_RETRY_MS = 60_000;
+export const G_NOTICE_CLAIM_RETRIES = 5;
+export const G_NOTICE_CLOSE_BUDGET_MS = 100;
+export const G_NOTICE_RETENTION_MS = 24 * 60 * 60 * 1000;
+export const G_NOTICE_REQUEST_LIMIT = 2000;
 export const G_NOTICE_EVENT_LIMIT = 2000;
+export const G_EVENT_CLAIM_STALE_MS = 10 * 60 * 1000;
 export const G_NOTICE_DATA_FILE = "notices.json";
+
 
 const id = z.string().min(1).max(128);
 const isoTime = z.iso.datetime({ offset: true });
@@ -40,11 +48,21 @@ export type GEventBindingTarget = {
   agentId: string;
   chatId: string;
   boundAt: string;
+  // G5 may supply the effective App and slot revision; G6 checks the App when present.
+  appId?: string;
+  revision?: number;
 };
 
 export type GEventTarget =
   | { kind: "binding"; bindingId: string }
   | { kind: "slot"; slotId: string };
+
+export type GEventSession = {
+  appId: string;
+  generation: number;
+  // Synchronous revalidation just before a consumer-side external effect.
+  check(): ErrorCode | null;
+};
 
 export type GEventDelivery<P = unknown> = {
   appId: string;
@@ -59,18 +77,34 @@ export type GEventDelivery<P = unknown> = {
   // Resolved binding for the destination. Slot targets are null when G5 has
   // not supplied an incumbent; notice events require a resolved binding.
   binding: GEventBindingTarget | null;
+  // The scan-time runtime session. Consumers must call check() after any await
+  // and before an external effect.
+  session: GEventSession;
   payload: P;
 };
+
+export type GEventConsumption = "settled" | "retry" | "uncertain";
 
 export interface GEventConsumer<P extends z.ZodRawShape = z.ZodRawShape> {
   readonly type: string;
   readonly payload: z.ZodObject<P>;
-  consume(event: GEventDelivery<z.output<z.ZodObject<P>>>): void | Promise<void>;
+  consume(event: GEventDelivery<z.output<z.ZodObject<P>>>):
+    GEventConsumption | void | Promise<GEventConsumption | void>;
 }
 
 // G5 supplies the effective slot incumbent. Returning null rejects the event
 // without an external effect.
 export type GSlotBindingResolver = (slotId: string) => GEventBindingTarget | null;
+
+const eventMeta = z
+  .object({
+    producerId: alias,
+    type: alias,
+    destinationAlias: alias,
+    version: z.number().int().positive(),
+    expiresAt: isoTime,
+  })
+  .strict();
 
 export const GNoticeQueueItemSchema = z
   .object({
@@ -82,6 +116,8 @@ export const GNoticeQueueItemSchema = z
     origin: z.enum(["tool", "event"]),
     // requestId for tools, "producerId:eventId" for local events.
     originId: z.string().min(1).max(300),
+    // Frozen declaration evidence for local events; null for tools.
+    event: eventMeta.nullable().default(null),
     text: z.string().min(1).refine(text => utf8ByteLength(text) <= 8192),
     status: z.enum(["pending", "sending"]),
     attempts: z.number().int().min(0).max(10),
@@ -102,8 +138,26 @@ export const GNoticeRequestSchema = z
     result: z.enum(["queued", "confirmed", "rejected", "uncertain"]),
     code: z.enum(errorCodes).nullable(),
     retryAfterMs: z.number().int().nonnegative().nullable(),
+    // Result retention. Older records without it stay queryable.
+    expiresAt: isoTime.default("9999-12-31T23:59:59.999Z"),
   })
   .strict();
+
+export const GEventJournalSchema = z
+  .object({
+    key: z.string().min(1).max(320),
+    expiresAt: isoTime,
+    status: z.enum(["processing", "settled"]),
+    startedAt: isoTime,
+  })
+  .strict();
+
+const legacyEventKey = z.string().min(1).max(320).transform(key => ({
+  key,
+  expiresAt: "9999-12-31T23:59:59.999Z",
+  status: "settled" as const,
+  startedAt: "1970-01-01T00:00:00.000Z",
+}));
 
 function unique<T>(items: readonly T[], key: (value: T) => string): boolean {
   return new Set(items.map(key)).size === items.length;
@@ -115,7 +169,7 @@ export const GNoticeDataSchema = z
     seq: z.number().int().nonnegative().default(0),
     items: z.array(GNoticeQueueItemSchema).max(100_000).default([]),
     requests: z.array(GNoticeRequestSchema).max(G_NOTICE_REQUEST_LIMIT).default([]),
-    events: z.array(z.string().min(1).max(320)).max(G_NOTICE_EVENT_LIMIT).default([]),
+    events: z.array(z.union([GEventJournalSchema, legacyEventKey])).max(G_NOTICE_EVENT_LIMIT).default([]),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -126,13 +180,14 @@ export const GNoticeDataSchema = z
       JSON.stringify([request.appId, request.agentId, request.chatId, request.boundAt, request.requestId]))) {
       ctx.addIssue({ code: "custom", message: "Duplicate notice request", path: ["requests"] });
     }
-    if (!unique(data.events, key => key)) {
+    if (!unique(data.events, event => event.key)) {
       ctx.addIssue({ code: "custom", message: "Duplicate event key", path: ["events"] });
     }
   });
 
 export type GNoticeQueueItem = z.infer<typeof GNoticeQueueItemSchema>;
 export type GNoticeRequest = z.infer<typeof GNoticeRequestSchema>;
+export type GEventJournal = z.infer<typeof GEventJournalSchema>;
 export type GNoticeData = z.infer<typeof GNoticeDataSchema>;
 
 export function emptyNoticeData(): GNoticeData {
