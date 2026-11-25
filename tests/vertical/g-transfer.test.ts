@@ -183,12 +183,12 @@ test("G3-05 an accepted question-to-assistant transfer reaches Paseo and only th
   await f.runtime.start();
   assert.deepEqual((await f.open("example-assistant")).tools, []);
   const tool = await f.tool();
-  const input = { requestId: requestId(1), routeId: "to-assistant", text: "用户原话\n第二�? };
+  const input = { requestId: requestId(1), routeId: "to-assistant", text: "用户原话\n第二行" };
   assert.deepEqual(await f.invoke(tool, input), {
     structuredContent: { status: "confirmed" }, text: "Transferred to 助理",
   });
   assert.deepEqual(f.paseo.calls, [{
-    id: "example-assistant", text: "用户原话\n第二�?, messageId: "g3:" + requestId(1), sourceAgentId: "example-question",
+    id: "example-assistant", text: "用户原话\n第二行", messageId: "g3:" + requestId(1), sourceAgentId: "example-question",
   }]);
   assert.equal("activeTurnBehavior" in f.paseo.calls[0], false);
   assert.equal(f.paseo.history.get("example-assistant")?.[0].item.clientMessageId, "g3:" + requestId(1));
@@ -205,13 +205,13 @@ test("G3-06 an assistant-to-coding transfer needs no coding Feishu binding and s
   await f.runtime.start();
   assert.deepEqual((await f.open("example-coding")).tools, []);
   const tool = await f.tool(assistant.agentId);
-  const input = { requestId: requestId(2), routeId: "to-coding", text: "请编码处�? };
+  const input = { requestId: requestId(2), routeId: "to-coding", text: "请编码处理" };
   assert.deepEqual(await f.invoke(tool, input, assistant.agentId), {
-    structuredContent: { status: "confirmed" }, text: "已转�?编码",
+    structuredContent: { status: "confirmed" }, text: "已转给 编码",
   });
   assert.deepEqual(f.paseo.calls.map(call => [call.id, call.sourceAgentId]), [["example-coding", "example-assistant"]]);
   assert.deepEqual(f.sentCards(), [{
-    chatId: "oc_example_assistant", uuid: "g3c:" + requestId(2), card: renderTransferCard("已转�?编码"),
+    chatId: "oc_example_assistant", uuid: "g3c:" + requestId(2), card: renderTransferCard("已转给 编码"),
   }]);
   assert.equal(f.lark.sent.length, 1);
 });
@@ -221,7 +221,7 @@ test("G3-07 editing the slot and reloading moves new transfers while the accepte
   f.load();
   await f.runtime.start();
   let tool = await f.tool();
-  await f.invoke(tool, { requestId: requestId(1), routeId: "to-assistant", text: "第一�? });
+  await f.invoke(tool, { requestId: requestId(1), routeId: "to-assistant", text: "第一段" });
   await f.install({
     ...questionDeclaration,
     roleSlots: [
@@ -233,9 +233,9 @@ test("G3-07 editing the slot and reloading moves new transfers while the accepte
   f.load();
   await f.runtime.start();
   tool = await f.tool();
-  await f.invoke(tool, { requestId: requestId(2), routeId: "to-assistant", text: "第二�? });
+  await f.invoke(tool, { requestId: requestId(2), routeId: "to-assistant", text: "第二段" });
   assert.deepEqual(f.paseo.calls.map(call => call.id), ["example-assistant", "example-assistant-new"]);
-  const replay = await f.invoke(tool, { requestId: requestId(1), routeId: "to-assistant", text: "第一�? });
+  const replay = await f.invoke(tool, { requestId: requestId(1), routeId: "to-assistant", text: "第一段" });
   assert.deepEqual(replay.structuredContent, { status: "confirmed" });
   assert.equal(f.paseo.calls.length, 2);
   assert.equal(f.sentCards().length, 2);
@@ -276,13 +276,13 @@ test("G3-01g the tool handles self transfer, a stale binding and a changed app w
   });
   await store.close();
   await f.runtime.start();
-  const stale = await f.invoke(tool, { requestId: requestId(5), routeId: "to-assistant", text: "旧绑�? });
+  const stale = await f.invoke(tool, { requestId: requestId(5), routeId: "to-assistant", text: "旧绑定" });
   assert.deepEqual(stale.structuredContent, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
   assert.equal(f.paseo.calls.length, 0);
 
   await f.runtime.credentials.save({ appId: otherApp, appSecret: "fixture-b" });
   await f.runtime.start();
-  const moved = await f.invoke(tool, { requestId: requestId(6), routeId: "to-assistant", text: "换应�? });
+  const moved = await f.invoke(tool, { requestId: requestId(6), routeId: "to-assistant", text: "换应用" });
   assert.deepEqual(moved.structuredContent, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
   assert.equal(f.paseo.calls.length, 0);
   assert.equal(f.lark.sent.length, 0);
@@ -293,7 +293,7 @@ test("G3-08f busy, pending approval, archived, missing and disconnected targets 
   f.load();
   await f.runtime.start();
   const tool = await f.tool();
-  const run = (n: number) => f.invoke(tool, { requestId: requestId(n), routeId: "to-assistant", text: "�? + n + "�? });
+  const run = (n: number) => f.invoke(tool, { requestId: requestId(n), routeId: "to-assistant", text: "第" + n + "段" });
 
   f.paseo.finish = "timeout";
   assert.deepEqual((await run(7)).structuredContent, { status: "confirmed" });
