@@ -184,9 +184,13 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
-        request: opts => purpose === "stopReceipt"
-          ? requestWithWireGuard({ ...opts, ...limits }, signal)
-          : http.request({ ...opts, ...limits }),
+        request: opts => {
+          // The live client carries guarded replies without creating a new SDK client.
+          const guardedReply = purpose === undefined && isRecord(opts.data) && F7_REQUEST_GUARD in opts.data;
+          return purpose === "stopReceipt" || guardedReply
+            ? requestWithWireGuard({ ...opts, ...limits }, signal)
+            : http.request({ ...opts, ...limits });
+        },
         get: (url, opts) => http.get(url, { ...opts, ...limits }),
         delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
         head: (url, opts) => http.head(url, { ...opts, ...limits }),
@@ -284,7 +288,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose),
     });
     if (purpose === "f7Card") Object.assign(client, { [F7_GUARDED_CLIENT]: true });
-    if (purpose === "stopReceipt" && supportsWireGuard) stopGuardedClients.add(client);
+    if ((purpose === undefined || purpose === "stopReceipt") && supportsWireGuard) stopGuardedClients.add(client);
     return client;
   };
   const socketOptions = f8Origin ? {
@@ -789,7 +793,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     const replyGuard = options?.guard === "reply";
     const missingGuard = replyGuard ? replyStopGuardMissing : stopReceiptUncertain;
     if (replyGuard && (!options.beforePost || this.#deps.supportsStopGuard === false)) return missingGuard();
-    const client = options?.beforePost
+    const client = replyGuard ? this.#client : options?.beforePost
       ? (this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt"))
       : options?.silent ? this.#status() : this.#client;
     if (options?.beforePost && !stopGuardedClients.has(client)) return missingGuard();
