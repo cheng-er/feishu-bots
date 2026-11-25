@@ -1,0 +1,545 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { get } from "node:http";
+import { createServer } from "node:net";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const installed = "C:\\Program Files\\Paseo";
+const executable = path.join(installed, "Paseo.exe");
+const resources = path.join(installed, "resources");
+const installedCli = path.join(resources, "bin", "paseo.cmd");
+const archive = path.join(resources, "app.asar");
+const runner = path.join(resources, "app.asar.unpacked", "dist", "daemon", "node-entrypoint-runner.js");
+const cliEntry = path.join(archive, "node_modules", "@getpaseo", "cli", "dist", "index.js");
+const npm = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+const repo = fileURLToPath(new URL("../../../", import.meta.url));
+const proxyUrl = "http://127.0.0.1:9";
+const quote = value => "'" + value.replaceAll("'", "''") + "'";
+const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
+const digest = (value, algorithm = "sha256") => createHash(algorithm).update(value).digest("hex");
+const fileHash = file => digest(fs.readFileSync(file));
+function redact(value) {
+  for (const key of ["USERPROFILE", "COMPUTERNAME"]) {
+    const real = process.env[key];
+    if (real) value = value.replaceAll(real, "%" + key + "%");
+  }
+  return value;
+}
+const emit = (step, evidence = {}) => console.log(JSON.stringify({ step, ...evidence },
+  (_key, value) => typeof value === "string" ? redact(value) : value));
+const timeout = 120_000;
+
+export function guardRoot(root) {
+  assert.match(root, /^D:\\CCSwitch\\_iso\\f8-[a-zA-Z0-9][a-zA-Z0-9-]{0,39}$/, "expected a fresh F8 run root");
+}
+
+export function guardPort(port) {
+  assert(Number.isInteger(port) && port > 1023 && port < 65536, "invalid dedicated TCP port");
+  assert.notEqual(port, 16868, "reserved port");
+}
+
+export function guardCli(args, home) {
+  const homes = args.filter(arg => arg === "--home");
+  assert.equal(homes.length, 1, "expected exactly one --home");
+  assert(!args.some(arg => /^--(?:host|home=|listen|port)/.test(arg)), "daemon target override");
+  guardRoot(path.dirname(home));
+  assert.equal(home, path.join(path.dirname(home), "home"), "expected an isolated home");
+  assert.equal(args[args.indexOf("--home") + 1], home, "expected the isolated home");
+}
+
+export function isolatedEnv(root, parent = process.env) {
+  const base = Object.fromEntries(Object.entries(parent).filter(([key]) =>
+    /^(Path|PATHEXT|SystemRoot|SystemDrive|windir|ComSpec|ProgramFiles(?:\(x86\))?|ProgramW6432|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|OS)$/i.test(key)));
+  const profile = path.join(root, "profile");
+  const local = path.join(profile, "local");
+  return {
+    ...base,
+    USERPROFILE: profile, HOME: profile, HOMEDRIVE: "D:", HOMEPATH: profile.slice(2),
+    APPDATA: path.join(profile, "appdata"), LOCALAPPDATA: local,
+    TEMP: path.join(profile, "temp"), TMP: path.join(profile, "temp"),
+    XDG_CONFIG_HOME: path.join(profile, "appdata"), XDG_CACHE_HOME: local,
+    PASEO_HOME: path.join(root, "home"),
+    HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl, NO_PROXY: "127.0.0.1",
+    NODE_USE_ENV_PROXY: "1",
+    npm_config_cache: path.join(root, "cache"), npm_config_offline: "true",
+    npm_config_ignore_scripts: "true", npm_config_audit: "false", npm_config_fund: "false",
+    npm_config_userconfig: path.join(profile, "empty.npmrc"),
+    npm_config_globalconfig: path.join(profile, "global.npmrc"),
+  };
+}
+
+export function browserTarget(value, port) {
+  const url = new URL(value);
+  return ["http:", "ws:"].includes(url.protocol) && url.hostname === "127.0.0.1" &&
+    url.port === String(port) && !url.username && !url.password;
+}
+
+function command(exe, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(exe, args, {
+      cwd: options.cwd ?? repo, env: options.env, windowsHide: true, timeout,
+      maxBuffer: 4 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error("command failed (" + (error.code ?? error.signal) + "): " +
+          (stderr || stdout || error.message).trim().slice(-3000)));
+      } else resolve(stdout.trim());
+    });
+    options.onSpawn?.(child.pid);
+  });
+}
+
+function ps(script, options) {
+  const body = "$ErrorActionPreference='Stop'\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\n" + script;
+  return command(path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(body, "utf16le").toString("base64")], options);
+}
+
+// Get-Item also rejects junctions and other Windows reparse points that are
+// not necessarily reported as symbolic links by lstat.
+async function plainPaths(paths) {
+  const ancestors = new Set();
+  for (const value of paths) {
+    for (let item = value; !ancestors.has(item); item = path.dirname(item)) ancestors.add(item);
+  }
+  await ps("foreach($p in @(" + [...ancestors].map(quote).join(",") + ")) {\n" +
+    " $i=Get-Item -LiteralPath $p -Force\n" +
+    " if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw \"reparse path: $p\" }\n}");
+}
+
+async function listeners() {
+  // netstat is an OS read and avoids touching any daemon endpoint.
+  const stdout = await command(path.join(process.env.SystemRoot, "System32", "netstat.exe"), ["-ano"]);
+  return stdout.split(/\r?\n/).flatMap(line => {
+    const match = /^\s*TCP\s+(\S+):(\d+)\s+(?:0\.0\.0\.0:0|\[::\]:0)\s+\S+\s+(\d+)\s*$/.exec(line);
+    return match ? [{ address: match[1], port: Number(match[2]), pid: Number(match[3]) }] : [];
+  });
+}
+
+async function processes(filter = "") {
+  const data = await ps("$items=Get-CimInstance Win32_Process " + filter + "\n" +
+    "@($items | ForEach-Object { @{pid=[int]$_.ProcessId; parent=[int]$_.ParentProcessId; " +
+    "started=$_.CreationDate.ToUniversalTime().ToString('o'); " +
+    (filter ? "entry=$_.CommandLine; exe=$_.ExecutablePath; " : "") +
+    "name=$_.Name} }) | ConvertTo-Json -Compress");
+  return data ? [JSON.parse(data)].flat() : [];
+}
+
+function tree(snapshot, pid) {
+  const parent = snapshot.find(proc => proc.pid === pid);
+  if (!parent) return [];
+  // Win32_Process can keep the numeric parent ID after that PID is recycled.
+  const children = snapshot.filter(item => item.pid !== pid && item.parent === pid &&
+    item.started >= parent.started);
+  return children.flatMap(child => [child, ...tree(snapshot.filter(proc => proc.pid !== pid), child.pid)]);
+}
+
+async function liveIdentity() {
+  const home = path.join(process.env.USERPROFILE, ".paseo");
+  const lockFile = path.join(home, "paseo.pid");
+  const config = path.join(home, "config.json");
+  await plainPaths([lockFile, ...(fs.existsSync(config) ? [config] : [])]);
+  const lock = read(lockFile);
+  assert(Number.isSafeInteger(lock.pid) && lock.pid > 0, "production supervisor identity unavailable");
+  const running = (await processes()).find(proc => proc.pid === lock.pid);
+  assert(running, "production supervisor PID is not running");
+  // Hash non-loopback addresses in the shared evidence while retaining an exact comparison.
+  const ports = (await listeners()).filter(row => row.port === 16868 || row.pid === lock.pid)
+    .map(row => ({ ...row, address: row.address === "127.0.0.1" ? row.address : digest(row.address) }))
+    .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+  assert(ports.some(row => row.address === "127.0.0.1" && row.port === 16868), "production loopback listener unavailable");
+  return {
+    supervisor: { pid: lock.pid, started: running.started, listen: lock.listen },
+    listeners: ports,
+    hashes: { "paseo.pid": fileHash(lockFile), "config.json": fs.existsSync(config) ? fileHash(config) : null },
+  };
+}
+
+async function archivedPlugin(opts, env) {
+  const { root, source, commit, npmCache } = opts;
+  const tar = path.join(root, "src", "source.tar");
+  assert.equal(await command("git.exe", ["rev-parse", commit + "^{commit}"]), commit, "source commit unavailable");
+  await command("git.exe", ["archive", "--format=tar", "-o", tar, commit, "feishu-bots"]);
+  await command("tar.exe", ["-xf", tar, "-C", path.dirname(source)]);
+  await plainPaths([source]);
+  const lockFile = path.join(source, "npm-shrinkwrap.json");
+  const packages = read(lockFile).packages;
+  const missed = [];
+  const copied = new Set();
+  for (const [name, dependency] of Object.entries(packages)) {
+    if (!name || dependency.dev) continue;
+    const match = /^sha512-([A-Za-z0-9+/]{86}==)$/.exec(dependency.integrity ?? "");
+    assert(match, "unverifiable production tarball: " + name);
+    const hex = Buffer.from(match[1], "base64").toString("hex");
+    if (copied.has(hex)) continue;
+    const key = path.join("_cacache", "content-v2", "sha512", hex.slice(0, 2), hex.slice(2, 4), hex.slice(4));
+    const blob = path.join(npmCache, key);
+    if (!fs.existsSync(blob)) { missed.push(name); continue; }
+    // The read-only seed is restricted to the production tarballs named by the lock.
+    const data = fs.readFileSync(blob);
+    assert.equal(digest(data, "sha512"), hex, "corrupt cache tarball: " + name);
+    const target = path.join(env.npm_config_cache, key);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, data, { flag: "wx" });
+    copied.add(hex);
+  }
+  assert.equal(missed.length, 0, "offline npm cache missing production dependencies: " + missed.join(", "));
+  await command(process.execPath, [npm, "ci", "--offline", "--omit=dev", "--ignore-scripts"], { cwd: source, env });
+  const require = createRequire(path.join(source, "package.json"));
+  const sdk = read(path.join(source, "node_modules", "@larksuiteoapi", "node-sdk", "package.json")).version;
+  assert.equal(sdk, "1.76.0");
+  emit("F8c-10 offline directory prepared", {
+    source, commit, sha256: fileHash(tar), lockSha256: fileHash(lockFile), npmCache, productionTarballs: copied.size, sdk,
+  });
+  return require;
+}
+
+function rejectProxy() {
+  const sockets = new Set();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on("error", () => socket.destroy());
+    socket.on("close", () => sockets.delete(socket));
+    socket.setTimeout(2000, () => socket.destroy());
+    socket.once("data", () => socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+  });
+  return {
+    async start() {
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(9, "127.0.0.1", resolve);
+      });
+    },
+    async close() {
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    },
+  };
+}
+
+async function proxyProbe() {
+  const status = await new Promise((resolve, reject) => {
+    const request = get({
+      hostname: "127.0.0.1", port: 9, path: "http://f8-probe.invalid/", timeout: 2000,
+    }, response => { response.resume(); resolve(response.statusCode); });
+    request.on("error", reject);
+    request.on("timeout", () => request.destroy(new Error("proxy probe timed out")));
+  });
+  assert.equal(status, 503);
+  emit("F8c-11 synthetic HTTP proxy target rejected", { status });
+}
+
+function pipeNames(home) {
+  const prefix = "paseo-tw-" + digest(path.resolve(home)).slice(0, 16) + "-";
+  return fs.readdirSync("\\\\.\\pipe\\").filter(name => name.startsWith(prefix));
+}
+
+export async function preflight(opts) {
+  const { root, source, cli, port, mode, commit, npmCache, playwright, browser: browserPath, injectFailure } = opts;
+  assert.equal(process.platform, "win32", "preflight requires Windows");
+  assert.equal(process.version, "v24.22.2", "preflight requires pinned Node");
+  guardRoot(root);
+  guardPort(port);
+  assert.equal(cli, installedCli, "expected installed Paseo CLI");
+  assert.equal(source, path.join(root, "src", "feishu-bots"), "source must be the isolated archive destination");
+  assert.match(commit, /^[0-9a-f]{40}$/, "expected full Git commit");
+  assert(["production", "development"].includes(mode), "invalid daemon mode");
+  const home = path.join(root, "home");
+  const lockFile = path.join(home, "paseo.pid");
+  const logPath = path.join(home, "daemon.log");
+  const listen = "127.0.0.1:" + port;
+  const origin = "http://" + listen;
+  const config = {
+    daemon: { listen, relay: { enabled: false }, enableTerminalAgentHooks: false },
+    features: { webUi: { enabled: true } }, pluginsEnabled: true,
+    agents: { providers: Object.fromEntries(["claude", "codex", "copilot", "opencode", "pi", "omp", "goose", "hermes", "antigravity", "fx", "hoplite", "muse"]
+      .map(id => [id, { enabled: false }])) },
+  };
+  assert(!fs.existsSync(lockFile), "existing daemon lock");
+  assert(!fs.existsSync(root), "run root already exists");
+  for (const input of [npmCache, playwright, browserPath]) assert(path.isAbsolute(input), "dependency path must be absolute");
+  await plainPaths([path.dirname(root), fs.realpathSync(process.execPath), cli, executable, archive, runner, fs.realpathSync(npm), npmCache, playwright, browserPath]);
+  const version = await ps("(Get-Item -LiteralPath " + quote(executable) + ").VersionInfo.FileVersion");
+  assert.equal(version, "0.17.4", "unsupported Paseo version");
+  const { chromium } = createRequire(import.meta.url)(playwright);
+  assert.equal(typeof chromium.launchPersistentContext, "function", "Playwright Chromium is missing");
+  const checkPorts = async () => {
+    const all = await listeners();
+    assert(!all.some(item => [9, port].includes(item.port)), "proxy or daemon port already occupied");
+  };
+  await checkPorts();
+
+  const before = await liveIdentity();
+  emit("production before", before);
+  fs.mkdirSync(root);
+  const env = isolatedEnv(root);
+  for (const folder of [home, env.APPDATA, env.LOCALAPPDATA, env.TEMP, path.dirname(source), path.join(root, "workspace")]) {
+    fs.mkdirSync(folder, { recursive: true });
+  }
+  fs.writeFileSync(env.npm_config_userconfig, "", { flag: "wx" });
+  fs.writeFileSync(env.npm_config_globalconfig, "", { flag: "wx" });
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify(config), { flag: "wx" });
+  emit("F8c-12 isolated launch inputs", {
+    cli, executable, runner, node: process.execPath, nodeRealPath: fs.realpathSync(process.execPath), version, root: fs.realpathSync(root), config,
+    mode, home, profile: env.USERPROFILE, appdata: env.APPDATA, temp: env.TEMP,
+    cache: env.npm_config_cache, proxy: proxyUrl, cliTimeoutMs: timeout, daemonTimeoutSeconds: 45,
+    browserTimeoutMs: 20_000, browserPath, playwright,
+  });
+
+  const proxy = rejectProxy();
+  let context, client, launchPid, launchTime, supervisor, worker;
+  const owned = new Map();
+  const browserPids = new Map();
+  const base = new Map((await processes()).map(proc => [proc.pid, proc.started]));
+  const runCli = async (args, start = false) => {
+    guardCli(args, home);
+    await plainPaths([home, path.join(home, "config.json"), ...(fs.existsSync(lockFile) ? [lockFile] : [])]);
+    emit("isolated CLI", { command: args.slice(0, 2), mode: start ? mode : "production", home });
+    if (start) {
+      launchTime = Date.now();
+      return command(executable, ["--disable-warning=DEP0040", runner, "node-script", cliEntry, ...args], {
+        cwd: path.join(root, "workspace"), env: {
+          ...env, ELECTRON_RUN_AS_NODE: "1", PASEO_NODE_ENV: mode, PASEO_CLI: cli, PASEO_NODE_INSPECT: "0",
+        },
+        onSpawn: pid => { launchPid = pid; },
+      });
+    }
+    return ps("& " + [cli, ...args].map(quote).join(" ") + "\nexit $LASTEXITCODE", {
+      cwd: path.join(root, "workspace"), env,
+    });
+  };
+  const cliJson = async (...args) => JSON.parse(await runCli([...args, "--json", "--home", home]));
+  const ownedSupervisor = async () => {
+    const candidates = (await processes()).filter(proc =>
+      proc.parent === launchPid && proc.name === "Paseo.exe" && base.get(proc.pid) !== proc.started &&
+      Date.parse(proc.started) >= launchTime - 1000);
+    assert(candidates.length <= 1, "ambiguous supervisor process ownership");
+    if (!candidates.length) return undefined;
+    const [proc] = await processes("-Filter 'ProcessId = " + candidates[0].pid + "'");
+    assert(proc?.exe?.toLowerCase() === executable.toLowerCase() &&
+      /app\.asar[\\/].*supervisor-entrypoint\.js/i.test(proc.entry) &&
+      proc.started === candidates[0].started, "supervisor entry or process identity mismatch");
+    return proc;
+  };
+  const recordTree = async () => {
+    const snapshot = await processes();
+    const top = snapshot.find(proc => proc.pid === supervisor?.pid && proc.started === supervisor.started);
+    assert(top, "isolated supervisor disappeared");
+    const children = tree(snapshot, top.pid);
+    for (const item of [top, ...children]) owned.set(item.pid, item);
+    return children;
+  };
+
+  const recordTerminalWorkers = async () => {
+    const pipes = pipeNames(home);
+    for (const name of pipes) {
+      const pid = Number(name.split("-")[3]);
+      assert(Number.isSafeInteger(pid) && pid > 0, "isolated terminal PID is invalid");
+      const recordPath = path.join(home, "terminal-worker", pid + ".json");
+      await plainPaths([recordPath]);
+      const { pid: recordPid, recordId, socketPath } = read(recordPath);
+      const [proc] = await processes("-Filter 'ProcessId = " + pid + "'");
+      assert.equal(recordPid, pid);
+      assert.equal(socketPath, "\\\\.\\pipe\\" + name);
+      assert.equal(name.split("-").slice(4).join("-"), recordId);
+      assert(proc?.exe?.toLowerCase() === executable.toLowerCase() &&
+        proc.entry?.includes("--paseo-terminal-worker") && proc.entry.includes(recordId) &&
+        proc.entry.toLowerCase().includes(home.toLowerCase() + "\\terminal-worker\\") &&
+        base.get(pid) !== proc.started && Date.parse(proc.started) >= launchTime, "detached terminal process ownership is ambiguous");
+      owned.set(pid, { pid, parent: proc.parent, started: proc.started, name: proc.name });
+    }
+    return pipes;
+  };
+
+  const errors = [];
+  try {
+    const require = await archivedPlugin(opts, env);
+    const { createHostClient } = await import(pathToFileURL(require.resolve("@getpaseo/client/node")));
+    await checkPorts();
+    await proxy.start();
+    await proxyProbe();
+    context = await chromium.launchPersistentContext(path.join(env.USERPROFILE, "browser"), {
+      headless: true, executablePath: browserPath, env, timeout: 20_000,
+      proxy: { server: proxyUrl, bypass: "127.0.0.1" },
+      args: ["--disable-background-networking", "--no-first-run"],
+      locale: "zh-CN", viewport: { width: 1280, height: 800 }, serviceWorkers: "block",
+    });
+    const browserSnapshot = await processes();
+    for (const proc of tree(browserSnapshot, process.pid).filter(proc => proc.name.toLowerCase() === path.basename(browserPath).toLowerCase())) {
+      browserPids.set(proc.pid, proc);
+    }
+    assert(browserPids.size > 0, "browser processes must be attributable to this driver");
+    context.setDefaultTimeout(20_000);
+    await context.route(url => !browserTarget(url.href, port), route => route.abort());
+    await context.routeWebSocket(url => !browserTarget(url.href, port), route => route.close());
+    assert(!(await listeners()).some(row => row.port === port), "daemon port already occupied");
+    assert(!fs.existsSync(lockFile), "isolated lock appeared before startup");
+    const started = JSON.parse(await runCli(["daemon", "start", "--timeout", "45", "--json", "--home", home], true));
+    supervisor = await ownedSupervisor();
+    assert(supervisor, "isolated supervisor PID is not attributable to the launcher");
+    const lock = read(lockFile);
+    assert.equal(started.action, "started");
+    assert.equal(started.home, home);
+    assert.equal(started.logPath, logPath);
+    assert.equal(started.listen, listen);
+    assert.equal(lock.listen, listen);
+    assert.equal(started.pid, supervisor.pid);
+    assert.equal(lock.pid, supervisor.pid);
+    assert(fs.statSync(logPath).isFile(), "isolated daemon log missing");
+    const workers = await recordTree();
+    const tcp = (await listeners()).filter(row => row.port === port);
+    assert.equal(tcp.length, 1);
+    assert.equal(tcp[0].address, "127.0.0.1");
+    worker = workers.find(proc => proc.pid === tcp[0].pid);
+    assert(worker && worker.parent === supervisor.pid, "isolated listener does not belong to supervisor");
+    const terminalPipes = await recordTerminalWorkers();
+    emit("F8c-13 running supervisor and dedicated listener", {
+      launchPid, supervisor: owned.get(supervisor.pid), worker, lock: lockFile, logPath, tcp, terminalPipes,
+    });
+
+    const credentialPath = path.join(home, "local-credential");
+    await plainPaths([credentialPath]);
+    const localCredential = fs.readFileSync(credentialPath, "utf8").trim();
+    assert.match(localCredential, /^[A-Za-z0-9_-]{43}$/);
+    client = createHostClient("tcp://" + listen, {
+      clientId: "feishu-f8c-preflight", clientType: "cli", localCredential: async () => localCredential,
+      connectTimeoutMs: 8000, reconnect: { enabled: false }, logger: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    await client.connect();
+    assert.equal(client.getLastServerInfoMessage()?.features?.agentRequestReceipts, true);
+    const status = await client.getDaemonStatus();
+    assert.equal(status.relayEnabled ?? status.relay?.enabled, false, "runtime relay must be disabled");
+    const mock = await client.listProviderModels("mock", { cwd: path.join(root, "workspace") });
+    const mockModelIds = (mock.models ?? []).map(model => model.id);
+    const mockAvailable = mockModelIds.includes("ten-second-stream");
+
+    emit("F8c-14 authenticated client", { agentRequestReceipts: true, relayEnabled: false, mockAvailable, mockModelIds });
+    assert.equal(mockAvailable, mode === "development", "mock provider mode mismatch");
+
+    const dataRoot = path.join(home, "plugin-data", "feishu-bots");
+    const stateFile = path.join(dataRoot, "state.json");
+    const credentialFile = path.join(dataRoot, "secrets", "app.json");
+    fs.mkdirSync(dataRoot, { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify({
+      version: 1, seen: [], jobs: [], bindings: [{
+        chatId: "oc_f8_synthetic", ownerOpenId: "ou_f8_synthetic", agentId: "f8-synthetic-absent",
+        boundAt: "2026-11-24T00:00:00.000Z",
+      }],
+    }), { flag: "wx" });
+    await cliJson("plugin", "install", source);
+    const listing = await cliJson("plugin", "ls");
+    const plugin = listing.find(item => item.id === "feishu-bots");
+    assert.equal(plugin?.status, "running", "plugin ls must report running");
+    const installedSource = read(path.join(home, "config.json")).plugins["feishu-bots"];
+    assert.equal(installedSource.source, "directory");
+    assert.equal(path.resolve(installedSource.path), source);
+    const children = await recordTree();
+    const pluginWorkers = [];
+    for (const child of children.filter(proc => proc.parent === worker.pid)) {
+      const [details] = await processes("-Filter 'ProcessId = " + child.pid + "'");
+      if (details?.started === child.started && /[\\/]plugins[\\/]plugin-process\.js/i.test(details.entry)) {
+        pluginWorkers.push({ ...child, entry: details.entry });
+      }
+    }
+    assert.equal(pluginWorkers.length, 1, "plugin worker entry must be attributable to daemon worker");
+    emit("F8c-15 real directory plugin running", { plugin: plugin.id, status: plugin.status, source, pluginWorkers });
+
+    const [page] = context.pages();
+    await page.goto(origin + "/");
+    const visible = label => page.getByText(label, { exact: true }).filter({ visible: true }).first();
+    const settings = page.getByRole("button", { name: "设置", exact: true }).first();
+    const skip = visible("跳过设置");
+    await skip.or(settings).first().waitFor();
+    if (await skip.isVisible()) await skip.click();
+    await settings.click();
+    await page.getByTestId("settings-add-host").click();
+    await page.getByTestId("add-host-method-direct").click();
+    await page.getByTestId("direct-host-input").fill("127.0.0.1");
+    await page.getByTestId("direct-port-input").fill(String(port));
+    await page.getByTestId("direct-host-submit").click();
+    await page.getByTestId("add-host-modal").waitFor({ state: "hidden" });
+    // Registering the first host opens the host onboarding wizard in 0.17.4.
+    await skip.click();
+    try {
+      const pluginsTab = page.getByTestId("settings-host-section-plugins");
+      if (!(await pluginsTab.isVisible())) await settings.click();
+      await pluginsTab.click();
+      await page.getByTestId("plugin-row-feishu-bots").click();
+      await visible("未配置").waitFor();
+    } catch (error) {
+      const text = await page.locator("body").innerText({ timeout: 2000 });
+      throw new Error(error.message + "\nWebUI path: " + new URL(page.url()).pathname + "\n" + text.slice(-1800));
+    }
+    await visible("已绑定 · 1 / 500").waitFor();
+    assert(!fs.existsSync(credentialFile), "unexpected plugin credential file");
+    await page.screenshot({ path: path.join(root, "unconfigured.png"), animations: "disabled" });
+    emit("F8c-16 real WebUI unconfigured", { stateFile, syntheticBindingCount: 1, credentialFilePresent: false });
+    if (injectFailure) throw new Error("F8c-17 injected failure with browser, sockets and daemon active");
+  } catch (error) {
+    errors.push(error);
+  } finally {
+    const attempt = async (name, action) => {
+      try { await action(); emit(name, { result: "pass" }); }
+      catch (error) { errors.push(new Error(name + ": " + error.message)); }
+    };
+    await attempt("browser close", async () => {
+      try {
+        const snapshot = await processes();
+        const browserName = path.basename(browserPath).toLowerCase();
+        for (const proc of tree(snapshot, process.pid).filter(proc => proc.name.toLowerCase() === browserName)) {
+          browserPids.set(proc.pid, proc);
+        }
+      } finally {
+        await context?.close();
+      }
+    });
+    await attempt("authenticated WebSocket close", async () => { await client?.close(); });
+    await attempt("isolated daemon stop", async () => {
+      if (!launchPid) return;
+      supervisor ??= await ownedSupervisor();
+      if (!supervisor) {
+        assert(!fs.existsSync(lockFile), "lock exists with unknown supervisor ownership");
+        return;
+      }
+      await recordTree();
+      await recordTerminalWorkers();
+      assert.equal(read(lockFile).pid, supervisor.pid, "lock does not belong to this run");
+      const tcp = (await listeners()).filter(row => row.port === port);
+      assert(tcp.every(row => row.address === "127.0.0.1" && owned.has(row.pid)), "listener ownership changed");
+      await cliJson("daemon", "stop", "--timeout", "20");
+    });
+    await attempt("rejection HTTP server close", () => proxy.close());
+    await attempt("F8c-18 isolated cleanup verified", async () => {
+      const expires = Date.now() + 8000;
+      let remaining;
+      do {
+        remaining = (await processes()).filter(proc =>
+          owned.get(proc.pid)?.started === proc.started || browserPids.get(proc.pid)?.started === proc.started);
+        if (remaining.length) await delay(250);
+      } while (remaining.length && Date.now() < expires);
+      assert.deepEqual(remaining, [], "owned processes survived");
+      assert(!fs.existsSync(lockFile), "isolated PID lock survived");
+      assert.deepEqual(pipeNames(home), [], "isolated named pipes survived");
+      const tcp = (await listeners()).filter(row => [port, 9].includes(row.port));
+      assert.deepEqual(tcp, [], "dedicated listeners survived");
+      emit("owned process evidence", { daemon: [...owned.values()], browser: [...browserPids.values()] });
+      for (const name of ["local-credential", "daemon-keypair.json"]) {
+        const file = path.join(home, name);
+        if (!fs.existsSync(file)) continue;
+        await plainPaths([file]);
+        fs.unlinkSync(file);
+      }
+    });
+    await attempt("production comparison", async () => {
+      const after = await liveIdentity();
+      emit("production after", after);
+      assert.deepEqual(after, before, "BLOCKED: production baseline changed");
+    });
+  }
+  if (errors.length) throw new Error(errors.map(error => redact(error.message)).join("\n"));
+}
