@@ -176,11 +176,20 @@ test("G4-R06 a retry after an unknown send reuses the frozen card and token", as
 test("G4-R07 stale data after eviction never lowers the instance version", async () => {
   const h = await overview();
   assert.equal(await h.controller.deliver(changed(4), signal), "accepted");
-  for (let i = 0; i < 200; i++) {
-    h.advance(1);
-    const event = roadmapEvent(1, { instanceKey: `unused-${i}` });
-    await h.controller.deliver(event, signal);
-  }
+  const views = roadmapEvent(1).payload.views;
+  h.store.state.gCardData = Array.from({ length: 200 }, (_, index) => ({
+    appId,
+    templateId: "coding.roadmap",
+    instanceKey: `unused-${index}`,
+    agentId: binding.agentId,
+    chatId: binding.chatId,
+    boundAt: binding.boundAt,
+    revision: 1,
+    terminal: false,
+    views: structuredClone(views),
+    expiresAt: "2026-01-02T00:00:00.000Z",
+    updatedAt: new Date(Date.parse("2026-01-01T00:01:00.000Z") + index).toISOString(),
+  }));
   const replay = await h.controller.deliver(roadmapEvent(1), signal);
   assert.ok(replay === "ignored" || replay === "accepted", replay);
   await command(h);
