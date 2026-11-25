@@ -1,0 +1,1335 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import type { TestContext } from "node:test";
+import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import type { F7ChannelPort, RenderExtensionCard, SendResult } from "../../server/core/types.ts";
+import {
+  createF7SendController,
+  F7_CHAT_INTERVAL_MS,
+  F7_GLOBAL_INTERVAL_MS,
+  F7_MAX_RESULTS,
+  F7_RESULT_TTL_MS,
+  f7MessageUuid,
+  type F7SendControllerDeps,
+  type F7SendLimits,
+  type F7SessionSnapshot,
+} from "../../server/f7/send.ts";
+import { F7_CARD_MAX_BYTES, F7SendOutputSchema, type CardTemplateRegistryV1, type CardTemplateV1, type F7SendInput } from "../../shared/f7-cards.ts";
+import type { Binding } from "../../shared/state.ts";
+import { FakeClock } from "../fakes/fake-clock.ts";
+import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
+
+const APP_1 = "cli_0000000000000001";
+const APP_2 = "cli_0000000000000002";
+const AGENT_1 = "agent-news";
+const AGENT_2 = "agent-roadmap";
+const CHAT_1 = "oc_group_1";
+const CHAT_2 = "oc_group_2";
+const BOUND_AT_1 = "2026-11-24T00:00:00.000Z";
+const BOUND_AT_2 = "2026-11-24T01:00:00.000Z";
+
+function reqId(n: number): string {
+  return `12345678-9abc-4def-8abc-${String(n).padStart(12, "0")}`;
+}
+
+function makeTemplate(overrides: Partial<CardTemplateV1> = {}): CardTemplateV1 {
+  return {
+    id: "news.daily",
+    appId: APP_1,
+    binding: { agentId: AGENT_1, chatId: CHAT_1, boundAt: BOUND_AT_1 },
+    title: "Daily Brief",
+    sections: [
+      { key: "headlines", label: "Headlines", maxItems: 2 },
+      { key: "follow-up", label: "Follow Up", maxItems: 2 },
+    ],
+    ...overrides,
+  };
+}
+
+function makeBinding(overrides: Partial<Binding> = {}): Binding {
+  return {
+    agentId: AGENT_1,
+    chatId: CHAT_1,
+    boundAt: BOUND_AT_1,
+    ownerOpenId: "ou_owner_1",
+    ...overrides,
+  };
+}
+
+function makeInput(overrides: Partial<F7SendInput> = {}): F7SendInput {
+  return {
+    cardId: "news.daily",
+    requestId: reqId(1),
+    sections: [
+      { key: "headlines", items: ["Item A", "Item B"] },
+      { key: "follow-up", items: ["Check C"] },
+    ],
+    ...overrides,
+  };
+}
+
+function stubRender(template: CardTemplateV1, input: F7SendInput): ReturnType<RenderExtensionCard> {
+  return {
+    ok: true,
+    card: {
+      schema: "2.0",
+      header: { title: { tag: "plain_text", content: template.title } },
+      body: {
+        elements: template.sections.flatMap(sec => {
+          const supplied = input.sections.find(s => s.key === sec.key)!;
+          return [
+            { tag: "plain_text", content: sec.label },
+            ...supplied.items.map(item => ({ tag: "plain_text", content: item })),
+          ];
+        }),
+      },
+    },
+  };
+}
+
+function makeFakePort() {
+  const groupCalls: string[] = [];
+  const sendCalls: Array<{ chatId: string; card: object; uuid: string }> = [];
+  let nextGroup: (chatId: string) => Promise<boolean> | boolean = () => true;
+  let nextSend: (chatId: string, card: object, uuid: string) => Promise<SendResult> | SendResult =
+    () => ({ kind: "sent", messageId: `om_${sendCalls.length}` });
+  const port: F7ChannelPort = {
+    async isCardGroup(chatId) {
+      groupCalls.push(chatId);
+      return nextGroup(chatId);
+    },
+    async sendCard(chatId, card, uuid) {
+      sendCalls.push({ chatId, card, uuid });
+      return nextSend(chatId, card, uuid);
+    },
+  };
+  return {
+    port,
+    groupCalls,
+    sendCalls,
+    setGroup(fn: typeof nextGroup) { nextGroup = fn; },
+    setSend(fn: typeof nextSend) { nextSend = fn; },
+  };
+}
+
+function createHarness(opts?: {
+  clock?: F7SendControllerDeps["clock"];
+  registry?: CardTemplateRegistryV1;
+  session?: F7SessionSnapshot;
+  renderCard?: RenderExtensionCard;
+  limits?: F7SendLimits;
+}) {
+  const clock = opts?.clock ?? new FakeClock();
+  const fakePort = makeFakePort();
+  let registry: CardTemplateRegistryV1 = opts?.registry ?? { version: 1, cards: [makeTemplate()] };
+  let session: F7SessionSnapshot = opts?.session ?? {
+    kind: "ready",
+    appId: APP_1,
+    generation: 1,
+    source: fakePort.port,
+    bindings: [makeBinding()],
+  };
+  const controller = createF7SendController({
+    clock,
+    getRegistry: () => registry,
+    readSession: () => session,
+    renderCard: opts?.renderCard ?? stubRender,
+    limits: opts?.limits,
+  });
+  return {
+    clock,
+    fakePort,
+    controller,
+    setRegistry(next: CardTemplateRegistryV1) { registry = next; },
+    getSession() { return session; },
+    setSession(next: F7SessionSnapshot) { session = next; },
+  };
+}
+
+async function createWireHarness(t: TestContext, opts?: { clock?: FakeClock; limits?: F7SendLimits }) {
+  const lark = new FakeLarkHttp();
+  const clock = opts?.clock ?? new FakeClock();
+  const baseDeps = await lark.install(t);
+  const channel = new FeishuChannel(
+    { appId: APP_1, appSecret: "s3cr3t" },
+    { ...baseDeps, now: () => Date.parse(clock.now()) },
+  );
+  const registry: CardTemplateRegistryV1 = { version: 1, cards: [makeTemplate()] };
+  let session: F7SessionSnapshot = {
+    kind: "ready",
+    appId: APP_1,
+    generation: 1,
+    source: channel,
+    bindings: [makeBinding()],
+  };
+  const controller = createF7SendController({
+    clock,
+    getRegistry: () => registry,
+    readSession: () => session,
+    renderCard: stubRender,
+    limits: opts?.limits,
+  });
+  return {
+    lark,
+    clock,
+    channel,
+    controller,
+    setSession(next: F7SessionSnapshot) { session = next; },
+  };
+}
+
+test("F7b-01d sender rejects non-group, missing chat_mode, non-zero, disconnect, and timeout via real FeishuChannel with zero POSTs", async t => {
+  const { lark, clock, controller } = await createWireHarness(t);
+  const failures: Array<() => unknown> = [
+    () => ({ body: { code: 0, data: { chat_mode: "p2p" } } }),
+    () => ({ body: { code: 0, data: { name: "No Mode" } } }),
+    () => ({ status: 400, body: { code: 99991672, msg: "no scope" } }),
+    () => { throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); },
+    () => { throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }); },
+  ];
+  for (const [index, reply] of failures.entries()) {
+    lark.chat = () => reply() as ReturnType<FakeLarkHttp["chat"]>;
+    const res = await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(10 + index) }) });
+    assert.deepEqual(res, { ok: false, code: "F7_GROUP_UNVERIFIED", retryAfterMs: null });
+    assert.equal(lark.sent.length, 0);
+    clock.advance(F7_CHAT_INTERVAL_MS);
+  }
+
+  lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group", name: "Group 1" } } });
+  const ok = await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(99) }) });
+  assert.deepEqual(ok, { ok: true });
+  assert.equal(lark.sent.length, 1);
+});
+
+test("F7b-02a unauthorized agent, wrong app, missing or rebuilt binding make zero external requests", async () => {
+  const cases: Array<{ name: string; setup: () => ReturnType<typeof createHarness>; agentId?: string; input?: F7SendInput }> = [
+    {
+      name: "empty registry",
+      setup: () => createHarness({ registry: { version: 1, cards: [] } }),
+    },
+    {
+      name: "unknown cardId",
+      setup: () => createHarness(),
+      input: makeInput({ cardId: "other.card" }),
+    },
+    {
+      name: "different agentId",
+      setup: () => createHarness(),
+      agentId: AGENT_2,
+    },
+    {
+      name: "wrong appId",
+      setup: () => createHarness({ registry: { version: 1, cards: [makeTemplate({ appId: APP_2 })] } }),
+    },
+    {
+      name: "missing binding",
+      setup: () => createHarness({
+        session: { kind: "ready", appId: APP_1, generation: 1, source: makeFakePort().port, bindings: [] },
+      }),
+    },
+    {
+      name: "different chatId in binding",
+      setup: () => createHarness({
+        session: {
+          kind: "ready",
+          appId: APP_1,
+          generation: 1,
+          source: makeFakePort().port,
+          bindings: [makeBinding({ chatId: CHAT_2 })],
+        },
+      }),
+    },
+    {
+      name: "rebuilt binding with newer boundAt",
+      setup: () => createHarness({
+        session: {
+          kind: "ready",
+          appId: APP_1,
+          generation: 1,
+          source: makeFakePort().port,
+          bindings: [makeBinding({ boundAt: BOUND_AT_2 })],
+        },
+      }),
+    },
+  ];
+
+  for (const entry of cases) {
+    const h = entry.setup();
+    const res = await h.controller.send({ agentId: entry.agentId ?? AGENT_1, input: entry.input ?? makeInput() });
+    assert.deepEqual(res, { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null }, entry.name);
+    assert.equal(h.fakePort.groupCalls.length, 0, entry.name);
+    assert.equal(h.fakePort.sendCalls.length, 0, entry.name);
+  }
+
+  // Rejection consumes zero quota: a valid call at the exact same timestamp succeeds.
+  const shared = createHarness({
+    registry: { version: 1, cards: [makeTemplate({ id: "news.daily" }), makeTemplate({ id: "news.other", appId: APP_2 })] },
+  });
+  assert.deepEqual(
+    await shared.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.other", requestId: reqId(1) }) }),
+    { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null },
+  );
+  assert.deepEqual(
+    await shared.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.daily", requestId: reqId(2) }) }),
+    { ok: true },
+  );
+});
+
+test("F7b-02b session readiness states and server-side binding routing", async () => {
+  const hNotConf = createHarness({ session: { kind: "not_configured" } });
+  assert.deepEqual(
+    await hNotConf.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "NOT_CONFIGURED", retryAfterMs: null },
+  );
+  assert.deepEqual(
+    await hNotConf.controller.send({ agentId: AGENT_2, input: makeInput() }),
+    { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null },
+  );
+
+  const hUnavail = createHarness({ session: { kind: "unavailable" } });
+  assert.deepEqual(
+    await hUnavail.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "FEISHU_UNAVAILABLE", retryAfterMs: null },
+  );
+
+  const hStopped = createHarness({ session: { kind: "stopped" } });
+  assert.deepEqual(
+    await hStopped.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "STOPPED", retryAfterMs: null },
+  );
+
+  const hReady = createHarness();
+  const preAborted = new AbortController();
+  preAborted.abort();
+  assert.deepEqual(
+    await hReady.controller.send({ agentId: AGENT_1, input: makeInput(), signal: preAborted.signal }),
+    { ok: false, code: "STOPPED", retryAfterMs: null },
+  );
+  assert.equal(hReady.fakePort.groupCalls.length, 0);
+
+  hReady.controller.stop();
+  assert.deepEqual(
+    await hReady.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "STOPPED", retryAfterMs: null },
+  );
+  assert.equal(hReady.fakePort.groupCalls.length, 0);
+
+  // Server-side binding selects the target chatId for multiple templates under the same agent.
+  const hMulti = createHarness({
+    registry: {
+      version: 1,
+      cards: [
+        makeTemplate({ id: "news.daily", binding: { agentId: AGENT_1, chatId: CHAT_1, boundAt: BOUND_AT_1 } }),
+        makeTemplate({ id: "coding.roadmap", binding: { agentId: AGENT_1, chatId: CHAT_2, boundAt: BOUND_AT_1 } }),
+      ],
+    },
+    session: {
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: makeFakePort().port,
+      bindings: [makeBinding({ chatId: CHAT_2 })],
+    },
+  });
+  const sessionPort = (hMulti.getSession() as Extract<F7SessionSnapshot, { kind: "ready" }>).source;
+  const multiGroupCalls: string[] = [];
+  const multiSendCalls: string[] = [];
+  hMulti.setSession({
+    kind: "ready",
+    appId: APP_1,
+    generation: 1,
+    source: {
+      async isCardGroup(chatId) { multiGroupCalls.push(chatId); return true; },
+      async sendCard(chatId) { multiSendCalls.push(chatId); return { kind: "sent", messageId: "om_2" }; },
+    },
+    bindings: [makeBinding({ chatId: CHAT_2 })],
+  });
+  void sessionPort;
+  assert.deepEqual(
+    await hMulti.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "coding.roadmap" }) }),
+    { ok: true },
+  );
+  assert.deepEqual(multiGroupCalls, [CHAT_2]);
+  assert.deepEqual(multiSendCalls, [CHAT_2]);
+});
+
+test("F7b-03a mutations during in-flight group check prevent POST and map exact failure codes", async () => {
+  const mutations: Array<{ name: string; expected: string; mutate: (h: ReturnType<typeof createHarness>, binding: Binding, ac: AbortController) => void }> = [
+    {
+      name: "rebind boundAt changed",
+      expected: "F7_CARD_UNAVAILABLE",
+      mutate: h => h.setSession({
+        kind: "ready", appId: APP_1, generation: 1, source: h.fakePort.port, bindings: [makeBinding({ boundAt: BOUND_AT_2 })],
+      }),
+    },
+    {
+      name: "ownerOpenId mutated in place on snapshot binding object",
+      expected: "F7_CARD_UNAVAILABLE",
+      mutate: (_h, binding) => { binding.ownerOpenId = "ou_other_owner"; },
+    },
+    {
+      name: "bot removed / binding deleted",
+      expected: "F7_CARD_UNAVAILABLE",
+      mutate: h => h.setSession({
+        kind: "ready", appId: APP_1, generation: 1, source: h.fakePort.port, bindings: [],
+      }),
+    },
+    {
+      name: "appId switched",
+      expected: "F7_CARD_UNAVAILABLE",
+      mutate: h => h.setSession({
+        kind: "ready", appId: APP_2, generation: 2, source: h.fakePort.port, bindings: [makeBinding()],
+      }),
+    },
+    {
+      name: "session stopped",
+      expected: "STOPPED",
+      mutate: h => h.setSession({ kind: "stopped" }),
+    },
+    {
+      name: "controller stop called",
+      expected: "STOPPED",
+      mutate: h => h.controller.stop(),
+    },
+    {
+      name: "session unavailable",
+      expected: "FEISHU_UNAVAILABLE",
+      mutate: h => h.setSession({ kind: "unavailable" }),
+    },
+    {
+      name: "same app restarted (generation incremented)",
+      expected: "STOPPED",
+      mutate: h => h.setSession({
+        kind: "ready", appId: APP_1, generation: 2, source: h.fakePort.port, bindings: [makeBinding()],
+      }),
+    },
+    {
+      name: "same app new source channel object",
+      expected: "STOPPED",
+      mutate: h => h.setSession({
+        kind: "ready", appId: APP_1, generation: 1, source: makeFakePort().port, bindings: [makeBinding()],
+      }),
+    },
+    {
+      name: "caller cancelled",
+      expected: "STOPPED",
+      mutate: (_h, _b, ac) => ac.abort(),
+    },
+    {
+      name: "card removed from registry",
+      expected: "F7_CARD_UNAVAILABLE",
+      mutate: h => h.setRegistry({ version: 1, cards: [] }),
+    },
+  ];
+
+  for (const item of mutations) {
+    const binding = makeBinding();
+    const h = createHarness();
+    h.setSession({
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: h.fakePort.port,
+      bindings: [binding],
+    });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<boolean>();
+    h.fakePort.setGroup(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+
+    const ac = new AbortController();
+    const pending = h.controller.send({ agentId: AGENT_1, input: makeInput(), signal: ac.signal });
+    await entered.promise;
+    item.mutate(h, binding, ac);
+    release.resolve(true);
+
+    const res = await pending;
+    assert.deepEqual(res, { ok: false, code: item.expected, retryAfterMs: null }, item.name);
+    assert.equal(h.fakePort.sendCalls.length, 0, item.name);
+  }
+});
+
+test("F7b-03b zero await between final session/binding check and POST call", async () => {
+  let microtaskRan = false;
+  let observedInSend = true;
+  let readCalls = 0;
+  const fakePort = makeFakePort();
+  fakePort.setSend(() => {
+    observedInSend = microtaskRan;
+    return { kind: "sent", messageId: "om_sync" };
+  });
+
+  const clock = new FakeClock();
+  const controller = createF7SendController({
+    clock,
+    getRegistry: () => ({ version: 1, cards: [makeTemplate()] }),
+    readSession: () => {
+      readCalls++;
+      if (readCalls === 2) {
+        queueMicrotask(() => { microtaskRan = true; });
+      }
+      return {
+        kind: "ready",
+        appId: APP_1,
+        generation: 1,
+        source: fakePort.port,
+        bindings: [makeBinding()],
+      };
+    },
+    renderCard: stubRender,
+  });
+
+  const res = await controller.send({ agentId: AGENT_1, input: makeInput() });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(readCalls >= 2, true);
+  assert.equal(observedInSend, false);
+
+  // A microtask queued right before isCardGroup resolves runs before the final sync check and aborts POST.
+  const h = createHarness();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<boolean>();
+  h.fakePort.setGroup(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const pending = h.controller.send({ agentId: AGENT_1, input: makeInput() });
+  await entered.promise;
+  queueMicrotask(() => {
+    h.setSession({ kind: "ready", appId: APP_1, generation: 1, source: h.fakePort.port, bindings: [] });
+  });
+  release.resolve(true);
+  assert.deepEqual(await pending, { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null });
+  assert.equal(h.fakePort.sendCalls.length, 0);
+});
+
+test("F7b-03c post-POST app switch, stop, cancel, generation change, or unknown result settle as SEND_UNCERTAIN", async () => {
+  const cases: Array<{
+    name: string;
+    mutateWhileSending?: (h: ReturnType<typeof createHarness>, ac: AbortController) => void;
+    sendResult: () => SendResult;
+  }> = [
+    {
+      name: "app switched during POST",
+      mutateWhileSending: h => h.setSession({
+        kind: "ready", appId: APP_2, generation: 2, source: h.fakePort.port, bindings: [makeBinding()],
+      }),
+      sendResult: () => ({ kind: "sent", messageId: "om_late" }),
+    },
+    {
+      name: "session stopped during POST",
+      mutateWhileSending: h => h.setSession({ kind: "stopped" }),
+      sendResult: () => ({ kind: "sent", messageId: "om_late" }),
+    },
+    {
+      name: "controller stopped during POST",
+      mutateWhileSending: h => h.controller.stop(),
+      sendResult: () => ({ kind: "sent", messageId: "om_late" }),
+    },
+    {
+      name: "caller aborted during POST",
+      mutateWhileSending: (_h, ac) => ac.abort(),
+      sendResult: () => ({ kind: "sent", messageId: "om_late" }),
+    },
+    {
+      name: "channel returned unknown",
+      sendResult: () => ({ kind: "unknown" }),
+    },
+    {
+      name: "channel threw error",
+      sendResult: () => { throw new Error("socket crashed"); },
+    },
+    {
+      name: "channel returned sent with empty messageId",
+      sendResult: () => ({ kind: "sent", messageId: "" }),
+    },
+  ];
+
+  for (const item of cases) {
+    const h = createHarness();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<SendResult>();
+    h.fakePort.setSend(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+
+    const ac = new AbortController();
+    const pending = h.controller.send({ agentId: AGENT_1, input: makeInput(), signal: ac.signal });
+    await entered.promise;
+    item.mutateWhileSending?.(h, ac);
+    try {
+      release.resolve(item.sendResult());
+    } catch (err) {
+      release.reject(err);
+    }
+
+    assert.deepEqual(await pending, { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null }, item.name);
+
+    // If session is still active with same app/binding, replaying the same request returns cached SEND_UNCERTAIN without POST.
+    if (item.name === "channel returned unknown" || item.name === "channel threw error" || item.name === "channel returned sent with empty messageId") {
+      const replay = await h.controller.send({ agentId: AGENT_1, input: makeInput() });
+      assert.deepEqual(replay, { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null }, item.name);
+      assert.equal(h.fakePort.sendCalls.length, 1, item.name);
+    }
+  }
+});
+
+test("F7b-04 wire POST uses interactive type, single card, scoped SHA-256 uuid, canonical section order, and no callback or disclosure fields", async t => {
+  const { lark, controller } = await createWireHarness(t);
+  lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group", name: "Ops" } } });
+
+  const renderSeenOrder: string[] = [];
+  const larkHttp = lark;
+  void larkHttp;
+
+  // Verify f7MessageUuid deterministic scoping across all 4 dimensions.
+  const id = reqId(42);
+  const expectedUuid = "f7:" + createHash("sha256").update(JSON.stringify([APP_1, AGENT_1, "news.daily", id])).digest("hex").slice(0, 40);
+  assert.match(expectedUuid, /^f7:[0-9a-f]{40}$/);
+  assert.equal(f7MessageUuid(APP_1, AGENT_1, "news.daily", id), expectedUuid);
+  assert.notEqual(f7MessageUuid(APP_2, AGENT_1, "news.daily", id), expectedUuid);
+  assert.notEqual(f7MessageUuid(APP_1, AGENT_2, "news.daily", id), expectedUuid);
+  assert.notEqual(f7MessageUuid(APP_1, AGENT_1, "coding.roadmap", id), expectedUuid);
+  assert.notEqual(f7MessageUuid(APP_1, AGENT_1, "news.daily", reqId(43)), expectedUuid);
+
+  // Also test reversed input sections passed to renderCard via custom harness.
+  const h = createHarness({
+    renderCard: (template, input) => {
+      renderSeenOrder.push(...input.sections.map(s => s.key));
+      return stubRender(template, input);
+    },
+  });
+  const reversed = makeInput({
+    requestId: id,
+    sections: [
+      { key: "follow-up", items: ["Check C"] },
+      { key: "headlines", items: ["Item A", "Item B"] },
+    ],
+  });
+  assert.deepEqual(await h.controller.send({ agentId: AGENT_1, input: reversed }), { ok: true });
+  assert.deepEqual(renderSeenOrder, ["headlines", "follow-up"]);
+
+  // Verify full wire POST shape via real FeishuChannel + FakeLarkHttp.
+  assert.deepEqual(await controller.send({ agentId: AGENT_1, input: reversed }), { ok: true });
+  const posts = lark.requests.filter(r => r.method === "POST" && r.path.includes("/im/v1/messages"));
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0]?.params, { receive_id_type: "chat_id" });
+  const wireBody = posts[0]?.body as Record<string, unknown>;
+  assert.deepEqual(Object.keys(wireBody).sort(), ["content", "msg_type", "receive_id", "uuid"]);
+  assert.equal(wireBody.msg_type, "interactive");
+  assert.equal(wireBody.receive_id, CHAT_1);
+  assert.equal(wireBody.uuid, expectedUuid);
+
+  const wireJson = JSON.stringify(wireBody);
+  for (const forbidden of ["action", "callback", APP_1, "s3cr3t", AGENT_1, "ou_owner_1", id]) {
+    assert.equal(wireJson.includes(forbidden), false, `wire body leaked ${forbidden}`);
+  }
+});
+
+test("F7b-05a concurrent duplicate same-key same-content returns F7_BUSY and sends at most one POST", async () => {
+  const h = createHarness();
+  const groupEntered = Promise.withResolvers<void>();
+  const groupRelease = Promise.withResolvers<boolean>();
+  const sendEntered = Promise.withResolvers<void>();
+  const sendRelease = Promise.withResolvers<SendResult>();
+
+  h.fakePort.setGroup(async () => {
+    groupEntered.resolve();
+    return groupRelease.promise;
+  });
+  h.fakePort.setSend(async () => {
+    sendEntered.resolve();
+    return sendRelease.promise;
+  });
+
+  const reversedSameContent = makeInput({
+    sections: [
+      { key: "follow-up", items: ["Check C"] },
+      { key: "headlines", items: ["Item A", "Item B"] },
+    ],
+  });
+
+  const first = h.controller.send({ agentId: AGENT_1, input: makeInput() });
+  await groupEntered.promise;
+
+  // Duplicate while waiting on isCardGroup.
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: reversedSameContent }),
+    { ok: false, code: "F7_BUSY", retryAfterMs: null },
+  );
+
+  groupRelease.resolve(true);
+  await sendEntered.promise;
+
+  // Duplicate while waiting on sendCard.
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "F7_BUSY", retryAfterMs: null },
+  );
+
+  sendRelease.resolve({ kind: "sent", messageId: "om_once" });
+  assert.deepEqual(await first, { ok: true });
+  assert.equal(h.fakePort.sendCalls.length, 1);
+});
+
+test("F7b-05b settled duplicate replays from cache without POST and still checks current auth and binding", async () => {
+  const variants: Array<{ name: string; sendResult: SendResult; expected: unknown; advanceMs?: number; expectedAfter?: unknown }> = [
+    { name: "sent", sendResult: { kind: "sent", messageId: "om_1" }, expected: { ok: true } },
+    { name: "rejected", sendResult: { kind: "rejected", code: "FEISHU_42" }, expected: { ok: false, code: "FEISHU_REJECTED", retryAfterMs: null } },
+    {
+      name: "rate_limited",
+      sendResult: { kind: "rate_limited", retryAfterMs: 4000 },
+      expected: { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 4000 },
+      advanceMs: 2500,
+      expectedAfter: { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 1500 },
+    },
+    { name: "unknown", sendResult: { kind: "unknown" }, expected: { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null } },
+  ];
+
+  for (const variant of variants) {
+    const h = createHarness();
+    h.fakePort.setSend(() => variant.sendResult);
+    const first = await h.controller.send({ agentId: AGENT_1, input: makeInput() });
+    assert.deepEqual(first, variant.expected, variant.name);
+
+    if (variant.advanceMs) h.clock instanceof FakeClock && h.clock.advance(variant.advanceMs);
+
+    const reversedSameContent = makeInput({
+      sections: [
+        { key: "follow-up", items: ["Check C"] },
+        { key: "headlines", items: ["Item A", "Item B"] },
+      ],
+    });
+    const replay = await h.controller.send({ agentId: AGENT_1, input: reversedSameContent });
+    assert.deepEqual(replay, variant.expectedAfter ?? variant.expected, variant.name);
+    assert.equal(h.fakePort.groupCalls.length, 1, variant.name);
+    assert.equal(h.fakePort.sendCalls.length, 1, variant.name);
+
+    if (variant.name === "rate_limited") {
+      h.clock instanceof FakeClock && h.clock.advance(5000);
+      assert.deepEqual(
+        await h.controller.send({ agentId: AGENT_1, input: makeInput() }),
+        { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 0 },
+      );
+    }
+  }
+
+  // Auth & binding gate still applies on cache hit.
+  const hGate = createHarness();
+  assert.deepEqual(await hGate.controller.send({ agentId: AGENT_1, input: makeInput() }), { ok: true });
+
+  hGate.setSession({ kind: "ready", appId: APP_1, generation: 1, source: hGate.fakePort.port, bindings: [] });
+  assert.deepEqual(
+    await hGate.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null },
+  );
+
+  hGate.setSession({ kind: "ready", appId: APP_1, generation: 1, source: hGate.fakePort.port, bindings: [makeBinding({ boundAt: BOUND_AT_2 })] });
+  assert.deepEqual(
+    await hGate.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null },
+  );
+
+  hGate.setSession({ kind: "ready", appId: APP_2, generation: 2, source: hGate.fakePort.port, bindings: [makeBinding()] });
+  assert.deepEqual(
+    await hGate.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null },
+  );
+
+  hGate.setSession({ kind: "ready", appId: APP_1, generation: 1, source: hGate.fakePort.port, bindings: [makeBinding({ ownerOpenId: "ou_new_owner" })] });
+  assert.deepEqual(
+    await hGate.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "F7_REQUEST_CONFLICT", retryAfterMs: null },
+  );
+
+  hGate.setSession({ kind: "ready", appId: APP_1, generation: 1, source: hGate.fakePort.port, bindings: [makeBinding()] });
+  hGate.setRegistry({ version: 1, cards: [] });
+  assert.deepEqual(
+    await hGate.controller.send({ agentId: AGENT_1, input: makeInput() }),
+    { ok: false, code: "F7_CARD_UNAVAILABLE", retryAfterMs: null },
+  );
+  assert.equal(hGate.fakePort.sendCalls.length, 1);
+});
+
+test("F7b-05c same key with different content returns F7_REQUEST_CONFLICT without overwriting in-flight or settled result", async () => {
+  const h = createHarness();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<SendResult>();
+  h.fakePort.setSend(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+
+  const firstInput = makeInput();
+  const secondInput = makeInput({
+    sections: [
+      { key: "headlines", items: ["Tampered Item"] },
+      { key: "follow-up", items: ["Check C"] },
+    ],
+  });
+
+  const first = h.controller.send({ agentId: AGENT_1, input: firstInput });
+  await entered.promise;
+
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: secondInput }),
+    { ok: false, code: "F7_REQUEST_CONFLICT", retryAfterMs: null },
+  );
+
+  release.resolve({ kind: "sent", messageId: "om_1" });
+  assert.deepEqual(await first, { ok: true });
+
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: secondInput }),
+    { ok: false, code: "F7_REQUEST_CONFLICT", retryAfterMs: null },
+  );
+  assert.deepEqual(await h.controller.send({ agentId: AGENT_1, input: firstInput }), { ok: true });
+  assert.equal(h.fakePort.sendCalls.length, 1);
+});
+
+test("F7b-06a concurrent different key immediately returns F7_BUSY without queueing or consuming quota", async () => {
+  const h = createHarness({
+    registry: {
+      version: 1,
+      cards: [
+        makeTemplate({ id: "news.daily", binding: { agentId: AGENT_1, chatId: CHAT_1, boundAt: BOUND_AT_1 } }),
+        makeTemplate({ id: "coding.roadmap", binding: { agentId: AGENT_2, chatId: CHAT_2, boundAt: BOUND_AT_1 } }),
+      ],
+    },
+    session: {
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: makeFakePort().port,
+      bindings: [
+        makeBinding({ agentId: AGENT_1, chatId: CHAT_1 }),
+        makeBinding({ agentId: AGENT_2, chatId: CHAT_2 }),
+      ],
+    },
+  });
+  h.setSession({
+    kind: "ready",
+    appId: APP_1,
+    generation: 1,
+    source: h.fakePort.port,
+    bindings: [
+      makeBinding({ agentId: AGENT_1, chatId: CHAT_1 }),
+      makeBinding({ agentId: AGENT_2, chatId: CHAT_2 }),
+    ],
+  });
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<boolean>();
+  h.fakePort.setGroup(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+
+  const inFlight = h.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.daily", requestId: reqId(1) }) });
+  await entered.promise;
+
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_2, input: makeInput({ cardId: "coding.roadmap", requestId: reqId(2) }) }),
+    { ok: false, code: "F7_BUSY", retryAfterMs: null },
+  );
+  assert.equal(h.fakePort.groupCalls.length, 1);
+
+  release.resolve(true);
+  assert.deepEqual(await inFlight, { ok: true });
+});
+
+test("F7b-06b global 10s and per-group 60s exact boundaries, (appId, chatId) scoping, and admission-time anchor", async () => {
+  const clock = new FakeClock();
+  const h = createHarness({
+    clock,
+    registry: {
+      version: 1,
+      cards: [
+        makeTemplate({ id: "news.daily", binding: { agentId: AGENT_1, chatId: CHAT_1, boundAt: BOUND_AT_1 } }),
+        makeTemplate({ id: "coding.roadmap", binding: { agentId: AGENT_2, chatId: CHAT_2, boundAt: BOUND_AT_1 } }),
+      ],
+    },
+  });
+  h.setSession({
+    kind: "ready",
+    appId: APP_1,
+    generation: 1,
+    source: h.fakePort.port,
+    bindings: [
+      makeBinding({ agentId: AGENT_1, chatId: CHAT_1 }),
+      makeBinding({ agentId: AGENT_2, chatId: CHAT_2 }),
+    ],
+  });
+
+  // Admit at t=0, advance 3000ms before completion (settled at t=3000).
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<SendResult>();
+  h.fakePort.setSend(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const first = h.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.daily", requestId: reqId(1) }) });
+  await entered.promise;
+  clock.advance(3000);
+  release.resolve({ kind: "sent", messageId: "om_1" });
+  assert.deepEqual(await first, { ok: true });
+
+  h.fakePort.setSend(() => ({ kind: "sent", messageId: "om_2" }));
+
+  // Global interval is anchored at admission t=0 (expires at t=10_000, not t=13_000).
+  clock.advance(6999); // t = 9_999
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_2, input: makeInput({ cardId: "coding.roadmap", requestId: reqId(2) }) }),
+    { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 1 },
+  );
+  clock.advance(1); // t = 10_000
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_2, input: makeInput({ cardId: "coding.roadmap", requestId: reqId(3) }) }),
+    { ok: true },
+  );
+
+  // Per-group interval 60s anchored at admission t=0 for (APP_1, CHAT_1).
+  clock.advance(49_999); // t = 59_999
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.daily", requestId: reqId(4) }) }),
+    { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 1 },
+  );
+  clock.advance(1); // t = 60_000
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.daily", requestId: reqId(5) }) }),
+    { ok: true },
+  );
+
+  // (appId, chatId) scoping: switching appId to APP_2 on same CHAT_1 at +10s is not blocked by APP_1's 60s chat limit.
+  clock.advance(10_000); // t = 70_000
+  h.setRegistry({
+    version: 1,
+    cards: [makeTemplate({ id: "news.daily", appId: APP_2, binding: { agentId: AGENT_1, chatId: CHAT_1, boundAt: BOUND_AT_1 } })],
+  });
+  h.setSession({
+    kind: "ready",
+    appId: APP_2,
+    generation: 2,
+    source: h.fakePort.port,
+    bindings: [makeBinding()],
+  });
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ cardId: "news.daily", requestId: reqId(6) }) }),
+    { ok: true },
+  );
+});
+
+test("F7b-07a settled results expire at exact 10-minute boundary from settlement time and clean up expired group limit keys", async () => {
+  const clock = new FakeClock();
+  const h = createHarness({ clock });
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<SendResult>();
+  h.fakePort.setSend(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+
+  const first = h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) });
+  await entered.promise;
+  clock.advance(5000); // settled at t = 5000
+  release.resolve({ kind: "sent", messageId: "om_1" });
+  assert.deepEqual(await first, { ok: true });
+  assert.deepEqual(h.controller.counts(), { settled: 1, chatLimits: 1, inFlight: false });
+
+  h.fakePort.setSend(() => ({ kind: "sent", messageId: "om_2" }));
+
+  // 1ms before 10-minute TTL from settlement (5_000 + 600_000 - 1 = 604_999): still cached, chatLimit pruned on access.
+  clock.advance(F7_RESULT_TTL_MS - 1);
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+    { ok: true },
+  );
+  assert.equal(h.fakePort.sendCalls.length, 1);
+  assert.deepEqual(h.controller.counts(), { settled: 1, chatLimits: 0, inFlight: false });
+
+  // At exact 605_000: old result expires and same requestId with new content performs a fresh POST.
+  clock.advance(1);
+  const newContent = makeInput({
+    requestId: reqId(1),
+    sections: [
+      { key: "headlines", items: ["Fresh Item"] },
+      { key: "follow-up", items: ["Check C"] },
+    ],
+  });
+  assert.deepEqual(await h.controller.send({ agentId: AGENT_1, input: newContent }), { ok: true });
+  assert.equal(h.fakePort.sendCalls.length, 2);
+});
+
+test("F7b-07b 64-entry result capacity returns F7_BUSY when full and accepts new requests once an entry expires or in-flight releases", async () => {
+  assert.equal(F7_GLOBAL_INTERVAL_MS, 10_000);
+  assert.equal(F7_CHAT_INTERVAL_MS, 60_000);
+  assert.equal(F7_RESULT_TTL_MS, 600_000);
+  assert.equal(F7_MAX_RESULTS, 64);
+
+  const clock = new FakeClock();
+  const h = createHarness({
+    clock,
+    limits: { globalIntervalMs: 1_000, chatIntervalMs: 1_000 },
+  });
+
+  for (let i = 1; i <= F7_MAX_RESULTS; i++) {
+    assert.deepEqual(
+      await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(i) }) }),
+      { ok: true },
+    );
+    if (i < F7_MAX_RESULTS) clock.advance(1_000);
+  }
+  // Key #1 settled at t=0, key #64 settled at t=63_000.
+  assert.equal(h.controller.counts().settled, 64);
+
+  clock.advance(1_000); // t = 64_000
+  const callsBeforeFull = h.fakePort.groupCalls.length;
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(65) }) }),
+    { ok: false, code: "F7_BUSY", retryAfterMs: null },
+  );
+  assert.equal(h.fakePort.groupCalls.length, callsBeforeFull);
+
+  // Replay of existing settled entry #1 still hits cache while full.
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+    { ok: true },
+  );
+
+  // At t=599_999 (1ms before key #1 expires): still full.
+  clock.advance(F7_RESULT_TTL_MS - 64_000 - 1);
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(65) }) }),
+    { ok: false, code: "F7_BUSY", retryAfterMs: null },
+  );
+
+  // At t=600_000 (key #1 expires): pruned and 65th request succeeds.
+  clock.advance(1);
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(65) }) }),
+    { ok: true },
+  );
+  assert.equal(h.controller.counts().settled, 64);
+
+  // In-flight release on default controller allows subsequent request once rate limit passes.
+  const defClock = new FakeClock();
+  const hDef = createHarness({ clock: defClock });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<boolean>();
+  hDef.fakePort.setGroup(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const pending = hDef.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(100) }) });
+  await entered.promise;
+  assert.deepEqual(
+    await hDef.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(101) }) }),
+    { ok: false, code: "F7_BUSY", retryAfterMs: null },
+  );
+  release.resolve(false);
+  assert.deepEqual(await pending, { ok: false, code: "F7_GROUP_UNVERIFIED", retryAfterMs: null });
+  assert.equal(hDef.controller.counts().inFlight, false);
+  defClock.advance(F7_CHAT_INTERVAL_MS);
+  hDef.fakePort.setGroup(() => true);
+  assert.deepEqual(
+    await hDef.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(101) }) }),
+    { ok: true },
+  );
+});
+
+test("F7b-08 platform sent, rejected, rate_limited (relative ms and null), and unknown map per contract", async t => {
+  const { lark, clock, controller } = await createWireHarness(t);
+  lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group" } } });
+
+  const cases: Array<{ name: string; req: number; http: unknown; expected: unknown }> = [
+    {
+      name: "sent",
+      req: 1,
+      http: { body: { code: 0, data: { message_id: "om_ok" } } },
+      expected: { ok: true },
+    },
+    {
+      name: "rejected",
+      req: 2,
+      http: { status: 400, body: { code: 230001, msg: "rejected" } },
+      expected: { ok: false, code: "FEISHU_REJECTED", retryAfterMs: null },
+    },
+    {
+      name: "rate_limited 429 Retry-After",
+      req: 3,
+      http: { status: 429, headers: { "Retry-After": "5" }, body: {} },
+      expected: { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 5000 },
+    },
+    {
+      name: "rate_limited 99991400 x-ogw-ratelimit-reset",
+      req: 4,
+      http: { status: 400, headers: { "x-ogw-ratelimit-reset": "7" }, body: { code: 99991400 } },
+      expected: { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 7000 },
+    },
+    {
+      name: "rate_limited unknown retry time preserves null",
+      req: 5,
+      http: { body: { code: 230020 } },
+      expected: { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: null },
+    },
+    {
+      name: "unknown missing message_id",
+      req: 6,
+      http: { body: { code: 0, data: {} } },
+      expected: { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null },
+    },
+    {
+      name: "unknown timeout",
+      req: 7,
+      http: Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }),
+      expected: { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null },
+    },
+    {
+      name: "unknown disconnect",
+      req: 8,
+      http: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+      expected: { ok: false, code: "SEND_UNCERTAIN", retryAfterMs: null },
+    },
+  ];
+
+  for (const item of cases) {
+    lark.sendResults.push(item.http);
+    const actual = await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(item.req) }) });
+    assert.deepEqual(F7SendOutputSchema.parse(actual), item.expected, item.name);
+    if (item.req === 3) {
+      clock.advance(2300);
+      assert.deepEqual(
+        F7SendOutputSchema.parse(await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(3) }) })),
+        { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 2700 },
+      );
+      clock.advance(2700);
+      assert.deepEqual(
+        F7SendOutputSchema.parse(await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(3) }) })),
+        { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 0 },
+      );
+      clock.advance(4000);
+      assert.deepEqual(
+        F7SendOutputSchema.parse(await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(3) }) })),
+        { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 0 },
+      );
+    }
+    if (item.req === 5) {
+      assert.deepEqual(
+        F7SendOutputSchema.parse(await controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(5) }) })),
+        { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: null },
+      );
+    }
+    clock.advance(F7_CHAT_INTERVAL_MS);
+  }
+});
+
+test("F7b-09 pre-check input errors consume no quota; admitted verification failures consume quota without settling requestId", async () => {
+  const clock = new FakeClock();
+  let renderError = false;
+  let oversize = false;
+  const h = createHarness({
+    clock,
+    registry: {
+      version: 1,
+      cards: [
+        makeTemplate({ id: "news.daily", binding: { agentId: AGENT_1, chatId: CHAT_1, boundAt: BOUND_AT_1 } }),
+        makeTemplate({ id: "coding.roadmap", binding: { agentId: AGENT_2, chatId: CHAT_2, boundAt: BOUND_AT_1 } }),
+      ],
+    },
+    renderCard: (template, input) => {
+      if (renderError) return { ok: false, code: "F7_INVALID_DATA" };
+      if (oversize) return { ok: true, card: { body: "x".repeat(F7_CARD_MAX_BYTES) } };
+      return stubRender(template, input);
+    },
+  });
+  h.setSession({
+    kind: "ready",
+    appId: APP_1,
+    generation: 1,
+    source: h.fakePort.port,
+    bindings: [
+      makeBinding({ agentId: AGENT_1, chatId: CHAT_1 }),
+      makeBinding({ agentId: AGENT_2, chatId: CHAT_2 }),
+    ],
+  });
+
+  // 1. Pre-check input failures consume zero quota.
+  const badInputs: unknown[] = [
+    { cardId: "news.daily", requestId: "NOT-A-UUID", sections: makeInput().sections },
+    { cardId: "news.daily", requestId: reqId(1), sections: makeInput().sections, chatId: CHAT_1 },
+    { cardId: "news.daily", requestId: reqId(1), sections: [{ key: "headlines", items: ["Only one section"] }] },
+    { cardId: "news.daily", requestId: reqId(1), sections: [{ key: "headlines", items: ["1", "2", "3"] }, { key: "follow-up", items: ["1"] }] },
+  ];
+  for (const bad of badInputs) {
+    assert.deepEqual(
+      await h.controller.send({ agentId: AGENT_1, input: bad as F7SendInput }),
+      { ok: false, code: "F7_INVALID_DATA", retryAfterMs: null },
+    );
+  }
+  renderError = true;
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+    { ok: false, code: "F7_INVALID_DATA", retryAfterMs: null },
+  );
+  renderError = false;
+  oversize = true;
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+    { ok: false, code: "F7_INVALID_DATA", retryAfterMs: null },
+  );
+  oversize = false;
+  assert.equal(h.fakePort.groupCalls.length, 0);
+
+  // 2. Admitted isCardGroup failure at t=0 consumes global & group quota, without settling reqId(1).
+  h.fakePort.setGroup(() => false);
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+    { ok: false, code: "F7_GROUP_UNVERIFIED", retryAfterMs: null },
+  );
+  assert.equal(h.fakePort.sendCalls.length, 0);
+  assert.equal(h.controller.counts().settled, 0);
+
+  clock.advance(1000); // t=1000: global limit applies to CHAT_2.
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_2, input: makeInput({ cardId: "coding.roadmap", requestId: reqId(2) }) }),
+    { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 9000 },
+  );
+
+  clock.advance(9000); // t=10_000: global clear, CHAT_1 per-group limit still active.
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(3) }) }),
+    { ok: false, code: "FEISHU_RATE_LIMIT", retryAfterMs: 50000 },
+  );
+
+  // Fix condition and retry SAME reqId(1) once 60s elapses.
+  clock.advance(50_000); // t=60_000
+  h.fakePort.setGroup(() => true);
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }),
+    { ok: true },
+  );
+  assert.equal(h.fakePort.sendCalls.length, 1);
+
+  // 3. Admitted post-isCardGroup abort consumes quota without settling reqId(4), allowing same reqId(4) later.
+  clock.advance(F7_CHAT_INTERVAL_MS);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<boolean>();
+  h.fakePort.setGroup(async () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const ac = new AbortController();
+  const pending = h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(4) }), signal: ac.signal });
+  await entered.promise;
+  ac.abort();
+  release.resolve(true);
+  assert.deepEqual(await pending, { ok: false, code: "STOPPED", retryAfterMs: null });
+  assert.equal(h.fakePort.sendCalls.length, 1);
+  assert.equal(h.controller.counts().settled, 1);
+
+  clock.advance(F7_CHAT_INTERVAL_MS);
+  h.fakePort.setGroup(() => true);
+  assert.deepEqual(
+    await h.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(4) }) }),
+    { ok: true },
+  );
+  assert.equal(h.fakePort.sendCalls.length, 2);
+});
+
+test("F7b-10 isolated path, fresh empty cache after restart without auto-resend, and zero content or credential leakage in diagnostics and results", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+
+  // 1. Restart clears in-memory cache and never auto-resends.
+  const h1 = createHarness();
+  assert.deepEqual(await h1.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }), { ok: true });
+  assert.deepEqual(await h1.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }), { ok: true });
+  assert.equal(h1.fakePort.sendCalls.length, 1);
+
+  const h2 = createHarness();
+  assert.deepEqual(h2.controller.counts(), { settled: 0, chatLimits: 0, inFlight: false });
+  assert.equal(h2.fakePort.sendCalls.length, 0);
+  assert.deepEqual(await h2.controller.send({ agentId: AGENT_1, input: makeInput({ requestId: reqId(1) }) }), { ok: true });
+  assert.equal(h2.fakePort.sendCalls.length, 1);
+
+  // 2. Canaries in title, labels, items, chatId, ownerOpenId, requestId, appSecret, and thrown error messages never leak.
+  const canaries = [
+    "CANARY_TITLE_XYZ",
+    "CANARY_LABEL_XYZ",
+    "CANARY_ITEM_XYZ",
+    "oc_canary_chat_999",
+    "ou_canary_owner_999",
+    "sec99canary",
+    "RAW_ERROR_CANARY_XYZ",
+  ];
+  const lark = new FakeLarkHttp();
+  const baseDeps = await lark.install(t);
+  const clock = new FakeClock();
+  const channel = new FeishuChannel(
+    { appId: APP_1, appSecret: "sec99canary" },
+    { ...baseDeps, now: () => Date.parse(clock.now()) },
+  );
+
+  let throwRender = false;
+  const tpl = makeTemplate({
+    title: "CANARY_TITLE_XYZ",
+    binding: { agentId: AGENT_1, chatId: "oc_canary_chat_999", boundAt: BOUND_AT_1 },
+    sections: [{ key: "headlines", label: "CANARY_LABEL_XYZ", maxItems: 2 }],
+  });
+  const controller = createF7SendController({
+    clock,
+    getRegistry: () => ({ version: 1, cards: [tpl] }),
+    readSession: () => ({
+      kind: "ready",
+      appId: APP_1,
+      generation: 1,
+      source: channel,
+      bindings: [makeBinding({ chatId: "oc_canary_chat_999", ownerOpenId: "ou_canary_owner_999" })],
+    }),
+    renderCard: (template, input) => {
+      if (throwRender) throw new Error("RAW_ERROR_CANARY_XYZ");
+      return stubRender(template, input);
+    },
+  });
+
+  const canaryInput = (n: number) => makeInput({
+    requestId: reqId(n),
+    sections: [{ key: "headlines", items: ["CANARY_ITEM_XYZ"] }],
+  });
+
+  lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group" } } });
+  lark.sendResults.push(
+    { body: { code: 0, data: { message_id: "om_1" } } },
+    { status: 400, body: { code: 230001, msg: "RAW_ERROR_CANARY_XYZ" } },
+    { status: 429, headers: { "Retry-After": "3" }, body: { msg: "RAW_ERROR_CANARY_XYZ" } },
+    Object.assign(new Error("RAW_ERROR_CANARY_XYZ"), { code: "ECONNRESET" }),
+  );
+
+  const outputs: unknown[] = [];
+  outputs.push(await controller.send({ agentId: AGENT_1, input: canaryInput(1) }));
+  clock.advance(F7_CHAT_INTERVAL_MS);
+  outputs.push(await controller.send({ agentId: AGENT_1, input: canaryInput(2) }));
+  clock.advance(F7_CHAT_INTERVAL_MS);
+  outputs.push(await controller.send({ agentId: AGENT_1, input: canaryInput(3) }));
+  clock.advance(F7_CHAT_INTERVAL_MS);
+  outputs.push(await controller.send({ agentId: AGENT_1, input: canaryInput(4) }));
+  clock.advance(F7_CHAT_INTERVAL_MS);
+  lark.chat = () => ({ body: { code: 0, data: { chat_mode: "p2p" } } });
+  outputs.push(await controller.send({ agentId: AGENT_1, input: canaryInput(5) }));
+  throwRender = true;
+  outputs.push(await controller.send({ agentId: AGENT_1, input: canaryInput(6) }));
+  throwRender = false;
+  outputs.push(await controller.send({ agentId: AGENT_1, input: { ...canaryInput(6), requestId: "bad" } as F7SendInput }));
+
+  for (const out of outputs) F7SendOutputSchema.parse(out);
+
+  const combined = JSON.stringify({ outputs, warns: warn.mock.calls.map(c => c.arguments) });
+  for (const canary of canaries) {
+    assert.equal(combined.includes(canary), false, `leaked ${canary}`);
+  }
+  assert.equal(combined.includes(reqId(1)), false);
+  assert.equal(combined.includes(reqId(2)), false);
+});

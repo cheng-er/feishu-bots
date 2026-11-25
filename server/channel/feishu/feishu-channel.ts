@@ -6,6 +6,7 @@ import type {
   CreateChatInput,
   CreateChatResult,
   EntityResult,
+  F7ChannelPort,
   GroupCreatePort,
   GroupRequestError,
   MembershipEvent,
@@ -434,7 +435,7 @@ function classifyGroupFailure(
   }
 }
 
-export class FeishuChannel implements GroupCreatePort {
+export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
   readonly #cred: Credentials;
   readonly #deps: FeishuDeps;
   #client: ClientLike;
@@ -475,6 +476,21 @@ export class FeishuChannel implements GroupCreatePort {
     if (result.code !== 0) throw new UserFacingError("FEISHU_REJECTED");
     const name = fields(result.data).name;
     return typeof name === "string" && name.trim() ? name.slice(0, 200) : null;
+  }
+
+  async isCardGroup(chatId: string): Promise<boolean> {
+    const signal = this.#requests.signal;
+    if (signal.aborted) return false;
+    this.#chatClient ??= this.#deps.createClient(this.#cred, signal, "chatName");
+    const chatApi = this.#chatClient.im.v1.chat;
+    if (!chatApi?.get) return false;
+    try {
+      const result = await chatApi.get({ path: { chat_id: chatId } });
+      if (signal.aborted) return false;
+      return isRecord(result) && result.code === 0 && isRecord(result.data) && result.data.chat_mode === "group";
+    } catch {
+      return false;
+    }
   }
 
   botOpenId(): string | null {
