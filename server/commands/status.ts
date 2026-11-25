@@ -1,6 +1,6 @@
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
-import type { Approval, Binding, GroupStatusBindingKey, GroupStatusReply, Job, PluginState } from "../../shared/state.ts";
+import type { Approval, Binding, GroupStatusReply, Job, PluginState } from "../../shared/state.ts";
 import { cardTime } from "../core/status-card.ts";
 import type { SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -68,7 +68,7 @@ export type GroupStatusScope = {
   chatId: string;
   agentId: string;
   ownerOpenId: string;
-  boundAt: string;
+  authorizationGeneration: number;
   generation: number;
   signal: AbortSignal;
 };
@@ -77,41 +77,21 @@ export type GroupStatusLive = {
   appId: string | null;
   generation: number;
   signal: AbortSignal;
-  binding: Pick<Binding, "agentId" | "ownerOpenId" | "boundAt"> | null;
+  binding: Pick<Binding, "agentId" | "ownerOpenId" | "groupStatusAuthorization"> | null;
 };
+
+export function groupStatusAuthorization(appId: string, binding: Pick<Binding, "groupStatusAuthorization">): number | null {
+  const authorization = binding.groupStatusAuthorization ?? null;
+  return authorization?.appId === appId ? authorization.generation : null;
+}
 
 // One synchronous comparison of everything captured when the request was accepted.
 export function matchesGroupStatusScope(scope: GroupStatusScope, live: GroupStatusLive): boolean {
   return live.appId === scope.appId && live.generation === scope.generation &&
     live.signal === scope.signal && !scope.signal.aborted && !live.signal.aborted &&
     live.binding !== null && live.binding.agentId === scope.agentId &&
-    live.binding.ownerOpenId === scope.ownerOpenId && live.binding.boundAt === scope.boundAt;
-}
-
-export type GroupStatusAuth = "allowed" | "migrate" | "denied";
-
-function sameBindingKey(row: GroupStatusBindingKey, binding: Pick<Binding, "chatId" | "agentId" | "ownerOpenId" | "boundAt">) {
-  return row.chatId === binding.chatId && row.agentId === binding.agentId &&
-    row.ownerOpenId === binding.ownerOpenId && row.boundAt === binding.boundAt;
-}
-
-export function groupStatusBindingKey(binding: Pick<Binding, "chatId" | "agentId" | "ownerOpenId" | "boundAt">):
-  GroupStatusBindingKey {
-  return { chatId: binding.chatId, agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
-}
-
-export function isGroupStatusRevoked(revoked: readonly GroupStatusBindingKey[],
-  binding: Pick<Binding, "chatId" | "agentId" | "ownerOpenId" | "boundAt">): boolean {
-  return revoked.some(row => sameBindingKey(row, binding));
-}
-
-// Exact app and binding identity, never a time ordering: no anchor means the first run migrates.
-export function groupStatusAuth(state: PluginState, appId: string, binding: Binding): GroupStatusAuth {
-  if (state.groupStatusAppCleared === true) return "denied";
-  const anchor = state.groupStatusAppAnchor;
-  if (anchor === undefined) return "migrate";
-  if (anchor !== appId) return "denied";
-  return isGroupStatusRevoked(state.groupStatusRevoked ?? [], binding) ? "denied" : "allowed";
+    live.binding.ownerOpenId === scope.ownerOpenId &&
+    groupStatusAuthorization(scope.appId, live.binding) === scope.authorizationGeneration;
 }
 
 export function hasGroupStatusReply(replies: readonly GroupStatusReply[], appId: string, messageId: string,
@@ -325,7 +305,7 @@ export function createGroupStatus(deps: GroupStatusDeps) {
         approvals: local.approvals, sending: local.sending, pending: local.pending,
         lastReply: local.lastReply, sampledAt: deps.clock.now(),
       }, deps.texts(), deps.timeZone);
-      // One synchronous recheck immediately before the send: app, binding owner/boundAt, generation and signal.
+      // Recheck the binding authorization and live session immediately before the send.
       if (!deps.active() || !deps.verify(scope)) {
         logDiagnostic("G_NOT_AUTHORIZED", { operation: "status.stale" });
         return;

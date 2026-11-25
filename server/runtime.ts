@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
+import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
 import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
@@ -14,6 +15,7 @@ import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
 import { generatePairCode, hashPairCode } from "./pairing/code.ts";
+import { authorizeBindingStatus, reconcileBindingStatus } from "./pairing/status-authorization.ts";
 import { createNotices } from "./pairing/notices.ts";
 import type { Outcome } from "./core/pairing.ts";
 import { WriteChain } from "./store/chain.ts";
@@ -24,7 +26,7 @@ import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
-import { createGroupStatus, groupStatusAuth, groupStatusBindingKey, hasGroupStatusReply, isGroupStatusCommand,
+import { createGroupStatus, groupStatusAuthorization, hasGroupStatusReply, isGroupStatusCommand,
   matchesGroupStatusScope, rememberGroupStatusReply, type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
@@ -65,7 +67,7 @@ export function createRuntime(deps: Dependencies) {
   let loaded = false;
   let live = false;
   let accepting = false;
-  let statusResetPending = false;
+  const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
@@ -124,10 +126,7 @@ export function createRuntime(deps: Dependencies) {
 
   function statusScopeValid(scope: GroupStatusScope): boolean {
     if (!live || !accepting || !loaded) return false;
-    const state = store.get();
-    const binding = state.bindings.find(row => row.chatId === scope.chatId) ?? null;
-    if (!binding) return false;
-    if (groupStatusAuth(state, channelAppId ?? "", binding) !== "allowed") return false;
+    const binding = store.get().bindings.find(row => row.chatId === scope.chatId) ?? null;
     return matchesGroupStatusScope(scope, {
       appId: channelAppId ?? null,
       generation,
@@ -136,35 +135,26 @@ export function createRuntime(deps: Dependencies) {
     });
   }
 
-  // Persist the App anchor. A change, a removed secret before save, or a legacy clear flag revokes current bindings.
+  // Finish revoking before opening intake. A crash before marker removal safely repeats the revocation.
   async function syncStatusApp(appId: string, token: number) {
-    const state = store.get();
-    const anchor = state.groupStatusAppAnchor ?? null;
-    const reset = statusResetPending || state.groupStatusAppCleared === true;
-    if (anchor === appId && !reset) return;
-    // No anchor means no prior status authorization: adopt current bindings regardless of a clear marker.
-    const migrate = anchor === null;
-    // Keep an empty state untouched on cold start; the first status query migrates it instead.
-    if (migrate && state.bindings.length === 0) {
-      statusResetPending = false;
-      return;
-    }
-    if (state.bindings.length === 0) {
-      await store.update(draft => {
-        draft.groupStatusAppAnchor = appId;
-        draft.groupStatusRevoked = [];
-        draft.groupStatusAppCleared = false;
-      });
-      statusResetPending = false;
-      return;
-    }
-    await store.update(draft => {
-      draft.groupStatusAppAnchor = appId;
-      draft.groupStatusAppCleared = false;
-      draft.groupStatusRevoked = migrate ? [] : draft.bindings.map(groupStatusBindingKey);
-    });
-    statusResetPending = false;
+    const current = store;
+    const pending = await hasPendingStatusRevocation(deps.root);
     if (generation !== token) return;
+    const state = current.get();
+    const anchor = state.groupStatusAppAnchor ?? null;
+    const legacyClear = state.groupStatusAppCleared ?? false;
+    const revoke = pending || legacyClear || (anchor !== null && anchor !== appId);
+    const legacy = (state.groupStatusAuthorizationGeneration ?? null) === null;
+    const hasHistory = state.bindings.length > 0 || anchor !== null || legacyClear ||
+      (state.groupStatusApp ?? null) !== null || (state.groupStatusRevoked ?? []).length > 0;
+    if (hasHistory && (revoke || legacy)) {
+      await current.update(draft => reconcileBindingStatus(draft, appId, revoke));
+    }
+    if (pending) {
+      await statusRevocationWrites.run(async () => {
+        if (generation === token) await clearPendingStatusRevocation(deps.root);
+      });
+    }
   }
 
   function readF7Session(): F7SessionSnapshot {
@@ -458,7 +448,10 @@ export function createRuntime(deps: Dependencies) {
       }, now);
       Object.assign(draft, result.state);
       outcome = result.outcome;
-      if (outcome.kind === "paired") f6.onF1Paired(draft, appId, message.senderOpenId, now);
+      if (outcome.kind === "paired") {
+        authorizeBindingStatus(draft, appId, outcome.chatId);
+        f6.onF1Paired(draft, appId, message.senderOpenId, now);
+      }
       if (outcome.kind !== "pass") {
         hint = wantsHint && !draft.bindings.some(b => b.chatId === message.chatId)
           && !core.suppressUnboundHint(draft, appId, message.chatId, now);
@@ -474,14 +467,10 @@ export function createRuntime(deps: Dependencies) {
         const binding = draft.bindings.find(row => row.chatId === message.chatId);
         if (!binding) return;
         // Authorize before taking the rate slot, refreshing Paseo or recording a send intent.
-        const auth = groupStatusAuth(draft, appId, binding);
-        if (auth === "denied") {
+        const authorizationGeneration = groupStatusAuthorization(appId, binding);
+        if (authorizationGeneration === null) {
           logDiagnostic("G_NOT_AUTHORIZED", { operation: "status.unauthorized" });
           return;
-        }
-        if (auth === "migrate") {
-          draft.groupStatusAppAnchor = appId;
-          draft.groupStatusRevoked = [];
         }
         if (hasGroupStatusReply(draft.groupStatusReplies ?? [], appId, message.messageId, now)) return;
         if (!groupStatus.allow(message.chatId)) {
@@ -491,7 +480,7 @@ export function createRuntime(deps: Dependencies) {
         statusRequest = {
           scope: {
             appId, chatId: message.chatId, agentId: binding.agentId,
-            ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt,
+            ownerOpenId: binding.ownerOpenId, authorizationGeneration,
             generation: token, signal: session.signal,
           },
           messageId: message.messageId,
@@ -627,7 +616,8 @@ export function createRuntime(deps: Dependencies) {
       const names = live ? await groups?.lookup(data.bindings.map(row => row.chatId)) : undefined;
       requireLoaded();
       if (store !== current) throw new UserFacingError("STOPPED");
-      return { bindings: data.bindings.map((row, i) => ({ ...row, chatName: names?.[i] ?? null })),
+      return { bindings: data.bindings.map(({ chatId, agentId, ownerOpenId, boundAt }, i) =>
+        ({ chatId, agentId, ownerOpenId, boundAt, chatName: names?.[i] ?? null })),
         pairings: core.pairingsView(data, clock.now()) };
     },
     async remove(chatId: string) {
@@ -914,11 +904,15 @@ export function createRuntime(deps: Dependencies) {
       return { botName: name };
     },
     save: (input: ProbeInput) => enqueue(async () => {
-      // A removed secret is the persistent clear marker: re-saving must revoke old bindings.
-      const previous = await readAppSecret(deps.root).catch(() => null);
+      const previous = await readAppSecret(deps.root).catch(error => {
+        if (error instanceof UserFacingError && error.code === "STORE_CORRUPT") return null;
+        throw error;
+      });
       const { cred, name } = await verify(input);
-      if (previous === null) statusResetPending = true;
       await restart(async () => {
+        if (previous?.appId !== cred.appId) {
+          await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
+        }
         await writeAppSecret(deps.root, cred);
         await f6.onCredentialsChanged(deps.root, cred.appId);
         credentialVersion++;
@@ -929,6 +923,7 @@ export function createRuntime(deps: Dependencies) {
     clear: () => enqueue(async () => {
       let removed = false;
       await restart(async () => {
+        await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
         removed = await deleteAppSecret(deps.root);
         await f6.onCredentialsChanged(deps.root, null);
         credentialVersion++;

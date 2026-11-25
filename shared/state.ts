@@ -4,6 +4,7 @@ import { errorCodes } from "./errors.ts";
 const id = z.string().min(1).max(128);
 const isoTime = z.string().min(1).max(40);
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
+export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
 
 export const BindingSchema = z
   .object({
@@ -13,6 +14,10 @@ export const BindingSchema = z
     boundAt: isoTime,
   })
   .strict();
+
+const StoredBindingSchema = BindingSchema.extend({
+  groupStatusAuthorization: z.object({ appId: AppIdSchema, generation: z.int().positive() }).strict().optional(),
+});
 
 export const ReplySchema = z
   .object({
@@ -117,7 +122,6 @@ export const ApprovalSchema = z
   })
   .strict();
 
-export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
 // G7: one answered status query. Kept apart from the bounded shared seen ring.
 export const GroupStatusReplySchema = z
   .object({
@@ -126,14 +130,13 @@ export const GroupStatusReplySchema = z
     repliedAt: isoTime,
   })
   .strict();
-// G7: the app the current bindings were last authorized under. Deprecated by the App anchor below; kept for load compatibility.
+// The old App floor and binding tombstones are read during G7 migration.
 export const GroupStatusAppSchema = z
   .object({
     appId: AppIdSchema,
     since: isoTime.nullable(),
   })
   .strict();
-// G7: one binding identity whose status authorization was revoked by an app change or a persistent clear.
 export const GroupStatusBindingKeySchema = z
   .object({
     chatId: id,
@@ -224,7 +227,7 @@ const bindingLimit = 500;
 export const PluginStateSchema = z
   .object({
     version: z.literal(1),
-    bindings: z.array(BindingSchema).max(bindingLimit),
+    bindings: z.array(StoredBindingSchema).max(bindingLimit),
     seen: z.array(id).max(1000),
     jobs: z.array(JobSchema).max(200),
     pairings: z.array(PairingSchema).max(50).default([]),
@@ -236,12 +239,12 @@ export const PluginStateSchema = z
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
     // Optional so older v1 files load unchanged; readers use `?? []`.
     groupStatusReplies: z.array(GroupStatusReplySchema).max(200).optional(),
-    // Legacy rework-1 floor; ignored by the App anchor.
+    // Legacy fields stay readable for the one-time migration.
     groupStatusApp: GroupStatusAppSchema.optional(),
-    // G7: persistent app identity and the bindings revoked by its last change or clear.
-    groupStatusAppAnchor: AppIdSchema.optional(),
     groupStatusRevoked: z.array(GroupStatusBindingKeySchema).max(500).optional(),
     groupStatusAppCleared: z.boolean().optional(),
+    groupStatusAppAnchor: AppIdSchema.optional(),
+    groupStatusAuthorizationGeneration: z.int().nonnegative().optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -274,7 +277,7 @@ export const PluginStateSchema = z
     }
   });
 
-export type Binding = z.infer<typeof BindingSchema>;
+export type Binding = z.infer<typeof StoredBindingSchema>;
 export type Reply = z.infer<typeof ReplySchema>;
 export type Job = z.infer<typeof JobSchema>;
 export type CardView = z.infer<typeof CardViewSchema>;

@@ -75,7 +75,7 @@ function fixture(overrides: (clock: FakeClock) => Partial<GroupStatusDeps> = () 
   };
   const scope: GroupStatusScope = {
     appId: "cli_0000000000000002", chatId: "chat", agentId: "agent",
-    ownerOpenId: "owner", boundAt: AT, generation: 1, signal: new AbortController().signal,
+    ownerOpenId: "owner", authorizationGeneration: 2, generation: 1, signal: new AbortController().signal,
   };
   const command = createGroupStatus(deps);
   function request(overrides: Partial<GroupStatusRequest> = {}): GroupStatusRequest {
@@ -354,12 +354,12 @@ test("G7-R06c a delivered reply without a final time keeps the answer unknown", 
 test("G7-R03c the scope matcher requires app, generation, signal and the bound identity", () => {
   const signal = new AbortController().signal;
   const scope: GroupStatusScope = {
-    appId: "cli_a", chatId: "chat", agentId: "agent", ownerOpenId: "owner", boundAt: AT,
+    appId: "cli_a", chatId: "chat", agentId: "agent", ownerOpenId: "owner", authorizationGeneration: 12,
     generation: 7, signal,
   };
   const live = {
     appId: "cli_a", generation: 7, signal,
-    binding: { agentId: "agent", ownerOpenId: "owner", boundAt: AT },
+    binding: { agentId: "agent", ownerOpenId: "owner", groupStatusAuthorization: { appId: "cli_a", generation: 12 } },
   };
   assert.equal(matchesGroupStatusScope(scope, live), true);
   assert.equal(matchesGroupStatusScope(scope, { ...live, appId: "cli_b" }), false);
@@ -368,7 +368,14 @@ test("G7-R03c the scope matcher requires app, generation, signal and the bound i
   assert.equal(matchesGroupStatusScope(scope, { ...live, binding: null }), false);
   assert.equal(matchesGroupStatusScope(scope, { ...live, binding: { ...live.binding, agentId: "other" } }), false);
   assert.equal(matchesGroupStatusScope(scope, { ...live, binding: { ...live.binding, ownerOpenId: "other" } }), false);
-  assert.equal(matchesGroupStatusScope(scope, { ...live, binding: { ...live.binding, boundAt: "2026-01-02T00:00:00.000Z" } }), false);
+  const withAuthorization = (appId: string, generation: number) => ({
+    ...live, binding: { ...live.binding, groupStatusAuthorization: { appId, generation } },
+  });
+  assert.equal(matchesGroupStatusScope(scope, withAuthorization("cli_a", 13)), false);
+  assert.equal(matchesGroupStatusScope(scope, withAuthorization("cli_b", 12)), false);
+  assert.equal(matchesGroupStatusScope(scope, {
+    ...live, binding: { ...live.binding, groupStatusAuthorization: undefined },
+  }), false);
   const aborted = new AbortController();
   aborted.abort();
   assert.equal(matchesGroupStatusScope({ ...scope, signal: aborted.signal }, { ...live, signal: aborted.signal }), false);

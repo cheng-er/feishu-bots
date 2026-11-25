@@ -505,3 +505,134 @@ test("G7-R08 one failed summary logs exactly one diagnostic", async t => {
   assert.equal(warn.mock.callCount(), 1);
   assert.equal(warn.mock.calls[0].arguments[1], "FEISHU_REJECTED");
 });
+
+test("G7-T01 a clear survives interruption after saving new credentials for the same App", async t => {
+  const f = await fixture(t);
+  const appId = "cli_0000000000000002";
+  const before = await f.saved();
+  assert.equal(before.groupStatusAppAnchor, appId);
+  await f.runtime.credentials.clear();
+  await f.runtime.start();
+  assert.equal(f.runtime.status().state, "not_configured");
+
+  const load = StateStore.prototype.load;
+  let attempts = 0;
+  const hook = t.mock.method(StateStore.prototype, "load", function (this: StateStore) {
+    if (++attempts === 2) return Promise.reject(new Error("injected startup interruption"));
+    return load.call(this);
+  });
+  await f.runtime.credentials.save({ appId, appSecret: "fixture-new" });
+  await f.until(() => f.runtime.status().state === "error", "startup interrupted after save");
+  assert.equal(attempts, 2);
+  assert.equal((await f.runtime.credentials.get()).appId, appId);
+  assert.deepEqual((await f.saved()).bindings, before.bindings, "revocation has not reached state.json");
+  hook.mock.restore();
+  await f.runtime.dispose();
+
+  const next = f.spawn();
+  t.after(() => next.stop());
+  await next.start();
+  assert.equal(next.status().state, "running");
+  const snapshot = t.mock.method(f.paseo, "snapshot");
+  await f.emit(statusEvent("t01-after-interruption"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.equal(snapshot.mock.callCount(), 0);
+});
+
+test("G7-T02 the first binding persists its App before any status query", async t => {
+  const f = await fixture(t, { initial: draft => { draft.bindings = []; } });
+  assert.equal((await f.saved()).groupStatusAppAnchor, undefined);
+  const { pairCode } = await f.runtime.pairing.create("agent");
+  await f.emit(event("t02-first-binding", pairCode));
+  const first = await f.saved();
+  assert.equal(first.bindings[0].ownerOpenId, "owner");
+
+  await f.runtime.stop();
+  await writeAppSecret(f.root, { appId: "cli_0000000000000003", appSecret: "fixture-b" });
+  const next = f.spawn();
+  t.after(() => next.stop());
+  await next.start();
+  assert.equal(next.status().state, "running");
+  await f.emit(statusEvent("t02-offline-app-change"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.equal(first.groupStatusAppAnchor, "cli_0000000000000002");
+  assert.equal(first.bindings[0].groupStatusAuthorization.appId, first.groupStatusAppAnchor);
+});
+
+test("G7 a first binding from automatic group creation persists its status authorization", async t => {
+  const appId = "cli_0000000000000002";
+  const openId = "ou_fixture";
+  const f = await fixture(t, { initial: draft => {
+    draft.bindings = [];
+    draft.f6AppId = appId;
+    draft.verifiedFeishuIdentity = { appId, openId, verifiedAt: "2026-01-01T00:00:00.000Z" };
+  } });
+  f.lark.memberResults.push({ code: 0, data: { items: [{ member_id: openId }], has_more: false } });
+  await f.runtime.f6.create({ agentId: "agent", previousOperationId: null }, f.paseo.api as
+    Parameters<typeof f.runtime.f6.create>[1], new AbortController().signal);
+  await f.until(() => f.runtime.status().bindings === 1, "F6 binding committed");
+  const saved = await f.saved();
+  assert.equal(saved.groupStatusAppAnchor, appId);
+  assert.deepEqual(saved.bindings[0].groupStatusAuthorization, { appId, generation: 1 });
+  await f.emit(statusEvent("f6-first-query", undefined, openId, saved.bindings[0].chatId));
+  await f.until(() => f.sent.length === 1, "summary for the created group");
+});
+
+test("G7-T03 a same-millisecond re-pair after an App switch authorizes the new binding", async t => {
+  const f = await fixture(t);
+  const initial = (await f.saved()).bindings[0];
+  await f.runtime.credentials.save({ appId: "cli_0000000000000003", appSecret: "fixture-b" });
+  await f.runtime.start();
+  await f.emit(statusEvent("t03-old-binding"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+
+  const { pairCode } = await f.runtime.pairing.create("agent");
+  await f.emit(event("t03-same-ms-rebind", pairCode));
+  const saved = await f.saved();
+  const rebound = saved.bindings.find((row: PluginState["bindings"][number]) => row.chatId === "chat");
+  assert.equal(saved.pairings.length, 0);
+  assert.equal(rebound.boundAt, initial.boundAt);
+  await f.emit(statusEvent("t03-new-binding"));
+  await f.settle();
+  assert.equal(f.sent.length, 1);
+  assert.ok(rebound.groupStatusAuthorization.generation > initial.groupStatusAuthorization.generation);
+});
+
+test("G7-T04 migration preserves revocation recorded by the legacy App floor", async t => {
+  const f = await fixture(t, { initial: draft => {
+    draft.bindings[0].boundAt = "2025-12-31T22:00:00.000Z";
+    draft.groupStatusApp = { appId: "cli_0000000000000002", since: "2025-12-31T23:00:00.000Z" };
+  } });
+  await f.emit(statusEvent("t04-legacy-revocation"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  await f.emit(statusEvent("t04-legacy-authorized", undefined, "owner", "other"));
+  await f.until(() => f.sent.length === 1, "binding newer than legacy floor");
+});
+
+test("G7-T05 a same-millisecond re-pair invalidates an in-flight query for the old binding", async t => {
+  const f = await fixture(t);
+  const original = (await f.saved()).bindings[0];
+  const { pairCode } = await f.runtime.pairing.create("agent");
+  const refresh = Promise.withResolvers<{ archived: boolean; busy: boolean }>();
+  const snapshot = t.mock.method(f.paseo, "snapshot", () => refresh.promise);
+  await f.emit(statusEvent("t05-old-in-flight-query"));
+  await f.until(() => snapshot.mock.callCount() === 1, "refresh entered");
+  assert.deepEqual(await f.runtime.pairing.remove("chat"), { removed: true });
+  await f.emit(event("t05-same-ms-rebind", pairCode));
+  const saved = await f.saved();
+  const rebound = saved.bindings.find((row: PluginState["bindings"][number]) => row.chatId === "chat");
+  assert.equal(saved.pairings.length, 0);
+  assert.equal(rebound.boundAt, original.boundAt);
+
+  refresh.resolve({ archived: false, busy: false });
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.ok(rebound.groupStatusAuthorization.generation > original.groupStatusAuthorization.generation);
+  f.setMonotonic(10_000);
+  await f.emit(statusEvent("t05-new-query"));
+  await f.until(() => f.sent.length === 1, "summary for the new authorization");
+});

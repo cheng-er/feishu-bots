@@ -3,6 +3,7 @@ import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import { applyGroupCreateResult, applyGroupMemberResult, markGroupCreationForReview } from "../core/group-create.ts";
 import type { ChatHasMemberResult, CreateChatResult, GroupCreatePort } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
+import { authorizeBindingStatus } from "../pairing/status-authorization.ts";
 import { isConnectionError, type AgentPort } from "../paseo/agents.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
@@ -173,7 +174,8 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
       ctx = { ...ctx, revision: op.revision };
     }
 
-    if (op.state !== "checking_member" || op.chatId === null) return;
+    const { chatId } = op;
+    if (op.state !== "checking_member" || chatId === null) return;
     if (!isContextValid(ctx)) return;
 
     const baseSignal = AbortSignal.any([ctx.sessionSignal, ctx.workerAbort.signal]);
@@ -217,7 +219,7 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
 
       let result: ChatHasMemberResult;
       try {
-        result = await ctx.channel.chatHasMember(op.chatId, op.openId, roundSignal);
+        result = await ctx.channel.chatHasMember(chatId, op.openId, roundSignal);
       } catch {
         if (!isContextValid(ctx)) return;
         result = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
@@ -252,6 +254,7 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
         );
         if (change.kind !== "updated") throw new SkipPersist();
         Object.assign(draft, change.state);
+        if (change.operation.state === "bound") authorizeBindingStatus(draft, ctx.appId, chatId);
       });
     } catch (error) {
       if (error instanceof SkipPersist) return;
