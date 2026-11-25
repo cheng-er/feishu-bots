@@ -5,7 +5,6 @@ import { AppIdSchema, BindingSchema } from "./state.ts";
 export const F7_REGISTRY_MAX_BYTES = 65536;
 export const F7_CARD_MAX_BYTES = 12288;
 const F7_SEND_INPUT_MAX_BYTES = 16384;
-const encoder = new TextEncoder();
 
 const cardId = z.string().regex(/^[a-z][a-z0-9-]{0,23}[.][a-z][a-z0-9-]{0,23}$/);
 const sectionKey = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
@@ -49,12 +48,24 @@ const sendSection = z.object({
   items: z.array(cardText(500)).min(1).max(5),
 }).strict();
 
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0)!;
+    if (codePoint < 0x80) bytes += 1;
+    else if (codePoint < 0x800) bytes += 2;
+    else if (codePoint < 0x10000) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
+}
+
 export const F7SendInputSchema = z.object({
   cardId,
   requestId,
   sections: z.array(sendSection).min(1).max(5),
 }).strict().refine(
-  input => encoder.encode(JSON.stringify(input)).length <= F7_SEND_INPUT_MAX_BYTES,
+  input => utf8ByteLength(JSON.stringify(input)) <= F7_SEND_INPUT_MAX_BYTES,
   "Serialized card input exceeds the UTF-8 size limit",
 );
 

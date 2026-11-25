@@ -185,8 +185,9 @@ test("F7s-05b serialized input accepts exactly 16384 UTF-8 bytes and rejects 163
       { key: "follow-up", items: [...Array(3).fill("😀".repeat(500)), lastItem] },
     ],
   });
-  const accepted = boundary("a".repeat(210));
-  const rejected = boundary("a".repeat(211));
+  const lastItem = "a".repeat(201) + 'é中"\\';
+  const accepted = boundary(lastItem);
+  const rejected = boundary(lastItem + "a");
   assert.equal(Buffer.byteLength(JSON.stringify(accepted), "utf8"), 16384);
   assert.equal(Buffer.byteLength(JSON.stringify(rejected), "utf8"), 16385);
   assert.deepEqual(schema.parse(accepted), accepted);
