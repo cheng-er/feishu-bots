@@ -49,16 +49,24 @@ export const GTransferScopeSchema = z.object({
   requestId: boundedText(128),
 }).strict();
 
+export const GTransferTargetSchema = z.object({
+  agentId: boundedText(128),
+  label: boundedText(60),
+}).strict();
+
 export const GTransferRecordSchema = z.object({
   scope: GTransferScopeSchema,
   fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   state: z.union([z.object({ status: z.literal("started") }).strict(), GTransferResultSchema]),
+  // Frozen at the first write so a replay keeps its original target and display label.
+  target: GTransferTargetSchema.optional(),
 }).strict();
 
 export type GTransferResult = z.infer<typeof GTransferResultSchema>;
 export type GTransferScope = z.infer<typeof GTransferScopeSchema>;
 export type GTransferRecord = z.infer<typeof GTransferRecordSchema>;
 export type GTransferState = GTransferRecord["state"];
+export type GTransferTarget = z.infer<typeof GTransferTargetSchema>;
 
 // Compile-time checks that persisted transfer records stay usable with the Gs helpers.
 type AssertAssignable<T extends U, U> = T;
@@ -66,15 +74,16 @@ export type TransferScopeAgrees = AssertAssignable<GTransferScope, GRequestScope
 export type TransferResultAgrees = AssertAssignable<GTransferResult, GOperationResult>;
 export type TransferRecordAgrees = AssertAssignable<GTransferRecord, GRequestRecord>;
 
-// Feishu rejects message UUIDs longer than 50 characters; a canonical UUID v4 plus
-// the prefix stays at 39. The stable request ID therefore also dedupes the source card.
-export function transferCardUuid(requestId: string): string {
-  return G_TRANSFER_CARD_UUID_PREFIX + requestId;
+// Feishu rejects message UUIDs longer than 50 characters. The card UUID is the scope
+// digest, so two sources that reuse a request ID never collide.
+export function transferCardUuid(scopeDigest: string): string {
+  return G_TRANSFER_CARD_UUID_PREFIX + scopeDigest.slice(0, 32);
 }
 
-// The Paseo request key for the target turn. Stable across retries of the same request.
-export function transferMessageId(requestId: string): string {
-  return G_TRANSFER_MESSAGE_PREFIX + requestId;
+// The Paseo request key binds the full request scope (a 128-bit digest prefix) and still
+// ends with the stable request ID: 3 + 32 + 1 + 36 = 72 characters.
+export function transferMessageId(scopeDigest: string, requestId: string): string {
+  return G_TRANSFER_MESSAGE_PREFIX + scopeDigest.slice(0, 32) + ":" + requestId;
 }
 
 export function formatTemplate(template: string, values: Readonly<Record<string, string>>): string {

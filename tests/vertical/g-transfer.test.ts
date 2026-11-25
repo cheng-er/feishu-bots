@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -9,7 +10,8 @@ import type { AgentToolContext, AgentToolDefinition, PluginHookPayload, PluginSe
 import { createRuntime } from "../../server/runtime.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
-import { renderTransferCard } from "../../shared/g-transfer.ts";
+import { gRequestKey } from "../../shared/g-common.ts";
+import { renderTransferCard, transferCardUuid, transferMessageId } from "../../shared/g-transfer.ts";
 import type { PluginState } from "../../shared/state.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
@@ -55,6 +57,15 @@ const assistantDeclaration = {
 type Open = PluginHookPayload<"agent.open.before">["request"];
 type Runtime = ReturnType<typeof createRuntime>;
 type BindingSeed = { agentId: string; chatId: string; boundAt: string };
+
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+
+function scopeDigest(binding: BindingSeed, id: string): string {
+  return sha256(gRequestKey({
+    agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
+    appId, operation: "transfer", requestId: id,
+  }));
+}
 
 async function until(condition: () => boolean | Promise<boolean>, label: string) {
   for (let attempt = 0; attempt < 400; attempt++) {
@@ -183,17 +194,21 @@ test("G3-05 an accepted question-to-assistant transfer reaches Paseo and only th
   await f.runtime.start();
   assert.deepEqual((await f.open("example-assistant")).tools, []);
   const tool = await f.tool();
-  const input = { requestId: requestId(1), routeId: "to-assistant", text: "用户原话\n第二行" };
+  const id = requestId(1);
+  const input = { requestId: id, routeId: "to-assistant", text: "用户原话\n第二行" };
   assert.deepEqual(await f.invoke(tool, input), {
     structuredContent: { status: "confirmed" }, text: "Transferred to 助理",
   });
   assert.deepEqual(f.paseo.calls, [{
-    id: "example-assistant", text: "用户原话\n第二行", messageId: "g3:" + requestId(1), sourceAgentId: "example-question",
+    id: "example-assistant", text: "用户原话\n第二行",
+    messageId: transferMessageId(scopeDigest(question, id), id), sourceAgentId: "example-question",
   }]);
   assert.equal("activeTurnBehavior" in f.paseo.calls[0], false);
-  assert.equal(f.paseo.history.get("example-assistant")?.[0].item.clientMessageId, "g3:" + requestId(1));
+  assert.equal(f.paseo.history.get("example-assistant")?.[0].item.clientMessageId,
+    transferMessageId(scopeDigest(question, id), id));
   assert.deepEqual(f.sentCards(), [{
-    chatId: "oc_example_question", uuid: "g3c:" + requestId(1), card: renderTransferCard("Transferred to 助理"),
+    chatId: "oc_example_question", uuid: transferCardUuid(scopeDigest(question, id)),
+    card: renderTransferCard("Transferred to 助理"),
   }]);
   assert.equal(f.lark.sent.length, 1);
   assert.deepEqual((await f.state()).jobs, []);
@@ -205,13 +220,15 @@ test("G3-06 an assistant-to-coding transfer needs no coding Feishu binding and s
   await f.runtime.start();
   assert.deepEqual((await f.open("example-coding")).tools, []);
   const tool = await f.tool(assistant.agentId);
-  const input = { requestId: requestId(2), routeId: "to-coding", text: "请编码处理" };
+  const id = requestId(2);
+  const input = { requestId: id, routeId: "to-coding", text: "请编码处理" };
   assert.deepEqual(await f.invoke(tool, input, assistant.agentId), {
     structuredContent: { status: "confirmed" }, text: "已转给 编码",
   });
   assert.deepEqual(f.paseo.calls.map(call => [call.id, call.sourceAgentId]), [["example-coding", "example-assistant"]]);
   assert.deepEqual(f.sentCards(), [{
-    chatId: "oc_example_assistant", uuid: "g3c:" + requestId(2), card: renderTransferCard("已转给 编码"),
+    chatId: "oc_example_assistant", uuid: transferCardUuid(scopeDigest(assistant, id)),
+    card: renderTransferCard("已转给 编码"),
   }]);
   assert.equal(f.lark.sent.length, 1);
 });

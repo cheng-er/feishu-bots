@@ -25,7 +25,7 @@ export default function contribute(server: PluginServerContext) {
       if (signal.aborted || request.purpose !== "interactive" || request.background !== false) return;
       const tools = [...request.tools];
       if (f7.approved(request.agentId)) tools.push(f7.tool);
-      const transferTool = transfer.approved(request.agentId) ? transfer.current() : undefined;
+      const transferTool = transfer.current(request.agentId);
       if (transferTool) tools.push(transferTool);
       return tools.length === request.tools.length ? undefined : { ...request, tools };
     });

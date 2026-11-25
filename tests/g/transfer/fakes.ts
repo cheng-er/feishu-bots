@@ -1,4 +1,5 @@
 import type { SendResult } from "../../../server/core/types.ts";
+import { UserFacingError } from "../../../server/core/errors.ts";
 import type { TransferPort, TransferSession, TransferStore } from "../../../server/transfer/types.ts";
 import { emptyState, type PluginState } from "../../../shared/state.ts";
 
@@ -108,7 +109,10 @@ export class FakeTransferPort implements TransferPort {
     return { archived: false, busy: false };
   }
 
-  async transfer(agentId: string, text: string, key: string, sourceAgentId: string): Promise<"accepted" | "duplicate" | "uncertain"> {
+  async transfer(agentId: string, text: string, key: string, sourceAgentId: string,
+    beforeSend?: () => boolean, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain" | "rejected" | "cancelled_before_send"> {
+    if (signal?.aborted) return "cancelled_before_send";
+    if (beforeSend && !beforeSend()) return "cancelled_before_send";
     this.sends.push({ agentId, text, key, sourceAgentId });
     this.entered?.();
     if (this.gate) await this.gate;
@@ -125,7 +129,9 @@ export class FakeCards {
   throwValue: unknown;
   hasThrow = false;
 
-  send = async (chatId: string, card: object, uuid: string): Promise<SendResult> => {
+  send = async (chatId: string, card: object, uuid: string, _signal?: AbortSignal,
+    beforePost?: () => boolean): Promise<SendResult> => {
+    if (beforePost && !beforePost()) throw new UserFacingError("STOPPED");
     this.sent.push({ chatId, card, uuid });
     if (this.hasThrow) throw this.throwValue;
     return this.result;

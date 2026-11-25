@@ -28,8 +28,9 @@ test("G3-03h legacy state loads without transfer records and a persisted request
   assert.equal(parsed.gTransferRequests, undefined);
   assert.deepEqual(emptyState().gTransferRequests, []);
   const record = { scope, fingerprint, state: states[3] };
-  const state = PluginStateSchema.parse({ ...legacy, gTransferRequests: [record] });
-  assert.deepEqual(state.gTransferRequests, [record]);
+  const targeted = { ...record, target: { agentId: "agent-assistant", label: "助理" } };
+  const state = PluginStateSchema.parse({ ...legacy, gTransferRequests: [record, targeted] });
+  assert.deepEqual(state.gTransferRequests, [record, targeted]);
   for (const invalid of [
     { ...record, extra: true },
     { ...record, fingerprint: "正文" },
@@ -37,6 +38,10 @@ test("G3-03h legacy state loads without transfer records and a persisted request
     { ...record, scope: { ...scope, appId: "another-app" } },
     { ...record, state: { status: "rejected", code: "SEND_UNCERTAIN", retryAfterMs: null } },
     { ...record, state: { status: "started", text: "正文" } },
+    { ...record, target: { agentId: "agent-assistant" } },
+    { ...record, target: { agentId: "agent-assistant", label: " " } },
+    { ...record, target: { agentId: "agent-assistant", label: "助理", extra: true } },
+    { ...record, target: { agentId: "a\nb", label: "助理" } },
   ]) {
     assert.equal(PluginStateSchema.safeParse({ ...legacy, gTransferRequests: [invalid] }).success, false);
   }
@@ -48,6 +53,10 @@ test("G3-03i the transfer record schema agrees with the Gs request contract", ()
     assert.deepEqual(GTransferRecordSchema.parse(record), record);
     assert.deepEqual(GRequestRecordSchema.parse(record), record);
   }
+  // G3 extends the persisted record with the frozen target; the Gs schema stays strict.
+  const targeted = { scope, fingerprint, state: states[2], target: { agentId: "agent-assistant", label: "助理" } };
+  assert.deepEqual(GTransferRecordSchema.parse(targeted), targeted);
+  assert.equal(GRequestRecordSchema.safeParse(targeted).success, false);
   for (const invalid of [
     { scope: { ...scope, agentId: " " }, fingerprint, state: states[0] },
     { scope: { ...scope, boundAt: "a\nb" }, fingerprint, state: states[0] },

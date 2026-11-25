@@ -19,17 +19,22 @@ export interface TransferStore {
 // the live AgentPort; tests replace them with a local fake.
 export interface TransferPort {
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
+  // beforeSend runs synchronously in the adapter, immediately before the SDK request.
+  // A false result means the caller must not dispatch; "rejected" is a definite host refusal.
   transfer(
     agentId: string,
     text: string,
     requestKey: string,
     sourceAgentId: string,
+    beforeSend: () => boolean,
     signal?: AbortSignal,
-  ): Promise<"accepted" | "duplicate" | "uncertain">;
+  ): Promise<TransferSendOutcome>;
 }
 
+export type TransferSendOutcome = "accepted" | "duplicate" | "uncertain" | "rejected" | "cancelled_before_send";
+
 export type TransferCardSender = (
-  chatId: string, card: object, uuid: string, signal: AbortSignal,
+  chatId: string, card: object, uuid: string, signal: AbortSignal, beforePost: () => boolean,
 ) => Promise<SendResult>;
 
 export type TransferTexts = ReturnType<typeof messages>;

@@ -116,12 +116,12 @@ export function createRuntime(deps: Dependencies) {
   }
 
   async function sendTransferCard(
-    chatId: string, card: object, uuid: string, signal: AbortSignal,
+    chatId: string, card: object, uuid: string, signal: AbortSignal, beforePost: () => boolean,
   ): Promise<SendResult> {
     const sender = noteSender;
     if (!live || !sender) throw new UserFacingError("STOPPED");
     const token = generation;
-    return sender(chatId, card, uuid, signal, () => live && generation === token);
+    return sender(chatId, card, uuid, signal, () => live && generation === token, beforePost);
   }
 
   // G3 sees only the narrow store, session, card and agent ports. Closures follow the
@@ -135,10 +135,10 @@ export function createRuntime(deps: Dependencies) {
       if (!port) throw new UserFacingError("PASEO_UNAVAILABLE");
       return port.snapshot(agentId, signal);
     },
-    transfer: (agentId, text, requestKey, sourceAgentId, signal) => {
+    transfer: (agentId, text, requestKey, sourceAgentId, beforeSend, signal) => {
       const active = port;
       if (!active?.transfer) throw new UserFacingError("PASEO_UNAVAILABLE");
-      return active.transfer(agentId, text, requestKey, sourceAgentId, signal);
+      return active.transfer(agentId, text, requestKey, sourceAgentId, beforeSend, signal);
     },
   };
 

@@ -538,14 +538,16 @@ type StreamRequest = Exclude<StreamOp, { kind: "none" | "wait" }>;
 
 export type NoteSender = (
   chatId: string, card: object, uuid: string, signal: AbortSignal, isActive: () => boolean,
+  beforePost: () => boolean,
 ) => Promise<SendResult>;
 
 // G3: a transfer receipt is not a job status card, but it uses the same Feishu channel
-// and the shared call budget as the status lane.
+// and the shared call budget as the status lane. The final guard runs synchronously
+// after the rate-limit wait and immediately before the SDK call.
 export function createNoteSender(channel: StatusChannel, limiter?: RateLimiter): NoteSender {
-  return async (chatId, card, uuid, signal, isActive) => {
+  return async (chatId, card, uuid, signal, isActive, beforePost) => {
     if (limiter) await limiter.waitForSlot(signal, isActive);
-    if (!isActive()) throw new UserFacingError("STOPPED");
+    if (!isActive() || signal.aborted || !beforePost()) throw new UserFacingError("STOPPED");
     if (limiter) limiter.record();
     return channel.sendCard(chatId, card, uuid, { silent: true });
   };

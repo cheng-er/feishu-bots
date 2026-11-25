@@ -5,7 +5,7 @@ import { UserFacingError } from "../../../server/core/errors.ts";
 import { createTransferController } from "../../../server/transfer/controller.ts";
 import { messages } from "../../../server/i18n.ts";
 import { gInputFingerprint, gRequestKey } from "../../../shared/g-common.ts";
-import { renderTransferCard, transferCardUuid } from "../../../shared/g-transfer.ts";
+import { renderTransferCard, transferCardUuid, transferMessageId } from "../../../shared/g-transfer.ts";
 import {
   APP, ASSISTANT, FakeCards, FakeTransferPort, MemoryStore, OTHER_APP, QUESTION, REQUEST_ID,
   declaration, ready, record, requestId,
@@ -23,6 +23,8 @@ function scopeFor(binding = QUESTION, appId = APP, id = REQUEST_ID) {
     appId, operation: "transfer" as const, requestId: id,
   };
 }
+
+const scopeDigest = (binding = QUESTION, appId = APP, id = REQUEST_ID) => sha256(gRequestKey(scopeFor(binding, appId, id)));
 
 function seeded(
   state: { status: string; code?: string; retryAfterMs?: null },
@@ -67,7 +69,8 @@ test("G3-02c an accepted transfer submits the stable request key and the verifie
   assert.deepEqual(out.result, { status: "confirmed" });
   assert.equal(out.text, "已转给 助理");
   assert.deepEqual(h.port.sends, [{
-    agentId: "agent-assistant", text: "请处理", key: "g3:" + REQUEST_ID, sourceAgentId: "agent-question",
+    agentId: "agent-assistant", text: "请处理", key: transferMessageId(scopeDigest(), REQUEST_ID),
+    sourceAgentId: "agent-question",
   }]);
 });
 
@@ -192,7 +195,7 @@ test("G3-03f the request key separates app and binding generation", async () => 
   };
   assert.deepEqual((await h.run()).result, { status: "confirmed" });
   assert.equal(h.port.sends.length, 2);
-  assert.equal(h.port.sends[1].key, "g3:" + REQUEST_ID);
+  assert.equal(h.port.sends[1].key, transferMessageId(scopeDigest(rebind), REQUEST_ID));
 
   const otherApp = harness();
   await otherApp.run();
@@ -203,24 +206,25 @@ test("G3-03f the request key separates app and binding generation", async () => 
   assert.equal((otherApp.store.get().gTransferRequests ?? []).length, 2);
 });
 
-test("G3-03g the store keeps 200 records by evicting the oldest settled one and refuses when all are started", async () => {
-  const full = Array.from({ length: 200 }, (_, n) => record(n, { status: "confirmed" }));
-  full[199] = record(199, { status: "started" });
-  const store = new MemoryStore({ gTransferRequests: full });
-  const h = harness({ store });
-  assert.deepEqual((await h.run()).result, { status: "confirmed" });
-  const rows = store.get().gTransferRequests ?? [];
-  assert.equal(rows.length, 200);
-  assert.equal(rows.some(row => row.scope.requestId === requestId(0)), false);
-  assert.equal(rows.some(row => row.scope.requestId === requestId(199)), true);
-  assert.equal(rows.at(-1)?.scope.requestId, REQUEST_ID);
-
-  const started = Array.from({ length: 200 }, (_, n) => record(n, { status: "started" }));
-  const busy = harness({ store: new MemoryStore({ gTransferRequests: started }) });
-  const out = await busy.run();
+test("G3-03g a full store only evicts a rejected record and otherwise refuses with G_BUSY", async () => {
+  const full = Array.from({ length: 200 }, (_, n) => record(n + 1, n < 150
+    ? { status: "confirmed" }
+    : { status: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null }));
+  const h = harness({ store: new MemoryStore({ gTransferRequests: full }) });
+  const out = await h.run();
   assert.deepEqual(out.result, { status: "rejected", code: "G_BUSY", retryAfterMs: null });
   assert.equal(out.text, "队列已满，请稍后重试。");
-  assert.equal(busy.port.sends.length, 0);
+  assert.equal(h.port.sends.length, 0);
+  assert.equal((h.store.get().gTransferRequests ?? []).length, 200);
+
+  const evictable = [...full.slice(0, 199), record(999, { status: "rejected", code: "AGENT_GONE", retryAfterMs: null })];
+  const evicting = harness({ store: new MemoryStore({ gTransferRequests: evictable }) });
+  assert.deepEqual((await evicting.run()).result, { status: "confirmed" });
+  const rows = evicting.store.get().gTransferRequests ?? [];
+  assert.equal(rows.length, 200);
+  assert.equal(rows.some(row => row.scope.requestId === requestId(999)), false);
+  assert.equal(rows.at(-1)?.scope.requestId, REQUEST_ID);
+  assert.deepEqual(rows.at(-1)?.target, { agentId: "agent-assistant", label: "助理" });
 });
 
 test("G3-04a a confirmed transfer sends one receipt card with the target name and stable UUID", async () => {
@@ -229,10 +233,10 @@ test("G3-04a a confirmed transfer sends one receipt card with the target name an
   assert.deepEqual(zh.cards.sent, [{
     chatId: "oc_question",
     card: renderTransferCard("已转给 助理"),
-    uuid: transferCardUuid(REQUEST_ID),
+    uuid: transferCardUuid(scopeDigest()),
   }]);
   assert.equal(zh.cards.sent[0].uuid.startsWith("g3c:"), true);
-  assert.equal(zh.cards.sent[0].uuid.length, 40);
+  assert.equal(zh.cards.sent[0].uuid.length, 36);
   await zh.run();
   assert.equal(zh.cards.sent.length, 1);
 

@@ -110,8 +110,10 @@ export interface AgentPort {
   send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
   // G3: hands a prompt to another agent on this host. Omitting activeTurnBehavior is
   // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
+  // beforeSend runs synchronously at the dispatch boundary; false means no request.
   transfer?(agentId: string, text: string, requestKey: string, sourceAgentId: string,
-    signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
+    beforeSend: () => boolean, signal?: AbortSignal):
+    Promise<"accepted" | "duplicate" | "uncertain" | "rejected" | "cancelled_before_send">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
   permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
@@ -217,13 +219,19 @@ export function createAgentPort(conn: {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
       }
     },
-    async transfer(id, text, requestKey, sourceAgentId, signal) {
+    async transfer(id, text, requestKey, sourceAgentId, beforeSend, signal) {
+      // The guard and the SDK request stay in one synchronous block: no await between
+      // the final session/binding/cancel check and the dispatch.
+      if (signal?.aborted || !beforeSend()) return "cancelled_before_send";
       try {
         // No activeTurnBehavior: the host queues behind the target's current turn and approval.
         await within(ref(id).send(text, { messageId: requestKey, sourceAgentId }), timeout, signal);
         return "accepted";
       } catch (error) {
-        return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
+        if (error instanceof Error && error.message === "agent_request_key_conflict") return "duplicate";
+        // The locked client throws this exact message when the daemon answered accepted=false.
+        if (error instanceof Error && error.message === "sendAgentMessage rejected") return "rejected";
+        return "uncertain";
       }
     },
     async progress(id, after, requestKey, signal) {
