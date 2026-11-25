@@ -10,7 +10,7 @@ import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agen
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import type { Approval, Binding, Job } from "../shared/state.ts";
+import type { Approval, Binding, Job, PluginState } from "../shared/state.ts";
 import {
   executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, type StopAgent,
 } from "./commands/stop.ts";
@@ -35,7 +35,7 @@ import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import { createFollowController } from "./follow/controller.ts";
 import { loadFollowDeclaration } from "./follow/declaration.ts";
-import { nextBindingGeneration } from "../shared/g-follow.ts";
+import { nextBindingGeneration, rememberFollowBinding } from "../shared/g-follow.ts";
 import type { GCapabilitiesLoadResult } from "../shared/g-common.ts";
 import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
 import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
@@ -279,6 +279,11 @@ export function createRuntime(deps: Dependencies) {
     }
   }
 
+  function mediaBindingGuard(media: NonNullable<Job["media"]>, token: number, signal: AbortSignal) {
+    return () => live && generation === token && !signal.aborted &&
+      mediaStillCurrent(media) && mediaGrantActive(media);
+  }
+
   function mediaFailureText(reason: InboundRejectionReason | "expired" | "host_failed"): string {
     switch (reason) {
       case "too_large": return texts().mediaTooLarge;
@@ -306,24 +311,18 @@ export function createRuntime(deps: Dependencies) {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
   }
 
-  function followTracked(chatId: string): boolean {
-    try {
-      return (store.get().roleFollow?.authorizations ?? []).some(entry => entry.chatId === chatId);
-    } catch {
-      return false;
-    }
+  function followScoped(chatId: string, data = store.get()): boolean {
+    return followDeclared(chatId) || data.roleFollow?.bindingGenerations?.[chatId] !== undefined ||
+      (data.roleFollow?.authorizations ?? []).some(entry => entry.chatId === chatId);
   }
 
-  // G5: a job may only start or continue new work while its binding generation
-  // and App are current. Chats outside a followed slot keep F1's move semantics;
-  // followed chats are fenced by the persisted authorization generation.
+  // Keep F1 job movement semantics for groups outside a followed slot.
   function jobBindingCurrent(job: Job): boolean {
-    if (!followTracked(job.chatId)) return true;
-    if (job.boundAt == null || channelAppId === undefined) return false;
-    if (job.appId !== undefined && job.appId !== channelAppId) return false;
+    if (!followScoped(job.chatId)) return true;
+    if (job.boundAt == null || job.appId === undefined || job.ownerOpenId === undefined) return false;
     const binding = store.get().bindings.find(entry => entry.chatId === job.chatId);
-    return binding !== undefined && binding.agentId === job.agentId && binding.boundAt === job.boundAt &&
-      (job.ownerOpenId === undefined || binding.ownerOpenId === job.ownerOpenId);
+    return job.appId === channelAppId && binding !== undefined && binding.agentId === job.agentId &&
+      binding.ownerOpenId === job.ownerOpenId && binding.boundAt === job.boundAt;
   }
 
   function approvalBindingCurrent(approval: Approval): boolean {
@@ -343,20 +342,20 @@ export function createRuntime(deps: Dependencies) {
     allowed: () => boolean): Promise<SendResult | "cancelled"> {
     const source = channel;
     if (!source) return "cancelled";
-    if (!followDeclared(chatId)) {
+    if (!followScoped(chatId)) {
       if (!allowed()) return "cancelled";
       return await source.sendCard(chatId, card, uuid);
     }
-    const wire = await source.sendF7Card(chatId, card, uuid, allowed);
+    const wire = await source.sendGuardedCard(chatId, card, uuid, allowed);
     return wire.kind === "cancelled_before_post" ? "cancelled" : wire.result;
   }
 
-  async function terminalizeLegacyJob(jobId: string, code = "BINDING_CHANGED"): Promise<void> {    await store.update(draft => {
+  async function terminalizeLegacyJob(jobId: string, receipt?: "accepted" | "uncertain"): Promise<void> {
+    await store.update(draft => {
       const row = draft.jobs.find(entry => entry.id === jobId);
       if (!row || row.reply?.state === "sent") return;
+      row.legacyResult = receipt ?? row.legacyResult ?? (row.dispatch === "sent" ? "accepted" : "uncertain");
       row.dispatch = "failed";
-      row.legacyResult = code === "SEND_UNCERTAIN" ? "uncertain"
-        : (row.sendStartedAt === undefined ? "uncertain" : "accepted");
       // Keep the frozen cursor, request id and pending reply record for
       // reconciliation; legacy rows are filtered out of the resumable queue.
     });
@@ -472,7 +471,9 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       await store.update(draft => {
         const index = draft.jobs.findIndex(j => j.id === job.id);
-        if (index >= 0) draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+        if (index >= 0 && draft.jobs[index].legacyResult === undefined) {
+          draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+        }
       });
       if (generation === token) {
         if (next.reply !== null) {
@@ -510,7 +511,8 @@ export function createRuntime(deps: Dependencies) {
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
       const result = await sendGuardedCard(job.chatId, cards[i], core.cardUuid(job.id, i),
-        () => jobBindingCurrent(job));
+        () => live && generation === token && !signal.aborted && jobBindingCurrent(job));
+      if (generation !== token || !live) return 0;
       if (result === "cancelled") {
         await terminalizeLegacyJob(job.id);
         return 0;
@@ -529,7 +531,8 @@ export function createRuntime(deps: Dependencies) {
         if (mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
         if (media.stage === "queued") {
           if (!port?.uploadFile || !channel) return failMedia(texts().mediaRejected);
-          const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal);
+          const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal,
+            mediaBindingGuard(media, token, signal));
           if (generation !== token || !live) return 0;
           if (acquired.kind === "cancelled") return 0;
           if (acquired.kind === "rejected") return failMedia(mediaFailureText(acquired.reason));
@@ -545,7 +548,8 @@ export function createRuntime(deps: Dependencies) {
         }
         if (media.stage === "saved") {
           if (!port?.uploadFile) return failMedia(texts().mediaRejected);
-          const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal);
+          const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal,
+            mediaBindingGuard(media, token, signal));
           if (generation !== token || !live) return 0;
           if (uploaded.kind === "cancelled") return 0;
           if (uploaded.kind === "expired") return failMedia(texts().mediaExpired);
@@ -608,35 +612,45 @@ export function createRuntime(deps: Dependencies) {
           const row = draft.jobs.find(entry => entry.id === job.id);
           if (row) row.sendStartedAt = clock.now();
         });
-        if (generation !== token || !live || !jobBindingCurrent(job)) {
+        if (generation !== token || !live || signal.aborted) return 0;
+        if (!jobBindingCurrent(job)) {
           await terminalizeLegacyJob(job.id);
           return 0;
+        }
+        if (media && (!mediaBindingGuard(media, token, signal)() || mediaExpired(media, clock.now()))) {
+          return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
         }
         const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
         result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
         if (generation !== token) return 0;
         if (!jobBindingCurrent(job)) {
-          await terminalizeLegacyJob(job.id, result === "uncertain" ? "SEND_UNCERTAIN" : "BINDING_CHANGED");
+          await terminalizeLegacyJob(job.id, result === "uncertain" ? "uncertain" : "accepted");
           return 0;
         }
       }
       if (result === "uncertain") {
         if (!media) return retry(false);
+        if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
         let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;
         try {
           reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
         } catch {
           if (generation !== token || !live) return 0;
+          if (!jobBindingCurrent(job)) {
+            await terminalizeLegacyJob(job.id, "uncertain");
+            return 0;
+          }
           logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.reconcile" });
           return failMedia(texts().mediaInboundUncertain);
         }
-        if (generation !== token || !live) return 0;
+        if (generation !== token || !live || signal.aborted) return 0;
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id, reconciled === "found" ? "accepted" : "uncertain");
+          return 0;
+        }
+        if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
         if (reconciled !== "found") {
-          if (recoveringMedia && (
-            !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
-          )) {
-            return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
-          }
+          if (recoveringMedia && mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
           // An empty or unreadable timeline cannot rule out a host submit.
           return failMedia(texts().mediaInboundUncertain);
         }
@@ -817,9 +831,15 @@ export function createRuntime(deps: Dependencies) {
       outcome = result.outcome;
       if (outcome.kind === "paired") {
         const paired = outcome;
+        if (paired.previous && followScoped(paired.previous.chatId, draft)) {
+          rememberFollowBinding(draft, paired.previous);
+        }
         const binding = draft.bindings.find(entry => entry.chatId === paired.chatId);
-        if (binding && followDeclared(paired.chatId)) {
-          binding.boundAt = nextBindingGeneration(binding.boundAt, now);
+        if (binding && followScoped(paired.chatId, draft)) {
+          const prior = draft.roleFollow?.bindingGenerations?.[paired.chatId] ??
+            draft.roleFollow?.authorizations?.find(row => row.chatId === paired.chatId)?.boundAt;
+          if (prior !== undefined) binding.boundAt = nextBindingGeneration(prior, prior);
+          rememberFollowBinding(draft, binding);
         }
         authorizeBindingStatus(draft, appId, paired.chatId);
         f6.onF1Paired(draft, appId, message.senderOpenId, now);
@@ -940,7 +960,8 @@ export function createRuntime(deps: Dependencies) {
       } : {}),
       cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
     };
-    void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })
+    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && jobBindingCurrent(job));
+    void executeStop({ binding, jobs, agent, clock, signal, stillCurrent })
       .then(result => {
         if (!stillCurrent()) return;
         whenLive(token, active =>
@@ -995,7 +1016,7 @@ export function createRuntime(deps: Dependencies) {
       if (core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
       if (event.kind === "bot_removed") {
-        Object.assign(draft, core.removeBinding(draft, event.chatId).state);
+        removeBinding(draft, event.chatId);
         cancelOpId = f6.onBotRemoved(draft, appId, event.chatId, clock.now());
       } else {
         hint = !draft.bindings.some(binding => binding.chatId === event.chatId)
@@ -1005,6 +1026,13 @@ export function createRuntime(deps: Dependencies) {
     if (cancelOpId && generation === token) f6.cancelOperation(cancelOpId);
     if (hint) whenLive(token, active => active.hint(event.chatId, "hint:" + key));
   }
+  function removeBinding(draft: PluginState, chatId: string): boolean {
+    const result = core.removeBinding(draft, chatId);
+    Object.assign(draft, result.state);
+    if (result.removed && followScoped(chatId, draft)) rememberFollowBinding(draft, result.removed);
+    return result.removed !== null;
+  }
+
   function requireLoaded() {
     if (!loaded || stopping || state === "stopped") throw new UserFacingError("STOPPED");
   }
@@ -1069,9 +1097,7 @@ export function createRuntime(deps: Dependencies) {
       requireLoaded();
       let removed = false;
       await store.update(draft => {
-        const result = core.removeBinding(draft, chatId);
-        Object.assign(draft, result.state);
-        removed = result.removed !== null;
+        removed = removeBinding(draft, chatId);
       });
       return { removed };
     },
@@ -1256,7 +1282,7 @@ export function createRuntime(deps: Dependencies) {
               const id = uuid.startsWith("ap:") ? uuid.slice(3) : null;
               const allowed = () => {
                 const row = id === null ? undefined : store.get().approvals.find(entry => entry.id === id);
-                return row !== undefined && approvalBindingCurrent(row);
+                return live && generation === token && row?.state === "sending" && approvalBindingCurrent(row);
               };
               const result = await sendGuardedCard(chatId, card, uuid, allowed);
               return result === "cancelled" ? { kind: "rejected", code: "STOPPED" } : result;
@@ -1274,7 +1300,9 @@ export function createRuntime(deps: Dependencies) {
           clock,
           logic: {
             render: approval => core.renderApprovalCard(approval, texts()),
-            markSent: core.markApprovalSent,
+            markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED"
+              ? { ...approval, state: "dropped", nextAt: now }
+              : core.markApprovalSent(approval, result, now),
             markAnswering: core.markAnswering,
             applyRespond: core.applyRespond,
             reconcile: core.reconcileApprovals,
@@ -1545,7 +1573,7 @@ export function createRuntime(deps: Dependencies) {
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
       readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
-      agent: transferAgent, locale: prefs.locale,
+      agent: transferAgent, locale: prefs.locale, slots: { resolve: follow.resolveSlot },
     },
   };
 }

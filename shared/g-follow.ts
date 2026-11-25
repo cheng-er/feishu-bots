@@ -4,7 +4,7 @@ import type { GCapabilitiesV1 } from "./g-common.ts";
 import type {
   GEventBindingTarget, GEventConsumer, GEventDelivery, GEventSession, GEventTarget,
 } from "./g-events.ts";
-import type { Approval, Binding, Job, PluginState, RoleFollowAuthorization, RoleFollowState } from "./state.ts";
+import type { Approval, Binding, Job, PluginState, RoleFollowState } from "./state.ts";
 import { emptyRoleFollowState } from "./state.ts";
 
 export const G_FOLLOW_EVENT_TYPE = "role-follow";
@@ -159,15 +159,40 @@ function producerAllows(declaration: GCapabilitiesV1, event: FollowEvent, slotId
       "slotId" in destination.target && destination.target.slotId === slotId));
 }
 
-function usableAuthorization(state: PluginState, slotId: string, appId: string, revision: number):
-  RoleFollowAuthorization | undefined {
-  return (roleFollowOf(state).authorizations ?? []).find(entry =>
-    entry.slotId === slotId && entry.appId === appId && entry.revision === revision);
+export function authorizationMatches(
+  expected: { chatId?: string; ownerOpenId?: string; agentId?: string; boundAt?: string },
+  binding: Binding,
+): boolean {
+  return expected.chatId === binding.chatId && expected.ownerOpenId === binding.ownerOpenId &&
+    expected.agentId === binding.agentId && expected.boundAt === binding.boundAt;
 }
 
-function authorizationMatches(authorization: RoleFollowAuthorization, binding: Binding): boolean {
-  return authorization.chatId === binding.chatId && authorization.ownerOpenId === binding.ownerOpenId &&
-    authorization.agentId === binding.agentId && authorization.boundAt === binding.boundAt;
+// A recorded unbound revision does not authorize a binding that appears later.
+export function followSlotAuthority(
+  declaration: GCapabilitiesV1, state: PluginState, slot: GCapabilitiesV1["roleSlots"][number],
+) {
+  const rf = roleFollowOf(state);
+  const declared = declaration.bindings.find(entry => entry.followSlotId === slot.slotId);
+  const binding = declared && state.bindings.find(entry => entry.chatId === declared.chatId);
+  const persisted = rf.slots?.find(entry => entry.slotId === slot.slotId);
+  const prior = rf.authorizations?.find(entry => entry.slotId === slot.slotId);
+  const recorded = slot.allowFollow && prior && persisted && prior.appId === declaration.appId && prior.revision === persisted.revision;
+  if (recorded) {
+    const authorized = prior.chatId === undefined ? binding === undefined : !!binding && authorizationMatches(prior, binding);
+    return { agentId: persisted.agentId, revision: prior.revision, binding, authorized };
+  }
+  const legacy = slot.allowFollow && !prior && persisted && binding &&
+    binding.agentId === persisted.agentId && binding.boundAt === declared?.boundAt;
+  const agentId = legacy ? persisted.agentId : slot.agentId;
+  const authorized = binding === undefined || (binding.agentId === agentId && binding.boundAt === declared?.boundAt);
+  return { agentId, revision: legacy ? persisted.revision : 0, binding, authorized };
+}
+
+export function rememberFollowBinding(state: PluginState, { chatId, boundAt }: Binding): void {
+  const rf = roleFollowOf(state);
+  const existing = rf.bindingGenerations?.[chatId];
+  if (!Number.isFinite(Date.parse(boundAt)) || (existing !== undefined && Date.parse(existing) >= Date.parse(boundAt))) return;
+  state.roleFollow = { ...rf, bindingGenerations: { ...rf.bindingGenerations, [chatId]: boundAt } };
 }
 
 export function decideRoleFollow(input: {
@@ -206,32 +231,15 @@ export function decideRoleFollow(input: {
 
   if (follow.previousAgentId === follow.newAgentId) return reject("G_INVALID_DATA", "same_agent");
 
-  const persistedSlot = (roleFollowOf(state).slots ?? []).find(entry => entry.slotId === slot.slotId);
-  let authorization = persistedSlot ? usableAuthorization(state, slot.slotId, appId, persistedSlot.revision) : undefined;
-  const declared = declaration.bindings.find(entry => entry.followSlotId === slot.slotId);
-  const binding = declared ? state.bindings.find(entry => entry.chatId === declared.chatId) : undefined;
-  if (binding) {
-    const before = Date.parse(binding.boundAt);
-    if (!Number.isFinite(before)) return reject("G_INVALID_DATA", "state");
-    try {
-      if (!Number.isFinite(Date.parse(new Date(before + 1).toISOString()))) return reject("G_INVALID_DATA", "state");
-    } catch {
-      return reject("G_INVALID_DATA", "state");
-    }
+  const view = followSlotAuthority(declaration, state, slot);
+  let nextBoundAt: string | undefined;
+  try {
+    if (view.binding) nextBoundAt = nextBindingGeneration(view.binding.boundAt, event.receivedAt);
+  } catch {
+    return reject("G_INVALID_DATA", "state");
   }
-  // State written before authorizations existed is usable only while the
-  // declaration and the live binding still describe the same generation.
-  const legacyAuthorization = authorization === undefined && persistedSlot !== undefined && binding !== undefined &&
-    declared !== undefined && binding.chatId === declared.chatId && binding.agentId === persistedSlot.agentId &&
-    binding.boundAt === declared.boundAt;
-  if (authorization === undefined && legacyAuthorization) {
-    authorization = {
-      slotId: slot.slotId, appId, revision: persistedSlot!.revision, updatedAt: persistedSlot!.updatedAt,
-      chatId: binding!.chatId, ownerOpenId: binding!.ownerOpenId, agentId: binding!.agentId, boundAt: binding!.boundAt,
-    };
-  }
-  const currentAgentId = authorization ? persistedSlot!.agentId : slot.agentId;
-  const currentRevision = authorization ? persistedSlot!.revision : 0;
+  if (!view.authorized) return reject("G_REQUEST_CONFLICT", "binding");
+  const { agentId: currentAgentId, revision: currentRevision, binding } = view;
 
   if (follow.revision < currentRevision) return reject("G_REQUEST_CONFLICT", "rollback");
   if (follow.revision === currentRevision) {
@@ -250,21 +258,7 @@ export function decideRoleFollow(input: {
     }
   }
 
-  if (declared) {
-    if (authorization?.chatId !== undefined) {
-      if (!binding || !authorizationMatches(authorization, binding)) return reject("G_REQUEST_CONFLICT", "binding");
-    } else if (binding) {
-      if (binding.chatId !== declared.chatId || binding.agentId !== slot.agentId ||
-          binding.boundAt !== declared.boundAt) {
-        return reject("G_REQUEST_CONFLICT", "binding");
-      }
-    } else if (authorization?.agentId !== undefined) {
-      // The previously followed binding disappeared without a new authorization.
-      return reject("G_REQUEST_CONFLICT", "binding");
-    }
-  }
-
-  const nextBoundAt = binding ? nextBindingGeneration(binding.boundAt, event.receivedAt) : undefined;  const bindings: FollowPlanBinding[] = binding ? [{
+  const bindings: FollowPlanBinding[] = binding ? [{
     chatId: binding.chatId,
     ownerOpenId: binding.ownerOpenId,
     previousAgentId: binding.agentId,
@@ -366,6 +360,7 @@ export function applyFollowPlan(draft: PluginState, plan: FollowPlan, now: strin
   }
 
   draft.roleFollow = {
+    ...current,
     slots,
     events: events.length > G_ROLE_FOLLOW_MAX_EVENTS ? events.slice(events.length - G_ROLE_FOLLOW_MAX_EVENTS) : events,
     authorizations,
@@ -375,7 +370,10 @@ export function applyFollowPlan(draft: PluginState, plan: FollowPlan, now: strin
   const moved = new Map(plan.bindings.map(entry => [entry.chatId, entry.nextBoundAt]));
   draft.bindings = draft.bindings.map(entry => {
     const next = moved.get(entry.chatId);
-    return next === undefined ? entry : { ...entry, agentId: plan.newAgentId, boundAt: next };
+    if (next === undefined) return entry;
+    const binding = { ...entry, agentId: plan.newAgentId, boundAt: next };
+    rememberFollowBinding(draft, binding);
+    return binding;
   });
 
   const removed = new Set(plan.removeJobIds);

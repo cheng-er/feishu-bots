@@ -113,7 +113,7 @@ export const JobSchema = z
     card: StatusCardSchema.nullable().default(null),
     // G5: binding generation that created this job. Absent in older state files.
     boundAt: isoTime.nullable().optional(),
-    // G5: App that owns this job and the moment the host send actually began.
+    // G5: the App and owner that authorized the job, and the persisted send intent.
     appId: AppIdSchema.optional(),
     ownerOpenId: id.optional(),
     sendStartedAt: isoTime.optional(),
@@ -328,6 +328,8 @@ export const RoleFollowEventSchema = z
   })
   .strict();
 
+export const ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS = 10;
+
 export const RoleFollowSummarySchema = z
   .object({
     key: z.string().min(1).max(400),
@@ -338,10 +340,10 @@ export const RoleFollowSummarySchema = z
     boundAt: isoTime,
     displayName: roleText60,
     count: z.number().int().nonnegative().max(200),
-    attempts: z.number().int().nonnegative().max(10),
+    attempts: z.number().int().nonnegative().max(ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS),
     nextAt: isoTime,
     createdAt: isoTime,
-    status: z.enum(["pending", "sending", "uncertain"]),
+    status: z.enum(["pending", "sending", "uncertain", "exhausted"]),
   })
   .strict();
 
@@ -351,6 +353,7 @@ export const RoleFollowStateSchema = z
     events: z.array(RoleFollowEventSchema).max(1000).optional(),
     authorizations: z.array(RoleFollowAuthorizationSchema).max(200).optional(),
     summaries: z.array(RoleFollowSummarySchema).max(500).optional(),
+    bindingGenerations: z.record(id, isoTime).optional(),
     blocked: z.array(z.string().max(400)).max(1000).optional(),
   })
   .strict();

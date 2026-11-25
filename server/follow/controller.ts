@@ -3,6 +3,8 @@ import {
   G_FOLLOW_EVENT_TYPE,
   GRoleFollowPayloadSchema,
   applyFollowPlan,
+  authorizationMatches,
+  followSlotAuthority,
   decideRoleFollow,
   renderFollowText,
   roleFollowOf,
@@ -20,7 +22,9 @@ import {
   type ResolvedFollowSlot,
 } from "../../shared/g-follow.ts";
 import type { GCapabilitiesV1 } from "../../shared/g-common.ts";
-import type { Approval, Binding, Job, PluginState, RoleFollowAuthorization, RoleFollowSummary } from "../../shared/state.ts";
+import { ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS } from "../../shared/state.ts";
+import type { Approval, Binding, Job, PluginState, RoleFollowSummary } from "../../shared/state.ts";
+import { authorizeBindingStatus } from "../pairing/status-authorization.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
 export type FollowApplyOutcome =
@@ -74,17 +78,6 @@ const RETRY_REASONS = new Set<FollowRejectReason>(["stopped", "session", "unavai
 
 function rejected(code: ErrorCode, reason: FollowRejectReason): FollowApplyOutcome {
   return { status: "rejected", code, reason };
-}
-
-function authorizationFor(rf: ReturnType<typeof roleFollowOf>, slotId: string, appId: string,
-  revision: number): RoleFollowAuthorization | undefined {
-  return (rf.authorizations ?? []).find(entry =>
-    entry.slotId === slotId && entry.appId === appId && entry.revision === revision);
-}
-
-function authorizationMatches(authorization: RoleFollowAuthorization, binding: Binding): boolean {
-  return authorization.chatId === binding.chatId && authorization.ownerOpenId === binding.ownerOpenId &&
-    authorization.agentId === binding.agentId && authorization.boundAt === binding.boundAt;
 }
 
 function activeApproval(approval: Approval, binding: Binding | undefined, appId: string | undefined): boolean {
@@ -201,6 +194,12 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
           throw ABORT;
         }
         applyFollowPlan(draft, fresh.plan, deps.clock.now());
+        for (const moved of fresh.plan.bindings) {
+          const binding = bindingFor(draft, moved.chatId);
+          if (binding?.groupStatusAuthorization?.appId === session.appId) {
+            authorizeBindingStatus(draft, session.appId, moved.chatId);
+          }
+        }
         applied = fresh.plan;
       });
     } catch (error) {
@@ -271,7 +270,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     const activeStore = store();
     const now = deps.clock.now();
     const session = deps.session();
-    if (sessionFailure(session)) return sent;
+    if (!session || sessionFailure(session)) return sent;
     // A persisted "sending" means the POST may have been confirmed before the
     // process stopped. Reconcile it as uncertain and never resend the same UUID.
     const recovering = (roleFollowOf(activeStore.get()).summaries ?? []).filter(entry => entry.status === "sending");
@@ -292,10 +291,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
       const current = (roleFollowOf(activeStore.get()).summaries ?? []).find(entry => entry.key === summary.key);
       if (!current || current.status !== "pending") continue;
       const binding = bindingFor(activeStore.get(), current.chatId);
-      if (!binding || !authorizationMatches({
-        slotId: "", appId: current.appId, revision: 0, updatedAt: "",
-        chatId: current.chatId, ownerOpenId: current.ownerOpenId, agentId: current.agentId, boundAt: current.boundAt,
-      }, binding)) {
+      if (current.appId !== session.appId || !binding || !authorizationMatches(current, binding)) {
         await activeStore.update(draft => {
           const rf = roleFollowOf(draft);
           draft.roleFollow = { ...rf, summaries: (rf.summaries ?? []).filter(entry => entry.key !== current.key) };
@@ -303,17 +299,23 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         logDiagnostic("G_NOT_AUTHORIZED", { operation: "follow.summary" });
         continue;
       }
+      let claimed = false;
+      let exhausted = false;
       await activeStore.update(draft => {
         const rf = roleFollowOf(draft);
         const summaries = [...(rf.summaries ?? [])];
-        const index = summaries.findIndex(entry => entry.key === current.key);
+        const index = summaries.findIndex(entry => entry.key === current.key && entry.status === "pending");
         if (index < 0) return;
-        summaries[index] = {
-          ...summaries[index], status: "sending", attempts: Math.min(10, summaries[index].attempts + 1),
-          nextAt: now,
-        };
+        const row = summaries[index];
+        exhausted = row.attempts >= ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS;
+        claimed = !exhausted;
+        summaries[index] = exhausted ? { ...row, status: "exhausted" }
+          : { ...row, status: "sending", attempts: row.attempts + 1, nextAt: now };
         draft.roleFollow = { ...rf, summaries };
       });
+      if (exhausted) logDiagnostic("FEISHU_RATE_LIMIT", { operation: "follow.summary", reason: "attempt_limit" });
+      if (!claimed) continue;
+      if (sessionFailure(session) || store() !== activeStore) break;
       const result = await deliver(current);
       if (sessionFailure(session)) break;
       if (result === "sent") sent.add(current.key);
@@ -326,14 +328,20 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         if (result === "sent" || result === "rejected") {
           summaries.splice(index, 1);
         } else if (result === "rate_limited") {
-          const attempts = Math.min(10, summaries[index].attempts);
-          retryAt = new Date(Date.parse(now) + Math.min(60_000, 1000 * 2 ** attempts)).toISOString();
-          summaries[index] = { ...summaries[index], status: "pending", nextAt: retryAt };
+          const row = summaries[index];
+          exhausted = row.attempts >= ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS;
+          if (exhausted) {
+            summaries[index] = { ...row, status: "exhausted" };
+          } else {
+            retryAt = new Date(Date.parse(now) + Math.min(60_000, 1000 * 2 ** row.attempts)).toISOString();
+            summaries[index] = { ...row, status: "pending", nextAt: retryAt };
+          }
         } else {
           summaries[index] = { ...summaries[index], status: "uncertain" };
         }
         draft.roleFollow = { ...rf, summaries };
       });
+      if (exhausted) logDiagnostic("FEISHU_RATE_LIMIT", { operation: "follow.summary", reason: "attempt_limit" });
       if (retryAt) scheduleSummaryWake(retryAt);
     }
     const waiting = (roleFollowOf(activeStore.get()).summaries ?? [])
@@ -360,84 +368,33 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }
   }
 
-  function runningApp(): string | undefined {
-    return deps.session()?.appId;
-  }
-
-  function authorizedView(current: GCapabilitiesV1, state: PluginState, slotId: string):
-    { authorization: RoleFollowAuthorization; binding?: Binding; agentId: string } | null {
-    const app = runningApp();
-    if (app !== undefined && app !== current.appId) return null;
+  function authorizedView(slotId: string) {
+    const current = declaration();
+    const session = deps.session();
+    if (!current || !session || session.appId !== current.appId || sessionFailure(session)) return null;
     const slot = current.roleSlots.find(entry => entry.slotId === slotId);
     if (!slot) return null;
-    const declared = current.bindings.find(entry => entry.followSlotId === slotId);
-    const stateBinding = declared ? bindingFor(state, declared.chatId) : undefined;
-    const rf = roleFollowOf(state);
-    const persisted = rf.slots?.find(entry => entry.slotId === slotId);
-    const stored = persisted ? authorizationFor(rf, slotId, current.appId, persisted.revision) : undefined;
-    if (stored) {
-      if (stored.chatId === undefined) return { authorization: stored, agentId: persisted!.agentId };
-      if (!stateBinding || !authorizationMatches(stored, stateBinding)) return null;
-      return { authorization: stored, binding: stateBinding, agentId: persisted!.agentId };
-    }
-    if (persisted && stored === undefined && declared && stateBinding &&
-        stateBinding.agentId === persisted.agentId && stateBinding.boundAt === declared.boundAt) {
-      return {
-        authorization: {
-          slotId, appId: current.appId, revision: persisted.revision, updatedAt: persisted.updatedAt,
-          chatId: stateBinding.chatId, ownerOpenId: stateBinding.ownerOpenId,
-          agentId: stateBinding.agentId, boundAt: stateBinding.boundAt,
-        },
-        binding: stateBinding, agentId: persisted.agentId,
-      };
-    }
-    if (declared && stateBinding && stateBinding.agentId === slot.agentId &&
-        stateBinding.boundAt === declared.boundAt) {
-      return {
-        authorization: {
-          slotId, appId: current.appId, revision: persisted?.revision ?? 0,
-          updatedAt: persisted?.updatedAt ?? new Date(0).toISOString(),
-          chatId: stateBinding.chatId, ownerOpenId: stateBinding.ownerOpenId,
-          agentId: stateBinding.agentId, boundAt: stateBinding.boundAt,
-        },
-        binding: stateBinding, agentId: slot.agentId,
-      };
-    }
-    return { authorization: {
-      slotId, appId: current.appId, revision: persisted?.revision ?? 0,
-      updatedAt: persisted?.updatedAt ?? new Date(0).toISOString(),
-    }, agentId: slot.agentId };
-  }
-
-  function resolveSlot(slotId: string): ResolvedFollowSlot | null {
-    const current = declaration();
-    const slot = current?.roleSlots.find(entry => entry.slotId === slotId);
-    if (!current || !slot) return null;
-    if (runningApp() !== undefined && runningApp() !== current.appId) return null;
-    if (!slot.allowFollow) return { slotId, agentId: slot.agentId, displayName: slot.displayName };
     try {
-      const view = authorizedView(current, store().get(), slotId);
-      return { slotId, agentId: view?.agentId ?? slot.agentId, displayName: slot.displayName };
-    } catch {
-      return { slotId, agentId: slot.agentId, displayName: slot.displayName };
-    }
-  }
-
-  function resolveBinding(slotId: string): FollowBindingTarget | null {
-    const current = declaration();
-    if (!current) return null;
-    if (runningApp() !== undefined && runningApp() !== current.appId) return null;
-    try {
-      const view = authorizedView(current, store().get(), slotId);
-      if (!view?.binding || view.authorization.chatId === undefined) return null;
-      return {
-        bindingId: null, agentId: view.binding.agentId, chatId: view.binding.chatId,
-        boundAt: view.binding.boundAt, appId: current.appId,
-        revision: view.authorization.revision,
-      };
+      return { slot, appId: session.appId, ...followSlotAuthority(current, store().get(), slot) };
     } catch {
       return null;
     }
+  }
+
+  function resolveSlot(slotId: string): ResolvedFollowSlot | null {
+    const view = authorizedView(slotId);
+    // The active App can resolve its declared slot before any followed revision.
+    if (!view || (view.revision > 0 && !view.authorized)) return null;
+    return { slotId, agentId: view.agentId, displayName: view.slot.displayName };
+  }
+
+  function resolveBinding(slotId: string): FollowBindingTarget | null {
+    const view = authorizedView(slotId);
+    if (!view?.authorized || !view.binding) return null;
+    return {
+      bindingId: null, agentId: view.binding.agentId, chatId: view.binding.chatId,
+      boundAt: view.binding.boundAt, appId: view.appId, revision: view.revision,
+    };
   }
 
   function isCurrentBinding(expected: {
@@ -472,17 +429,23 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
             event.binding !== null && event.binding !== undefined && deps.notifyBlocked &&
             isCurrentBinding(event.binding) && !sessionFailure(event.session ?? null)) {
           const key = "follow-blocked:" + event.appId + ":" + event.producerId + ":" + event.eventId;
-          const blocked = roleFollowOf(store().get()).blocked ?? [];
-          if (!blocked.includes(key)) {
-            try {
-              await store().update(draft => {
-                const rf = roleFollowOf(draft);
-                draft.roleFollow = { ...rf, blocked: [...(rf.blocked ?? []).filter(entry => entry !== key), key].slice(-1000) };
-              });
-              deps.notifyBlocked(event.binding.chatId, deps.texts().bindingFollowBlocked, key);
-            } catch {
-              logDiagnostic("INTERNAL", { operation: "follow.blocked" });
+          const binding = event.binding;
+          const activeStore = store();
+          let claimed = false;
+          try {
+            await activeStore.update(draft => {
+              const rf = roleFollowOf(draft);
+              const blocked = rf.blocked ?? [];
+              if (blocked.includes(key) || store() !== activeStore || sessionFailure(event.session ?? null) ||
+                  !isCurrentBinding(binding)) return;
+              draft.roleFollow = { ...rf, blocked: [...blocked, key].slice(-1000) };
+              claimed = true;
+            });
+            if (claimed && store() === activeStore && !sessionFailure(event.session ?? null) && isCurrentBinding(binding)) {
+              deps.notifyBlocked(binding.chatId, deps.texts().bindingFollowBlocked, key);
             }
+          } catch {
+            logDiagnostic("INTERNAL", { operation: "follow.blocked" });
           }
         }
         return consumption(outcome);

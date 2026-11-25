@@ -144,48 +144,33 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  // Per-request guard after earlier (e.g. test/proxy) interceptors and before
-  // the adapter. Synchronous so unguarded legacy requests keep their schedule.
-  const requestInterceptors = (http as unknown as {
-    interceptors?: { request?: {
-      use(handler: (config: { data?: unknown }) => unknown, rejected?: unknown, options?: { synchronous?: boolean }): number;
-    } };
-  }).interceptors?.request;
-  requestInterceptors?.use(config => {
-    const data = isRecord(config.data) ? (config.data as Record<PropertyKey, unknown>) : null;
-    const guard = data?.[F7_REQUEST_GUARD];
-    if (typeof guard !== "function") return config;
-    delete data![F7_REQUEST_GUARD];
-    if (!(guard as () => boolean)()) {
-      return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
-    }
-    return config;
-  }, undefined, { synchronous: true });
   const axiosHttp = lark.defaultHttpInstance;
-  const supportsStopGuard = typeof axiosHttp === "function" && !!axiosHttp.defaults?.transformRequest;
+  const supportsWireGuard = typeof axiosHttp === "function" && !!axiosHttp.defaults?.transformRequest;
+  const requestWithWireGuard = (opts: Parameters<HttpInstance["request"]>[0], signal?: AbortSignal) => {
+    const data = isRecord(opts.data) ? opts.data as Record<PropertyKey, unknown> : null;
+    const guard = data?.[F7_REQUEST_GUARD];
+    if (!supportsWireGuard || !data || typeof guard !== "function") {
+      return Promise.reject(Object.assign(new Error("wire_guard_missing"), { [STOP_REQUEST_GUARD_MISSING]: true }));
+    }
+    delete data[F7_REQUEST_GUARD];
+    const defaults = axiosHttp.defaults.transformRequest ?? [];
+    // Axios runs these synchronously after all request interceptors, just before its adapter.
+    const transformRequest = [...(Array.isArray(defaults) ? defaults : [defaults]), (body: unknown) => {
+      if (signal?.aborted || !guard()) {
+        throw Object.assign(new Error("wire_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true });
+      }
+      return body;
+    }];
+    const guarded = { ...opts, maxRedirects: 0, transformRequest };
+    return http.request(guarded);
+  };
   const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
     if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
-        request: opts => {
-          if (purpose !== "stopReceipt") return http.request({ ...opts, ...limits });
-          const data = isRecord(opts.data) ? opts.data as Record<PropertyKey, unknown> : null;
-          const guard = data?.[F7_REQUEST_GUARD];
-          if (!supportsStopGuard || !data || typeof guard !== "function") {
-            return Promise.reject(Object.assign(new Error("stop_guard_missing"), { [STOP_REQUEST_GUARD_MISSING]: true }));
-          }
-          delete data[F7_REQUEST_GUARD];
-          const defaults = axiosHttp.defaults.transformRequest ?? [];
-          // Axios runs these synchronously after all request interceptors, just before its adapter.
-          const transformRequest = [...(Array.isArray(defaults) ? defaults : [defaults]), (body: unknown) => {
-            if (signal?.aborted || !guard()) {
-              throw Object.assign(new Error("stop_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true });
-            }
-            return body;
-          }];
-          const guarded = { ...opts, ...limits, maxRedirects: 0, transformRequest };
-          return http.request(guarded);
-        },
+        request: opts => purpose === "stopReceipt"
+          ? requestWithWireGuard({ ...opts, ...limits }, signal)
+          : http.request({ ...opts, ...limits }),
         get: (url, opts) => http.get(url, { ...opts, ...limits }),
         delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
         head: (url, opts) => http.head(url, { ...opts, ...limits }),
@@ -204,10 +189,12 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
           if (!rawData || typeof guard !== "function") {
             return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
           }
-          if (!(guard as () => boolean)()) {
+          if (!supportsWireGuard && !guard()) {
             return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
           }
-          return http.request({ ...opts, ...limits, $return_headers: true }).then(res => {
+          const request = { ...opts, ...limits, $return_headers: true };
+          const response = supportsWireGuard ? requestWithWireGuard(request, signal) : http.request(request);
+          return response.then(res => {
             const envelope = fields(res);
             return { [F7_HTTP_ENVELOPE]: true, body: envelope.data, headers: envelope.headers };
           });
@@ -281,7 +268,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose),
     });
     if (purpose === "f7Card") Object.assign(client, { [F7_GUARDED_CLIENT]: true });
-    if (purpose === "stopReceipt" && supportsStopGuard) stopGuardedClients.add(client);
+    if (purpose === "stopReceipt" && supportsWireGuard) stopGuardedClients.add(client);
     return client;
   };
   const socketOptions = f8Origin ? {
@@ -768,19 +755,24 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       ? (this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt"))
       : options?.silent ? this.#status() : this.#client;
     if (options?.beforePost && !stopGuardedClients.has(client)) return stopReceiptUncertain();
-    const data = {
-      receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
-      ...(options?.beforePost ? { [F7_REQUEST_GUARD]: options.beforePost } : {}),
-    };
     const now = this.#deps.now ?? Date.now;
     try {
-      const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
-      return classify(result, false, now);
+      return await this.#postCard(client, chatId, card, uuid, options?.beforePost);
     } catch (error) {
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
       if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return stopReceiptUncertain();
       return classify(error, true, now);
     }
+  }
+
+  async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,
+    beforePost?: () => boolean): Promise<SendResult> {
+    const data = {
+      receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
+      ...(beforePost ? { [F7_REQUEST_GUARD]: beforePost } : {}),
+    };
+    const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
+    return classify(result, false, this.#deps.now ?? Date.now);
   }
 
   /** Sends one plain text message through the silent client with the same chat, uuid and result classification as sendCard. */  async sendText(chatId: string, text: string, uuid: string): Promise<SendResult> {
@@ -794,10 +786,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
   }
 
-  /**
-   * Sends a normal card through the regular client and runs `beforePost`
-   * synchronously at the wire dispatch boundary.
-   */
+  /** Uses the same final wire guard as a G2 stop receipt. */
   async sendGuardedCard(
     chatId: string,
     card: object,
@@ -807,20 +796,20 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     | { kind: "cancelled_before_post" }
     | { kind: "dispatched"; result: SendResult }
   > {
-    const now = this.#deps.now ?? Date.now;
-    const data = {
-      receive_id: chatId,
-      msg_type: "interactive" as const,
-      content: JSON.stringify(card),
-      uuid,
-      [F7_REQUEST_GUARD]: beforePost,
+    if (this.#requests.signal.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+    const client = this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt");
+    const missingGuard = () => {
+      logDiagnostic("SEND_UNCERTAIN", { operation: "follow.card", reason: "wire_guard_unavailable" });
+      return { kind: "cancelled_before_post" } as const;
     };
+    if (!stopGuardedClients.has(client)) return missingGuard();
     try {
-      const result = await this.#client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
-      return { kind: "dispatched", result: classify(result, false, now) };
+      const result = await this.#postCard(client, chatId, card, uuid, beforePost);
+      return { kind: "dispatched", result };
     } catch (error) {
+      if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
-      return { kind: "dispatched", result: classifyFailure(error, now) };
+      return { kind: "dispatched", result: classifyFailure(error, this.#deps.now ?? Date.now) };
     }
   }
 

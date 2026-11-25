@@ -43,16 +43,18 @@ export async function acquireInbound(
   files: MediaFileStore,
   clock: TimerClock & { now(): string },
   signal?: AbortSignal,
+  isCurrent?: () => boolean,
 ): Promise<AcquireInboundResult> {
-  if (signal?.aborted) return { kind: "cancelled" };
+  const cancelled = () => signal?.aborted || isCurrent?.() === false;
+  if (cancelled()) return { kind: "cancelled" };
   const limit = mediaLimit(media.kind);
   let opened;
   try {
     opened = await source.openResource({ messageId: jobId, fileKey: media.fileKey, kind: media.kind }, signal);
   } catch {
-    return signal?.aborted ? { kind: "cancelled" } : { kind: "retry" };
+    return cancelled() ? { kind: "cancelled" } : { kind: "retry" };
   }
-  if (signal?.aborted) {
+  if (cancelled()) {
     if (opened.kind === "opened") closeMediaStream(opened.stream);
     return { kind: "cancelled" };
   }
@@ -68,7 +70,7 @@ export async function acquireInbound(
   if (read.kind === "cancelled") return { kind: "cancelled" };
   if (read.kind === "too_large") return { kind: "rejected", reason: "too_large" };
   if (read.kind === "timeout" || read.kind === "failed") return { kind: "retry" };
-  if (signal?.aborted) return { kind: "cancelled" };
+  if (cancelled()) return { kind: "cancelled" };
   if (read.bytes.byteLength === 0) return { kind: "rejected", reason: "empty" };
 
   let extension: string;
@@ -90,7 +92,7 @@ export async function acquireInbound(
     const saved = await files.save({
       binding: media.binding, jobId, extension, bytes: read.bytes, now: clock.now(),
     });
-    if (signal?.aborted) return { kind: "cancelled" };
+    if (cancelled()) return { kind: "cancelled" };
     return { kind: "saved", ...saved, mimeType, fileName };
   } catch {
     return { kind: "rejected", reason: "save_failed" };
@@ -121,14 +123,16 @@ export async function uploadInbound(
   files: MediaFileStore,
   clock: { now(): string },
   signal?: AbortSignal,
+  isCurrent?: () => boolean,
 ): Promise<UploadInboundResult> {
-  if (signal?.aborted) return { kind: "cancelled" };
+  const cancelled = () => signal?.aborted || isCurrent?.() === false;
+  if (cancelled()) return { kind: "cancelled" };
   if (media.path === null || media.savedAt === null || media.mimeType === null) return { kind: "rejected" };
   const savedAt = Date.parse(media.savedAt);
   if (!Number.isFinite(savedAt) || Date.parse(clock.now()) - savedAt >= MEDIA_RETENTION_MS) return { kind: "expired" };
 
   const read = await files.read(media.path, mediaLimit(media.kind));
-  if (signal?.aborted) return { kind: "cancelled" };
+  if (cancelled()) return { kind: "cancelled" };
   if (read.kind === "too_large" || read.kind === "invalid") return { kind: "rejected" };
   if (read.kind === "missing") return { kind: "expired" };
   if (read.bytes.byteLength === 0) return { kind: "rejected" };
@@ -142,9 +146,9 @@ export async function uploadInbound(
       requestId: jobId,
     }, signal);
   } catch {
-    return signal?.aborted ? { kind: "cancelled" } : { kind: "retry" };
+    return cancelled() ? { kind: "cancelled" } : { kind: "retry" };
   }
-  if (signal?.aborted) return { kind: "cancelled" };
+  if (cancelled()) return { kind: "cancelled" };
   if (!uploaded || uploaded.kind === "unknown") return { kind: "retry" };
   if (uploaded.kind === "failed") return { kind: "rejected" };
   if (!validUpload(uploaded.file, read.bytes.byteLength)) return { kind: "retry" };

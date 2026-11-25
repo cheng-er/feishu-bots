@@ -170,3 +170,46 @@ test("RR13 two retries of one authorized failure emit one durable blocked prompt
   assert.equal(key.length, 1);
   assert.equal((store.raw().roleFollow?.blocked ?? []).length, 1);
 });
+
+test("G5-R3-03 a late appearing binding cannot join an already followed slot", async () => {
+  const initial = baseState();
+  const binding = initial.bindings.pop()!;
+  const store = memoryStore(initial);
+  const follow = controller(store);
+  assert.equal((await follow.apply(event())).status, "applied");
+  await store.update(draft => { draft.bindings.push(binding); });
+
+  assert.equal(follow.resolveBinding("assistant"), null);
+  assert.equal(follow.resolveSlot("assistant"), null);
+  const next = event({ previousAgentId: "agent-b", newAgentId: "agent-d", revision: 2 }, { eventId: "evt-2" });
+  assert.equal((await follow.apply(next)).status, "rejected");
+  assert.deepEqual(store.raw().bindings, [binding]);
+});
+
+test("G5-R3-06 a stopped session resolves neither slots nor bindings", () => {
+  const follow = controller(memoryStore(baseState()), { session: () => null });
+  assert.deepEqual([follow.resolveSlot("assistant"), follow.resolveBinding("assistant")], [null, null]);
+});
+
+test("G5-R3-13 only one concurrent delivery claims the blocked notice", async () => {
+  const store = memoryStore(baseState());
+  const queued = Promise.withResolvers<void>();
+  let writes = 0;
+  const notices: string[] = [];
+  const follow = createFollowController({
+    store: { get: store.get, update: async mutator => {
+      if (++writes === 2) queued.resolve();
+      await queued.promise;
+      return store.update(mutator);
+    } },
+    clock: { now: () => T2 }, texts: () => en, declaration: () => declaration,
+    session: () => ({ appId }), isActive: () => true, notify: () => {},
+    inspect: async () => { throw Error("unavailable"); },
+    notifyBlocked: (_chat, _text, key) => { notices.push(key); },
+  });
+  const delivery = { ...event(), target: { kind: "slot" as const, slotId: "assistant" },
+    binding: follow.resolveBinding("assistant"), session: { appId, generation: 1, check: () => null } };
+  assert.deepEqual(await Promise.all([follow.consumer.consume(delivery), follow.consumer.consume(delivery)]), ["retry", "retry"]);
+  assert.equal(notices.length, 1);
+  assert.deepEqual(store.raw().roleFollow?.blocked, notices);
+});
