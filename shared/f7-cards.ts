@@ -65,6 +65,9 @@ export const F7SendInputSchema = z.object({
   requestId,
   sections: z.array(sendSection).min(1).max(5),
 }).strict().refine(
+  input => new Set(input.sections.map(section => section.key)).size === input.sections.length,
+  "Section keys must be unique",
+).refine(
   input => utf8ByteLength(JSON.stringify(input)) <= F7_SEND_INPUT_MAX_BYTES,
   "Serialized card input exceeds the UTF-8 size limit",
 );
@@ -98,7 +101,8 @@ export function validateSendAgainstTemplate(
   template: CardTemplateV1,
   input: F7SendInput,
 ): { ok: true } | { ok: false; code: "F7_INVALID_DATA" } {
-  const matches = input.sections.length === template.sections.length &&
+  const matches = input.cardId === template.id &&
+    input.sections.length === template.sections.length &&
     template.sections.every(({ key, maxItems }) => {
       const section = input.sections.find(section => section.key === key);
       return section !== undefined && section.items.length >= 1 && section.items.length <= maxItems;

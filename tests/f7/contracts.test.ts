@@ -215,6 +215,14 @@ test("F7s-05c template coverage is exact and respects each declared item limit",
   }
 });
 
+test("F7s-05e send input rejects duplicate section keys and a card ID that differs from the template", async () => {
+  const { F7SendInputSchema: schema, validateSendAgainstTemplate } = await import("../../shared/f7-cards.ts");
+  const [headlines] = input.sections;
+  assert.equal(schema.safeParse({ ...input, sections: [headlines, { key: headlines.key, items: ["重复"] }] }).success, false);
+  assert.deepEqual(validateSendAgainstTemplate(template, { ...input, cardId: "other.card" }),
+    { ok: false, code: "F7_INVALID_DATA" });
+});
+
 test("F7s-05d tool output only accepts its declared result shape, codes and retry times", async () => {
   const { F7SendOutputSchema: schema } = await import("../../shared/f7-cards.ts");
   assert.deepEqual(schema.parse({ ok: true }), { ok: true });
