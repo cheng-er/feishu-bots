@@ -329,6 +329,21 @@ test("G6-05h a rebind during a rate-limit wait ends in one honest rejection inst
   assert.equal(store.get().items.length, 0);
 });
 
+test("G6-05i a session that stops during the POST settles uncertain instead of being resent", async t => {
+  const f = harness(t, { hold: true });
+  const { manager, store } = await f.setup();
+  await manager.submitTool({
+    agentId: question.agentId, background: false, input: { requestId: requestId(90), text: "Stop during POST" },
+  });
+  await until(() => store.get().items.some(row => row.status === "sending"), "notice claimed");
+  f.sessions.kind = "stopped";
+  f.release();
+  await until(() => store.get().requests[0]?.result === "uncertain", "in-flight result reconciled");
+  assert.equal(store.get().requests[0].code, "SEND_UNCERTAIN");
+  assert.equal(f.sent.length, 1);
+  assert.equal(store.get().items.length, 0);
+});
+
 test("G6-05c a stored in-flight notice becomes uncertain after restart and pending work resumes without duplicates", async t => {
   const clock = new FakeClock();
   const home = await makeHome(t);
