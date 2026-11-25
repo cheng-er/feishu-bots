@@ -191,3 +191,6 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   errG_REQUEST_CONFLICT: "该请求 ID 已用于不同输入，请核对原请求。",
   errG_BUSY: "队列已满，请稍后重试。",
 } satisfies Record<keyof typeof en, string>;
+
+// G2: the exact stop command is not localized.
+export const stopCommand = "停止";

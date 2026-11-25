@@ -10,6 +10,7 @@ type Outcome = { kind: "reply"; text: string } | { kind: "pending" }
 
 const PROGRESS_MAX_PAGES = 20;
 const READ_TURN_MAX_PAGES = 5;
+const TURN_LOOKUP_MAX_PAGES = 20;
 const PERMISSION_RESPONSE_TIMEOUT_MS = 15000;
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -113,11 +114,16 @@ export interface AgentPort {
   permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
   respondPermission(agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
   finalReply(agentId: string, after: Cursor, requestKey: string, timeoutMs: number, signal?: AbortSignal): Promise<Outcome>;
+  // G2: stop needs a fresh active-turn id and the turn id of a recorded request.
+  stopSnapshot?(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean; activeTurnId: string | null } | null>;
+  turnOf?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null>;
+  cancelAgent?(agentId: string, signal?: AbortSignal): Promise<void>;
 }
 
 export function createAgentPort(conn: {
   api: PaseoApi;
   receiptsSupported(): boolean;
+  cancelAgent?(agentId: string): Promise<void>;
   respondAndWait?(agentId: string, requestId: string, response: PermissionReply, timeoutMs: number): Promise<unknown>;
 }, opts?: { callTimeoutMs?: number; clock?: TimerClock }): AgentPort {
   const ref = (id: string) => conn.api.agents.ref(id);
@@ -194,6 +200,30 @@ export function createAgentPort(conn: {
     if (!found) return null;
     if (!text.trim() && laterRequest) return { kind: "attention", reason: "interrupted" };
     return { kind: "reply", text };
+  }
+  const cancelAgent = conn.cancelAgent;
+  async function turnOf(id: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null> {
+    const agent = ref(id);
+    let cursor = after;
+    for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
+      const page = await within(
+        agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
+        timeout,
+        signal,
+      );
+      if (page.epoch !== after.epoch || page.gap || page.reset || page.staleCursor) return null;
+      for (const entry of page.entries) {
+        if (entry.seqStart <= after.seq) continue;
+        const item = entry.item;
+        if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
+          return entry.turnId ?? null;
+        }
+      }
+      if (!page.hasNewer) return null;
+      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return null;
+      cursor = page.endCursor;
+    }
+    return null;
   }
   return {
     async receiptsSupported() { return conn.receiptsSupported(); },
@@ -323,5 +353,19 @@ export function createAgentPort(conn: {
       }
       return { kind: "attention", reason: "unmatched" };
     },
+    async stopSnapshot(id, signal) {
+      const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
+      return agent ? {
+        archived: !!agent.archivedAt,
+        busy: !!agent.activeTurn || agent.status === "running",
+        activeTurnId: agent.activeTurn?.turnId ?? null,
+      } : null;
+    },
+    turnOf,
+    ...(cancelAgent ? {
+      async cancelAgent(id: string) {
+        await cancelAgent(id);
+      },
+    } : {}),
   };
 }

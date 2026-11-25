@@ -9,7 +9,8 @@ import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agen
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
-import type { Approval, Job } from "../shared/state.ts";
+import type { Approval, Binding, Job } from "../shared/state.ts";
+import { executeStop, isStopCommand, type StopAgent } from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
@@ -31,6 +32,7 @@ import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
 type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
 type Clock = TimerClock & { now(): string };
+type StopRequest = { agentId: string; ownerOpenId: string; boundAt: string };
 
 const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
@@ -377,6 +379,7 @@ export function createRuntime(deps: Dependencies) {
     let agent: string | undefined;
     let outcome: Outcome | undefined;
     let hint = false;
+    let stopRequest: StopRequest | null = null;
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
@@ -396,6 +399,11 @@ export function createRuntime(deps: Dependencies) {
       const route = core.route(message, draft.bindings);
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
+      if (route.kind === "dispatch" && isStopCommand(message.text)) {
+        const binding = draft.bindings.find(row => row.chatId === message.chatId)!;
+        stopRequest = { agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
+        return;
+      }
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
@@ -406,11 +414,48 @@ export function createRuntime(deps: Dependencies) {
       }
       draft.jobs.push(core.createJob(message, agent, now));
     });
+    if (stopRequest !== null) {
+      void runStop(message, stopRequest, token);
+      return;
+    }
     if (agent && token === generation) {
       schedule(agent);
       statusLane?.kick(m.messageId);
     }
     if (outcome) announce(outcome, hint, message, token);
+  }
+  function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
+    const connection = port;
+    const stopSnapshot = connection?.stopSnapshot;
+    const turnOf = connection?.turnOf;
+    const cancelAgent = connection?.cancelAgent;
+    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
+      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId));
+      return;
+    }
+    const signal = session.signal;
+    const binding: Binding = {
+      chatId: message.chatId, ownerOpenId: request.ownerOpenId, agentId: request.agentId, boundAt: request.boundAt,
+    };
+    const stillCurrent = () => {
+      if (!live || !accepting || generation !== token || signal.aborted) return false;
+      const fresh = store.get().bindings.find(row => row.chatId === binding.chatId);
+      return fresh !== undefined && fresh.agentId === binding.agentId &&
+        fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
+    };
+    const agent: StopAgent = {
+      stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
+      turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
+      cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
+    };
+    void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })
+      .then(result => {
+        if (!stillCurrent()) return;
+        whenLive(token, active => active.notify(message.chatId, texts()[result], "stop:" + message.messageId));
+      })
+      .catch(() => {
+        if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
+      });
   }
   let notices: ReturnType<typeof createNotices> | undefined;
   function whenLive(token: number, action: (active: NonNullable<typeof notices>) => void) {
