@@ -9,7 +9,8 @@ import { createFeishuDeps, FeishuChannel } from "../../server/channel/feishu/fei
 import { loadLark, type LarkModule } from "../../server/channel/feishu/runtime-loader.ts";
 import { createRuntime } from "../../server/runtime.ts";
 
-const credentials = { appId: "cli_f8f8f8f800000001", appSecret: "F8-SYNTHETIC-local" };
+const fixtureSecret = "F8-SYNTHETIC-local";
+const credentials = { appId: "cli_f8f8f8f800000001", appSecret: fixtureSecret };
 const tokenRoute = "/open-apis/auth/v3/tenant_access_token/internal";
 const botRoute = "/open-apis/bot/v3/info";
 const discoveryRoute = "/callback/ws/endpoint";
@@ -111,7 +112,7 @@ test("F8b-01 disabled keeps SDK defaults, HTTP limits and F6 header handling off
     },
   } as LarkModule;
   const deps = createFeishuDeps(sdk);
-  const ordinary = { appId: "cli_0000000000000001", appSecret: "ordinary-fixture" };
+  const ordinary = { appId: "cli_0000000000000001", appSecret: "ordinary" };
   const signal = new AbortController().signal;
   await deps.createClient(ordinary, signal).request({ method: "GET", url: botRoute });
   const channel = new FeishuChannel(ordinary, deps);
@@ -169,10 +170,11 @@ for (const [label, home] of [
   });
 }
 
+const invalidSecret = "0123456789abcdef0123456789abcdef";
 for (const [label, input] of [
   ["App ID", { ...credentials, appId: "cli_0123456789abcdef" }],
   ["uppercase suffix", { ...credentials, appId: "cli_f8f8f8f80000000A" }],
-  ["App Secret", { ...credentials, appSecret: "0123456789abcdef0123456789abcdef" }],
+  ["App Secret", { ...credentials, appSecret: invalidSecret }],
 ] as const) {
   test(`F8b-04 rejects non-fixture credentials (${label}) for probe and each SDK factory`, async t => {
     const f = await setup(t);
