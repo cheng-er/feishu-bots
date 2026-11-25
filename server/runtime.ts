@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
+import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
 import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
@@ -8,12 +9,13 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
+import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
 import type { Approval, Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
 import { generatePairCode, hashPairCode } from "./pairing/code.ts";
+import { authorizeBindingStatus, reconcileBindingStatus } from "./pairing/status-authorization.ts";
 import { createNotices } from "./pairing/notices.ts";
 import type { Outcome } from "./core/pairing.ts";
 import { WriteChain } from "./store/chain.ts";
@@ -23,12 +25,17 @@ import { probe } from "./channel/feishu/probe.ts";
 import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
-import { createStatusLane } from "./cards/status-lane.ts";
+import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
+import { createGroupStatus, groupStatusAuthorization, hasGroupStatusReply, isGroupStatusCommand,
+  matchesGroupStatusScope, rememberGroupStatusReply, type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import { createFollowController } from "./follow/controller.ts";
 import { loadFollowDeclaration } from "./follow/declaration.ts";
 import type { GCapabilitiesLoadResult } from "../shared/g-common.ts";
+import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
+import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
+import type { GEventConsumer, GSlotBindingResolver } from "../shared/g-events.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -60,12 +67,14 @@ export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
   let followDeclaration: GCapabilitiesLoadResult = { status: "disabled" };
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
+  const monotonic = deps.monotonic ?? (() => performance.now());
   const random = deps.random ?? (() => randomBytes(16).toString("hex"));
   let state: RuntimeStatus["state"] = "stopped";
   let code: ErrorCode | null = null;
   let loaded = false;
   let live = false;
   let accepting = false;
+  const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
@@ -91,6 +100,7 @@ export function createRuntime(deps: Dependencies) {
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
+  let noteSender: ReturnType<typeof createNoteSender> | undefined;
   const f6 = createF6Controller({
     clock,
     runtimeState: () => state,
@@ -101,8 +111,103 @@ export function createRuntime(deps: Dependencies) {
     isStopping: () => !!stopping,
     hasChannel: () => !!channel,
   });
+  const groupStatus = createGroupStatus({
+    now: monotonic,
+    clock,
+    active: () => live && accepting,
+    connection: () => {
+      if (state === "starting") return "connecting";
+      if (state !== "running") return "unknown";
+      const connected = port?.connected?.();
+      return connected === true ? "connected" : connected === false ? "disconnected" : "unknown";
+    },
+    refresh: async agentId => {
+      if (!port) return null;
+      const snapshot = await port.snapshot(agentId, session.signal);
+      return snapshot === null ? null : { busy: snapshot.busy };
+    },
+    state: () => loaded ? store.get() : null,
+    texts: () => texts(),
+    timeZone: deps.timeZone,
+    verify: scope => statusScopeValid(scope),
+  });
+
+  function statusScopeValid(scope: GroupStatusScope): boolean {
+    if (!live || !accepting || !loaded) return false;
+    const binding = store.get().bindings.find(row => row.chatId === scope.chatId) ?? null;
+    return matchesGroupStatusScope(scope, {
+      appId: channelAppId ?? null,
+      generation,
+      signal: session.signal,
+      binding,
+    });
+  }
+
+  // Finish revoking before opening intake. A crash before marker removal safely repeats the revocation.
+  async function syncStatusApp(appId: string, token: number) {
+    const current = store;
+    const pending = await hasPendingStatusRevocation(deps.root);
+    if (generation !== token) return;
+    const state = current.get();
+    const anchor = state.groupStatusAppAnchor ?? null;
+    const legacyClear = state.groupStatusAppCleared ?? false;
+    const revoke = pending || legacyClear || (anchor !== null && anchor !== appId);
+    const legacy = (state.groupStatusAuthorizationGeneration ?? null) === null;
+    const hasHistory = state.bindings.length > 0 || anchor !== null || legacyClear ||
+      (state.groupStatusApp ?? null) !== null || (state.groupStatusRevoked ?? []).length > 0;
+    if (hasHistory && (revoke || legacy)) {
+      await current.update(draft => reconcileBindingStatus(draft, appId, revoke));
+    }
+    if (pending) {
+      await statusRevocationWrites.run(async () => {
+        if (generation === token) await clearPendingStatusRevocation(deps.root);
+      });
+    }
+  }
 
   function readF7Session(): F7SessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId) {
+      return { kind: "unavailable" };
+    }
+    return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
+  }
+
+  function readTransferSession(): TransferSession {
+    return readF7Session();
+  }
+
+  async function sendTransferCard(
+    chatId: string, card: object, uuid: string, signal: AbortSignal, beforePost: () => boolean,
+  ): Promise<SendResult> {
+    const sender = noteSender;
+    if (!live || !sender) throw new UserFacingError("STOPPED");
+    const token = generation;
+    return sender(chatId, card, uuid, signal, () => live && generation === token, beforePost);
+  }
+
+  // G3 sees only the narrow store, session, card and agent ports. Closures follow the
+  // current store and connection across a restart.
+  const transferStore: TransferStore = {
+    get: () => store.get(),
+    update: mutator => store.update(mutator),
+  };
+  const transferAgent: TransferPort = {
+    snapshot: (agentId, signal) => {
+      if (!port) throw new UserFacingError("PASEO_UNAVAILABLE");
+      return port.snapshot(agentId, signal);
+    },
+    transfer: (agentId, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal) => {
+      const active = port;
+      if (!active?.transfer) throw new UserFacingError("PASEO_UNAVAILABLE");
+      return active.transfer(agentId, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal);
+    },
+  };
+
+  function readNoticeSession(): NoticeSessionSnapshot {
     if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
       return { kind: "stopped" };
     }
@@ -485,6 +590,8 @@ export function createRuntime(deps: Dependencies) {
     let agent: string | undefined;
     let outcome: Outcome | undefined;
     let hint = false;
+    let statusRequest: GroupStatusRequest | null = null;
+    let statusLimited = false;
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
@@ -495,7 +602,10 @@ export function createRuntime(deps: Dependencies) {
       }, now);
       Object.assign(draft, result.state);
       outcome = result.outcome;
-      if (outcome.kind === "paired") f6.onF1Paired(draft, appId, message.senderOpenId, now);
+      if (outcome.kind === "paired") {
+        authorizeBindingStatus(draft, appId, outcome.chatId);
+        f6.onF1Paired(draft, appId, message.senderOpenId, now);
+      }
       if (outcome.kind !== "pass") {
         hint = wantsHint && !draft.bindings.some(b => b.chatId === message.chatId)
           && !core.suppressUnboundHint(draft, appId, message.chatId, now);
@@ -507,6 +617,33 @@ export function createRuntime(deps: Dependencies) {
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
+      if (isGroupStatusCommand(message.text)) {
+        const binding = draft.bindings.find(row => row.chatId === message.chatId);
+        if (!binding) return;
+        // Authorize before taking the rate slot, refreshing Paseo or recording a send intent.
+        const authorizationGeneration = groupStatusAuthorization(appId, binding);
+        if (authorizationGeneration === null) {
+          logDiagnostic("G_NOT_AUTHORIZED", { operation: "status.unauthorized" });
+          return;
+        }
+        if (hasGroupStatusReply(draft.groupStatusReplies ?? [], appId, message.messageId, now)) return;
+        if (!groupStatus.allow(message.chatId)) {
+          statusLimited = true;
+          return;
+        }
+        statusRequest = {
+          scope: {
+            appId, chatId: message.chatId, agentId: binding.agentId,
+            ownerOpenId: binding.ownerOpenId, authorizationGeneration,
+            generation: token, signal: session.signal,
+          },
+          messageId: message.messageId,
+          send: (text, key) => source.sendText(message.chatId, text, core.cardUuid(key, 0)),
+        };
+        draft.groupStatusReplies = rememberGroupStatusReply(draft.groupStatusReplies ?? [],
+          { appId, messageId: message.messageId }, now);
+        return;
+      }
       agent = route.agentId;
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
@@ -523,6 +660,8 @@ export function createRuntime(deps: Dependencies) {
       schedule(agent);
       statusLane?.kick(m.messageId);
     }
+    if (statusRequest && token === generation) void groupStatus.run(statusRequest);
+    if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
   }
   let notices: ReturnType<typeof createNotices> | undefined;
@@ -636,7 +775,8 @@ export function createRuntime(deps: Dependencies) {
       const names = live ? await groups?.lookup(data.bindings.map(row => row.chatId)) : undefined;
       requireLoaded();
       if (store !== current) throw new UserFacingError("STOPPED");
-      return { bindings: data.bindings.map((row, i) => ({ ...row, chatName: names?.[i] ?? null })),
+      return { bindings: data.bindings.map(({ chatId, agentId, ownerOpenId, boundAt }, i) =>
+        ({ chatId, agentId, ownerOpenId, boundAt, chatName: names?.[i] ?? null })),
         pairings: core.pairingsView(data, clock.now()) };
     },
     async remove(chatId: string) {
@@ -689,6 +829,8 @@ export function createRuntime(deps: Dependencies) {
         logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
       }
       const cred = await readAppSecret(deps.root);
+      if (generation !== token) return;
+      if (cred) await syncStatusApp(cred.appId, token);
       if (generation !== token) return;
       await f6.onSessionStart(token, store, cred?.appId ?? null);
       if (generation !== token) return;
@@ -749,10 +891,17 @@ export function createRuntime(deps: Dependencies) {
       );
       if (generation !== token) return;
       bot = source.botName() ?? bot;
+      try {
+        await noticeManager.resume();
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "notices.resume" });
+      }
+      if (generation !== token) return;
       live = true;
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
+      noticeManager.kick();
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -762,6 +911,7 @@ export function createRuntime(deps: Dependencies) {
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
       const limiter = deps.approvals === true ? createRateLimiter(clock) : undefined;
+      noteSender = createNoteSender(source, limiter);
       if (deps.statusCards !== false) {
         const reader = deps.streaming === true ? createPreviewReader({
           port: connection,
@@ -866,18 +1016,20 @@ export function createRuntime(deps: Dependencies) {
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;
+    const pendingG6 = noticeManager.suspend();
     const pendingCards = statusLane?.stop();
     statusLane = undefined;
     const pendingPreview = previewReader?.stop();
     previewReader = undefined;
     const pendingApprovals = approvalLane?.stop();
     approvalLane = undefined;
+    noteSender = undefined;
     progressMap.clear();
     progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -942,6 +1094,14 @@ export function createRuntime(deps: Dependencies) {
     },
     isActive: () => !lifetime.signal.aborted && !session.signal.aborted && !stopping,
   });
+  const noticeManager = createNoticeManager({
+    root: deps.root,
+    clock,
+    readSession: readNoticeSession,
+    consumers: [...(deps.eventConsumers ?? []), follow.consumer],
+    resolveSlot: slotId => follow.resolveBinding(slotId) ?? deps.slotResolver?.(slotId) ?? null,
+    ...(deps.noticePollMs === undefined ? {} : { pollMs: deps.noticePollMs }),
+  });
   let groups: ReturnType<typeof chatNames> | undefined;
   let bot: string | null = null;
   let credentialVersion = 0;
@@ -996,8 +1156,15 @@ export function createRuntime(deps: Dependencies) {
       return { botName: name };
     },
     save: (input: ProbeInput) => enqueue(async () => {
+      const previous = await readAppSecret(deps.root).catch(error => {
+        if (error instanceof UserFacingError && error.code === "STORE_CORRUPT") return null;
+        throw error;
+      });
       const { cred, name } = await verify(input);
       await restart(async () => {
+        if (previous?.appId !== cred.appId) {
+          await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
+        }
         await writeAppSecret(deps.root, cred);
         await f6.onCredentialsChanged(deps.root, cred.appId);
         credentialVersion++;
@@ -1008,6 +1175,7 @@ export function createRuntime(deps: Dependencies) {
     clear: () => enqueue(async () => {
       let removed = false;
       await restart(async () => {
+        await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
         removed = await deleteAppSecret(deps.root);
         await f6.onCredentialsChanged(deps.root, null);
         credentialVersion++;
@@ -1020,13 +1188,20 @@ export function createRuntime(deps: Dependencies) {
   async function dispose() {
     lifetime.abort();
     await Promise.all([mutations.drain(), stop()]);
+    await noticeManager.close();
   }
   function stop() {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose,
-    follow: { ...follow, status: () => followDeclaration.status } };
+  return {
+    status, pairing, credentials, f6: f6.api, readF7Session, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
+    follow: { ...follow, status: () => followDeclaration.status },
+    transfer: {
+      readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
+      agent: transferAgent, locale: prefs.locale,
+    },
+  };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
@@ -1034,6 +1209,7 @@ interface Dependencies {
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
   channel?: (cred: Credentials) => FeishuChannel;
   clock?: Clock;
+  monotonic?: () => number;
   preferences?: PreferenceSource;
   feishu?: FeishuDeps;
   timeZone?: string;
@@ -1041,6 +1217,9 @@ interface Dependencies {
   streaming?: boolean;
   approvals?: boolean;
   random?: () => string;
+  eventConsumers?: readonly GEventConsumer[];
+  slotResolver?: GSlotBindingResolver;
+  noticePollMs?: number;
 }
 
 export type RuntimeStatus = {

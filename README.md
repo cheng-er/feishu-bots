@@ -97,6 +97,48 @@ Windows 插件数据目录位于 UNC 网络共享路径时，专用卡片功能�
 }
 ```
 
+## 转交
+
+获准的 Paseo 前台 agent 可以把一段文字转给某个角色槽当前对应的 agent，例如问答转助理、助理转编码。插件只通过 Paseo 向目标 agent 发一轮提示，目标不需要自己的飞书绑定；来源群只收到一条「已转给 X」的回执卡。转交来源用宿主工具上下文里的调用方 agent ID 核对，不靠消息前缀。
+
+1. **授权**。操作者审核并安装 `<dataRoot>/extensions/capabilities.v1.json`：`bindings` 登记来源群的 `bindingId`、`agentId`、`chatId`、`boundAt`；`roleSlots` 登记目标槽的 `slotId`、`agentId`、显示名；`capabilities` 给来源绑定授予 `transfer`；`routes` 把 `routeId` 连到来源绑定和目标槽。声明的 `appId` 必须与当前凭据一致，解绑重绑或换应用后要重新核对。
+2. **安装**。把 UTF-8 JSON 写成同目录临时普通文件，再原子替换。缺文件时转交工具不出现；文件损坏时检查本地 `G_CONFIG_INVALID` 诊断。
+3. **重载**。安装、替换或删除声明后重载 feishu-bots，再重开目标 agent 的交互会话。换任由操作者在混跑期手改声明并重载；已被宿主接受的提示保留提交时的目标。
+4. **调用**。在来源 agent 的会话里请它调用 `feishu_bots_transfer`，传 `requestId`（UUID v4）、`routeId` 和正文 `text`（UTF-8 上限 16 KiB）。同一次转交保留同一个 `requestId`；正文或路由变了要换新 ID。
+5. **结果**。宿主接受提示即 `confirmed`，来源群收到「已转给 X」；`queued` 表示同一次请求已经落盘且仍在提交；`rejected` 带封闭错误码（未授权、未配置、目标不存在、宿主明确拒绝等）；`uncertain` 表示断线、超时或无法证实是否接受，先在 Paseo 核对，不要换 ID 盲目重发。目标忙碌或待审批时由宿主排队。重复提交同一 ID 且内容相同会复用已记录的结果，不会再次投递或发卡。
+
+同一请求只在首次落盘时冻结目标 agent 与显示标签：换槽或改名后重放仍显示原目标。外部请求键由完整请求作用域（应用、来源 agent、群、绑定代数、请求 ID）的摘要派生，不同来源复用同一请求 ID 不会撞键。
+
+限额：声明文件最多 64 KiB；每个应用保留最多 200 条转交请求记录。已确认、待核对和进行中的记录在保留期内不淘汰，只有已拒绝的记录可以被淘汰；容量已满且没有可淘汰记录时，新请求返回忙碌。缺有效目标槽时提示检查 `capabilities.v1.json`。
+
+以下是合成声明和一次调用。使用时把 App ID、绑定与目标 agent 换成已批准的测试值。
+
+```json
+{
+  "version": 1,
+  "appId": "cli_00000000000000a1",
+  "bindings": [
+    { "bindingId": "question", "agentId": "example-question", "chatId": "oc_example_question", "boundAt": "2026-01-01T00:00:00.000Z" }
+  ],
+  "roleSlots": [
+    { "slotId": "assistant", "agentId": "example-assistant", "displayName": "助理", "allowFollow": false }
+  ],
+  "capabilities": [{ "bindingId": "question", "capability": "transfer" }],
+  "routes": [{ "routeId": "to-assistant", "sourceBindingId": "question", "targetSlotId": "assistant" }],
+  "producers": []
+}
+```
+
+```json
+{ "requestId": "50000000-0000-4000-8000-000000000001", "routeId": "to-assistant", "text": "请处理这段用户原话" }
+```
+
+## 主动通知与本机事件（G6）
+
+已授权 agent 可用 `feishu_bots_notify` 向自己的绑定群发通知；本机进程可把有限 JSON 事件原子投递到数据根下的 `events/` 收件目录，由操作者声明解析目标。每个绑定最多 200 条待发，超限丢最旧待发项并记诊断；同一事件只结算一次。
+
+生产、投递、淘汰、重启行为与信任边界见 [docs/g-events.md](docs/g-events.md)。该机制不接管助理迁移前的守望提醒；守望仍走旧路径。
+
 ## Development
 
 Use Node.js 24.22.2 and its bundled npm. From this directory:

@@ -156,7 +156,8 @@ test("G5-01/04/06 follows the slot, swaps the binding and reports the residue on
   const next = await state(f.root);
   assert.deepEqual(next.roleFollow.slots,
     [{ slotId: "assistant", agentId: "agent-b", revision: 1, updatedAt: f.clock.now() }]);
-  assert.deepEqual(next.bindings, [
+  assert.deepEqual(next.bindings.map(({ chatId, ownerOpenId, agentId, boundAt }) =>
+    ({ chatId, ownerOpenId, agentId, boundAt })), [
     { chatId: "oc_assistant", ownerOpenId: owner, agentId: "agent-b", boundAt: "2026-01-01T00:01:00.000Z" },
     { chatId: "oc_coding", ownerOpenId: "ou_other", agentId: "agent-c", boundAt: T1 },
   ]);

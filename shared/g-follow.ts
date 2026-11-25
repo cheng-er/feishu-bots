@@ -1,6 +1,9 @@
 import { z } from "zod";
 import type { ErrorCode } from "./errors.ts";
 import type { GCapabilitiesV1 } from "./g-common.ts";
+import type {
+  GEventBindingTarget, GEventConsumer, GEventDelivery, GEventSession, GEventTarget,
+} from "./g-events.ts";
 import type { Approval, Binding, Job, PluginState, RoleFollowAuthorization, RoleFollowState } from "./state.ts";
 import { emptyRoleFollowState } from "./state.ts";
 
@@ -42,46 +45,19 @@ export type ResolvedFollowSlot = {
   displayName: string;
 };
 
-// G6's current shapes, declared locally so G5 does not import G6.
-export type FollowBindingTarget = {
-  bindingId: string | null;
-  agentId: string;
-  chatId: string;
-  boundAt: string;
-  appId?: string;
-  revision?: number;
-};
-
-export type FollowSession = {
-  appId: string;
-  generation?: number;
-  check?: () => ErrorCode | null;
-};
-
-export type FollowTarget =
-  | { kind: "binding"; bindingId: string }
-  | { kind: "slot"; slotId: string };
-
+// G6's current shapes are imported from the merged shared port.
+export type FollowBindingTarget = GEventBindingTarget;
+export type FollowSession = GEventSession;
+export type FollowTarget = GEventTarget;
+export type FollowDelivery = GEventDelivery<GRoleFollowPayload>;
 export type FollowInput = Omit<FollowEvent, "payload"> & {
   payload: unknown;
-  target?: FollowTarget;
-  binding?: FollowBindingTarget | null;
-  session?: FollowSession;
+  target?: GEventTarget;
+  binding?: GEventBindingTarget | null;
+  session?: GEventSession;
 };
-
-export type FollowDelivery = FollowInput & {
-  target: FollowTarget;
-  binding: FollowBindingTarget | null;
-  session: FollowSession;
-};
-
 export type FollowConsumption = "settled" | "retry" | "uncertain";
-
-export type FollowConsumer = {
-  readonly type: string;
-  readonly payload: z.ZodObject<z.ZodRawShape>;
-  consume(event: FollowInput): FollowConsumption | Promise<FollowConsumption>;
-};
+export type FollowConsumer = GEventConsumer<typeof GRoleFollowPayloadSchema.shape>;
 
 export type FollowRejectReason =
   | "not_loaded" | "stopped" | "session" | "app" | "version" | "producer" | "type" | "payload"
