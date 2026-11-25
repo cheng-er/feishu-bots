@@ -273,7 +273,12 @@ test("F4b5-06 retains the accepted preview when the turn is interrupted", async 
   f.paseo.finish = "idle";
   await f.advanceUntil(async () => (await f.saved(id))?.card?.closed === true, "interrupted final card");
   assert.equal((await f.saved(id))?.card?.shown?.kind, "stopped");
-  assert.ok(bodyElement(f.lark.cardkitCalls.slice(offset).at(-1)!)?.content.includes("partial"));
+  const terminal = f.lark.cardkitCalls.slice(offset);
+  const last = terminal.at(-1)!;
+  assert.equal(last.op, "content");
+  assert.equal(last.elementId, "st");
+  assert.match(JSON.stringify(last.body), /Interrupted/);
+  assert.ok(terminal.every(call => call.op !== "update"));
   assert.deepEqual(f.replySent(id).map(sent => sent.card), [replyCard("Turn interrupted without a reply.")]);
 });
 

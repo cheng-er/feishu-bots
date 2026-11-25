@@ -20,15 +20,9 @@ type SendOptions = { failStatus?: boolean; sdkLogOnDefault?: boolean };
 // Wraps the shared fake channel so a plain text message can be observed without
 // changing tests/fakes. Interactive traffic still goes through FakeLark.
 function captureDeps(base: FeishuDeps, lark: FakeLark, sent: MessageSend[], options: SendOptions = {}): FeishuDeps {
-  const wrap = (client: any, purpose?: string): any => ({
-    ...client,
-    im: {
-      ...client.im,
-      v1: {
-        ...client.im.v1,
-        message: {
-          ...client.im.v1.message,
-          create: async ({ params, data }: any) => {
+  const wrap = (client: any, purpose?: string): any => {
+    const create = client.im.v1.message.create;
+    client.im.v1.message.create = async ({ params, data }: any) => {
             const uuid = typeof data?.uuid === "string" ? data.uuid : "";
             const isStatus = uuid.startsWith("status:");
             if (isStatus) {
@@ -54,12 +48,10 @@ function captureDeps(base: FeishuDeps, lark: FakeLark, sent: MessageSend[], opti
                 : undefined;
               return custom !== undefined ? custom : { code: 0, data: { message_id: `text-${sent.length}` } };
             }
-            return client.im.v1.message.create({ params, data });
-          },
-        },
-      },
-    },
-  });
+            return create({ params, data });
+    };
+    return client;
+  };
   const deps: FeishuDeps = {
     ...base,
     createClient: (cred, signal, purpose) => wrap(base.createClient(cred, signal, purpose), purpose),
