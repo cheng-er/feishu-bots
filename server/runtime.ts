@@ -405,7 +405,12 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       await store.update(draft => {
         const index = draft.jobs.findIndex(j => j.id === job.id);
-        if (index >= 0) draft.jobs[index] = { ...next, stoppedAt: draft.jobs[index].stoppedAt, card: draft.jobs[index].card };
+        if (index >= 0) draft.jobs[index] = {
+          ...next,
+          stoppedAt: draft.jobs[index].stoppedAt,
+          previewCollapsed: draft.jobs[index].previewCollapsed,
+          card: draft.jobs[index].card,
+        };
       });
       if (generation === token) {
         if (next.reply !== null) {
@@ -1102,7 +1107,7 @@ export function createRuntime(deps: Dependencies) {
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
         });
         for (const job of store.get().jobs) {
-          if (!job.card?.closed) statusLane.kick(job.id);
+          if (!job.card?.closed || core.shouldCollapsePreview(job)) statusLane.kick(job.id);
         }
       }
       if (limiter) {

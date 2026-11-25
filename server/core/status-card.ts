@@ -42,6 +42,19 @@ export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWo
   "cardTool" | "cardWriting" | "cardWaiting" | "cardWaitingDetail" | "cardDone" | "cardStopped" |
   "cardCancelled" | "cardFailed", string>;
 
+// G2c: a successfully delivered normal reply must collapse the streamed preview once.
+export function shouldCollapsePreview(job: Job): boolean {
+  return job.previewCollapsed !== true &&
+    job.reply !== null && job.reply.state === "sent" && job.reply.outcome === "reply" &&
+    job.card !== null && job.card.cardId !== null && job.card.messageId !== null;
+}
+
+// G2c: failed delivery and stopped/interrupted turns keep what the user already saw.
+export function keepsPreview(job: Job, view: CardView): boolean {
+  if (view.kind === "stopped" || view.kind === "cancelled") return true;
+  return view.kind === "failed" && job.reply?.state !== "sent";
+}
+
 export function cardTime(iso: string, timeZone?: string): string {
   const time = Date.parse(iso);
   if (!Number.isFinite(time)) throw new Error("INVALID_TIME");
@@ -73,7 +86,8 @@ function activeParts(kind: CardView["kind"], texts: StatusCardTexts): { label: s
 }
 
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
-  spinnerKey?: string | null; badgeKey?: string | null; entity?: boolean; body?: string | null }): object {
+  spinnerKey?: string | null; badgeKey?: string | null; entity?: boolean; body?: string | null;
+  keepBody?: boolean }): object {
   const config = { update_multi: true, width_mode: "compact" };
   const entity = opts.entity === true;
   if (!isFinal(view.kind)) {
@@ -109,7 +123,8 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
         ] },
       ] },
     ] }] };
-  if (entity && (view.kind === "stopped" || view.kind === "cancelled") &&
+  if (entity && (view.kind === "stopped" || view.kind === "cancelled" ||
+      (view.kind === "failed" && opts.keepBody === true)) &&
       typeof opts.body === "string" && opts.body.trim() !== "") {
     body.elements.push(bodyMarkdown(opts.body));
   }

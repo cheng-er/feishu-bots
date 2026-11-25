@@ -17,7 +17,7 @@
 - 一个启用了机器人能力的飞书自建应用，以及它的 App ID 和 App Secret。
 - 收发消息和查询群信息需要 `im:message.p2p_msg:readonly`、`im:message.group_msg`、`im:message:send_as_bot` 和 `im:chat:readonly`。通过长连接订阅 `im.message.receive_v1`、`im.chat.member.bot.added_v1` 和 `im.chat.member.bot.deleted_v1`。
 - 要使用可点击的卡片，请在飞书开放平台的**事件与回调**中通过长连接接收 `card.action.trigger` 回调。
-- 实时预览需要 `cardkit:card:write`，状态卡图片需要 `im:resource`。不开这两项权限也能使用基本状态卡。
+- 实时预览需要 `cardkit:card:write`。收发图片和文件需要 `im:resource`；下载消息里的图片和文件还需要 `im:message:readonly`（获取单聊、群组消息）。状态卡图片也使用 `im:resource`。不开实时预览也能使用基本状态卡。
 - 自动建群需要 `im:chat:create` 或 `im:chat`。验证群成员沿用 `im:chat:readonly`，现有事件订阅即可。
 - 修改权限后，在飞书开放平台发布应用的新版本，权限才会生效。
 

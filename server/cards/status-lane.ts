@@ -331,6 +331,51 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return result;
   }
 
+  async function collapsePreview(jobId: string, initial: JobContext): Promise<void> {
+    const card = initial.job.card;
+    if (!card || card.cardId === null) return;
+    if (Date.parse(initial.now) < Date.parse(card.nextAt)) {
+      scheduleWait(jobId, card.nextAt, initial.now);
+      return;
+    }
+    const badgeKey = await images.badge("done");
+    if (!active()) return;
+    await waitForSlot();
+    if (!active()) return;
+    const latest = readContext(jobId);
+    if (!latest || !active() || !core.shouldCollapsePreview(latest.job)) return;
+    if (latest.job.card?.cardId !== card.cardId || latest.view.kind !== "done") return;
+    const options = { texts: deps.texts(), timeZone: deps.timeZone, badgeKey };
+    const mem = streamMemory(card.cardId);
+    const op = core.statusOpFor(mem, latest.view, options.texts, false);
+    if (op.kind === "none" || op.kind === "wait") return;
+    const result = await performStreamOp(latest, card.cardId, mem, op, options);
+    if (!result || !active()) return;
+    if (op.kind === "settings_off" && result.kind === "ok") {
+      await collapsePreview(jobId, latest);
+      return;
+    }
+    if (op.kind === "put" && result.kind === "ok") {
+      await finishCardStep(jobId, latest, "patch", { kind: "sent", messageId: latest.job.card!.messageId! });
+      await markPreviewCollapsed(jobId);
+      return;
+    }
+    if (result.kind === "ok") return;
+    await finishCardStep(jobId, latest, "patch", result);
+    const next = readContext(jobId);
+    if (next && core.shouldCollapsePreview(next.job) && next.job.card !== null) {
+      scheduleWait(jobId, next.job.card.nextAt, next.now);
+    }
+  }
+
+  async function markPreviewCollapsed(jobId: string): Promise<void> {
+    if (!active()) return;
+    await deps.store.update(draft => {
+      const job = draft.jobs.find(j => j.id === jobId);
+      if (job?.reply?.state === "sent" && job.reply.outcome === "reply") job.previewCollapsed = true;
+    });
+  }
+
   async function runPatch(jobId: string, initialCtx: JobContext): Promise<void> {
     let spinnerKey: string | null = null;
     let badgeKey: string | null = null;
@@ -381,11 +426,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
       badgeKey: finalBadge ? badgeKey : null,
+      keepBody: core.keepsPreview(latest.job, latest.view),
     };
     const card = latest.job.card!;
     if (entity && card.cardId !== null) {
       const mem = streamMemory(card.cardId);
-      const op = statusOpFor(mem, latest.view, options.texts);
+      const op = statusOpFor(mem, latest.view, options.texts, core.keepsPreview(latest.job, latest.view));
       if (op.kind === "none" || op.kind === "wait") return;
       const result = await performStreamOp(latest, card.cardId, mem, op, options);
       if (!result || !active()) return;
@@ -455,6 +501,10 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!active()) return;
     const ctx = readContext(jobId);
     if (!ctx) return;
+    if (entity && core.shouldCollapsePreview(ctx.job)) {
+      await collapsePreview(jobId, ctx);
+      return;
+    }
     const step = decideStep(ctx);
 
     if (step.kind === "none" || step.kind === "wait") {

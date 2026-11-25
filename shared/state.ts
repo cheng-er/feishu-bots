@@ -113,6 +113,8 @@ export const JobSchema = z
     card: StatusCardSchema.nullable().default(null),
     // G2b: set when a stop command confirmed this job's turn stopped. Optional so older states load.
     stoppedAt: isoTime.optional(),
+    // G2c: true after the status card's streamed preview was removed following a delivered normal reply.
+    previewCollapsed: z.boolean().optional(),
     // G1: absent for text messages and for entries written before media support.
     media: JobMediaSchema.nullable().optional(),
   })
