@@ -6,6 +6,7 @@ import type {
   CreateChatInput,
   CreateChatResult,
   EntityResult,
+  F7ChannelPort,
   GroupCreatePort,
   GroupRequestError,
   MembershipEvent,
@@ -40,6 +41,8 @@ interface WSClientLike {
   start(options: { eventDispatcher: DispatcherLike }): Promise<void>;
   close(options: { force: boolean }): void | Promise<void>;
 }
+const F7_REQUEST_GUARD = Symbol("f7RequestGuard");
+
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
   im: { v1: {
@@ -65,7 +68,13 @@ interface ClientLike {
     message: {
       create(options: {
         params: { receive_id_type: "chat_id" };
-        data: { receive_id: string; msg_type: "interactive"; content: string; uuid: string };
+        data: {
+          receive_id: string;
+          msg_type: "interactive";
+          content: string;
+          uuid: string;
+          [F7_REQUEST_GUARD]?: () => boolean;
+        };
       }): Promise<unknown>;
       patch(options: {
         path: { message_id: string };
@@ -100,8 +109,9 @@ interface ClientLike {
     };
   } };
 }
+export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card";
 export interface FeishuDeps {
-  createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate"): ClientLike;
+  createClient(cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose): ClientLike;
   createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
   createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void; onReconnecting?(): void; onReconnected?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
@@ -118,8 +128,8 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  const transport = (signal?: AbortSignal, groupCreate = false): HttpInstance => {
-    if (!groupCreate) {
+  const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
+    if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
         request: opts => http.request({ ...opts, ...limits }),
@@ -128,6 +138,47 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
         head: (url, opts) => http.head(url, { ...opts, ...limits }),
         options: (url, opts) => http.options(url, { ...opts, ...limits }),
         post: (url, data, opts) => http.post(url, data, { ...opts, ...limits }),
+        put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
+        patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
+      };
+    }
+    if (purpose === "f7Card") {
+      const limits = { signal, timeout: timeoutMs, maxRedirects: 0, ...f8Limits };
+      return {
+        request: ((opts: Parameters<HttpInstance["request"]>[0]) => {
+          const rawData = isRecord(opts) && isRecord(opts.data) ? (opts.data as Record<PropertyKey, unknown>) : null;
+          const guard = rawData?.[F7_REQUEST_GUARD];
+          if (!rawData || typeof guard !== "function") {
+            return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
+          }
+          delete rawData[F7_REQUEST_GUARD];
+          if (!(guard as () => boolean)()) {
+            return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
+          }
+          return http.request({ ...opts, ...limits, $return_headers: true }).then(res => {
+            const envelope = fields(res);
+            return { [F7_HTTP_ENVELOPE]: true, body: envelope.data, headers: envelope.headers };
+          });
+        }) as HttpInstance["request"],
+        get: (url, opts) => http.get(url, { ...opts, ...limits }),
+        delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
+        head: (url, opts) => http.head(url, { ...opts, ...limits }),
+        options: (url, opts) => http.options(url, { ...opts, ...limits }),
+        post: (async (url: string, data?: unknown, opts?: Parameters<HttpInstance["post"]>[2]) => {
+          const res = await http.post(url, data, { ...opts, ...limits, $return_headers: true });
+          const envelope = fields(res);
+          const body = envelope.data;
+          if (
+            typeof url === "string" &&
+            url.split("?")[0].endsWith("/auth/v3/tenant_access_token/internal") &&
+            !(isRecord(body) && typeof body.tenant_access_token === "string" && body.tenant_access_token.length > 0)
+          ) {
+            throw Object.assign(new Error("token_request_failed"), {
+              [F7_TOKEN_RESPONSE]: { body, headers: envelope.headers },
+            });
+          }
+          return body;
+        }) as HttpInstance["post"],
         put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
         patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
       };
@@ -171,12 +222,14 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
   };
   const silent = { ...options, logger: { ...options.logger, error: () => {} } };
-  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate") => {
+  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose) => {
     if (f8Origin) validateF8Credentials(cred.appId, cred.appSecret);
-    return new lark.Client({
+    const client = new lark.Client({
       ...cred, ...(purpose ? silent : options), ...domain,
-      cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose === "groupCreate"),
+      cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose),
     });
+    if (purpose === "f7Card") Object.assign(client, { [F7_GUARDED_CLIENT]: true });
+    return client;
   };
   const socketOptions = f8Origin ? {
     ...domain,
@@ -236,17 +289,23 @@ function responseBody(value: unknown) {
   return { outer, response, body };
 }
 
-function rateLimitResult(value: unknown, now: () => number): SendResult | null {
+function rateLimitResult(value: unknown, now: () => number, extraHeaders?: unknown): SendResult | null {
   const { outer, response, body } = responseBody(value);
   const { code } = body;
   if (response.status === 429 || outer.status === 429 || code === 230020 || code === 99991400) {
-    return { kind: "rate_limited", retryAfterMs: retryDelay(response.headers ?? outer.headers, now) };
+    return { kind: "rate_limited", retryAfterMs: retryDelay(response.headers ?? outer.headers ?? extraHeaders, now) };
   }
   return null;
 }
 
-function classify(value: unknown, failed: boolean, now: () => number, fallbackMessageId?: string): SendResult {
-  const limited = rateLimitResult(value, now);
+function classify(
+  value: unknown,
+  failed: boolean,
+  now: () => number,
+  fallbackMessageId?: string,
+  extraHeaders?: unknown,
+): SendResult {
+  const limited = rateLimitResult(value, now, extraHeaders);
   if (limited) return limited;
   const { body } = responseBody(value);
   const { code } = body;
@@ -283,6 +342,19 @@ function classifyFailure(error: unknown, now: () => number): SendResult {
   }
 }
 
+function httpStatus(value: unknown): number | undefined {
+  const { outer, response } = responseBody(value);
+  if (typeof response.status === "number") return response.status;
+  if (typeof outer.status === "number") return outer.status;
+  return undefined;
+}
+
+function classifyF7Failure(error: unknown, now: () => number): SendResult {
+  const status = httpStatus(error);
+  if (status !== undefined && status >= 300 && status < 400) return { kind: "unknown" };
+  return classifyFailure(error, now);
+}
+
 function cardkitFailure(error: unknown, now: () => number): CardkitResult {
   try {
     return classifyCardkit(error, true, now);
@@ -306,6 +378,11 @@ async function closeSocket(socket: WSClientLike) {
   }
 }
 
+const F7_HTTP_ENVELOPE = Symbol("f7HttpEnvelope");
+const F7_PRE_SEND_ABORT = Symbol("f7PreSendAbort");
+const F7_GUARDED_CLIENT = Symbol("f7GuardedClient");
+const F7_TOKEN_RESPONSE = Symbol("f7TokenResponse");
+
 const GROUP_HTTP_ENVELOPE = Symbol("groupHttpEnvelope");
 const GROUP_TOKEN_RESPONSE = Symbol("groupTokenResponse");
 const GROUP_RATE_LIMIT_CODES = new Set([99991400, 232019]);
@@ -322,6 +399,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function unwrapGroupResponse(raw: unknown): { body: unknown; headers: unknown } {
   if (isRecord(raw) && GROUP_HTTP_ENVELOPE in raw) {
+    return { body: raw.body, headers: raw.headers };
+  }
+  return { body: raw, headers: undefined };
+}
+
+function unwrapF7Response(raw: unknown): { body: unknown; headers: unknown } {
+  if (isRecord(raw) && F7_HTTP_ENVELOPE in raw) {
     return { body: raw.body, headers: raw.headers };
   }
   return { body: raw, headers: undefined };
@@ -434,13 +518,14 @@ function classifyGroupFailure(
   }
 }
 
-export class FeishuChannel implements GroupCreatePort {
+export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
   readonly #cred: Credentials;
   readonly #deps: FeishuDeps;
   #client: ClientLike;
   #chatClient?: ClientLike;
   #statusClient?: ClientLike;
   #groupClient?: ClientLike;
+  #f7Client?: ClientLike;
   #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
@@ -475,6 +560,21 @@ export class FeishuChannel implements GroupCreatePort {
     if (result.code !== 0) throw new UserFacingError("FEISHU_REJECTED");
     const name = fields(result.data).name;
     return typeof name === "string" && name.trim() ? name.slice(0, 200) : null;
+  }
+
+  async isCardGroup(chatId: string): Promise<boolean> {
+    const signal = this.#requests.signal;
+    if (signal.aborted) return false;
+    this.#chatClient ??= this.#deps.createClient(this.#cred, signal, "chatName");
+    const chatApi = this.#chatClient.im.v1.chat;
+    if (!chatApi?.get) return false;
+    try {
+      const result = await chatApi.get({ path: { chat_id: chatId } });
+      if (signal.aborted) return false;
+      return isRecord(result) && result.code === 0 && isRecord(result.data) && result.data.chat_mode === "group";
+    } catch {
+      return false;
+    }
   }
 
   botOpenId(): string | null {
@@ -594,6 +694,7 @@ export class FeishuChannel implements GroupCreatePort {
     this.#chatClient = undefined;
     this.#statusClient = undefined;
     this.#groupClient = undefined;
+    this.#f7Client = undefined;
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
@@ -609,6 +710,57 @@ export class FeishuChannel implements GroupCreatePort {
       return classify(result, false, now);
     } catch (error) {
       return classify(error, true, now);
+    }
+  }
+
+  /** Sends an F7 extension card, binding `beforePost` to this request at the wire dispatch boundary and preserving 2xx rate-limit headers. */
+  async sendF7Card(
+    chatId: string,
+    card: object,
+    uuid: string,
+    beforePost: () => boolean,
+  ): Promise<
+    | { kind: "cancelled_before_post" }
+    | { kind: "not_dispatched"; result: SendResult }
+    | { kind: "dispatched"; result: SendResult }
+  > {
+    const signal = this.#requests.signal;
+    if (signal.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+    const now = this.#deps.now ?? Date.now;
+    this.#f7Client ??= this.#deps.createClient(this.#cred, signal, "f7Card");
+    const guarded = F7_GUARDED_CLIENT in this.#f7Client;
+    let wireDispatched = !guarded;
+    const guard = () => {
+      if (signal.aborted || !beforePost()) return false;
+      wireDispatched = true;
+      return true;
+    };
+    const data = {
+      receive_id: chatId,
+      msg_type: "interactive" as const,
+      content: JSON.stringify(card),
+      uuid,
+      [F7_REQUEST_GUARD]: guard,
+    };
+    try {
+      const { body, headers } = unwrapF7Response(
+        await this.#f7Client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data }),
+      );
+      return { kind: "dispatched", result: classify(body, false, now, undefined, headers) };
+    } catch (error) {
+      if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
+      if (!wireDispatched) {
+        if (signal.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+        if (isRecord(error) && F7_TOKEN_RESPONSE in error && isRecord(error[F7_TOKEN_RESPONSE])) {
+          const tokenEnv = error[F7_TOKEN_RESPONSE] as { body: unknown; headers: unknown };
+          return {
+            kind: "not_dispatched",
+            result: classify(tokenEnv.body, true, now, undefined, tokenEnv.headers),
+          };
+        }
+        return { kind: "not_dispatched", result: classifyF7Failure(error, now) };
+      }
+      return { kind: "dispatched", result: classifyF7Failure(error, now) };
     }
   }
 

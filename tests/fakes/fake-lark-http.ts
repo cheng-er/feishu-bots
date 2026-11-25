@@ -138,7 +138,7 @@ export class FakeLarkHttp extends FakeLark {
   createChat?: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse>;
   chatMembers?: (req: WireRequest, chatId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
 
-  async install(t: TestContext, timeoutMs?: number) {
+  async install(t: TestContext, timeoutMs?: number, options?: { synchronous?: boolean }) {
     const sdk = await loadLark();
     const http = sdk.defaultHttpInstance;
     // Install below Axios serialization and above the network. The SDK's own
@@ -257,7 +257,7 @@ export class FakeLarkHttp extends FakeLark {
         return response;
       };
       return config;
-    });
+    }, undefined, options?.synchronous ? { synchronous: true } : undefined);
     t.after(() => http.interceptors.request.eject(interceptor));
     const real = createFeishuDeps(sdk, timeoutMs);
     return {
