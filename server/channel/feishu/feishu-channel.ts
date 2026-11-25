@@ -129,17 +129,17 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  if (!guardedHttp.has(http)) {
+  const interceptors = (http as unknown as {
+    interceptors?: { request?: { use?(
+      fn: (config: unknown) => unknown,
+      rejected?: unknown,
+      options?: { synchronous?: boolean },
+    ): unknown } };
+  }).interceptors;
+  if (!guardedHttp.has(http) && interceptors?.request?.use) {
     guardedHttp.add(http);
     // Runs at the request-interceptor stage, after SDK-enqueued interceptors but before
     // the adapter, so the stop receipt is checked at the wire boundary.
-    const interceptors = (http as unknown as {
-      interceptors: { request: { use(
-        fn: (config: unknown) => unknown,
-        rejected?: unknown,
-        options?: { synchronous?: boolean },
-      ): unknown } };
-    }).interceptors;
     interceptors.request.use(config => {
       const record = isRecord(config) ? config : null;
       const data = record && isRecord(record.data) ? record.data as Record<PropertyKey, unknown> : null;
