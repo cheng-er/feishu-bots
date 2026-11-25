@@ -179,6 +179,7 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   stopChanged: "当前回合不属于本群。",
   stopDone: "已停止",
   stopUncertain: "暂未确认回合是否已停止，请在 Paseo 核对。",
+  stopUnverified: "无法确认这一轮是本群发起的，未停止",
   transferQueued: "转交已排队",
   transferSent: "已转给 {{target}}",
   transferFailed: "转交失败",
@@ -215,3 +216,6 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   groupStatusNever: "暂无",
   groupStatusSampledAt: "采样时间：{{value}}",
 } satisfies Record<keyof typeof en, string>;
+
+// G2: the exact stop command is not localized.
+export const stopCommand = "停止";

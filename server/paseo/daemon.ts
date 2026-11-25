@@ -66,6 +66,7 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
           return { kind: "unknown" };
         }
       },
+      cancelAgent: (agentId: string) => active.cancelAgent(agentId),
       async close() { try { await api.dispose(); } finally { await active.close(); } } };
   } catch {
     try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }

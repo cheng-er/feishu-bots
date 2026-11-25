@@ -10,7 +10,10 @@ import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agen
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import type { Approval, Job } from "../shared/state.ts";
+import type { Approval, Binding, Job } from "../shared/state.ts";
+import {
+  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, type StopAgent,
+} from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
@@ -47,6 +50,7 @@ type Port = AgentPort & {
     Promise<HostUploadResult>;
 };
 type Clock = TimerClock & { now(): string };
+type StopRequest = { agentId: string; ownerOpenId: string; boundAt: string };
 
 const MEDIA_MAX_ATTEMPTS = 5;
 const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -84,6 +88,7 @@ export function createRuntime(deps: Dependencies) {
   let accepting = false;
   const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
+  const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
@@ -649,8 +654,16 @@ export function createRuntime(deps: Dependencies) {
   }
   async function receive(m: NormalizedMessage, token: number, source: FeishuChannel, appId: string) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
-    if (core.isSeen(store.get().seen, m.messageId)) return;
     const message = { ...m, text: core.stripMentions(m.text, m.mentions, source.botOpenId()) };
+    const stopCommand = isStopCommand(message.text);
+    const currentState = store.get();
+    const boundOwner = stopCommand && currentState.bindings.some(row =>
+      row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+    if (stopCommand && boundOwner) {
+      if (hasStopRequest(currentState.stopRequests ?? [], appId, m.messageId, clock.now())) return;
+    } else if (core.isSeen(currentState.seen, m.messageId)) {
+      return;
+    }
     const candidate = core.pairCandidate(message.text);
     const candidateHash = candidate === null ? null : hashPairCode(candidate);
     const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
@@ -660,10 +673,14 @@ export function createRuntime(deps: Dependencies) {
     let statusRequest: GroupStatusRequest | null = null;
     let statusLimited = false;
     let queuedMedia = false;
+    let stopRequest: StopRequest | null = null;
     await store.update(draft => {
-      if (core.isSeen(draft.seen, m.messageId)) return;
-      draft.seen = core.remember(draft.seen, m.messageId);
       const now = clock.now();
+      const bypassSeen = stopCommand && draft.bindings.some(row =>
+        row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+      if (!bypassSeen && core.isSeen(draft.seen, m.messageId)) return;
+      if (stopCommand && hasStopRequest(draft.stopRequests ?? [], appId, m.messageId, now)) return;
+      draft.seen = core.remember(draft.seen, m.messageId);
       if (f6.handleInboundIdentity(draft, appId, m, now)) return;
       const result = core.attemptPairing(draft, {
         chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
@@ -685,6 +702,13 @@ export function createRuntime(deps: Dependencies) {
       }
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
+      if (route.kind === "dispatch" && stopCommand) {
+        if (isStopEventExpired(message.createdAt, now)) return;
+        const binding = draft.bindings.find(row => row.chatId === message.chatId)!;
+        draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, m.messageId, now);
+        stopRequest = { agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
+        return;
+      }
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
@@ -733,6 +757,14 @@ export function createRuntime(deps: Dependencies) {
       const job = core.createJob(message, agent!, now);
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
     });
+    if (stopRequest !== null) {
+      if (!live) {
+        if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
+        return;
+      }
+      if (generation === token) void runStop(message, stopRequest, token);
+      return;
+    }
     if (agent && token === generation) {
       schedule(agent);
       statusLane?.kick(m.messageId);
@@ -743,6 +775,44 @@ export function createRuntime(deps: Dependencies) {
     if (statusRequest && token === generation) void groupStatus.run(statusRequest);
     if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
+  }
+  function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
+    const connection = port;
+    const stopSnapshot = connection?.stopSnapshot;
+    const turnOf = connection?.turnOf;
+    const turnOrigin = connection?.turnOrigin;
+    const cancelAgent = connection?.cancelAgent;
+    const signal = session.signal;
+    const binding: Binding = {
+      chatId: message.chatId, ownerOpenId: request.ownerOpenId, agentId: request.agentId, boundAt: request.boundAt,
+    };
+    const stillCurrent = () => {
+      if (!live || !accepting || generation !== token || signal.aborted) return false;
+      const fresh = store.get().bindings.find(row => row.chatId === binding.chatId);
+      return fresh !== undefined && fresh.agentId === binding.agentId &&
+        fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
+    };
+    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
+      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
+      return;
+    }
+    const agent: StopAgent = {
+      stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
+      turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
+      ...(turnOrigin ? {
+        turnOrigin: (id, after, requestId, active) => turnOrigin.call(connection, id, after, requestId, active),
+      } : {}),
+      cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
+    };
+    void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })
+      .then(result => {
+        if (!stillCurrent()) return;
+        whenLive(token, active =>
+          active.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent));
+      })
+      .catch(() => {
+        if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
+      });
   }
   let notices: ReturnType<typeof createNotices> | undefined;
   function whenLive(token: number, action: (active: NonNullable<typeof notices>) => void) {
@@ -975,6 +1045,9 @@ export function createRuntime(deps: Dependencies) {
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       noticeManager.kick();
+      for (const item of earlyStops.splice(0)) {
+        if (item.token === generation && live) runStop(item.message, item.request, item.token);
+      }
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -1040,6 +1113,7 @@ export function createRuntime(deps: Dependencies) {
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
+      earlyStops.length = 0;
       code = error instanceof UserFacingError ? error.code : failure;
       if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
       else logDiagnostic(code);
@@ -1060,6 +1134,7 @@ export function createRuntime(deps: Dependencies) {
       loaded = false;
       state = "starting";
       code = null;
+      earlyStops.length = 0;
       f6.onSessionReset();
       startup = startSession(++generation);
     }
@@ -1090,6 +1165,7 @@ export function createRuntime(deps: Dependencies) {
     }
     live = false;
     accepting = false;
+    earlyStops.length = 0;
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;

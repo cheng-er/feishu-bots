@@ -193,6 +193,15 @@ export const GroupStatusBindingKeySchema = z
     boundAt: isoTime,
   })
   .strict();
+// G2: one persisted stop intent. The key is (appId, messageId).
+export const StopRequestRecordSchema = z
+  .object({
+    appId: AppIdSchema,
+    messageId: id,
+    createdAt: isoTime,
+  })
+  .strict();
+
 const f6Time = z.iso.datetime();
 const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
@@ -296,6 +305,7 @@ export const PluginStateSchema = z
     groupStatusAppCleared: z.boolean().optional(),
     groupStatusAppAnchor: AppIdSchema.optional(),
     groupStatusAuthorizationGeneration: z.int().nonnegative().optional(),
+    stopRequests: z.array(StopRequestRecordSchema).max(200).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -310,6 +320,7 @@ export const PluginStateSchema = z
       "groupStatusReplies", ctx);
     unique(state.groupStatusRevoked ?? [],
       entry => JSON.stringify([entry.chatId, entry.agentId, entry.ownerOpenId, entry.boundAt]), "groupStatusRevoked", ctx);
+    unique(state.stopRequests ?? [], request => JSON.stringify([request.appId, request.messageId]), "stopRequests", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -346,6 +357,7 @@ export type GroupCreation = z.infer<typeof GroupCreationSchema>;
 export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
 export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
 export type GroupStatusBindingKey = z.infer<typeof GroupStatusBindingKeySchema>;
+export type StopRequestRecord = z.infer<typeof StopRequestRecordSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
@@ -354,5 +366,6 @@ export function emptyState(): PluginState {
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
     gTransferRequests: [],
     groupStatusReplies: [],
+    stopRequests: [],
   };
 }

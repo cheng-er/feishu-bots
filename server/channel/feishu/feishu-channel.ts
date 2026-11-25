@@ -45,6 +45,8 @@ interface WSClientLike {
   close(options: { force: boolean }): void | Promise<void>;
 }
 const F7_REQUEST_GUARD = Symbol("f7RequestGuard");
+const STOP_REQUEST_GUARD_MISSING = Symbol("stopRequestGuardMissing");
+const stopGuardedClients = new WeakSet<ClientLike>();
 
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
@@ -123,7 +125,7 @@ interface ClientLike {
     };
   } };
 }
-export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card";
+export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card" | "stopReceipt";
 export interface FeishuDeps {
   createClient(cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose): ClientLike;
   createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
@@ -142,11 +144,31 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
+  const axiosHttp = lark.defaultHttpInstance;
+  const supportsStopGuard = typeof axiosHttp === "function" && !!axiosHttp.defaults?.transformRequest;
   const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
     if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
-        request: opts => http.request({ ...opts, ...limits }),
+        request: opts => {
+          if (purpose !== "stopReceipt") return http.request({ ...opts, ...limits });
+          const data = isRecord(opts.data) ? opts.data as Record<PropertyKey, unknown> : null;
+          const guard = data?.[F7_REQUEST_GUARD];
+          if (!supportsStopGuard || !data || typeof guard !== "function") {
+            return Promise.reject(Object.assign(new Error("stop_guard_missing"), { [STOP_REQUEST_GUARD_MISSING]: true }));
+          }
+          delete data[F7_REQUEST_GUARD];
+          const defaults = axiosHttp.defaults.transformRequest ?? [];
+          // Axios runs these synchronously after all request interceptors, just before its adapter.
+          const transformRequest = [...(Array.isArray(defaults) ? defaults : [defaults]), (body: unknown) => {
+            if (signal?.aborted || !guard()) {
+              throw Object.assign(new Error("stop_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true });
+            }
+            return body;
+          }];
+          const guarded = { ...opts, ...limits, maxRedirects: 0, transformRequest };
+          return http.request(guarded);
+        },
         get: (url, opts) => http.get(url, { ...opts, ...limits }),
         delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
         head: (url, opts) => http.head(url, { ...opts, ...limits }),
@@ -243,6 +265,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose),
     });
     if (purpose === "f7Card") Object.assign(client, { [F7_GUARDED_CLIENT]: true });
+    if (purpose === "stopReceipt" && supportsStopGuard) stopGuardedClients.add(client);
     return client;
   };
   const socketOptions = f8Origin ? {
@@ -268,6 +291,11 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
     createDispatcher: () => new lark.EventDispatcher(options),
   };
+}
+
+function stopReceiptUncertain(): SendResult {
+  logDiagnostic("SEND_UNCERTAIN", { operation: "stop_receipt", reason: "wire_guard_unavailable" });
+  return { kind: "unknown" };
 }
 
 export function fields(value: unknown): Record<string, unknown> {
@@ -538,6 +566,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   #client: ClientLike;
   #chatClient?: ClientLike;
   #statusClient?: ClientLike;
+  #stopClient?: ClientLike;
   #groupClient?: ClientLike;
   #f7Client?: ClientLike;
   #mediaClient?: ClientLike;
@@ -708,6 +737,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     this.#requests.abort();
     this.#chatClient = undefined;
     this.#statusClient = undefined;
+    this.#stopClient = undefined;
     this.#groupClient = undefined;
     this.#f7Client = undefined;
     this.#mediaClient = undefined;
@@ -717,14 +747,22 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     if (session?.socket) await closeSocket(session.socket);
   }
 
-  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult> {
-    const data = { receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid };
+  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean; beforePost?: () => boolean }): Promise<SendResult> {
+    const client = options?.beforePost
+      ? (this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt"))
+      : options?.silent ? this.#status() : this.#client;
+    if (options?.beforePost && !stopGuardedClients.has(client)) return stopReceiptUncertain();
+    const data = {
+      receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
+      ...(options?.beforePost ? { [F7_REQUEST_GUARD]: options.beforePost } : {}),
+    };
     const now = this.#deps.now ?? Date.now;
-    const client = options?.silent ? this.#status() : this.#client;
     try {
       const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
       return classify(result, false, now);
     } catch (error) {
+      if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
+      if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return stopReceiptUncertain();
       return classify(error, true, now);
     }
   }
