@@ -117,7 +117,7 @@ test("R4 collapse failures stop at the ordinary card failure limit and abandon c
   assert.equal((saved as { previewCollapseState?: string }).previewCollapseState, "abandoned");
 });
 
-test("R4b a failed collapse marker write does not cause a second successful PATCH after restart", async t => {
+test("V4 a failed collapse marker write replays the idempotent PATCH and settles", async t => {
   const f = await setup(t);
   f.preview.set("job", "partial preview");
   const original = f.store.update.bind(f.store);
@@ -131,12 +131,12 @@ test("R4b a failed collapse marker write does not cause a second successful PATC
   };
   await f.add(job());
   await f.run();
-  assert.equal(f.updates(), 1, "first collapse content update succeeds");
+  assert.equal(f.updates(), 2, "unknown marker outcome is resolved by replaying the idempotent update");
   await f.flush(10_000);
   await f.restartLane();
   f.lane.kick("job");
   await f.run();
-  assert.equal(f.updates(), 1, "restart must not PATCH already-applied content again");
+  assert.equal(f.updates(), 2, "a confirmed collapse must not be patched again");
 });
 
 test("R5 recovery for a stopped card with no in-memory preview only updates the status field", async t => {
@@ -173,3 +173,44 @@ test("R3b a stopped+replied card is corrected to stopped with a partial status u
   assert.match(String(f.streamed()[0].args[2]), /Stopped/);
   assert.equal(f.saved()?.card?.shown?.kind, "cancelled");
 });
+
+test("V3 collapse 429s consume three attempts then preserve the preview", async t => {
+  const f = await setup(t);
+  f.fake.put.push(...Array.from({ length: 10 }, () => ({ kind: "rate_limited" as const, retryAfterMs: 5000 })));
+  await f.add(job());
+  await f.run(30);
+  assert.equal(f.updates(), 3);
+  assert.equal(f.saved()?.previewCollapseState, "abandoned");
+  assert.notEqual(f.saved()?.previewCollapsed, true);
+});
+
+test("V4 uncertain collapse is actually replayed for open and closed cards", async t => {
+  for (const closed of [false, true]) {
+    const f = await setup(t);
+    await f.add(job({ previewCollapseState: "attempting", card: { ...openCard, closed } }));
+    await f.run();
+    assert.equal(f.updates(), 1, `replay for closed=${closed}`);
+    assert.equal(f.saved()?.previewCollapsed, true);
+  }
+});
+
+for (const terminal of ["sent", "stopped"] as const) {
+  test(`V5 ordinary patch waits for image then routes ${terminal} terminal state`, async t => {
+    const f = await setup(t);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.fake.channel.uploadImage = async () => { entered.resolve(); await release.promise; return "img"; };
+    await f.add(job({ reply: null, card: { ...openCard, shown: { kind: "thinking", endedAt: null } } }));
+    await f.flush();
+    await entered.promise;
+    await f.store.update(draft => {
+      if (terminal === "sent") draft.jobs[0].reply = sentReply;
+      else draft.jobs[0].stoppedAt = NOW;
+    });
+    release.resolve();
+    await f.run();
+    assert.equal(f.updates(), terminal === "sent" ? 1 : 0);
+    if (terminal === "stopped") assert.equal(f.streamed().filter(call => call.args[1] === "st").length, 1);
+    else assert.equal(f.saved()?.previewCollapsed, true);
+  });
+}

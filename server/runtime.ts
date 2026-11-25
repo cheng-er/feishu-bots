@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
+import { clearPendingStop, loadPendingStops, savePendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
 import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
@@ -417,12 +418,17 @@ export function createRuntime(deps: Dependencies) {
     const timer = clock.setTimeout(() => {
       stopPersistTimers.delete(job.id);
       if (!live || generation !== token) return;
-      void persistStopped(job, binding).then(outcome => {
+      void (async () => {
+        try { await savePendingStop(deps.root, { jobId: job.id, binding }); }
+        catch { logDiagnostic("INTERNAL", { operation: "stop.journal" }); }
+        return persistStopped(job, binding);
+      })().then(async outcome => {
         if (outcome === "unpersisted") {
           scheduleStopPersist(job, binding, token);
           return;
         }
         stopPersistAttempts.delete(job.id);
+        await clearPendingStop(deps.root, job.id).catch(() => logDiagnostic("INTERNAL", { operation: "stop.journalClear" }));
         if (outcome === "marked") finishStopped(job);
       });
     }, core.backoff(attempt));
@@ -912,6 +918,8 @@ export function createRuntime(deps: Dependencies) {
         // Close the in-memory latch synchronously before any persistence attempt.
         stopLatches.add(stopped.id);
         wakeAgent(stopped.agentId);
+        try { await savePendingStop(deps.root, { jobId: stopped.id, binding }); }
+        catch { logDiagnostic("INTERNAL", { operation: "stop.journal" }); }
         const outcome = await persistStopped(stopped, binding);
         stopOutcome = outcome;
         if (outcome === "unpersisted") {
@@ -920,6 +928,7 @@ export function createRuntime(deps: Dependencies) {
           return;
         }
         stopPersistAttempts.delete(stopped.id);
+        await clearPendingStop(deps.root, stopped.id).catch(() => logDiagnostic("INTERNAL", { operation: "stop.journalClear" }));
         if (outcome === "marked") finishStopped(stopped);
       },
     })
@@ -1100,6 +1109,20 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       await store.load();
       if (generation !== token) return;
+      const pendingStops = await loadPendingStops(deps.root);
+      const retryStops: { job: Job; binding: Binding }[] = [];
+      for (const entry of pendingStops) {
+        const job = store.get().jobs.find(row => row.id === entry.jobId);
+        if (!job) {
+          await clearPendingStop(deps.root, entry.jobId);
+          continue;
+        }
+        stopLatches.add(job.id);
+        const outcome = await persistStopped(job, entry.binding);
+        if (outcome === "unpersisted") retryStops.push({ job, binding: entry.binding });
+        else await clearPendingStop(deps.root, job.id);
+      }
+      if (generation !== token) return;
       loaded = true;
       try {
         await deps.mediaCapabilities?.load();
@@ -1168,6 +1191,7 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       live = true;
       state = ready ? "running" : "starting";
+      for (const entry of retryStops) scheduleStopPersist(entry.job, entry.binding, token);
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       noticeManager.kick();
       for (const item of earlyStops.splice(0)) {

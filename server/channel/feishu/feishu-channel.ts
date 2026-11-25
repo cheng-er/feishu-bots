@@ -758,11 +758,13 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     const guardClient = options?.beforePost !== undefined && !replyGuard
       ? (this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt"))
       : replyGuard ? this.#client : undefined;
-    // Legacy injected test channels do not expose the Axios guard. Real deps advertise it,
-    // and a real client is registered in stopGuardedClients; anything else fails closed.
     const guardUnavailable = replyGuard && options?.beforePost !== undefined &&
       (!supportGuard || guardClient === undefined || !stopGuardedClients.has(guardClient));
-    const guarded = options?.beforePost !== undefined && !guardUnavailable;
+    if (guardUnavailable) {
+      logDiagnostic("INTERNAL", { operation: "reply.stopGuard" });
+      return { kind: "rejected", code: "STOP_GUARD_MISSING" };
+    }
+    const guarded = options?.beforePost !== undefined;
     const client = guarded ? guardClient! : options?.silent ? this.#status() : this.#client;
     if (guarded && !stopGuardedClients.has(client)) {
       return replyGuard ? { kind: "rejected", code: "STOP_GUARD_MISSING" } : stopReceiptUncertain();

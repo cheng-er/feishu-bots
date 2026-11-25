@@ -221,3 +221,12 @@ test("G2c-05 a confirmed reply with an uncollapsed card recovers with exactly on
   await delay(30);
   assert.equal(f.updates().length, 1, "restart must not reopen a collapsed card");
 });
+
+test("V4 runtime resumes an uncertain collapse on a closed entity card", async t => {
+  const seeded = seededJob("2026-01-01T00:00:00.000Z");
+  seeded.previewCollapseState = "attempting";
+  const f = await setup(t, { streaming: true, jobs: [seeded] });
+  await f.advanceUntil(async () => (await f.saved("m_resume"))?.previewCollapsed === true, "replayed collapse");
+  assert.equal(f.updates().length, 1);
+  assert.equal(f.replySent("m_resume").length, 0);
+});

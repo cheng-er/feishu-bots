@@ -144,8 +144,33 @@ async function setup(t: TestContext, options: {
     waitFor: (condition: () => boolean | Promise<boolean>, label: string) => until(condition, label),
     advanceFor: (condition: () => boolean | Promise<boolean>, label: string, stepMs = 1000) => until(condition, label, stepMs),
     get runtime() { return runtime; },
+    async restart() { await runtime.stop(); runtime = await start(); },
   };
 }
+
+test("V2 restart before marker retry never posts the stopped reply", async t => {
+  const original = StateStore.prototype.update;
+  let fail = true;
+  StateStore.prototype.update = function (mutator) {
+    if (fail && /target\.stoppedAt\s*=/.test(mutator.toString())) return Promise.reject(new Error("disk full"));
+    return original.call(this, mutator);
+  };
+  t.after(() => { StateStore.prototype.update = original; });
+  const f = await setup(t, {
+    jobs: [job({ reply: pendingReply })],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  await f.message("m_stop_restart", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "stop receipt");
+  await f.restart();
+  f.clock.advance(70_000);
+  await delay(200);
+  assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 0);
+  assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
+  fail = false;
+  await f.advanceFor(async () => Boolean((await f.state()).jobs[0].stoppedAt), "recovered stop marker", 2000);
+});
 
 test("R1 the final reply is blocked by the wire guard when the stop latch closed", async t => {
   const f = await setup(t, {

@@ -352,22 +352,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return written;
   }
 
-  async function settleCollapsedLocally(jobId: string, ctx: JobContext): Promise<void> {
-    const card = ctx.job.card;
-    if (!card || card.cardId === null) return;
-    if (ctx.job.stoppedAt !== undefined || ctx.view.kind !== "done") {
-      if (ctx.job.stoppedAt !== undefined) await setCollapseState(jobId, "retry");
-      return;
-    }
-    const nextCard = core.applyCardStep(card, "patch",
-      { kind: "sent", messageId: card.messageId ?? "" }, ctx.view, deps.clock.now());
-    try {
-      await writeCard(jobId, nextCard, true);
-    } catch {
-      scheduleWait(jobId, new Date(Date.parse(ctx.now) + 1000).toISOString(), ctx.now);
-    }
-  }
-
   async function partialFinalStatus(jobId: string, ctx: JobContext): Promise<void> {
     const card = ctx.job.card;
     if (!card || card.cardId === null) return;
@@ -445,14 +429,19 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (result.kind === "ok") return;
     await finishCardStep(jobId, latest, "patch", result);
+    let failures = 0;
+    await deps.store.update(draft => {
+      const target = draft.jobs.find(row => row.id === jobId);
+      if (!target) return;
+      failures = Math.min(core.CARD_MAX_FAILURES, (target.previewCollapseFailures ?? 0) + 1);
+      target.previewCollapseFailures = failures;
+      target.previewCollapseState = failures >= core.CARD_MAX_FAILURES ? "abandoned" : "retry";
+    });
     const next = readContext(jobId);
-    const attempts = next?.job.card?.attempts ?? 0;
-    if (attempts >= core.CARD_MAX_FAILURES) {
-      await setCollapseState(jobId, "abandoned");
+    if (failures >= core.CARD_MAX_FAILURES) {
       reportDiag("INTERNAL", "statusCard.collapse");
       return;
     }
-    await setCollapseState(jobId, "retry");
     if (next && next.job.card !== null) scheduleWait(jobId, next.job.card.nextAt, next.now);
   }
 
@@ -500,6 +489,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
     // Stay synchronous from the final active/context/step check into the channel call.
     const latest = check.ctx;
+    if (entity && latest.job.card?.cardId != null && FINAL_KINDS.has(latest.view.kind) &&
+        (core.shouldCollapsePreview(latest.job) || core.keepsPreview(latest.job, latest.view) ||
+          latest.job.previewCollapseState === "abandoned")) {
+      kick(jobId);
+      return;
+    }
     const finalBadge = core.badgeFor(latest.view.kind);
     const options = {
       texts: deps.texts(),
@@ -581,10 +576,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!active()) return;
     const ctx = readContext(jobId);
     if (!ctx) return;
-    if (ctx.job.previewCollapseState === "attempting") {
-      await settleCollapsedLocally(jobId, ctx);
-      return;
-    }
     if (ctx.job.previewCollapseState === "abandoned") {
       if (ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined && FINAL_KINDS.has(ctx.view.kind)) {
         await partialFinalStatus(jobId, ctx);
@@ -595,18 +586,10 @@ export function createStatusLane(deps: StatusLaneDeps) {
       await collapsePreview(jobId, ctx);
       return;
     }
-    if (entity && ctx.job.reply?.state === "sent" && ctx.job.reply.outcome === "reply" &&
-        ctx.job.previewCollapsed !== true && (ctx.job.card?.attempts ?? 0) >= core.CARD_MAX_FAILURES) {
-      await partialFinalStatus(jobId, ctx);
-      return;
-    }
     if (entity && ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined &&
         FINAL_KINDS.has(ctx.view.kind) && core.keepsPreview(ctx.job, ctx.view)) {
-      const mem = streamMemory(ctx.job.card.cardId);
-      if (mem.mode === "unknown" && !mem.hasBody) {
-        await partialFinalStatus(jobId, ctx);
-        return;
-      }
+      await partialFinalStatus(jobId, ctx);
+      return;
     }
     const step = decideStep(ctx);
 

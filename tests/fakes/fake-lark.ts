@@ -1,5 +1,6 @@
-import type { FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
-import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
+import axios from "axios";
+import { createFeishuDeps, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { loadLark, type LarkModule } from "../../server/channel/feishu/runtime-loader.ts";
 
 const lark = await loadLark();
 type Dispatcher = InstanceType<typeof lark.EventDispatcher>;
@@ -23,7 +24,7 @@ export class FakeLark {
   #active?: Dispatcher;
   onError?: (error: Error) => void;
 
-  readonly deps: FeishuDeps = {
+  private readonly lightDeps: FeishuDeps = {
     createClient: () => ({ ...this.#cardkitClient,
       request: async ({ method, url }) => {
         if (method !== "GET" || url !== "/open-apis/bot/v3/info") throw new Error("Unexpected request");
@@ -83,6 +84,33 @@ export class FakeLark {
           return this.closeResult;
         },
       };
+    },
+  };
+
+  // Run message creation through the production Axios dispatch guard while keeping
+  // the lightweight fake's other APIs and observation hooks.
+  readonly deps: FeishuDeps = {
+    ...this.lightDeps,
+    supportsStopGuard: true,
+    createClient: (cred, signal, purpose) => {
+      const client = this.lightDeps.createClient(cred, signal, purpose);
+      const create = client.im.v1.message.create;
+      const http = axios.create({ adapter: async config => {
+        const data = JSON.parse(config.data);
+        const result = await create({ params: { receive_id_type: "chat_id" }, data });
+        return { status: 200, statusText: "OK", headers: {}, config, data: result };
+      } });
+      http.interceptors.response.use(response => response.data);
+      class FakeClient {
+        constructor(options: { httpInstance: { request(opts: object): Promise<unknown> } }) {
+          client.im.v1.message.create = ({ data }) => options.httpInstance.request({
+            method: "POST", url: "/open-apis/im/v1/messages", data,
+          });
+          return client as unknown as FakeClient;
+        }
+      }
+      const sdk = { ...lark, Client: FakeClient, defaultHttpInstance: http } as unknown as LarkModule;
+      return createFeishuDeps(sdk).createClient(cred, signal, purpose);
     },
   };
 

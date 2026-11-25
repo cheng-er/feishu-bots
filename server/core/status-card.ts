@@ -45,11 +45,10 @@ export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWo
 // G2c: a successfully delivered normal reply must collapse the streamed preview once.
 export function shouldCollapsePreview(job: Job): boolean {
   return job.stoppedAt === undefined &&
-    job.previewCollapseState !== "attempting" && job.previewCollapseState !== "abandoned" &&
+    job.previewCollapseState !== "abandoned" &&
     job.previewCollapsed !== true &&
     job.reply !== null && job.reply.state === "sent" && job.reply.outcome === "reply" &&
-    job.card !== null && job.card.cardId !== null && job.card.messageId !== null &&
-    job.card.attempts < CARD_MAX_FAILURES;
+    job.card !== null && job.card.cardId !== null && job.card.messageId !== null;
 }
 
 // G2c: failed delivery and stopped/interrupted turns keep what the user already saw.
