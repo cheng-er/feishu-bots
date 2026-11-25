@@ -259,6 +259,67 @@ test("G2-02 unverified origin uses the required bilingual message", () => {
   assert.equal(messages("en").stopUnverified, "Could not confirm that this turn was started by this group; not stopped.");
 });
 
+// Recorded page shapes from the offline Paseo 0.17.4 TimelineProjection probes
+// in G2-review.md, plus the synthetic missing-page control.
+for (const { name, minSeq, targetSeq, beforeHasNewer, expected } of [
+  { name: "an earlier user row without a turn id leaves origin unverified", minSeq: 1, targetSeq: 2, beforeHasNewer: true, expected: "stopUnverified" },
+  { name: "an empty before page that contradicts the after page leaves origin unverified", minSeq: 102, targetSeq: 102, beforeHasNewer: false, expected: "stopUnverified" },
+  { name: "the first Feishu turn in a complete short history can be cancelled", minSeq: 1, targetSeq: 1, beforeHasNewer: true, expected: "stopDone" },
+] as const) {
+  test(`G2-R1.2 ${name}`, async () => {
+    const target = { turnId: "turn-current", seqStart: targetSeq, seqEnd: targetSeq,
+      item: { type: "user_message", text: "Feishu prompt", clientMessageId: "m_job" } };
+    const earlier = { seqStart: 1, seqEnd: 1,
+      item: { type: "user_message", text: "UI prompt", clientMessageId: "ui-first" } };
+    const api = { agents: { ref: () => ({
+      refresh: async () => ({ agent: { status: stopped ? "idle" : "running", archivedAt: null,
+        activeTurn: stopped ? null : { turnId: target.turnId } } }),
+      timeline: { refetch: async ({ direction }: { direction: string }) => {
+        const entries = direction === "before" ? targetSeq === 2 ? [earlier] : [] : [target];
+        const seq = entries[0]?.seqStart;
+        const cursor = seq === undefined ? null : { epoch: "e", seq };
+        return {
+          direction, epoch: "e", gap: false, staleCursor: false, reset: false, entries,
+          window: { minSeq, maxSeq: targetSeq, nextSeq: targetSeq + 1 },
+          hasOlder: direction === "after" && targetSeq === 2,
+          hasNewer: direction === "before" && beforeHasNewer,
+          startCursor: cursor, endCursor: cursor,
+        };
+      } },
+    }) } } as unknown as PaseoApi;
+    const cancels: string[] = [];
+    let stopped = false;
+    const agent = createAgentPort({ api, receiptsSupported: () => true, cancelAgent: async id => {
+      cancels.push(id);
+      stopped = true;
+    } }) as StopAgent;
+    const result = await executeStop({
+      binding, jobs: [activeJob({ after: { epoch: "e", seq: targetSeq - 1 } })], agent,
+      clock: new PollClock(), stillCurrent: () => true, timeouts: { verifyMs: 0 },
+    });
+    assert.deepEqual({ result, cancels }, { result: expected, cancels: expected === "stopDone" ? [binding.agentId] : [] });
+  });
+}
+
+test("G2-R5.2 an idle snapshot predates a newly attributable turn that is still active", async () => {
+  let active = false;
+  let snapshots = 0;
+  const agent: StopAgent = {
+    stopSnapshot: async () => {
+      snapshots++;
+      return { archived: false, busy: active, activeTurnId: active ? "turn-1" : null };
+    },
+    turnOf: async () => null,
+    turnOrigin: async () => {
+      active = true;
+      return { kind: "ours", turnId: "turn-1" };
+    },
+    cancelAgent: async () => assert.fail("the initially idle turn must not be cancelled"),
+  };
+  const result = await executeStop({ binding, jobs: [activeJob()], agent, clock: new PollClock(), stillCurrent: () => true });
+  assert.deepEqual({ result, snapshots }, { result: "stopUncertain", snapshots: 2 });
+});
+
 test("G2-02 refreshes the active turn after attribution before cancelling", async () => {
   const { agent, calls } = fakeAgent(
     [
@@ -365,9 +426,11 @@ test("G2-03 skips idle agents and reports that there is nothing to stop", async 
 });
 
 test("G2-03 reports a recorded job whose turn already ended as stopped", async () => {
-  const { agent, calls } = fakeAgent([{ archived: false, busy: false, activeTurnId: null }], { m_job: "turn-1" });
+  const idle = { archived: false, busy: false, activeTurnId: null };
+  const { agent, calls } = fakeAgent([idle, idle], { m_job: "turn-1" });
   const result = await executeStop({ binding, jobs: [activeJob()], agent, clock: new PollClock(), stillCurrent: () => true });
   assert.equal(result, "stopDone");
+  assert.equal(calls.snapshots, 2);
   assert.deepEqual(calls.cancels, []);
 });
 

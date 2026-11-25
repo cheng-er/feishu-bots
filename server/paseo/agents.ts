@@ -206,7 +206,7 @@ export function createAgentPort(conn: {
   const cancelAgent = conn.cancelAgent;
   function originOf(entry: TimelineEntry, requestKey: string, turnId: string): StopTurnOrigin {
     const item = entry.item;
-    if (item.type !== "user_message") return { kind: "unknown" };
+    if (item.type !== "user_message" || (!item.messageId && !item.clientMessageId)) return { kind: "unknown" };
     return item.messageId === requestKey || item.clientMessageId === requestKey
       ? { kind: "ours", turnId }
       : { kind: "other" };
@@ -219,6 +219,7 @@ export function createAgentPort(conn: {
     signal?: AbortSignal,
   ): Promise<StopTurnOrigin> {
     let cursor: Cursor = { epoch, seq: 0 };
+    let unlinkedUser = false;
     for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
       const page = await within(
         agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
@@ -226,12 +227,16 @@ export function createAgentPort(conn: {
         signal,
       );
       if (page.epoch !== epoch || page.gap || page.reset || page.staleCursor) return { kind: "unknown" };
+      if (page.entries[0]?.seqStart > cursor.seq + 1) return { kind: "unknown" };
       for (const entry of page.entries) {
-        if (entry.turnId !== turnId) continue;
-        return originOf(entry, requestKey, turnId);
+        if (entry.seqStart <= cursor.seq || entry.item.type !== "user_message") continue;
+        if (entry.turnId === turnId) {
+          return unlinkedUser ? { kind: "unknown" } : originOf(entry, requestKey, turnId);
+        }
+        unlinkedUser = !entry.turnId;
       }
       if (!page.hasNewer) return { kind: "unknown" };
-      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return { kind: "unknown" };
+      if (!page.endCursor || page.endCursor.epoch !== epoch || page.endCursor.seq <= cursor.seq) return { kind: "unknown" };
       cursor = page.endCursor;
     }
     return { kind: "unknown" };
@@ -241,12 +246,12 @@ export function createAgentPort(conn: {
     epoch: string,
     turnId: string,
     requestKey: string,
-    seqStart: number,
+    target: TimelineEntry,
     signal?: AbortSignal,
   ): Promise<StopTurnOrigin> {
-    // Page backwards until the first entry of this turn is visible in a complete page.
-    let cursor = seqStart;
-    let candidate: TimelineEntry | null = null;
+    let cursor = target.seqStart;
+    let firstUser = target;
+    let previousTurn = false;
     for (let pages = 0; pages < 5; pages++) {
       const before = await within(
         agent.timeline.refetch({
@@ -258,27 +263,35 @@ export function createAgentPort(conn: {
       if (before.epoch !== epoch || before.gap || before.reset || before.staleCursor) return { kind: "unknown" };
       // Older hosts keep item paging and ignore "before"; scan from the start instead of guessing.
       if (before.hasOlder === undefined) return initiatorByForwardScan(agent, epoch, turnId, requestKey, signal);
-      const entries = [...before.entries].sort((a, b) => a.seqStart - b.seqStart);
-      const same = entries.filter(entry => entry.turnId === turnId && entry.seqStart < cursor);
-      if (same.length > 0) {
-        const earliest = same[0];
-        candidate = earliest;
-        if (entries.some(entry => entry.seqStart < earliest.seqStart && entry.turnId !== turnId)) {
-          return originOf(earliest, requestKey, turnId);
-        }
-      } else if (candidate !== null) {
-        return originOf(candidate, requestKey, turnId);
+      const { window, startCursor, endCursor, hasOlder, hasNewer } = before;
+      if (!window || window.maxSeq < target.seqEnd || window.minSeq > target.seqStart) return { kind: "unknown" };
+      if (before.entries.length === 0) {
+        // Sequences start at 1. An empty page at a later retained minimum can hide a prompt.
+        return cursor === 1 && window.minSeq === 1 && hasOlder === false && hasNewer === true &&
+          startCursor === null && endCursor === null ? originOf(firstUser, requestKey, turnId) : { kind: "unknown" };
       }
-      if (!before.hasOlder) {
-        if (entries.length === 0) {
-          // An empty page with newer entries is a retained-window boundary, not history start.
-          return before.hasNewer ? { kind: "unknown" } : { kind: "ours", turnId };
+      const entries = [...before.entries].sort((a, b) => b.seqStart - a.seqStart);
+      const start = startCursor?.seq;
+      if (start === undefined || startCursor?.epoch !== epoch || start !== entries.at(-1)?.seqStart ||
+          start >= cursor || start < window.minSeq || hasOlder !== (start > window.minSeq) ||
+          !endCursor || endCursor.epoch !== epoch || endCursor.seq < cursor - 1 ||
+          endCursor.seq > window.maxSeq || hasNewer !== (endCursor.seq < window.maxSeq)) return { kind: "unknown" };
+
+      // Keep paging back even after a different turn appears. If this turn reappears,
+      // the purported boundary did not establish which user message started it.
+      for (const entry of entries) {
+        if (entry.seqStart >= cursor) continue; // wholeTurns can extend past the requested cursor.
+        if (entry.turnId === turnId) {
+          if (previousTurn) return { kind: "unknown" };
+          if (entry.item.type === "user_message") firstUser = entry;
+        } else if (entry.turnId) {
+          previousTurn = true;
+        } else if (!previousTurn && entry.item.type === "user_message") {
+          return { kind: "unknown" };
         }
-        return candidate ? originOf(candidate, requestKey, turnId) : { kind: "ours", turnId };
       }
-      const end = before.endCursor?.seq;
-      if (end === undefined || end >= cursor) return { kind: "unknown" };
-      cursor = end;
+      if (!hasOlder) return previousTurn || start === 1 ? originOf(firstUser, requestKey, turnId) : { kind: "unknown" };
+      cursor = start;
     }
     return { kind: "unknown" };
   }
@@ -297,11 +310,11 @@ export function createAgentPort(conn: {
         const item = entry.item;
         if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
           if (!entry.turnId) return { kind: "unknown" };
-          return initiatorOf(agent, after.epoch, entry.turnId, requestKey, entry.seqStart, signal);
+          return initiatorOf(agent, after.epoch, entry.turnId, requestKey, entry, signal);
         }
       }
       if (!page.hasNewer) return { kind: "unknown" };
-      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return { kind: "unknown" };
+      if (!page.endCursor || page.endCursor.epoch !== after.epoch || page.endCursor.seq <= cursor.seq) return { kind: "unknown" };
       cursor = page.endCursor;
     }
     return { kind: "unknown" };

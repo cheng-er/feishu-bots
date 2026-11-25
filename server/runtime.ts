@@ -450,10 +450,6 @@ export function createRuntime(deps: Dependencies) {
     const turnOf = connection?.turnOf;
     const turnOrigin = connection?.turnOrigin;
     const cancelAgent = connection?.cancelAgent;
-    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
-      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId));
-      return;
-    }
     const signal = session.signal;
     const binding: Binding = {
       chatId: message.chatId, ownerOpenId: request.ownerOpenId, agentId: request.agentId, boundAt: request.boundAt,
@@ -464,6 +460,10 @@ export function createRuntime(deps: Dependencies) {
       return fresh !== undefined && fresh.agentId === binding.agentId &&
         fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
     };
+    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
+      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
+      return;
+    }
     const agent: StopAgent = {
       stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
       turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),

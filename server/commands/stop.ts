@@ -194,13 +194,12 @@ export async function executeStop(input: {
   }
 
   const decision = decideStop(binding, input.jobs, snapshot, turnIds);
-  if (decision.kind === "result") {
+  if (decision.kind === "result" && decision.result !== "stopDone") {
     if (decision.result === "stopChanged" && unknownOrigin) return "stopUnverified";
     return decision.result;
   }
 
-  // R2: refresh after attribution, then check binding, running state and turn id in one
-  // synchronous block immediately before the cancel request.
+  // Refresh after attribution before confirming completion or checking whether cancel is safe.
   let current: StopSnapshot | null;
   try {
     current = await agent.stopSnapshot(binding.agentId, signal);
@@ -208,9 +207,12 @@ export async function executeStop(input: {
     return stillCurrent() ? "stopUncertain" : "stopChanged";
   }
   if (!stillCurrent()) return "stopChanged";
-  if (!current) return "stopUncertain";
+  if (!current || current.archived) return "stopUncertain";
   if (!current.busy) return "stopDone";
-  if (current.archived) return "stopUncertain";
+  if (decision.kind === "result") {
+    const liveTurn = current.activeTurnId;
+    return liveTurn !== null && ![...turnIds.values()].includes(liveTurn) ? "stopDone" : "stopUncertain";
+  }
   if (current.activeTurnId !== decision.turnId) return "stopChanged";
 
   // No await between the checks above and this call.
