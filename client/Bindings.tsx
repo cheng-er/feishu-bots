@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { copyText, Loading, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
-import { bindingsRemove, pairingCancel, pairingCreate } from "../shared/contracts.ts";
+import { bindingsRemove, pairingCancel, pairingCreate, type F6OperationView } from "../shared/contracts.ts";
 import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
+import { GroupCreation, hasAgentInFlightF6, mergeObservedOperations } from "./GroupCreation.tsx";
 import { type Dashboard, useAction } from "./hooks.ts";
 import { messages } from "./messages.ts";
 import { agentOptions, bindingTime, canPair, countdown, errorKey, newestFirst, pairingHint, secondsLeft, shortId } from "./model.ts";
@@ -22,9 +23,14 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
 
   const [code, setCode] = useState<Code | null>(null), [now, setNow] = useState(Date.now);
   const [target, setTarget] = useState<List["bindings"][number] | null>(null);
+  const [f6Busy, setF6Busy] = useState(false);
+  const [f6ObservedOps, setF6ObservedOps] = useState<readonly F6OperationView[]>([]);
   const list = data.list.value, rows = newestFirst(list?.bindings ?? []);
   const create = useRpc(pairingCreate), cancel = useRpc(pairingCancel), remove = useRpc(bindingsRemove);
   const { busy, error, run } = useAction(data);
+  const f6Ops = mergeObservedOperations(data.f6?.value?.operations, f6ObservedOps);
+  const f6InFlight = hasAgentInFlightF6(f6Ops, selected);
+  const anyBusy = !!busy || f6Busy;
   const ticking = !!code || !!list?.pairings.length;
   useEffect(() => {
     if (!ticking) return;
@@ -47,7 +53,7 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
     {data.agents.value?.truncated && <Notice color={colors.statusWarning}>{t("agentLimit")}</Notice>}
     {groups.length ? <SettingsSelect label={t("agentLabel")} hint={bindingByAgent.has(selected) ? t("moveHint") : undefined}
       value={selected} options={groups.map(group => { const bound = bindingByAgent.get(group.key); return { value: group.key, label: names.get(group.key) + (bound ? " · " + chat(bound) : "") }; })}
-      onValueChange={setChoice} disabled={!!busy} /> : data.agents.value ? <SettingsRow label={t("noAgents")} /> : !data.agents.error && <Loading />}
+      onValueChange={setChoice} disabled={anyBusy} /> : data.agents.value ? <SettingsRow label={t("noAgents")} /> : !data.agents.error && <Loading />}
     <View style={{ width: "100%", padding: 14, gap: 12 }}>
       {current && <View style={{ gap: 6, padding: 14, borderRadius: 8, backgroundColor: colors.surface2 }}>
         <Notice color={colors.foregroundMuted}>{t("codeLabel")}</Notice>
@@ -57,14 +63,19 @@ export function Bindings({ data, colors, compact }: { data: Dashboard; colors: C
       </View>}
       <Actions compact={compact}>{current && remaining > 0 ? <>
         <Button colors={colors} label={t("copy")} onPress={() => void copyText(current.pairCode).then(() => toast.show(t("copied")), () => toast.error(t("errINTERNAL")))} />
-        <Button colors={colors} label={t("revoke")} disabled={!!busy} onPress={() => revoke(selected)} /></> :
-        <Button colors={colors} kind="primary" label={t(busy === "generate" ? "working" : current ? "newCode" : "generate")} disabled={!connected || !canPair(selected, !!busy, remaining)}
+        <Button colors={colors} label={t("revoke")} disabled={anyBusy} onPress={() => revoke(selected)} /></> :
+        <Button colors={colors} kind="primary" label={t(busy === "generate" ? "working" : current ? "newCode" : "generate")} disabled={!connected || !canPair(selected, anyBusy, remaining) || f6InFlight}
           onPress={() => void run("generate", () => create({ agentId: selected }), result => {
             setNow(Date.now()); setCode({ agentId: selected, pairCode: result.pairCode, expiresAt: result.expiresAt, previous: list });
           })} />}</Actions>
+      {f6InFlight && <Notice color={colors.statusWarning}>{t("errF6_ACTIVE")}</Notice>}
       {hint && <Notice color={colors.foregroundMuted}>{t(hint)}</Notice>}
       {problem && <Notice color={colors.statusDanger}>{t(errorKey(problem))}</Notice>}
-    </View></SettingsCard></SettingsSection>
+    </View>
+    <GroupCreation data={data} colors={colors} compact={compact} selectedAgentId={selected} agentNames={names}
+      localPairingActive={!!current && remaining > 0} externalBusy={!!busy} onBusyChange={setF6Busy}
+      onObservedOperationsChange={setF6ObservedOps} />
+    </SettingsCard></SettingsSection>
     <SettingsSection title={t("bindingsTitle", { total: list ? rows.length : "—" })}><SettingsCard>
       {!list && !data.list.error && <Loading />}
       {list && !rows.length && !pending.length && <SettingsRow label={t("emptyTitle")} hint={t("emptyGuide")} />}
