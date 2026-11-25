@@ -128,9 +128,12 @@ async function selfTest() {
             botInfoSeq: 4,
             botInfoAuthValid: true,
             wsEndpointSeq: 7,
+            wsEndpointReceivedAt: 1500,
             wsOpenCount: 1,
+            wsOpenedAt: 2000,
             pingCount: 1,
             activeConnections: 1,
+            wsReady: true,
             webUiStatus: "运行中",
             credentialFilePresent: true,
           },
@@ -152,6 +155,23 @@ async function selfTest() {
         const badOrder = structuredClone(valid);
         badOrder.saveStep.wsEndpointSeq = 3;
         assert.throws(() => setup.verifySetupEvidence(badOrder), /order|seq/i);
+
+        // Catch M1 directly: only wsOpenCount=0 while ping/activeConnections remain mocked true.
+        const noWsUpgrade = structuredClone(valid);
+        noWsUpgrade.saveStep.wsOpenCount = 0;
+        assert.throws(() => setup.verifySetupEvidence(noWsUpgrade), /WS upgrade/i);
+
+        const noWsReady = structuredClone(valid);
+        noWsReady.saveStep.wsReady = false;
+        assert.throws(() => setup.verifySetupEvidence(noWsReady), /wsReady|ready/i);
+
+        const noWsPing = structuredClone(valid);
+        noWsPing.saveStep.pingCount = 0;
+        assert.throws(() => setup.verifySetupEvidence(noWsPing), /ping/i);
+
+        const noActiveWs = structuredClone(valid);
+        noActiveWs.saveStep.activeConnections = 0;
+        assert.throws(() => setup.verifySetupEvidence(noActiveWs), /active/i);
       },
     ],
     [
@@ -162,13 +182,16 @@ async function selfTest() {
           agentId: "agent-1",
           chatId: "oc_f8_pair_1",
           ownerOpenId: "ou_owner_f8_1",
+          pairMessageId: "om_in_f8d_pair_1",
           pairCodeGenerated: true,
           pairCodeFormatValid: true,
+          remainingPairingsAfterConsume: 0,
           botAddedAck: { ok: true, matched: true, code: 200, eventType: "im.chat.member.bot.added_v1", chatId: "oc_f8_pair_1" },
           pairConsumeAck: { ok: true, matched: true, code: 200, eventType: "im.message.receive_v1", chatId: "oc_f8_pair_1" },
           outboundPairNotice: {
             chatId: "oc_f8_pair_1",
             messageId: "om_f8_1",
+            uuid: "notice:om_in_f8d_pair_1:0",
             cardMarkdown: "Connected. Your messages in this chat will go to the Paseo agent.",
           },
           persistedBinding: { chatId: "oc_f8_pair_1", agentId: "agent-1", ownerOpenId: "ou_owner_f8_1" },
@@ -190,12 +213,21 @@ async function selfTest() {
         const stillBound = structuredClone(valid);
         stillBound.bindingRemovedAfterDelete = false;
         assert.throws(() => pairing.verifyPairingAndMembership(stillBound), /unbind|removed/i);
+
+        const wrongNoticeUuid = structuredClone(valid);
+        wrongNoticeUuid.outboundPairNotice.uuid = "notice:om_other:0";
+        assert.throws(() => pairing.verifyPairingAndMembership(wrongNoticeUuid), /notice|uuid/i);
+
+        const unconsumedPairing = structuredClone(valid);
+        unconsumedPairing.remainingPairingsAfterConsume = 1;
+        assert.throws(() => pairing.verifyPairingAndMembership(unconsumedPairing), /pairing|consumed|remain/i);
       },
     ],
     [
       "F8d-S-04 verifyTextRoundTrip validates receipt/turn/card match and idempotent replay",
       () => {
         assert.equal(typeof messaging.verifyTextRoundTrip, "function", "missing verifyTextRoundTrip");
+        const longReply = "A".repeat(130) + " end-marker";
         const valid = {
           chatId: "oc_f8_pair_1",
           agentId: "agent-1",
@@ -205,7 +237,13 @@ async function selfTest() {
           daemonUserMessages: [{ turnId: "turn-1", text: "Smoke streaming turn F8D-MSG-abc123" }],
           turnId: "turn-1",
           turnCompleted: true,
-          daemonReplyText: "Hello _(end of synthetic stream)_",
+          daemonReplyText: longReply,
+          daemonReceipt: {
+            present: true,
+            fileName: "a".repeat(64) + ".json",
+            agentId: "agent-1",
+            state: "completed",
+          },
           job: {
             id: "om_in_f8d_1",
             chatId: "oc_f8_pair_1",
@@ -219,7 +257,7 @@ async function selfTest() {
               messageId: "om_f8_reply_1",
               chatId: "oc_f8_pair_1",
               cardId: null,
-              markdown: "Hello _(end of synthetic stream)_",
+              markdown: longReply,
             },
           ],
           replay: {
@@ -229,13 +267,31 @@ async function selfTest() {
             userMessageCountAfterReplay: 1,
             jobCountAfterReplay: 1,
             formalCardCountAfterReplay: 1,
+            messageCreateDeltaAfterReplay: 0,
           },
         };
         messaging.verifyTextRoundTrip(valid);
 
-        const duplicated = structuredClone(valid);
-        duplicated.replay.userMessageCountAfterReplay = 2;
-        assert.throws(() => messaging.verifyTextRoundTrip(duplicated), /replay|duplicate|1/i);
+        const duplicatedTurn = structuredClone(valid);
+        duplicatedTurn.replay.userMessageCountAfterReplay = 2;
+        assert.throws(() => messaging.verifyTextRoundTrip(duplicatedTurn), /replay|duplicate|1/i);
+
+        // Catch M2 directly: daemon turn stays 1, only replay.formalCardCountAfterReplay becomes 2.
+        const duplicatedFormalCard = structuredClone(valid);
+        duplicatedFormalCard.replay.formalCardCountAfterReplay = 2;
+        assert.throws(() => messaging.verifyTextRoundTrip(duplicatedFormalCard), /formal card/i);
+
+        const extraPostAfterReplay = structuredClone(valid);
+        extraPostAfterReplay.replay.messageCreateDeltaAfterReplay = 1;
+        assert.throws(() => messaging.verifyTextRoundTrip(extraPostAfterReplay), /message|replay|post/i);
+
+        const incompleteReceipt = structuredClone(valid);
+        incompleteReceipt.daemonReceipt.state = "pending";
+        assert.throws(() => messaging.verifyTextRoundTrip(incompleteReceipt), /receipt/i);
+
+        const tailMismatch = structuredClone(valid);
+        tailMismatch.formalCards[0].markdown = "A".repeat(130) + " corrupted-tail";
+        assert.throws(() => messaging.verifyTextRoundTrip(tailMismatch), /full|match|reply text/i);
       },
     ],
     [
@@ -324,11 +380,20 @@ async function selfTest() {
             },
           ],
           turnCompleted: true,
+          daemonReceipt: {
+            present: true,
+            fileName: "b".repeat(64) + ".json",
+            agentId: "agent-1",
+            state: "completed",
+          },
           formalReply: {
             messageId: "om_f8_ap_reply_1",
             chatId: "oc_f8_pair_1",
             cardId: null,
             jobReplyState: "sent",
+            jobReplyText: "(No text reply)",
+            cardMarkdown: "(No text reply)",
+            isEmptyTextFallback: true,
             textMatched: true,
           },
         };
@@ -337,6 +402,14 @@ async function selfTest() {
         const badButton = structuredClone(valid);
         badButton.patches[0].callbackButtonCount = 1;
         assert.throws(() => approval.verifyApprovalFlow(badButton), /button|patch/i);
+
+        const badReceipt = structuredClone(valid);
+        badReceipt.daemonReceipt.state = "pending";
+        assert.throws(() => approval.verifyApprovalFlow(badReceipt), /receipt/i);
+
+        const badCardText = structuredClone(valid);
+        badCardText.formalReply.cardMarkdown = "Other text";
+        assert.throws(() => approval.verifyApprovalFlow(badCardText), /match|text/i);
       },
     ],
     [
@@ -344,6 +417,7 @@ async function selfTest() {
       () => {
         assert.equal(typeof groupCreate.verifyGroupCreateFlow, "function", "missing verifyGroupCreateFlow");
         const uuid = "11111111-1111-4111-8111-111111111111";
+        const g2Reply = "B".repeat(130) + " g2-tail";
         const valid = {
           agent1Id: "agent-1",
           agent2Id: "agent-2",
@@ -365,9 +439,14 @@ async function selfTest() {
           },
           memberLookupRequest: {
             seq: 31,
+            path: "/open-apis/im/v1/chats/oc_f8_2/members",
             authValid: true,
             chatId: "oc_f8_2",
             memberIdType: "open_id",
+            respondedAtMs: 1700000001000,
+            respondedAtIso: "2023-11-14T22:13:21.000Z",
+            bindingPresentBeforeResponse: false,
+            opStateBeforeResponse: "checking_members",
           },
           operationRecord: {
             id: uuid,
@@ -379,7 +458,12 @@ async function selfTest() {
             state: "bound",
             code: null,
           },
-          binding: { chatId: "oc_f8_2", agentId: "agent-2", ownerOpenId: "ou_owner_f8_1" },
+          binding: {
+            chatId: "oc_f8_2",
+            agentId: "agent-2",
+            ownerOpenId: "ou_owner_f8_1",
+            boundAt: "2023-11-14T22:13:21.250Z",
+          },
           webUiBoundVisible: true,
           webUiBindingCount: 2,
           roundTrip: {
@@ -391,7 +475,15 @@ async function selfTest() {
             agent2HasUserMessage: true,
             agent1HasUserMessage: false,
             jobAgentId: "agent-2",
+            daemonReceipt: {
+              present: true,
+              fileName: "c".repeat(64) + ".json",
+              agentId: "agent-2",
+              state: "completed",
+            },
             formalCardMessageId: "om_f8_g2_reply_1",
+            jobReplyText: g2Reply,
+            formalCardMarkdown: g2Reply,
             formalCardTextMatchesJob: true,
           },
         };
@@ -404,6 +496,30 @@ async function selfTest() {
         const wrongAgent = structuredClone(valid);
         wrongAgent.roundTrip.agent1HasUserMessage = true;
         assert.throws(() => groupCreate.verifyGroupCreateFlow(wrongAgent), /agent1|cross/i);
+
+        const wrongMemberPath = structuredClone(valid);
+        wrongMemberPath.memberLookupRequest.path = "/open-apis/im/v1/chats/oc_wrong/members";
+        assert.throws(() => groupCreate.verifyGroupCreateFlow(wrongMemberPath), /path|chat/i);
+
+        const prematureBind = structuredClone(valid);
+        prematureBind.memberLookupRequest.bindingPresentBeforeResponse = true;
+        assert.throws(() => groupCreate.verifyGroupCreateFlow(prematureBind), /before member|premature/i);
+
+        const prematureOpState = structuredClone(valid);
+        prematureOpState.memberLookupRequest.opStateBeforeResponse = "bound";
+        assert.throws(() => groupCreate.verifyGroupCreateFlow(prematureOpState), /before member|bound/i);
+
+        const boundTooEarly = structuredClone(valid);
+        boundTooEarly.binding.boundAt = "2023-11-14T22:13:20.500Z";
+        assert.throws(() => groupCreate.verifyGroupCreateFlow(boundTooEarly), /timestamp|preceded|before/i);
+
+        const missingReceipt = structuredClone(valid);
+        missingReceipt.roundTrip.daemonReceipt.present = false;
+        assert.throws(() => groupCreate.verifyGroupCreateFlow(missingReceipt), /receipt/i);
+
+        const tailMismatch = structuredClone(valid);
+        tailMismatch.roundTrip.formalCardMarkdown = "B".repeat(130) + " g2-wrong";
+        assert.throws(() => groupCreate.verifyGroupCreateFlow(tailMismatch), /match|reply/i);
       },
     ],
     [
@@ -444,7 +560,9 @@ async function selfTest() {
         };
         const passSummary = common.buildSmokeSummary(criteria, {
           cleanupPassed: true,
+          cleanupErrorCount: 0,
           productionComparison: "pass",
+          productionComparisonExecuted: true,
           injectFailure: false,
         });
         assert.equal(passSummary.overall, "pass");
@@ -453,23 +571,241 @@ async function selfTest() {
         delete missingOne["F8d-04"];
         const failMissing = common.buildSmokeSummary(missingOne, {
           cleanupPassed: true,
+          cleanupErrorCount: 0,
           productionComparison: "pass",
+          productionComparisonExecuted: true,
           injectFailure: false,
         });
         assert.equal(failMissing.overall, "fail");
 
         const failCleanup = common.buildSmokeSummary(criteria, {
           cleanupPassed: false,
+          cleanupErrorCount: 1,
           productionComparison: "pass",
+          productionComparisonExecuted: true,
           injectFailure: false,
         });
         assert.equal(failCleanup.overall, "fail");
+
+        const failCleanupErrors = common.buildSmokeSummary(criteria, {
+          cleanupPassed: true,
+          cleanupErrorCount: 1,
+          productionComparison: "pass",
+          productionComparisonExecuted: true,
+          injectFailure: false,
+        });
+        assert.equal(failCleanupErrors.overall, "fail");
+
+        const failUnexecutedComparison = common.buildSmokeSummary(criteria, {
+          cleanupPassed: true,
+          cleanupErrorCount: 0,
+          productionComparison: "pass",
+          productionComparisonExecuted: false,
+          injectFailure: false,
+        });
+        assert.equal(failUnexecutedComparison.overall, "fail");
       },
     ],
     [
       "F8d-S-10 harness exports runIsolatedSession",
       () => {
         assert.equal(typeof harness.runIsolatedSession, "function", "missing runIsolatedSession");
+      },
+    ],
+    [
+      "F8d-S-11 finalizeIsolatedSession executes real guardLiveBaseline and run.mjs requires comparison evidence",
+      async () => {
+        assert.equal(typeof harness.finalizeIsolatedSession, "function", "missing finalizeIsolatedSession");
+        assert.equal(typeof createSmokeFinalizeHandler, "function", "missing createSmokeFinalizeHandler");
+
+        const baseline = {
+          supervisor: { pid: 4100, started: "2026-11-24T00:00:00.000Z", listen: "127.0.0.1:18000" },
+          listeners: [{ address: "127.0.0.1", port: 18000, pid: 4101 }],
+          hashes: { "paseo.pid": "a".repeat(64), "config.json": "b".repeat(64) },
+        };
+        const allPassCriteria = {
+          "F8d-01": { status: "pass" },
+          "F8d-02": { status: "pass" },
+          "F8d-03": { status: "pass" },
+          "F8d-04": { status: "pass" },
+          "F8d-05": { status: "pass" },
+          "F8d-06": { status: "pass" },
+        };
+        const opts = {
+          commit: "0".repeat(40),
+          model: "ten-second-stream",
+          mode: "development",
+          port: 16891,
+          larkPort: 16892,
+          injectFailure: false,
+        };
+
+        const okResult = await harness.finalizeIsolatedSession({
+          root: "D:\\CCSwitch\\_iso\\f8-d-s11-ok",
+          before: baseline,
+          cleanupActions: [],
+          verifyResources: async () => {},
+          readLiveIdentity: async () => structuredClone(baseline),
+          emit: () => {},
+        });
+        assert.equal(okResult.productionComparison, "pass");
+        assert.equal(okResult.productionComparisonExecuted, true);
+        assert.equal(okResult.productionComparisonEvidence?.executed, true);
+        assert.equal(
+          okResult.productionComparisonEvidence?.beforeDigest,
+          okResult.productionComparisonEvidence?.afterDigest,
+        );
+
+        let mutatedSummary = null;
+        await assert.rejects(
+          () =>
+            harness.finalizeIsolatedSession({
+              root: "D:\\CCSwitch\\_iso\\f8-d-s11-mutated-pid",
+              before: baseline,
+              cleanupActions: [],
+              verifyResources: async () => {},
+              readLiveIdentity: async () => ({
+                ...structuredClone(baseline),
+                supervisor: { ...baseline.supervisor, pid: 9999 },
+              }),
+              emit: () => {},
+              onFinalize: createSmokeFinalizeHandler({
+                options: opts,
+                criteria: allPassCriteria,
+                assertRedactedSummary: common.assertRedactedSummary,
+                buildSmokeSummary: common.buildSmokeSummary,
+                writeSummary: false,
+                onSummary: summary => {
+                  mutatedSummary = summary;
+                },
+              }),
+            }),
+          /BLOCKED: production baseline changed/,
+        );
+        assert.equal(mutatedSummary?.overall, "fail");
+        assert.equal(mutatedSummary?.productionComparison, "fail");
+        assert.equal(mutatedSummary?.productionComparisonExecuted, false);
+
+        await assert.rejects(
+          () =>
+            harness.finalizeIsolatedSession({
+              root: "D:\\CCSwitch\\_iso\\f8-d-s11-mutated-hash",
+              before: baseline,
+              cleanupActions: [],
+              verifyResources: async () => {},
+              readLiveIdentity: async () => ({
+                ...structuredClone(baseline),
+                hashes: { ...baseline.hashes, "config.json": "c".repeat(64) },
+              }),
+              emit: () => {},
+            }),
+          /BLOCKED: production baseline changed/,
+        );
+
+        let unexecutedSummary = null;
+        const handler = createSmokeFinalizeHandler({
+          options: opts,
+          criteria: allPassCriteria,
+          assertRedactedSummary: common.assertRedactedSummary,
+          buildSmokeSummary: common.buildSmokeSummary,
+          writeSummary: false,
+          onSummary: summary => {
+            unexecutedSummary = summary;
+          },
+        });
+        assert.throws(
+          () =>
+            handler({
+              root: "D:\\CCSwitch\\_iso\\f8-d-s11-skip",
+              runErrors: [],
+              cleanupErrors: [],
+              cleanupPassed: true,
+              productionComparison: "pass",
+              productionComparisonExecuted: false,
+              productionComparisonEvidence: null,
+              emit: () => {},
+              sensitiveValues: [],
+            }),
+          /comparison|executed/i,
+        );
+        assert.equal(unexecutedSummary?.overall, "fail");
+        assert.equal(unexecutedSummary?.productionComparisonExecuted, false);
+      },
+    ],
+    [
+      "F8d-S-12 cleanup failure in any earlier step fails summary and exits non-zero even when final resource check passes",
+      async () => {
+        assert.equal(typeof harness.finalizeIsolatedSession, "function", "missing finalizeIsolatedSession");
+        assert.equal(typeof createSmokeFinalizeHandler, "function", "missing createSmokeFinalizeHandler");
+
+        const baseline = {
+          supervisor: { pid: 4100, started: "2026-11-24T00:00:00.000Z", listen: "127.0.0.1:18000" },
+          listeners: [{ address: "127.0.0.1", port: 18000, pid: 4101 }],
+          hashes: { "paseo.pid": "a".repeat(64), "config.json": "b".repeat(64) },
+        };
+        const allPassCriteria = {
+          "F8d-01": { status: "pass" },
+          "F8d-02": { status: "pass" },
+          "F8d-03": { status: "pass" },
+          "F8d-04": { status: "pass" },
+          "F8d-05": { status: "pass" },
+          "F8d-06": { status: "pass" },
+        };
+        const handler = createSmokeFinalizeHandler({
+          options: {
+            commit: "0".repeat(40),
+            model: "ten-second-stream",
+            mode: "development",
+            port: 16891,
+            larkPort: 16892,
+            injectFailure: false,
+          },
+          criteria: allPassCriteria,
+          assertRedactedSummary: common.assertRedactedSummary,
+          buildSmokeSummary: common.buildSmokeSummary,
+          writeSummary: false,
+          onSummary: summary => {
+            builtSummary = summary;
+          },
+        });
+
+        let resourceCheckRan = false;
+        let capturedOutcome = null;
+        let builtSummary = null;
+        await assert.rejects(
+          () =>
+            harness.finalizeIsolatedSession({
+              root: "D:\\CCSwitch\\_iso\\f8-d-s12-cleanup",
+              before: baseline,
+              cleanupActions: [
+                {
+                  name: "authenticated WebSocket close",
+                  action: async () => {
+                    throw new Error("ws teardown boom");
+                  },
+                },
+              ],
+              verifyResources: async () => {
+                resourceCheckRan = true;
+              },
+              readLiveIdentity: async () => structuredClone(baseline),
+              emit: () => {},
+              onFinalize: outcome => {
+                capturedOutcome = outcome;
+                return handler(outcome);
+              },
+            }),
+          /ws teardown boom/,
+        );
+
+        assert.equal(resourceCheckRan, true);
+        assert.equal(capturedOutcome?.resourceCheckPassed, true);
+        assert.equal(capturedOutcome?.cleanupPassed, false);
+        assert.equal(capturedOutcome?.cleanupErrors?.length, 1);
+        assert.equal(builtSummary?.overall, "fail");
+        assert.equal(builtSummary?.cleanupPassed, false);
+        assert.equal(builtSummary?.cleanupErrorCount, 1);
+        assert.equal(builtSummary?.criteria?.["F8d-07"]?.status, "fail");
       },
     ],
   ];
@@ -485,6 +821,87 @@ async function selfTest() {
   }
 }
 
+export function createSmokeFinalizeHandler({
+  options,
+  criteria,
+  assertRedactedSummary,
+  buildSmokeSummary,
+  writeSummary = true,
+  onSummary,
+}) {
+  return outcome => {
+    const cleanupErrorCount = outcome.cleanupErrors?.length ?? 0;
+    const cleanupPassed = outcome.cleanupPassed === true && cleanupErrorCount === 0;
+    const comparisonEvidence = outcome.productionComparisonEvidence ?? null;
+    const comparisonExecuted =
+      outcome.productionComparisonExecuted === true &&
+      comparisonEvidence?.executed === true &&
+      Boolean(comparisonEvidence?.beforeDigest) &&
+      comparisonEvidence.beforeDigest === comparisonEvidence.afterDigest;
+    const comparisonValid = comparisonExecuted && outcome.productionComparison === "pass";
+
+    const finalCriteria = {
+      ...criteria,
+      "F8d-07": {
+        status:
+          outcome.runErrors.length === 0 &&
+          cleanupPassed &&
+          comparisonValid &&
+          !options.injectFailure
+            ? "pass"
+            : "fail",
+        cleanupPassed,
+        cleanupErrorCount,
+        productionComparison: outcome.productionComparison,
+        productionComparisonExecuted: comparisonValid,
+        injectedFailure: Boolean(options.injectFailure),
+        repeatedCleanHomeSupported: true,
+        runErrorCount: outcome.runErrors.length,
+      },
+    };
+    const summary = buildSmokeSummary(finalCriteria, {
+      runRoot: outcome.root,
+      commit: options.commit,
+      model: options.model,
+      mode: options.mode,
+      port: options.port,
+      larkPort: options.larkPort,
+      sdkVersion: outcome.sdkVersion ?? "1.76.0",
+      paseoVersion: outcome.paseoVersion ?? "0.17.4",
+      nodeVersion: process.version,
+      cleanupPassed,
+      cleanupErrorCount,
+      productionComparison: outcome.productionComparison,
+      productionComparisonExecuted: comparisonValid,
+      productionComparisonEvidence: comparisonEvidence,
+      injectFailure: Boolean(options.injectFailure),
+    });
+    assertRedactedSummary(summary, outcome.sensitiveValues);
+    let summaryPath = null;
+    if (writeSummary) {
+      const evidenceDir = path.join(outcome.root, "evidence");
+      fs.mkdirSync(evidenceDir, { recursive: true });
+      summaryPath = path.join(evidenceDir, "summary.json");
+      fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2), "utf8");
+    }
+    onSummary?.(summary, summaryPath);
+    outcome.emit("F8d-07 summary", {
+      ...(summaryPath ? { summaryPath } : {}),
+      overall: summary.overall,
+      cleanupPassed,
+      cleanupErrorCount,
+      productionComparison: outcome.productionComparison,
+      productionComparisonExecuted: comparisonValid,
+    });
+    if (!comparisonValid && !options.injectFailure && outcome.runErrors.length === 0 && cleanupErrorCount === 0) {
+      throw new Error("F8d missing executed production comparison evidence");
+    }
+    if (summary.overall !== "pass" && !options.injectFailure && outcome.runErrors.length === 0 && cleanupErrorCount === 0) {
+      throw new Error("F8d summary did not pass");
+    }
+  };
+}
+
 async function runSmoke(options) {
   const { runIsolatedSession } = await import("./harness.mjs");
   const { assertRedactedSummary, buildSmokeSummary } = await import("./scenarios/common.mjs");
@@ -497,60 +914,30 @@ async function runSmoke(options) {
   const criteria = {};
   let summaryMeta = null;
 
-  await runIsolatedSession(
+  const finalResult = await runIsolatedSession(
     {
       ...options,
       enableLark: true,
       seedSyntheticBinding: false,
       clientId: "feishu-f8d-smoke",
-      onFinalize: outcome => {
-        const finalCriteria = {
-          ...criteria,
-          "F8d-07": {
-            status:
-              outcome.runErrors.length === 0 &&
-              outcome.cleanupPassed &&
-              outcome.productionComparison === "pass" &&
-              !options.injectFailure
-                ? "pass"
-                : "fail",
-            cleanupPassed: outcome.cleanupPassed,
-            productionComparison: outcome.productionComparison,
-            injectedFailure: Boolean(options.injectFailure),
-            repeatedCleanHomeSupported: true,
-            runErrorCount: outcome.runErrors.length,
-          },
-        };
-        const summary = buildSmokeSummary(finalCriteria, {
-          runRoot: outcome.root,
-          commit: options.commit,
-          model: options.model,
-          mode: options.mode,
-          port: options.port,
-          larkPort: options.larkPort,
-          sdkVersion: outcome.sdkVersion ?? "1.76.0",
-          paseoVersion: outcome.paseoVersion ?? "0.17.4",
-          nodeVersion: process.version,
-          cleanupPassed: outcome.cleanupPassed,
-          productionComparison: outcome.productionComparison,
-          injectFailure: Boolean(options.injectFailure),
-        });
-        assertRedactedSummary(summary, outcome.sensitiveValues);
-        const evidenceDir = path.join(outcome.root, "evidence");
-        fs.mkdirSync(evidenceDir, { recursive: true });
-        const summaryPath = path.join(evidenceDir, "summary.json");
-        fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2), "utf8");
-        summaryMeta = { summaryPath, overall: summary.overall, criteria: Object.keys(summary.criteria) };
-        outcome.emit("F8d-07 summary", {
-          summaryPath,
-          overall: summary.overall,
-          cleanupPassed: outcome.cleanupPassed,
-          productionComparison: outcome.productionComparison,
-        });
-        if (summary.overall !== "pass" && !options.injectFailure && outcome.runErrors.length === 0) {
-          throw new Error("F8d summary did not pass");
-        }
-      },
+      onFinalize: createSmokeFinalizeHandler({
+        options,
+        criteria,
+        assertRedactedSummary,
+        buildSmokeSummary,
+        writeSummary: true,
+        onSummary: (summary, summaryPath) => {
+          summaryMeta = {
+            summaryPath,
+            overall: summary.overall,
+            cleanupPassed: summary.cleanupPassed,
+            cleanupErrorCount: summary.cleanupErrorCount,
+            productionComparison: summary.productionComparison,
+            productionComparisonExecuted: summary.productionComparisonExecuted,
+            criteria: Object.keys(summary.criteria),
+          };
+        },
+      }),
     },
     async session => {
       criteria["F8d-01"] = await runSetupScenario(session);
@@ -578,8 +965,16 @@ async function runSmoke(options) {
     },
   );
 
-  if (!summaryMeta || summaryMeta.overall !== "pass") {
-    throw new Error("F8d smoke did not record a passing summary");
+  if (
+    !summaryMeta ||
+    summaryMeta.overall !== "pass" ||
+    summaryMeta.cleanupPassed !== true ||
+    summaryMeta.cleanupErrorCount !== 0 ||
+    summaryMeta.productionComparison !== "pass" ||
+    summaryMeta.productionComparisonExecuted !== true ||
+    finalResult?.productionComparisonExecuted !== true
+  ) {
+    throw new Error("F8d smoke did not record executed passing summary");
   }
 }
 

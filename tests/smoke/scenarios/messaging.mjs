@@ -7,7 +7,9 @@ import {
   extractCardMarkdown,
   fetchAllCanonicalEntries,
   inspectTurnFromEntries,
+  normalizeReplyText,
   pollUntil,
+  readDaemonReceipt,
   readPluginState,
   statusCardUuidForJob,
 } from "./common.mjs";
@@ -31,6 +33,10 @@ export function verifyTextRoundTrip(ev) {
   assert.equal(ev.turnCompleted, true, "daemon turn did not complete");
   assert(typeof ev.daemonReplyText === "string" && ev.daemonReplyText.trim().length > 0, "empty daemon reply text");
 
+  assert.equal(ev.daemonReceipt?.present, true, "missing daemon completion receipt for inbound message");
+  assert.equal(ev.daemonReceipt?.agentId, ev.agentId, "daemon receipt agentId mismatch");
+  assert.equal(ev.daemonReceipt?.state, "completed", "daemon receipt state must be completed");
+
   assert.equal(ev.job?.id, ev.inboundMessageId, "job ID mismatch");
   assert.equal(ev.job?.chatId, ev.chatId, "job chatId mismatch");
   assert.equal(ev.job?.agentId, ev.agentId, "job agentId mismatch");
@@ -41,10 +47,10 @@ export function verifyTextRoundTrip(ev) {
   assert.equal(ev.formalCards[0].chatId, ev.chatId, "formal card chatId mismatch");
   assert.equal(ev.formalCards[0].cardId, null, "formal card must not be a CardKit streaming card");
   assert.equal(ev.formalCards[0].messageId, ev.job.replyMessageId, "formal card messageId mismatch");
-  assert(
-    ev.formalCards[0].markdown.trim() === ev.daemonReplyText.trim() ||
-      ev.formalCards[0].markdown.includes(ev.daemonReplyText.trim().slice(0, 120)),
-    "formal card content does not match daemon reply text",
+  assert.equal(
+    normalizeReplyText(ev.formalCards[0].markdown),
+    normalizeReplyText(ev.daemonReplyText),
+    "formal card content does not match full daemon reply text",
   );
 
   assert.equal(ev.replay?.ackOk, true, "replay ACK not ok");
@@ -53,6 +59,11 @@ export function verifyTextRoundTrip(ev) {
   assert.equal(ev.replay?.userMessageCountAfterReplay, 1, "duplicate replay produced a second daemon turn");
   assert.equal(ev.replay?.jobCountAfterReplay, 1, "duplicate replay produced a second job");
   assert.equal(ev.replay?.formalCardCountAfterReplay, 1, "duplicate replay produced a second formal card");
+  assert.equal(
+    ev.replay?.messageCreateDeltaAfterReplay,
+    0,
+    "duplicate replay issued an extra POST /open-apis/im/v1/messages request",
+  );
 }
 
 export function verifyStreamingStatusCard(ev) {
@@ -139,6 +150,7 @@ export async function runMessagingAndStreamingScenario(session, ctx) {
   });
 
   let inboundAck;
+  const beforeTurnReqSeq = fakeLark.getRequests().at(-1)?.seq ?? 0;
   try {
     await sub.ready;
     inboundAck = await fakeLark.emit(
@@ -173,8 +185,16 @@ export async function runMessagingAndStreamingScenario(session, ctx) {
   const completedEvent = timelineEvents.find(
     ev => ev.type === "turn_completed" && (!turnInfo.userMatches[0]?.turnId || ev.turnId === turnInfo.userMatches[0].turnId),
   );
+  const daemonReceipt = await pollUntil(
+    () => {
+      const receipt = readDaemonReceipt(session.home, agent1.id, inboundMessageId);
+      return receipt.present && receipt.state === "completed" ? receipt : null;
+    },
+    { timeoutMs: 10_000, label: "daemon completion receipt for text turn" },
+  );
 
   // Duplicate replay check with same messageId and a fresh eventId.
+  const beforeReplayReqSeq = fakeLark.getRequests().at(-1)?.seq ?? 0;
   const replayAck = await fakeLark.emit(
     buildGroupTextEvent({
       eventId: "evt_f8d_msg_1_replay",
@@ -195,6 +215,11 @@ export async function runMessagingAndStreamingScenario(session, ctx) {
   const chatSnapshot = fakeLark.getByChatId(chat1Id);
 
   const formalMessages = chatSnapshot.messages.filter(m => m.uuid === formalUuid);
+  const turnNonStatusCardsAfterReplay = chatSnapshot.messages.filter(m => m.seq > beforeTurnReqSeq && m.cardId === null);
+  const messageCreateDeltaAfterReplay = fakeLark
+    .getRequests()
+    .filter(r => r.seq > beforeReplayReqSeq && r.routeKey === "POST /open-apis/im/v1/messages")
+    .length;
   const statusMessages = chatSnapshot.messages.filter(m => m.uuid === statusUuid);
   assert.equal(statusMessages.length, 1, "expected 1 status card message for streaming turn");
   const statusMsg = statusMessages[0];
@@ -216,6 +241,7 @@ export async function runMessagingAndStreamingScenario(session, ctx) {
     turnId: turnInfo.userMatches[0]?.turnId ?? null,
     turnCompleted: Boolean(completedEvent),
     daemonReplyText: turnInfo.replyText,
+    daemonReceipt,
     job: {
       id: job.id,
       chatId: job.chatId,
@@ -237,7 +263,8 @@ export async function runMessagingAndStreamingScenario(session, ctx) {
       duplicateMessageId: inboundMessageId,
       userMessageCountAfterReplay: turnInfoAfterReplay.userMatches.length,
       jobCountAfterReplay: stateAfterReplay.jobs.filter(j => j.id === inboundMessageId).length,
-      formalCardCountAfterReplay: formalMessages.length,
+      formalCardCountAfterReplay: turnNonStatusCardsAfterReplay.length,
+      messageCreateDeltaAfterReplay,
     },
   };
 

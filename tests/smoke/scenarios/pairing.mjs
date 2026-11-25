@@ -25,8 +25,14 @@ export function verifyPairingAndMembership(ev) {
   assert(typeof ev.agentId === "string" && ev.agentId.length > 0, "missing agentId");
   assert(typeof ev.chatId === "string" && ev.chatId.length > 0, "missing chatId");
   assert(typeof ev.ownerOpenId === "string" && ev.ownerOpenId.length > 0, "missing ownerOpenId");
+  assert(typeof ev.pairMessageId === "string" && ev.pairMessageId.length > 0, "missing pairMessageId");
   assert.equal(ev.pairCodeGenerated, true, "pairing code was not generated");
   assert.equal(ev.pairCodeFormatValid, true, "pairing code format invalid");
+  assert.equal(
+    ev.remainingPairingsAfterConsume,
+    0,
+    "consumed pairing record still remains in state.json",
+  );
 
   assert.equal(ev.botAddedAck?.ok, true, "bot added ACK not ok");
   assert.equal(ev.botAddedAck?.matched, true, "bot added ACK not matched");
@@ -39,6 +45,11 @@ export function verifyPairingAndMembership(ev) {
 
   assert.equal(ev.outboundPairNotice?.chatId, ev.chatId, "outbound pair notice chatId mismatch");
   assert(typeof ev.outboundPairNotice?.messageId === "string" && ev.outboundPairNotice.messageId.length > 0, "missing notice messageId");
+  assert.equal(
+    ev.outboundPairNotice?.uuid,
+    "notice:" + ev.pairMessageId + ":0",
+    "outbound pair notice uuid does not correlate with inbound pair message",
+  );
   assert(
     PAIR_SUCCESS_PATTERNS.some(re => re.test(ev.outboundPairNotice?.cardMarkdown ?? "")),
     "outbound pair notice text missing success message",
@@ -153,24 +164,29 @@ export async function runPairingScenario(session, { model }) {
   assert.equal(pairConsumeAck.matched, true);
   assert.equal(pairConsumeAck.code, 200);
 
-  // Wait for outbound pairing success card.
+  // Wait for outbound pairing success card correlated to this inbound pairing message UUID.
+  const expectedNoticeUuid = "notice:" + pairMsgId + ":0";
   const noticeMsg = await pollUntil(
     () => {
       const { messages } = fakeLark.getByChatId(chat1Id);
-      return messages.find(m =>
-        PAIR_SUCCESS_PATTERNS.some(re => re.test(extractCardMarkdown(m.card))),
+      return messages.find(
+        m =>
+          m.uuid === expectedNoticeUuid &&
+          PAIR_SUCCESS_PATTERNS.some(re => re.test(extractCardMarkdown(m.card))),
       );
     },
     { timeoutMs: 15_000, label: "outbound pairing success notice" },
   );
 
-  // Wait for persisted binding in state.json and WebUI binding display.
-  const persistedBinding = await pollUntil(
+  // Wait for persisted binding and consumed pairing removal in state.json.
+  const pairCommit = await pollUntil(
     () => {
       const state = readPluginState(stateFile);
-      return state?.bindings?.find(b => b.chatId === chat1Id && b.agentId === agent1.id);
+      const binding = state?.bindings?.find(b => b.chatId === chat1Id && b.agentId === agent1.id);
+      const remaining = state?.pairings?.filter(p => p.agentId === agent1.id).length ?? 0;
+      return binding && remaining === 0 ? { binding, remaining } : null;
     },
-    { timeoutMs: 10_000, label: "persisted binding in state.json" },
+    { timeoutMs: 10_000, label: "persisted binding and consumed pairing in state.json" },
   );
 
   await visibleText(page, "已绑定 · 1 / 500").waitFor({ timeout: 15_000 });
@@ -184,8 +200,10 @@ export async function runPairingScenario(session, { model }) {
     agentId: agent1.id,
     chatId: chat1Id,
     ownerOpenId,
+    pairMessageId: pairMsgId,
     pairCodeGenerated: true,
     pairCodeFormatValid: true,
+    remainingPairingsAfterConsume: pairCommit.remaining,
     botAddedAck: {
       ok: botAddedAck.ok,
       matched: botAddedAck.matched,
@@ -206,7 +224,7 @@ export async function runPairingScenario(session, { model }) {
       uuid: noticeMsg.uuid,
       cardMarkdown: extractCardMarkdown(noticeMsg.card),
     },
-    persistedBinding,
+    persistedBinding: pairCommit.binding,
     webUiBindingVisible: true,
     webUiBindingCountAfterPair: 1,
     chatLookupObserved,

@@ -1,7 +1,37 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+
+export function normalizeReplyText(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").trim();
+}
+
+export function readDaemonReceipt(home, agentId, requestKey) {
+  const hash = createHash("sha256")
+    .update(JSON.stringify(["send", agentId, requestKey]))
+    .digest("hex");
+  const fileName = hash + ".json";
+  const filePath = path.join(home, "agent-requests", fileName);
+  if (!fs.existsSync(filePath)) {
+    return {
+      present: false,
+      fileName,
+      agentId: null,
+      state: null,
+      fingerprint: null,
+    };
+  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  return {
+    present: true,
+    fileName,
+    agentId: parsed?.agentId ?? null,
+    state: parsed?.state ?? null,
+    fingerprint: parsed?.fingerprint ?? null,
+  };
+}
 
 export const ALL_CRITERIA_IDS = [
   "F8d-01",
@@ -281,7 +311,14 @@ export async function saveEvidenceScreenshot(session, filename) {
   const dir = path.join(session.root, "evidence");
   fs.mkdirSync(dir, { recursive: true });
   const target = path.join(dir, filename);
-  await session.page.screenshot({ path: target, animations: "disabled" });
+  const hostName = process.env.COMPUTERNAME;
+  const mask = hostName ? [session.page.getByText(hostName, { exact: false })] : [];
+  await session.page.screenshot({
+    path: target,
+    animations: "disabled",
+    mask,
+    maskColor: "#e5e7eb",
+  });
   return target;
 }
 
@@ -322,10 +359,17 @@ export function buildSmokeSummary(criteria, meta = {}) {
     }
   }
   const cleanupPassed = meta.cleanupPassed === true;
+  const cleanupErrorCount = Number.isInteger(meta.cleanupErrorCount) ? meta.cleanupErrorCount : 0;
   const productionComparison = meta.productionComparison ?? "fail";
+  const productionComparisonExecuted = meta.productionComparisonExecuted === true;
   const injectFailure = meta.injectFailure === true;
   const overall =
-    allPassed && cleanupPassed && productionComparison === "pass" && !injectFailure
+    allPassed &&
+    cleanupPassed &&
+    cleanupErrorCount === 0 &&
+    productionComparison === "pass" &&
+    productionComparisonExecuted &&
+    !injectFailure
       ? "pass"
       : "fail";
 
@@ -333,7 +377,10 @@ export function buildSmokeSummary(criteria, meta = {}) {
     step: "F8d-07 summary",
     overall,
     cleanupPassed,
+    cleanupErrorCount,
     productionComparison,
+    productionComparisonExecuted,
+    productionComparisonEvidence: meta.productionComparisonEvidence ?? null,
     injectFailure,
     meta: {
       runRoot: meta.runRoot ?? null,

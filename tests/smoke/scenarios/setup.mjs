@@ -33,6 +33,8 @@ export function verifySetupEvidence(ev) {
   assert.equal(saveStep.botInfoAuthValid, true, "save bot info missing valid Bearer");
   assert(Number.isInteger(saveStep.wsEndpointSeq) && saveStep.wsEndpointSeq > saveStep.botInfoSeq, "ws endpoint seq must follow bot info seq");
   assert(saveStep.wsOpenCount >= 1, "WS upgrade never happened");
+  assert.equal(saveStep.wsReady, true, "FakeLark WS wsReady flag must be true");
+  assert(Number.isFinite(saveStep.wsOpenedAt) && saveStep.wsOpenedAt > 0, "missing WS openedAt timestamp");
   assert(saveStep.pingCount >= 1, "WS ping never arrived");
   assert(saveStep.activeConnections >= 1, "WS connection no longer active");
   assert.equal(saveStep.webUiStatus, "运行中", "expected 运行中 status after WS upgrade");
@@ -106,7 +108,7 @@ export async function runSetupScenario(session) {
   const saveBotInfo = await acceptedAfter("GET /open-apis/bot/v3/info", saveToken.seq, req => req.auth?.valid === true);
   const wsEndpoint = await acceptedAfter("POST /callback/ws/endpoint", saveBotInfo.seq);
 
-  await fakeLark.waitForWsOpen(20_000);
+  const wsOpen = await fakeLark.waitForWsOpen(20_000);
   const pings = await fakeLark.waitForPing(1, 20_000);
   await visibleText(page, "运行中").waitFor({ timeout: 20_000 });
   await pollUntil(() => fs.existsSync(credentialFile), { timeoutMs: 10_000, label: "credential file written" });
@@ -124,9 +126,12 @@ export async function runSetupScenario(session) {
       botInfoSeq: saveBotInfo.seq,
       botInfoAuthValid: saveBotInfo.auth?.valid === true,
       wsEndpointSeq: wsEndpoint.seq,
+      wsEndpointReceivedAt: wsEndpoint.receivedAt ?? null,
       wsOpenCount: wsSnap.openCount,
+      wsOpenedAt: wsOpen.openedAt,
       pingCount: pings.length,
       activeConnections: wsSnap.activeConnections,
+      wsReady: Boolean(wsOpen && wsSnap.openCount >= 1 && pings.length >= 1 && wsSnap.activeConnections >= 1),
       webUiStatus: "运行中",
       credentialFilePresent: fs.existsSync(credentialFile),
     },

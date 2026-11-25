@@ -308,6 +308,129 @@ export async function preflight(opts) {
   );
 }
 
+export async function finalizeIsolatedSession({
+  root,
+  before,
+  errors = [],
+  runErrors = [],
+  cleanupActions = [],
+  verifyResources,
+  readLiveIdentity = liveIdentity,
+  emit: safeEmit = emit,
+  scrub = redact,
+  sensitiveValues = [],
+  sdkVersion = "1.76.0",
+  paseoVersion = "0.17.4",
+  onFinalize,
+}) {
+  const cleanupErrors = [];
+  const cleanupSteps = [];
+  let resourceCheckPassed = false;
+  let productionComparison = "fail";
+  let productionComparisonExecuted = false;
+  let productionComparisonEvidence = {
+    executed: false,
+    result: "fail",
+    beforeSupervisorPid: before?.supervisor?.pid ?? null,
+    afterSupervisorPid: null,
+    beforeDigest: digest(JSON.stringify(before)),
+    afterDigest: null,
+  };
+
+  const attempt = async (name, action) => {
+    try {
+      await action();
+      cleanupSteps.push({ step: name, result: "pass" });
+      safeEmit(name, { result: "pass" });
+    } catch (error) {
+      const msg = error?.message ?? String(error);
+      errors.push(new Error(name + ": " + msg));
+      cleanupErrors.push({ step: name, message: msg });
+      cleanupSteps.push({ step: name, result: "fail" });
+    }
+  };
+
+  for (const entry of cleanupActions) {
+    await attempt(entry.name, entry.action);
+  }
+  await attempt("F8c-18 isolated cleanup verified", async () => {
+    if (verifyResources) await verifyResources();
+    resourceCheckPassed = true;
+  });
+
+  const cleanupPassed = resourceCheckPassed && cleanupErrors.length === 0;
+
+  try {
+    const after = await readLiveIdentity();
+    safeEmit("production after", after);
+    const compared = guardLiveBaseline(before, after);
+    assert.equal(compared?.result, "pass", "production comparison did not return pass");
+    safeEmit("production comparison", compared);
+    productionComparison = compared.result;
+    productionComparisonExecuted = true;
+    productionComparisonEvidence = {
+      executed: true,
+      result: compared.result,
+      beforeSupervisorPid: before?.supervisor?.pid ?? null,
+      afterSupervisorPid: after?.supervisor?.pid ?? null,
+      beforeDigest: digest(JSON.stringify(before)),
+      afterDigest: digest(JSON.stringify(after)),
+    };
+  } catch (error) {
+    const msg = error?.message ?? String(error);
+    productionComparison = "fail";
+    productionComparisonExecuted = false;
+    productionComparisonEvidence = {
+      executed: false,
+      result: "fail",
+      beforeSupervisorPid: before?.supervisor?.pid ?? null,
+      afterSupervisorPid: null,
+      beforeDigest: digest(JSON.stringify(before)),
+      afterDigest: null,
+      error: msg,
+    };
+    errors.push(new Error("production comparison: " + msg));
+  }
+
+  if (onFinalize) {
+    try {
+      await onFinalize({
+        root,
+        errors,
+        runErrors,
+        cleanupErrors,
+        cleanupSteps,
+        cleanupPassed,
+        resourceCheckPassed,
+        productionComparison,
+        productionComparisonExecuted,
+        productionComparisonEvidence,
+        emit: safeEmit,
+        sensitiveValues: [...sensitiveValues],
+        sdkVersion,
+        paseoVersion,
+      });
+    } catch (error) {
+      errors.push(new Error("finalize: " + (error?.message ?? String(error))));
+    }
+  }
+
+  if (errors.length) {
+    const message = scrub(errors.map(error => error.message).join("\n"));
+    throw new Error(message);
+  }
+
+  return {
+    cleanupPassed,
+    cleanupErrors,
+    cleanupSteps,
+    resourceCheckPassed,
+    productionComparison,
+    productionComparisonExecuted,
+    productionComparisonEvidence,
+  };
+}
+
 export async function runIsolatedSession(opts, runBody) {
   const {
     root, source, cli, port, mode, commit, npmCache, playwright, browser: browserPath,
@@ -473,8 +596,7 @@ export async function runIsolatedSession(opts, runBody) {
 
   const errors = [];
   const runErrors = [];
-  let cleanupPassed = false;
-  let productionComparison = "fail";
+  let finalResult = null;
   try {
     const require = await archivedPlugin(opts, env);
     const { createHostClient } = await import(pathToFileURL(require.resolve("@getpaseo/client/node")));
@@ -633,52 +755,62 @@ export async function runIsolatedSession(opts, runBody) {
     errors.push(error);
     runErrors.push(error);
   } finally {
-    const attempt = async (name, action) => {
-      try { await action(); safeEmit(name, { result: "pass" }); }
-      catch (error) { errors.push(new Error(name + ": " + error.message)); }
-    };
-    await attempt("browser close", async () => {
-      try {
-        const snapshot = await processes();
-        const browserName = path.basename(browserPath).toLowerCase();
-        for (const proc of tree(snapshot, process.pid).filter(proc => proc.name.toLowerCase() === browserName)) {
-          browserPids.set(proc.pid, proc);
-        }
-        const [activePage] = context?.pages() ?? [];
-        if (activePage && activePage.url() !== "about:blank") {
-          await activePage.goto("about:blank", { timeout: 3000 }).catch(() => {});
-        }
-      } finally {
-        await context?.close();
-      }
-    });
-    await attempt("authenticated WebSocket close", async () => { await client?.close(); });
-    await attempt("isolated daemon stop", async () => {
-      if (!launchPid) return;
-      supervisor ??= await ownedSupervisor();
-      if (!supervisor) {
-        assert(!fs.existsSync(lockFile), "lock exists with unknown supervisor ownership");
-        return;
-      }
-      await recordTree();
-      await recordTerminalWorkers();
-      assert.equal(read(lockFile).pid, supervisor.pid, "lock does not belong to this run");
-      const tcp = (await listeners()).filter(row => row.port === port);
-      assert(tcp.every(row => row.address === "127.0.0.1" && owned.has(row.pid)), "listener ownership changed");
-      await cliJson("daemon", "stop", "--timeout", "20");
-    });
-    if (fakeLark) {
-      await attempt("fake Feishu WS closed by daemon", async () => {
-        const { openCount } = fakeLark.snapshot().ws;
-        if (!openCount) return;
-        await fakeLark.waitForWsClose(5000, openCount);
-        assert.equal(fakeLark.activeResourceCounts().wsClients, 0);
-        safeEmit("fake Feishu WS close evidence", { openCount, closeCount: fakeLark.snapshot().ws.closeCount });
-      });
-      await attempt("fake Feishu HTTP close", () => fakeLark.close());
-    }
-    await attempt("rejection HTTP server close", () => proxy.close());
-    await attempt("F8c-18 isolated cleanup verified", async () => {
+    const cleanupActions = [
+      {
+        name: "browser close",
+        action: async () => {
+          try {
+            const snapshot = await processes();
+            const browserName = path.basename(browserPath).toLowerCase();
+            for (const proc of tree(snapshot, process.pid).filter(proc => proc.name.toLowerCase() === browserName)) {
+              browserPids.set(proc.pid, proc);
+            }
+            const [activePage] = context?.pages() ?? [];
+            if (activePage && activePage.url() !== "about:blank") {
+              await activePage.goto("about:blank", { timeout: 3000 }).catch(() => {});
+            }
+          } finally {
+            await context?.close();
+          }
+        },
+      },
+      { name: "authenticated WebSocket close", action: async () => { await client?.close(); } },
+      {
+        name: "isolated daemon stop",
+        action: async () => {
+          if (!launchPid) return;
+          supervisor ??= await ownedSupervisor();
+          if (!supervisor) {
+            assert(!fs.existsSync(lockFile), "lock exists with unknown supervisor ownership");
+            return;
+          }
+          await recordTree();
+          await recordTerminalWorkers();
+          assert.equal(read(lockFile).pid, supervisor.pid, "lock does not belong to this run");
+          const tcp = (await listeners()).filter(row => row.port === port);
+          assert(tcp.every(row => row.address === "127.0.0.1" && owned.has(row.pid)), "listener ownership changed");
+          await cliJson("daemon", "stop", "--timeout", "20");
+        },
+      },
+      ...(fakeLark
+        ? [
+            {
+              name: "fake Feishu WS closed by daemon",
+              action: async () => {
+                const { openCount } = fakeLark.snapshot().ws;
+                if (!openCount) return;
+                await fakeLark.waitForWsClose(5000, openCount);
+                assert.equal(fakeLark.activeResourceCounts().wsClients, 0);
+                safeEmit("fake Feishu WS close evidence", { openCount, closeCount: fakeLark.snapshot().ws.closeCount });
+              },
+            },
+            { name: "fake Feishu HTTP close", action: () => fakeLark.close() },
+          ]
+        : []),
+      { name: "rejection HTTP server close", action: () => proxy.close() },
+    ];
+
+    const verifyResources = async () => {
       const expires = Date.now() + 8000;
       let remaining;
       do {
@@ -702,37 +834,23 @@ export async function runIsolatedSession(opts, runBody) {
         await plainPaths([file]);
         fs.unlinkSync(file);
       }
-      cleanupPassed = true;
+    };
+
+    finalResult = await finalizeIsolatedSession({
+      root,
+      before,
+      errors,
+      runErrors,
+      cleanupActions,
+      verifyResources,
+      readLiveIdentity: liveIdentity,
+      emit: safeEmit,
+      scrub: scrubText,
+      sensitiveValues,
+      sdkVersion: "1.76.0",
+      paseoVersion: version,
+      onFinalize,
     });
-    try {
-      const after = await liveIdentity();
-      safeEmit("production after", after);
-      const compared = guardLiveBaseline(before, after);
-      safeEmit("production comparison", compared);
-      productionComparison = compared.result;
-    } catch (error) {
-      errors.push(new Error("production comparison: " + error.message));
-    }
-    if (onFinalize) {
-      try {
-        await onFinalize({
-          root,
-          errors,
-          runErrors,
-          cleanupPassed,
-          productionComparison,
-          emit: safeEmit,
-          sensitiveValues: [...sensitiveValues],
-          sdkVersion: "1.76.0",
-          paseoVersion: version,
-        });
-      } catch (error) {
-        errors.push(new Error("finalize: " + error.message));
-      }
-    }
   }
-  if (errors.length) {
-    const message = scrubText(errors.map(error => error.message).join("\n"));
-    throw new Error(message);
-  }
+  return finalResult;
 }

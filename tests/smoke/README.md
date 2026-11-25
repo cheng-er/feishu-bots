@@ -81,7 +81,7 @@ $F8Playwright='D:\CCSwitch\_iso\ui-probe\node_modules\playwright-core'
 $F8Browser="$env:LOCALAPPDATA\ms-playwright\chromium_headless_shell-1237\chrome-headless-shell-win64\chrome-headless-shell.exe"
 
 node tests/smoke/run.mjs --self-test
-# 预期退出 0，共 10 项离线契约自测通过。
+# 预期退出 0，共 12 项离线契约自测通过。
 
 function Invoke-F8Smoke($Model='ten-second-stream', [switch]$InjectFailure) {
     $F8Root='D:\CCSwitch\_iso\f8-d-'+[guid]::NewGuid().ToString('N').Substring(0,10)

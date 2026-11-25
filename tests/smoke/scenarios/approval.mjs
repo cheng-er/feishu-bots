@@ -4,9 +4,13 @@ import {
   cardUuidForJob,
   extractCallbackButtons,
   extractCardMarkdown,
+  normalizeReplyText,
   pollUntil,
+  readDaemonReceipt,
   readPluginState,
 } from "./common.mjs";
+
+const EMPTY_TEXT_FALLBACKS = new Set(["(No text reply)", "（没有文字回复）"]);
 
 export function extractApprovalButtonValue(card, choiceId = "act:implement") {
   const buttons = extractCallbackButtons(card);
@@ -54,10 +58,31 @@ export function verifyApprovalFlow(ev) {
   );
 
   assert.equal(ev.turnCompleted, true, "approval turn did not complete");
+  assert.equal(ev.daemonReceipt?.present, true, "missing daemon completion receipt for approval turn");
+  assert.equal(ev.daemonReceipt?.agentId, ev.agentId, "approval daemon receipt agentId mismatch");
+  assert.equal(ev.daemonReceipt?.state, "completed", "approval daemon receipt state must be completed");
   assert.equal(ev.formalReply?.chatId, ev.chatId, "formal reply chatId mismatch");
   assert.equal(ev.formalReply?.cardId, null, "formal reply must not be streaming entity");
   assert.equal(ev.formalReply?.jobReplyState, "sent", "formal reply job state must be sent");
   assert.notEqual(ev.formalReply?.messageId, ev.approvalMessageId, "formal reply must be separate from approval card");
+  assert(
+    typeof ev.formalReply?.jobReplyText === "string" && ev.formalReply.jobReplyText.trim().length > 0,
+    "missing formalReply jobReplyText",
+  );
+  assert(
+    typeof ev.formalReply?.cardMarkdown === "string" && ev.formalReply.cardMarkdown.trim().length > 0,
+    "missing formalReply cardMarkdown",
+  );
+  assert.equal(
+    normalizeReplyText(ev.formalReply.cardMarkdown),
+    normalizeReplyText(ev.formalReply.jobReplyText),
+    "formal reply card text does not match job.reply.text",
+  );
+  assert.equal(
+    ev.formalReply.isEmptyTextFallback,
+    EMPTY_TEXT_FALLBACKS.has(normalizeReplyText(ev.formalReply.jobReplyText)),
+    "isEmptyTextFallback flag mismatch",
+  );
   assert.equal(ev.formalReply?.textMatched, true, "formal reply card text does not match job.reply.text");
 }
 
@@ -168,9 +193,15 @@ export async function runApprovalScenario(session, ctx) {
     const formalMsg = chatObs.messages.find(m => m.uuid === formalUuid && m.messageId === finalState.job.reply.messageId);
     assert(formalMsg, "missing formal reply card after approval continuation");
     const formalMarkdown = extractCardMarkdown(formalMsg.card);
-    const textMatched =
-      formalMarkdown.trim() === finalState.job.reply.text.trim() ||
-      formalMarkdown.includes(finalState.job.reply.text.trim().slice(0, 120));
+    const textMatched = normalizeReplyText(formalMarkdown) === normalizeReplyText(finalState.job.reply.text);
+    const isEmptyTextFallback = EMPTY_TEXT_FALLBACKS.has(normalizeReplyText(finalState.job.reply.text));
+    const daemonReceipt = await pollUntil(
+      () => {
+        const receipt = readDaemonReceipt(session.home, agent1.id, inboundMessageId);
+        return receipt.present && receipt.state === "completed" ? receipt : null;
+      },
+      { timeoutMs: 10_000, label: "daemon completion receipt for approval turn" },
+    );
 
     const expectedTurnId = /^mock-plan-(.+)$/.exec(pendingReq.id)?.[1] ?? null;
     const completed = timelineEvents.some(
@@ -212,12 +243,15 @@ export async function runApprovalScenario(session, ctx) {
         callbackButtonCount: extractCallbackButtons(p.card).length,
       })),
       turnCompleted: completed,
+      daemonReceipt,
       formalReply: {
         messageId: formalMsg.messageId,
         chatId: formalMsg.chatId,
         cardId: formalMsg.cardId,
         jobReplyState: finalState.job.reply.state,
         jobReplyText: finalState.job.reply.text,
+        cardMarkdown: formalMarkdown,
+        isEmptyTextFallback,
         textMatched,
       },
     };

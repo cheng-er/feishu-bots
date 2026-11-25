@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildGroupTextEvent } from "../fixtures.mjs";
 import {
   cardUuidForJob,
   extractCardMarkdown,
   fetchAllCanonicalEntries,
   inspectTurnFromEntries,
+  normalizeReplyText,
   pollUntil,
+  readDaemonReceipt,
   readPluginState,
   saveEvidenceScreenshot,
   selectAgentInWebUi,
@@ -39,9 +42,25 @@ export function verifyGroupCreateFlow(ev) {
 
   const ml = ev.memberLookupRequest;
   assert(ml && ml.authValid === true, "member lookup request missing valid auth");
+  assert.equal(
+    ml.path,
+    "/open-apis/im/v1/chats/" + encodeURIComponent(ev.chatId) + "/members",
+    "member lookup request path mismatch",
+  );
   assert.equal(ml.chatId, ev.chatId, "member lookup chatId mismatch");
   assert.equal(ml.memberIdType, "open_id", "member_id_type must be open_id");
   assert(cr.seq < ml.seq, "create chat must execute strictly before member lookup");
+  assert.equal(
+    ml.bindingPresentBeforeResponse,
+    false,
+    "chat binding already existed before member lookup response",
+  );
+  assert.notEqual(
+    ml.opStateBeforeResponse,
+    "bound",
+    "group creation operation transitioned to bound before member lookup response",
+  );
+  assert(Number.isFinite(ml.respondedAtMs) && ml.respondedAtMs > 0, "missing member lookup respondedAtMs timestamp");
 
   assert.equal(ev.operationRecord?.id, ev.operationUuid, "operation id mismatch");
   assert.equal(ev.operationRecord?.uuid, ev.operationUuid, "operation uuid mismatch");
@@ -55,6 +74,11 @@ export function verifyGroupCreateFlow(ev) {
   assert.equal(ev.binding?.chatId, ev.chatId, "binding chatId mismatch");
   assert.equal(ev.binding?.agentId, ev.agent2Id, "binding agentId mismatch");
   assert.equal(ev.binding?.ownerOpenId, ev.expectedOpenId, "binding ownerOpenId mismatch");
+  const boundAtMs = Date.parse(ev.binding?.boundAt ?? "");
+  assert(
+    Number.isFinite(boundAtMs) && boundAtMs >= ml.respondedAtMs,
+    "binding boundAt timestamp preceded member lookup response",
+  );
   assert.equal(ev.webUiBoundVisible, true, "F6 bound feedback not visible in WebUI");
   assert.equal(ev.webUiBindingCount, 2, "expected WebUI binding count 2");
 
@@ -65,7 +89,17 @@ export function verifyGroupCreateFlow(ev) {
   assert.equal(rt.agent2HasUserMessage, true, "agent 2 timeline missing message from new group");
   assert.equal(rt.agent1HasUserMessage, false, "agent 1 timeline must not receive cross-routed message from new group");
   assert.equal(rt.jobAgentId, ev.agent2Id, "job must route to agent 2");
+  assert.equal(rt.daemonReceipt?.present, true, "missing agent 2 daemon completion receipt");
+  assert.equal(rt.daemonReceipt?.agentId, ev.agent2Id, "agent 2 daemon receipt agentId mismatch");
+  assert.equal(rt.daemonReceipt?.state, "completed", "agent 2 daemon receipt state must be completed");
   assert(typeof rt.formalCardMessageId === "string" && rt.formalCardMessageId.length > 0, "missing formal card for agent 2");
+  assert(typeof rt.jobReplyText === "string" && rt.jobReplyText.trim().length > 0, "missing agent 2 jobReplyText");
+  assert(typeof rt.formalCardMarkdown === "string" && rt.formalCardMarkdown.trim().length > 0, "missing agent 2 formalCardMarkdown");
+  assert.equal(
+    normalizeReplyText(rt.formalCardMarkdown),
+    normalizeReplyText(rt.jobReplyText),
+    "formal card text does not match agent 2 job reply",
+  );
   assert.equal(rt.formalCardTextMatchesJob, true, "formal card text does not match agent 2 job reply");
 }
 
@@ -84,32 +118,100 @@ export async function runGroupCreateScenario(session, ctx) {
   const expectedName = (agent2.title?.trim() || "Paseo agent").slice(0, 60).trimEnd();
   const requestsBefore = fakeLark.getRequests();
   const beforeSeq = requestsBefore.length ? requestsBefore[requestsBefore.length - 1].seq : 0;
+  const memberGateEvents = [];
 
-  const createBtn = visibleButton(page, "创建飞书群");
-  await createBtn.waitFor({ timeout: 10_000 });
-  await createBtn.click();
+  fakeLark.setHandler("GET /open-apis/im/v1/chats/:chat_id/members", async ({ path: reqPath, query, params }) => {
+    const targetChatId = params.chatId;
+    const arrivedAtMs = Date.now();
+    const stateAtArrival = readPluginState(stateFile);
+    const bindingPresentAtArrival = Boolean(stateAtArrival?.bindings?.some(b => b.chatId === targetChatId));
+    const opStateAtArrival =
+      stateAtArrival?.groupCreations?.find(item => item.chatId === targetChatId || item.agentId === agent2.id)?.state ?? null;
 
-  const createReq = await fakeLark.waitForRequest(
-    req => req.seq > beforeSeq && req.routeKey === "POST /open-apis/im/v1/chats" && req.responseStatus === 200,
-    20_000,
-  );
-  const chat2Id = createReq.responseSummary?.data?.chat_id;
-  assert(typeof chat2Id === "string" && chat2Id.length > 0, "create chat response missing chat_id");
+    // Hold member lookup response briefly to prove state.json does not commit binding beforehand.
+    await delay(150);
 
-  const memberReq = await fakeLark.waitForRequest(
-    req => req.seq > createReq.seq && req.routeKey === "GET /open-apis/im/v1/chats/:chat_id/members" && req.responseStatus === 200,
-    20_000,
-  );
+    const stateBeforeResponse = readPluginState(stateFile);
+    const bindingPresentBeforeResponse = Boolean(stateBeforeResponse?.bindings?.some(b => b.chatId === targetChatId));
+    const opStateBeforeResponse =
+      stateBeforeResponse?.groupCreations?.find(item => item.chatId === targetChatId || item.agentId === agent2.id)?.state ?? null;
+    const respondedAtMs = Date.now();
+    memberGateEvents.push({
+      path: reqPath,
+      chatId: targetChatId,
+      arrivedAtMs,
+      respondedAtMs,
+      respondedAtIso: new Date(respondedAtMs).toISOString(),
+      bindingPresentAtArrival,
+      bindingPresentBeforeResponse,
+      opStateAtArrival,
+      opStateBeforeResponse,
+    });
 
-  const boundSnapshot = await pollUntil(
-    () => {
-      const state = readPluginState(stateFile);
-      const op = state?.groupCreations?.find(item => item.id === createReq.query?.uuid);
-      const binding = state?.bindings?.find(b => b.chatId === chat2Id && b.agentId === agent2.id);
-      return op?.state === "bound" && binding ? { op, binding } : null;
-    },
-    { timeoutMs: 20_000, label: "F6 group creation bound in state.json" },
-  );
+    const allMembers = fakeLark.getByChatId(targetChatId)?.chat?.members ?? [];
+    const pageSizeRaw = Number(query?.page_size ?? "100");
+    const pageSize = Number.isFinite(pageSizeRaw) && pageSizeRaw > 0 ? Math.min(pageSizeRaw, 100) : 100;
+    const pageToken = query?.page_token;
+    const offset = pageToken && /^\d+$/.test(String(pageToken)) ? Number(pageToken) : 0;
+    const items = allMembers.slice(offset, offset + pageSize);
+    const nextOffset = offset + items.length;
+    const hasMore = nextOffset < allMembers.length;
+    return {
+      status: 200,
+      body: {
+        code: 0,
+        msg: "ok",
+        data: {
+          items,
+          has_more: hasMore,
+          ...(hasMore ? { page_token: String(nextOffset) } : {}),
+        },
+      },
+    };
+  });
+
+  let createReq;
+  let chat2Id;
+  let memberReq;
+  let boundSnapshot;
+  try {
+    const createBtn = visibleButton(page, "创建飞书群");
+    await createBtn.waitFor({ timeout: 10_000 });
+    await createBtn.click();
+
+    createReq = await fakeLark.waitForRequest(
+      req => req.seq > beforeSeq && req.routeKey === "POST /open-apis/im/v1/chats" && req.responseStatus === 200,
+      20_000,
+    );
+    chat2Id = createReq.responseSummary?.data?.chat_id;
+    assert(typeof chat2Id === "string" && chat2Id.length > 0, "create chat response missing chat_id");
+
+    const expectedMemberPath = "/open-apis/im/v1/chats/" + encodeURIComponent(chat2Id) + "/members";
+    memberReq = await fakeLark.waitForRequest(
+      req =>
+        req.seq > createReq.seq &&
+        req.routeKey === "GET /open-apis/im/v1/chats/:chat_id/members" &&
+        req.path === expectedMemberPath &&
+        req.responseStatus === 200,
+      20_000,
+    );
+
+    boundSnapshot = await pollUntil(
+      () => {
+        const state = readPluginState(stateFile);
+        const op = state?.groupCreations?.find(item => item.id === createReq.query?.uuid);
+        const binding = state?.bindings?.find(b => b.chatId === chat2Id && b.agentId === agent2.id);
+        return op?.state === "bound" && binding ? { op, binding } : null;
+      },
+      { timeoutMs: 20_000, label: "F6 group creation bound in state.json" },
+    );
+  } finally {
+    fakeLark.setHandler("GET /open-apis/im/v1/chats/:chat_id/members", null);
+  }
+
+  const memberPathMatch = /^\/open-apis\/im\/v1\/chats\/([^/]+)\/members$/.exec(memberReq.path ?? "");
+  const observedMemberChatId = memberPathMatch ? decodeURIComponent(memberPathMatch[1]) : null;
+  const gateEvent = memberGateEvents.find(item => item.path === memberReq.path) ?? null;
 
   await visibleText(page, "已绑定 · 2 / 500").waitFor({ timeout: 15_000 });
   await visibleText(page, expectedName).waitFor({ timeout: 15_000 });
@@ -149,14 +251,20 @@ export async function runGroupCreateScenario(session, ctx) {
   ]);
   const agent2Turn = inspectTurnFromEntries(agent2Entries, inboundMessageId);
   const agent1HasToken = agent1Entries.some(e => e.item?.type === "user_message" && (e.item.text ?? "").includes(uniqueToken));
+  const daemonReceipt = await pollUntil(
+    () => {
+      const receipt = readDaemonReceipt(session.home, agent2.id, inboundMessageId);
+      return receipt.present && receipt.state === "completed" ? receipt : null;
+    },
+    { timeoutMs: 10_000, label: "daemon completion receipt for agent 2 turn" },
+  );
 
   const chat2Obs = fakeLark.getByChatId(chat2Id);
   const formalCard = chat2Obs.messages.find(m => m.uuid === formalUuid && m.messageId === job2.reply.messageId);
   assert(formalCard, "missing formal reply card in new group " + chat2Id);
   const formalCardMarkdown = extractCardMarkdown(formalCard.card);
   const formalCardTextMatchesJob =
-    formalCardMarkdown.trim() === job2.reply.text.trim() ||
-    formalCardMarkdown.includes(job2.reply.text.trim().slice(0, 120));
+    normalizeReplyText(formalCardMarkdown) === normalizeReplyText(job2.reply.text);
 
   const evidence = {
     agent1Id: agent1.id,
@@ -179,9 +287,17 @@ export async function runGroupCreateScenario(session, ctx) {
     },
     memberLookupRequest: {
       seq: memberReq.seq,
+      path: memberReq.path,
       authValid: memberReq.auth?.valid === true,
-      chatId: chat2Id,
+      chatId: observedMemberChatId,
       memberIdType: memberReq.query?.member_id_type ?? null,
+      arrivedAtMs: gateEvent?.arrivedAtMs ?? null,
+      respondedAtMs: gateEvent?.respondedAtMs ?? null,
+      respondedAtIso: gateEvent?.respondedAtIso ?? null,
+      bindingPresentAtArrival: gateEvent?.bindingPresentAtArrival ?? null,
+      bindingPresentBeforeResponse: gateEvent?.bindingPresentBeforeResponse ?? null,
+      opStateAtArrival: gateEvent?.opStateAtArrival ?? null,
+      opStateBeforeResponse: gateEvent?.opStateBeforeResponse ?? null,
     },
     operationRecord: boundSnapshot.op,
     binding: boundSnapshot.binding,
@@ -197,7 +313,10 @@ export async function runGroupCreateScenario(session, ctx) {
         agent2Turn.userMatches.length === 1 && agent2Turn.userMatches[0].text.includes(uniqueToken),
       agent1HasUserMessage: agent1HasToken,
       jobAgentId: job2.agentId,
+      daemonReceipt,
       formalCardMessageId: formalCard.messageId,
+      jobReplyText: job2.reply.text,
+      formalCardMarkdown,
       formalCardTextMatchesJob,
     },
   };
