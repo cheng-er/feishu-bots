@@ -72,7 +72,7 @@ interface ClientLike {
         params: { receive_id_type: "chat_id" };
         data: {
           receive_id: string;
-          msg_type: "interactive";
+          msg_type: "interactive" | "text";
           content: string;
           uuid: string;
           [F7_REQUEST_GUARD]?: () => boolean;
@@ -728,6 +728,18 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     const client = options?.silent ? this.#status() : this.#client;
     try {
       const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
+      return classify(result, false, now);
+    } catch (error) {
+      return classify(error, true, now);
+    }
+  }
+
+  /** Sends one plain text message through the silent client with the same chat, uuid and result classification as sendCard. */
+  async sendText(chatId: string, text: string, uuid: string): Promise<SendResult> {
+    const data = { receive_id: chatId, msg_type: "text" as const, content: JSON.stringify({ text }), uuid };
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#status().im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
       return classify(result, false, now);
     } catch (error) {
       return classify(error, true, now);

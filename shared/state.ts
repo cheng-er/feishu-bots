@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { errorCodes } from "./errors.ts";
+import { G_TRANSFER_RECORD_LIMIT, GTransferRecordSchema } from "./g-transfer.ts";
 
 const id = z.string().min(1).max(128);
 const isoTime = z.string().min(1).max(40);
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
+export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
 
 export const BindingSchema = z
   .object({
@@ -13,6 +15,10 @@ export const BindingSchema = z
     boundAt: isoTime,
   })
   .strict();
+
+const StoredBindingSchema = BindingSchema.extend({
+  groupStatusAuthorization: z.object({ appId: AppIdSchema, generation: z.int().positive() }).strict().optional(),
+});
 
 export const ReplySchema = z
   .object({
@@ -117,7 +123,29 @@ export const ApprovalSchema = z
   })
   .strict();
 
-export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
+// G7: one answered status query. Kept apart from the bounded shared seen ring.
+export const GroupStatusReplySchema = z
+  .object({
+    appId: AppIdSchema,
+    messageId: id,
+    repliedAt: isoTime,
+  })
+  .strict();
+// The old App floor and binding tombstones are read during G7 migration.
+export const GroupStatusAppSchema = z
+  .object({
+    appId: AppIdSchema,
+    since: isoTime.nullable(),
+  })
+  .strict();
+export const GroupStatusBindingKeySchema = z
+  .object({
+    chatId: id,
+    agentId: id,
+    ownerOpenId: id,
+    boundAt: isoTime,
+  })
+  .strict();
 const f6Time = z.iso.datetime();
 const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
@@ -287,7 +315,7 @@ const bindingLimit = 500;
 export const PluginStateSchema = z
   .object({
     version: z.literal(1),
-    bindings: z.array(BindingSchema).max(bindingLimit),
+    bindings: z.array(StoredBindingSchema).max(bindingLimit),
     seen: z.array(id).max(1000),
     jobs: z.array(JobSchema).max(200),
     pairings: z.array(PairingSchema).max(50).default([]),
@@ -301,6 +329,17 @@ export const PluginStateSchema = z
     gCardData: z.array(GCardDataSchema).max(200).optional(),
     gCardPins: z.array(GCardPinSchema).max(200).optional(),
     gCardSends: z.array(GCardSendSchema).max(200).optional(),
+    // G3: transfer requests. Optional (not defaulted) so legacy states parse to their
+    // existing shape; consumers treat an absent field as an empty list.
+    gTransferRequests: z.array(GTransferRecordSchema).max(G_TRANSFER_RECORD_LIMIT).optional(),
+    // Optional so older v1 files load unchanged; readers use `?? []`.
+    groupStatusReplies: z.array(GroupStatusReplySchema).max(200).optional(),
+    // Legacy fields stay readable for the one-time migration.
+    groupStatusApp: GroupStatusAppSchema.optional(),
+    groupStatusRevoked: z.array(GroupStatusBindingKeySchema).max(500).optional(),
+    groupStatusAppCleared: z.boolean().optional(),
+    groupStatusAppAnchor: AppIdSchema.optional(),
+    groupStatusAuthorizationGeneration: z.int().nonnegative().optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -319,6 +358,10 @@ export const PluginStateSchema = z
       "gCardData", ctx);
     unique(state.gCardPins ?? [], pin => pin.messageId, "gCardPins", ctx);
     unique(state.gCardSends ?? [], send => send.uuid, "gCardSends", ctx);
+    unique(state.groupStatusReplies ?? [], entry => JSON.stringify([entry.appId, entry.messageId]),
+      "groupStatusReplies", ctx);
+    unique(state.groupStatusRevoked ?? [],
+      entry => JSON.stringify([entry.chatId, entry.agentId, entry.ownerOpenId, entry.boundAt]), "groupStatusRevoked", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -337,7 +380,7 @@ export const PluginStateSchema = z
     }
   });
 
-export type Binding = z.infer<typeof BindingSchema>;
+export type Binding = z.infer<typeof StoredBindingSchema>;
 export type Reply = z.infer<typeof ReplySchema>;
 export type Job = z.infer<typeof JobSchema>;
 export type CardView = z.infer<typeof CardViewSchema>;
@@ -355,6 +398,9 @@ export type GCardInstance = z.infer<typeof GCardInstanceSchema>;
 export type GCardData = z.infer<typeof GCardDataSchema>;
 export type GCardPin = z.infer<typeof GCardPinSchema>;
 export type GCardSend = z.infer<typeof GCardSendSchema>;
+export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
+export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
+export type GroupStatusBindingKey = z.infer<typeof GroupStatusBindingKeySchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
@@ -362,5 +408,7 @@ export function emptyState(): PluginState {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
     gCardInstances: [], gCardData: [], gCardPins: [], gCardSends: [],
+    gTransferRequests: [],
+    groupStatusReplies: [],
   };
 }

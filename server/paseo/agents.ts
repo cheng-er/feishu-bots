@@ -108,6 +108,12 @@ export interface AgentPort {
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
   send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
+  // G3: hands a prompt to another agent on this host. Omitting activeTurnBehavior is
+  // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
+  // beforeSend runs synchronously at the dispatch boundary; false means no request.
+  transfer?(agentId: string, text: string, requestKey: string, sourceAgentId: string,
+    beforeSend: () => boolean, signal?: AbortSignal, onRefusal?: (reason: string) => void):
+    Promise<"accepted" | "duplicate" | "uncertain" | "rejected" | "cancelled_before_send">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
   permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
@@ -211,6 +217,29 @@ export function createAgentPort(conn: {
         return "accepted";
       } catch (error) {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
+      }
+    },
+    async transfer(id, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal) {
+      // The guard and the SDK request stay in one synchronous block: no await between
+      // the final session/binding/cancel check and the dispatch.
+      if (signal?.aborted || !beforeSend()) return "cancelled_before_send";
+      try {
+        // No activeTurnBehavior: the host queues behind the target's current turn and approval.
+        await within(ref(id).send(text, { messageId: requestKey, sourceAgentId }), timeout, signal);
+        return "accepted";
+      } catch (error) {
+        if (!(error instanceof Error) || error.constructor !== Error || isConnectionError(error)) {
+          return "uncertain";
+        }
+        if (error.message === "agent_request_key_conflict") return "duplicate";
+        // SDK 0.16.2 drops the response envelope and throws a plain Error.
+        // Match only known refusals and the SDK's accepted=false default.
+        // Other messages, including agent_request_outcome_unknown, stay uncertain.
+        if (["agent_archived", "sendAgentMessage rejected"].includes(error.message)) {
+          onRefusal?.(error.message);
+          return "rejected";
+        }
+        return "uncertain";
       }
     },
     async progress(id, after, requestKey, signal) {
