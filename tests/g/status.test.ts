@@ -331,6 +331,26 @@ test("G7-R06 the newest delivered reply without a time is unknown, not an older 
   assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
 });
 
+test("G7-R06b (Q04) the latest delivered time wins over creation order", async () => {
+  const state = stateWith(draft => {
+    draft.jobs.push(sentJob("old", "chat", "2026-01-01T09:15:00.000Z", "2026-01-01T08:00:00.000Z"));
+    draft.jobs.push(sentJob("new", "chat", "2026-01-01T09:05:00.000Z", "2026-01-01T09:00:00.000Z"));
+  });
+  const f = fixture(() => ({ state: () => state }));
+  await f.run();
+  assert.match(f.outbox[0].text, /^Last confirmed reply: 09:15$/m);
+});
+
+test("G7-R06c a delivered reply without a final time keeps the answer unknown", async () => {
+  const state = stateWith(draft => {
+    draft.jobs.push(sentJob("old", "chat", null, "2026-01-01T08:00:00.000Z"));
+    draft.jobs.push(sentJob("new", "chat", "2026-01-01T09:05:00.000Z", "2026-01-01T09:00:00.000Z"));
+  });
+  const f = fixture(() => ({ state: () => state }));
+  await f.run();
+  assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
+});
+
 test("G7-R03c the scope matcher requires app, generation, signal and the bound identity", () => {
   const signal = new AbortController().signal;
   const scope: GroupStatusScope = {

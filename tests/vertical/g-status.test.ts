@@ -107,13 +107,16 @@ async function fixture(t: TestContext, options: {
   let monotonic = 0;
   const sent: MessageSend[] = [];
   const deps = captureDeps(lark.deps, lark, sent, options.sending ?? {});
-  const runtime = createRuntime({
-    home, root, clock, timeZone: "UTC",
-    monotonic: () => monotonic,
-    feishu: deps,
-    connect: async () => paseo,
-    channel: cred => new FeishuChannel(cred, deps),
-  });
+  function spawn() {
+    return createRuntime({
+      home, root, clock, timeZone: "UTC",
+      monotonic: () => monotonic,
+      feishu: deps,
+      connect: async () => paseo,
+      channel: cred => new FeishuChannel(cred, deps),
+    });
+  }
+  const runtime = spawn();
   t.after(async () => { await runtime.stop(); await rm(home, { recursive: true, force: true }); });
   await runtime.start();
   async function until(condition: () => boolean, label = "condition") {
@@ -128,7 +131,7 @@ async function fixture(t: TestContext, options: {
   const summaryTexts = () => sent.map(item => item.text);
   async function settle() { await tick(); await tick(); await tick(); }
   return {
-    clock, lark, paseo, store, file, runtime, until, settle, sent,
+    clock, lark, paseo, store, file, root, runtime, until, settle, sent, spawn,
     summaries, summaryTexts, replies,
     setMonotonic(value: number) { monotonic = value; },
     async emit(raw = event("in", "@_bot hello")) { assert.deepEqual(await lark.emit(raw), { acked: true }); },
@@ -362,6 +365,55 @@ test("G7-R02b a new status after an app switch is denied until the group is rebo
   f.setMonotonic(60_000);
   await f.emit(statusEvent("r02b-rebound"));
   await f.until(() => f.sent.length === 1, "summary after rebind");
+});
+
+test("G7-R02c (Q05) a denied status spends neither the rate window nor a refresh", async t => {
+  const f = await fixture(t);
+  f.clock.advance(1000);
+  await f.runtime.credentials.save({ appId: "cli_0000000000000003", appSecret: "example" });
+  await f.until(() => f.runtime.status().state === "running", "app restart");
+  const snapshot = t.mock.method(f.paseo, "snapshot");
+  f.setMonotonic(1000);
+  await f.emit(statusEvent("q05-old"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.equal(snapshot.mock.callCount(), 0);
+  f.clock.advance(1000);
+  const { pairCode } = await f.runtime.pairing.create("agent");
+  await f.emit(event("q05-rebind", pairCode));
+  f.setMonotonic(2000);
+  await f.emit(statusEvent("q05-new"));
+  await f.until(() => f.sent.length === 1, "summary after rebind within the window");
+});
+
+test("G7-R02d (Q01) an offline app change revokes the persisted anchor", async t => {
+  const f = await fixture(t);
+  await f.emit(statusEvent("q01-first"));
+  await f.until(() => f.sent.length === 1, "initial summary");
+  await f.runtime.stop();
+  await writeAppSecret(f.root, { appId: "cli_0000000000000003", appSecret: "example" });
+  await f.runtime.start();
+  await f.until(() => f.runtime.status().state === "running", "restart");
+  f.setMonotonic(20_000);
+  await f.emit(statusEvent("q01-second"));
+  await f.settle();
+  assert.equal(f.sent.length, 1);
+});
+
+test("G7-R02e (Q02) a persisted clear flag revokes after a fresh runtime saves", async t => {
+  const f = await fixture(t);
+  await f.emit(statusEvent("q02-first"));
+  await f.until(() => f.sent.length === 1, "initial summary");
+  await f.runtime.credentials.clear();
+  await f.runtime.stop();
+  const next = f.spawn();
+  t.after(() => next.stop());
+  await next.credentials.save({ appId: "cli_0000000000000002", appSecret: "example" });
+  await f.until(() => next.status().state === "running", "saved runtime");
+  f.setMonotonic(20_000);
+  await f.emit(statusEvent("q02-second"));
+  await f.settle();
+  assert.equal(f.sent.length, 1);
 });
 
 test("G7-R03 a summary for a removed binding is dropped", async t => {

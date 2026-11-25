@@ -126,11 +126,20 @@ export const GroupStatusReplySchema = z
     repliedAt: isoTime,
   })
   .strict();
-// G7: the app the current bindings were last authorized under. A changed app blocks older bindings.
+// G7: the app the current bindings were last authorized under. Deprecated by the App anchor below; kept for load compatibility.
 export const GroupStatusAppSchema = z
   .object({
     appId: AppIdSchema,
     since: isoTime.nullable(),
+  })
+  .strict();
+// G7: one binding identity whose status authorization was revoked by an app change or a persistent clear.
+export const GroupStatusBindingKeySchema = z
+  .object({
+    chatId: id,
+    agentId: id,
+    ownerOpenId: id,
+    boundAt: isoTime,
   })
   .strict();
 const f6Time = z.iso.datetime();
@@ -227,7 +236,12 @@ export const PluginStateSchema = z
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
     // Optional so older v1 files load unchanged; readers use `?? []`.
     groupStatusReplies: z.array(GroupStatusReplySchema).max(200).optional(),
+    // Legacy rework-1 floor; ignored by the App anchor.
     groupStatusApp: GroupStatusAppSchema.optional(),
+    // G7: persistent app identity and the bindings revoked by its last change or clear.
+    groupStatusAppAnchor: AppIdSchema.optional(),
+    groupStatusRevoked: z.array(GroupStatusBindingKeySchema).max(500).optional(),
+    groupStatusAppCleared: z.boolean().optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -240,6 +254,8 @@ export const PluginStateSchema = z
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
     unique(state.groupStatusReplies ?? [], entry => JSON.stringify([entry.appId, entry.messageId]),
       "groupStatusReplies", ctx);
+    unique(state.groupStatusRevoked ?? [],
+      entry => JSON.stringify([entry.chatId, entry.agentId, entry.ownerOpenId, entry.boundAt]), "groupStatusRevoked", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -273,6 +289,7 @@ export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
 export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
 export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
+export type GroupStatusBindingKey = z.infer<typeof GroupStatusBindingKeySchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {

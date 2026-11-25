@@ -1,6 +1,6 @@
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
-import type { Approval, Binding, GroupStatusReply, Job, PluginState } from "../../shared/state.ts";
+import type { Approval, Binding, GroupStatusBindingKey, GroupStatusReply, Job, PluginState } from "../../shared/state.ts";
 import { cardTime } from "../core/status-card.ts";
 import type { SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -88,6 +88,32 @@ export function matchesGroupStatusScope(scope: GroupStatusScope, live: GroupStat
     live.binding.ownerOpenId === scope.ownerOpenId && live.binding.boundAt === scope.boundAt;
 }
 
+export type GroupStatusAuth = "allowed" | "migrate" | "denied";
+
+function sameBindingKey(row: GroupStatusBindingKey, binding: Pick<Binding, "chatId" | "agentId" | "ownerOpenId" | "boundAt">) {
+  return row.chatId === binding.chatId && row.agentId === binding.agentId &&
+    row.ownerOpenId === binding.ownerOpenId && row.boundAt === binding.boundAt;
+}
+
+export function groupStatusBindingKey(binding: Pick<Binding, "chatId" | "agentId" | "ownerOpenId" | "boundAt">):
+  GroupStatusBindingKey {
+  return { chatId: binding.chatId, agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
+}
+
+export function isGroupStatusRevoked(revoked: readonly GroupStatusBindingKey[],
+  binding: Pick<Binding, "chatId" | "agentId" | "ownerOpenId" | "boundAt">): boolean {
+  return revoked.some(row => sameBindingKey(row, binding));
+}
+
+// Exact app and binding identity, never a time ordering: no anchor means the first run migrates.
+export function groupStatusAuth(state: PluginState, appId: string, binding: Binding): GroupStatusAuth {
+  if (state.groupStatusAppCleared === true) return "denied";
+  const anchor = state.groupStatusAppAnchor;
+  if (anchor === undefined) return "migrate";
+  if (anchor !== appId) return "denied";
+  return isGroupStatusRevoked(state.groupStatusRevoked ?? [], binding) ? "denied" : "allowed";
+}
+
 export function hasGroupStatusReply(replies: readonly GroupStatusReply[], appId: string, messageId: string,
   now: string): boolean {
   const at = millis(now);
@@ -166,15 +192,25 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
   let approvals = 0;
   let sending = 0;
   let pending = 0;
-  let latestSent: Job | null = null;
+  let delivered = false;
+  let lastAt: string | null = null;
+  let lastMs = -Infinity;
+  let missingTime = false;
   let active: Job | null = null;
   for (const job of state.jobs) {
     if (job.chatId !== chatId) continue;
     if (job.dispatch === "pending" || job.dispatch === "sending") pending += 1;
     if (job.reply?.state === "pending") sending += 1;
-    if (job.reply?.state === "sent" && (latestSent === null || newer(job.createdAt, latestSent.createdAt) ||
-        (job.createdAt === latestSent.createdAt && job.id > latestSent.id))) {
-      latestSent = job;
+    if (job.reply?.state === "sent") {
+      delivered = true;
+      const at = job.card?.shown?.endedAt ?? null;
+      const atMs = at === null ? NaN : millis(at);
+      if (Number.isFinite(atMs)) {
+        if (atMs > lastMs) { lastMs = atMs; lastAt = at; }
+      } else {
+        // No final time: it may have been delivered after the latest known time.
+        missingTime = true;
+      }
     }
     if (job.dispatch === "sent" && job.reply === null && (active === null || newer(job.createdAt, active.createdAt))) {
       active = job;
@@ -183,10 +219,9 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
   for (const approval of state.approvals) {
     if (approval.chatId === chatId && ACTIVE_APPROVAL_STATES.has(approval.state)) approvals += 1;
   }
-  // reply has no confirmedAt field; only the newest delivered reply's final status-card update is evidence.
-  const endedAt = latestSent?.card?.shown?.endedAt ?? null;
-  const lastReply: GroupStatusLastReply = latestSent === null ? { kind: "never" } :
-    endedAt !== null && Number.isFinite(millis(endedAt)) ? { kind: "at", at: endedAt } : { kind: "unknown" };
+  // reply has no confirmedAt field; the greatest final status-card time is the only delivery evidence.
+  const lastReply: GroupStatusLastReply = !delivered ? { kind: "never" } :
+    missingTime || lastAt === null ? { kind: "unknown" } : { kind: "at", at: lastAt };
   return { approvals, sending, pending, lastReply, activeStartedAt: active?.createdAt ?? null };
 }
 
