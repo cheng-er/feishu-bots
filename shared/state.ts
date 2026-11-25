@@ -184,6 +184,93 @@ export const GroupCreationSchema = z
     }
   });
 
+// G4: one declared view snapshot delivered by external card data.
+const gAlias = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+const gTemplateId = z.string().regex(/^[a-z][a-z0-9-]{0,23}[.][a-z][a-z0-9-]{0,23}$/);
+const gToken = z.string().regex(/^[0-9a-f]{32}$/);
+
+export const GCardViewDataSchema = z
+  .object({
+    key: gAlias,
+    sections: z.array(z.object({ key: gAlias, items: z.array(z.string().max(500)).min(1).max(5) }).strict())
+      .min(1).max(5),
+  })
+  .strict();
+
+// G4: one card message per app, binding generation, template and business key.
+export const GCardInstanceSchema = z
+  .object({
+    appId: AppIdSchema,
+    templateId: gTemplateId,
+    instanceKey: gAlias,
+    agentId: id,
+    chatId: id,
+    boundAt: isoTime,
+    ownerOpenId: id,
+    messageId: id.nullable(),
+    revision: z.number().int().min(0),
+    contentVersion: z.number().int().min(0),
+    view: gAlias,
+    views: z.array(GCardViewDataSchema).max(5),
+    hash: sha256Hex.nullable(),
+    terminal: z.boolean(),
+    token: gToken,
+    lastAction: z.object({ id: gAlias, at: isoTime }).strict().nullable(),
+    pin: z.enum(["none", "pinned", "unconfirmed"]),
+    manualUnpinVersion: z.number().int().min(0).nullable(),
+    patch: z.enum(["ok", "rejected", "unconfirmed"]),
+    notice: z.object({ reason: z.enum(["cardOutdated", "pinUncertain"]), version: z.number().int().min(0) }).strict().nullable(),
+    updatedAt: isoTime,
+  })
+  .strict();
+
+// G4: latest approved external data, kept even before the bound person opens a card.
+export const GCardDataSchema = z
+  .object({
+    appId: AppIdSchema,
+    templateId: gTemplateId,
+    instanceKey: gAlias,
+    agentId: id,
+    chatId: id,
+    boundAt: isoTime,
+    revision: z.number().int().min(1),
+    terminal: z.boolean(),
+    views: z.array(GCardViewDataSchema).min(1).max(5),
+    expiresAt: isoTime,
+    updatedAt: isoTime,
+  })
+  .strict();
+
+// G4: pins this plugin created for its own confirmed instances.
+export const GCardPinSchema = z
+  .object({
+    appId: AppIdSchema,
+    templateId: gTemplateId,
+    agentId: id,
+    chatId: id,
+    boundAt: isoTime,
+    messageId: id,
+    at: isoTime,
+  })
+  .strict();
+
+// G4: send intent recorded before the Feishu call so an explicit retry reuses the UUID.
+export const GCardSendSchema = z
+  .object({
+    appId: AppIdSchema,
+    templateId: gTemplateId,
+    instanceKey: gAlias,
+    agentId: id,
+    chatId: id,
+    boundAt: isoTime,
+    ownerOpenId: id,
+    revision: z.number().int().min(1),
+    uuid: z.string().regex(/^g4:[0-9a-f]{40}$/),
+    token: gToken,
+    at: isoTime,
+  })
+  .strict();
+
 function unique<T>(items: T[], key: (item: T) => string, path: string, ctx: z.RefinementCtx) {
   const keys = new Set<string>();
   for (const item of items) {
@@ -210,6 +297,10 @@ export const PluginStateSchema = z
     verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
     feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
+    gCardInstances: z.array(GCardInstanceSchema).max(200).optional(),
+    gCardData: z.array(GCardDataSchema).max(200).optional(),
+    gCardPins: z.array(GCardPinSchema).max(200).optional(),
+    gCardSends: z.array(GCardSendSchema).max(200).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -220,6 +311,14 @@ export const PluginStateSchema = z
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
     unique(state.approvals, a => a.id, "approvals", ctx);
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
+    unique(state.gCardInstances ?? [],
+      card => JSON.stringify([card.appId, card.agentId, card.chatId, card.boundAt, card.templateId, card.instanceKey]),
+      "gCardInstances", ctx);
+    unique(state.gCardData ?? [],
+      card => JSON.stringify([card.appId, card.agentId, card.chatId, card.boundAt, card.templateId, card.instanceKey]),
+      "gCardData", ctx);
+    unique(state.gCardPins ?? [], pin => pin.messageId, "gCardPins", ctx);
+    unique(state.gCardSends ?? [], send => send.uuid, "gCardSends", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -251,11 +350,17 @@ export type VerifiedFeishuIdentity = z.infer<typeof VerifiedFeishuIdentitySchema
 export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSchema>;
 export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
+export type GCardViewData = z.infer<typeof GCardViewDataSchema>;
+export type GCardInstance = z.infer<typeof GCardInstanceSchema>;
+export type GCardData = z.infer<typeof GCardDataSchema>;
+export type GCardPin = z.infer<typeof GCardPinSchema>;
+export type GCardSend = z.infer<typeof GCardSendSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
   return {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
+    gCardInstances: [], gCardData: [], gCardPins: [], gCardSends: [],
   };
 }

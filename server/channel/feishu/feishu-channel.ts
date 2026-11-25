@@ -14,8 +14,10 @@ import type {
   SendResult,
 } from "../../core/types.ts";
 import type { ErrorCode } from "../../../shared/errors.ts";
+import { G_CARD_PIN_PAGE_LIMIT } from "../../../shared/g-cards.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
+import type { GCardPinList } from "../../extensions/port.ts";
 import { cardActionHandler } from "./card-action.ts";
 import { readF8Origin, validateF8Credentials, validateF8SocketUrl } from "./f8-origin.ts";
 import { normalizeEvent, normalizeMembership } from "./normalize.ts";
@@ -85,6 +87,13 @@ interface ClientLike {
       create(options: {
         data: { image_type: "message"; image: Buffer };
       }): Promise<unknown>;
+    };
+    pin?: {
+      create?(options: { data: { message_id: string } }): Promise<unknown>;
+      list?(options: {
+        params: { chat_id: string; page_size: number; page_token?: string };
+      }): Promise<unknown>;
+      delete?(options: { path: { message_id: string } }): Promise<unknown>;
     };
   } };
   cardkit: { v1: {
@@ -361,6 +370,18 @@ function cardkitFailure(error: unknown, now: () => number): CardkitResult {
   } catch {
     return { kind: "unknown" };
   }
+}
+
+function classifyPinFailure(error: unknown, now: () => number): GCardPinList {
+  const limited = rateLimitResult(error, now);
+  if (limited?.kind === "rate_limited") return limited;
+  try {
+    const { code } = responseBody(error).body;
+    if (typeof code === "number" && code !== 0) return { kind: "rejected", code: `FEISHU_${code}` };
+  } catch {
+    return { kind: "unknown" };
+  }
+  return { kind: "unknown" };
 }
 
 async function closeSocket(socket: WSClientLike) {
@@ -774,6 +795,72 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
       return classify(result, false, now, messageId);
     } catch (error) {
       return rateLimitResult(error, now) ?? { kind: "unknown" };
+    }
+  }
+
+  /** Lists every pin in the chat in order; an incomplete or malformed page list fails closed. */
+  async listPins(chatId: string): Promise<GCardPinList> {
+    const now = this.#deps.now ?? Date.now;
+    const api = this.#status().im.v1.pin;
+    if (!api?.list) return { kind: "unknown" };
+    const messageIds: string[] = [];
+    const seenTokens = new Set<string>();
+    let pageToken: string | undefined;
+    for (let page = 0; page < G_CARD_PIN_PAGE_LIMIT; page++) {
+      const params: { chat_id: string; page_size: number; page_token?: string } = {
+        chat_id: chatId,
+        page_size: 50,
+      };
+      if (pageToken !== undefined) params.page_token = pageToken;
+      let raw: unknown;
+      try {
+        raw = await api.list({ params });
+      } catch (error) {
+        return classifyPinFailure(error, now);
+      }
+      const limited = rateLimitResult(raw, now);
+      if (limited?.kind === "rate_limited") return limited;
+      const body = fields(raw);
+      const code = body.code;
+      if (typeof code === "number" && code !== 0) {
+        return { kind: "rejected", code: `FEISHU_${code}` };
+      }
+      const data = fields(body.data);
+      const items = data.items;
+      if (!Array.isArray(items) || typeof data.has_more !== "boolean") return { kind: "unknown" };
+      for (const item of items) {
+        const messageId = fields(item).message_id;
+        if (typeof messageId !== "string" || messageId.length === 0) return { kind: "unknown" };
+        messageIds.push(messageId);
+      }
+      if (!data.has_more) return { kind: "ok", messageIds };
+      const token = data.page_token;
+      if (typeof token !== "string" || token.length === 0 || seenTokens.has(token)) return { kind: "unknown" };
+      seenTokens.add(token);
+      pageToken = token;
+    }
+    return { kind: "unknown" };
+  }
+
+  async pinMessage(messageId: string): Promise<CardkitResult> {
+    const now = this.#deps.now ?? Date.now;
+    const api = this.#status().im.v1.pin;
+    if (!api?.create) return { kind: "unknown" };
+    try {
+      return classifyCardkit(await api.create({ data: { message_id: messageId } }), false, now);
+    } catch (error) {
+      return cardkitFailure(error, now);
+    }
+  }
+
+  async unpinMessage(messageId: string): Promise<CardkitResult> {
+    const now = this.#deps.now ?? Date.now;
+    const api = this.#status().im.v1.pin;
+    if (!api?.delete) return { kind: "unknown" };
+    try {
+      return classifyCardkit(await api.delete({ path: { message_id: messageId } }), false, now);
+    } catch (error) {
+      return cardkitFailure(error, now);
     }
   }
 

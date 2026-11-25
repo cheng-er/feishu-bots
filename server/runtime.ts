@@ -26,6 +26,9 @@ import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
+import { createExtensions } from "./extensions/index.ts";
+import type { GCardCommandMatch } from "./extensions/cards.ts";
+import type { GCardDataEvent, GCardEventOutcome } from "../shared/g-cards.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -87,6 +90,7 @@ export function createRuntime(deps: Dependencies) {
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
+  let extensions: ReturnType<typeof createExtensions> | undefined;
   const f6 = createF6Controller({
     clock,
     runtimeState: () => state,
@@ -115,7 +119,12 @@ export function createRuntime(deps: Dependencies) {
 
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
     try {
-      if (!live || generation !== token || !approvalLane) {
+      if (!live || generation !== token) {
+        return { toast: { type: "error", content: texts().approvalStale } };
+      }
+      const extension = extensions ? await extensions.action(action, channelAppId ?? null) : null;
+      if (extension !== null) return extension;
+      if (!approvalLane) {
         return { toast: { type: "error", content: texts().approvalStale } };
       }
       const verdict = core.judgeAction(store.get(), action);
@@ -377,6 +386,7 @@ export function createRuntime(deps: Dependencies) {
     let agent: string | undefined;
     let outcome: Outcome | undefined;
     let hint = false;
+    let command: GCardCommandMatch | undefined;
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
@@ -397,6 +407,15 @@ export function createRuntime(deps: Dependencies) {
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
+      // A bound operator command opens a declared G4 card instead of creating a Paseo job.
+      const binding = draft.bindings.find(row => row.chatId === message.chatId);
+      if (binding && extensions) {
+        const matched = extensions.matchCommand({ text: message.text, appId, binding });
+        if (matched) {
+          command = matched;
+          return;
+        }
+      }
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
       agent = route.agentId;
@@ -406,6 +425,9 @@ export function createRuntime(deps: Dependencies) {
       }
       draft.jobs.push(core.createJob(message, agent, now));
     });
+    if (command && token === generation) {
+      void extensions?.openCommand(command, session.signal).catch(() => logDiagnostic("INTERNAL", { operation: "g4.command" }));
+    }
     if (agent && token === generation) {
       schedule(agent);
       statusLane?.kick(m.messageId);
@@ -588,6 +610,19 @@ export function createRuntime(deps: Dependencies) {
       if (generation !== token) return;
       channel = source;
       channelAppId = cred.appId;
+      const cardExtensions = createExtensions({
+        root: deps.root,
+        store: () => store,
+        readSession: readF7Session,
+        texts,
+        clock,
+        nowMs: () => performance.now(),
+        random,
+        log: logDiagnostic,
+      });
+      extensions = cardExtensions;
+      await cardExtensions.start(session.signal);
+      if (generation !== token) return;
       groups = chatNames(source, clock);
       accepting = true;
       notices = createNotices(source, clock, () => live && token === generation, texts);
@@ -729,12 +764,14 @@ export function createRuntime(deps: Dependencies) {
     previewReader = undefined;
     const pendingApprovals = approvalLane?.stop();
     approvalLane = undefined;
+    const pendingExtensions = extensions?.stop();
+    extensions = undefined;
     progressMap.clear();
     progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingExtensions, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -837,7 +874,13 @@ export function createRuntime(deps: Dependencies) {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose };
+  return {
+    status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose,
+    gCards: {
+      deliver: (event: GCardDataEvent): Promise<GCardEventOutcome> =>
+        extensions ? extensions.deliver(event, session.signal) : Promise.resolve("unavailable"),
+    },
+  };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;

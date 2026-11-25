@@ -41,7 +41,13 @@ function sameFile(first: { dev: bigint; ino: bigint }, second: { dev: bigint; in
   return first.dev === second.dev && first.ino === second.ino;
 }
 
-async function readRegistry(root: string, signal?: AbortSignal) {
+async function readBoundedRegistryFile(
+  root: string,
+  fileName: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | undefined> {
+  if (!/^[a-z0-9.-]{1,64}$/.test(fileName)) throw new Error("Unexpected registry file name");
   if (!isAbsolute(root) || (process.platform === "win32" && !/^(?:\\\\\?\\)?[a-z]:[\\/]/i.test(root))) {
     throw new Error("Registry root must be absolute");
   }
@@ -51,16 +57,16 @@ async function readRegistry(root: string, signal?: AbortSignal) {
   const directory = join(canonicalRoot, "extensions");
   const directoryBefore = await inspectPath(directory, "directory");
   if (!directoryBefore) return;
-  const path = join(directory, "cards.v1.json");
+  const path = join(directory, fileName);
   const fileBefore = await inspectPath(path, "file");
   if (!fileBefore) return;
-  if (fileBefore.size > F7_REGISTRY_MAX_BYTES) throw new Error("Registry exceeds size limit");
+  if (fileBefore.size > BigInt(maxBytes)) throw new Error("Registry exceeds size limit");
 
   signal?.throwIfAborted();
   const handle = await open(path, "r");
   try {
     const opened = await handle.stat({ bigint: true });
-    if (!opened.isFile() || opened.size > F7_REGISTRY_MAX_BYTES || !sameFile(opened, fileBefore)) {
+    if (!opened.isFile() || opened.size > BigInt(maxBytes) || !sameFile(opened, fileBefore)) {
       throw new Error("Unexpected opened registry file");
     }
 
@@ -71,7 +77,7 @@ async function readRegistry(root: string, signal?: AbortSignal) {
       throw new Error("Registry path changed during open");
     }
 
-    const buffer = Buffer.alloc(F7_REGISTRY_MAX_BYTES + 1);
+    const buffer = Buffer.alloc(maxBytes + 1);
     let offset = 0;
     while (offset < buffer.length) {
       signal?.throwIfAborted();
@@ -79,14 +85,28 @@ async function readRegistry(root: string, signal?: AbortSignal) {
       if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    if (offset > F7_REGISTRY_MAX_BYTES) throw new Error("Registry exceeds size limit");
+    if (offset > maxBytes) throw new Error("Registry exceeds size limit");
     return buffer.subarray(0, offset);
   } finally {
     await handle.close();
   }
 }
 
-function parseRegistryJson(json: string): unknown {
+/** Reads one bounded registry file from `<root>/extensions` with the same path checks as the F7 registry. */
+export async function readRegistryFile(
+  root: string,
+  fileName: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | undefined> {
+  return readBoundedRegistryFile(root, fileName, maxBytes, signal);
+}
+
+async function readRegistry(root: string, signal?: AbortSignal) {
+  return readBoundedRegistryFile(root, "cards.v1.json", F7_REGISTRY_MAX_BYTES, signal);
+}
+
+export function parseRegistryJson(json: string): unknown {
   const parsed: unknown = JSON.parse(json);
   const objects: Set<string>[] = [];
   // Native parsing checks syntax first. Scan complete string tokens and object

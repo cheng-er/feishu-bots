@@ -97,6 +97,60 @@ Windows 插件数据目录位于 UNC 网络共享路径时，专用卡片功能�
 }
 ```
 
+## 交互卡片（G4）
+
+交互卡片在 F7 静态卡之外提供独立版本：绑定人发整条命令打开路线图总览或详情，按钮回调先确认再在同群发送详情，外部数据按单调版本原地 PATCH，获准的总览自动置顶。
+
+1. **授权与安装**。操作者审核 `extensions/interactive-cards.v1.json`（与 F7 的 `cards.v1.json`、Gs 的 `capabilities.v1.json` 分开加载），填当前 `appId` 和绑定三元组 `agentId`/`chatId`/`boundAt`。文件上限 64 KiB、32 张模板。写入方式与 F7 相同（临时文件 + 原子替换），替换后重载插件生效。缺文件时命令按普通消息处理，配置出错记 `G_CONFIG_INVALID` 诊断。
+2. **声明字段**。`id` 形如 `coding.roadmap`；`instance` 指定可 PATCH 的业务键与展示视图；`eventCreated` 为 `true` 时外部事件可新建任务卡；`pin` 为 `true` 时授权插件置顶自己的已确认实例；`views` 定义视图标题、栏目和是否显示按钮；`commands` 把整条命令别名映射到视图；`actions` 目前只支持 `detail`（打开同模板的另一个视图）。
+3. **命令**。只有绑定人在本群发送与别名完全一致的整条文字才触发（`扩展后文字` 会去掉首尾空白）。命令不向 Paseo 发提示，也不生成作业。没有数据或数据已过期时只发一条 `cardOutdated` 提示。
+4. **详情按钮**。按钮值包含模板、实例键、视图、内容版本、动作和 32 位 token。回调核对来源消息、群、绑定人、绑定代数、token、版本和动作枚举；先立即 ACK（`cardOpening`），再在同群发送详情。30 秒内的同一动作重放、失效卡、越权和未登记动作都会被拒绝。
+5. **原地更新**。G6 的卡片事件端口向本能力投递 `{ eventId, expiresAt, payload: { templateId, instanceKey, revision, terminal, views } }`。同一 App/绑定代数/模板/业务键始终定位同一 `messageId`；新版本 PATCH 原消息，渲染内容相同则跳过。PATCH 被拒（编辑窗或权限）时提示 `cardOutdated`，下一次显式命令插入替代卡；结果未知只记 `unconfirmed`，下一次命令再对账，不自动重发。
+6. **置顶**。仅 `pin: true` 的总览会置顶，顺序为「列完整置顶清单 → 创建新 Pin → 再列清单确认 → 只删除本插件记录的旧 Pin」。用户手动取消后，同一内容版本不再自动置顶；`pinUncertain` 表示创建或确认失败，此时不删除任何旧 Pin。
+7. **限额与兼容**。每个 App 每群至少间隔 60 秒、全局至少间隔 10 秒发新消息（PATCH 不占新消息间隔）；实例、数据、Pin 记录和发送意图各最多 200 条。新增字段对旧 `state.json` 可选，旧存档可直接加载。Windows 数据目录为 UNC 路径时与 F7 一样关闭扩展卡能力。
+
+合成声明示例（安装时替换为已批准的值）：
+
+```json
+{
+  "version": 1,
+  "cards": [
+    {
+      "id": "coding.roadmap",
+      "appId": "cli_00000000000000a1",
+      "binding": { "agentId": "example-coding", "chatId": "oc_example_coding", "boundAt": "2026-01-01T00:00:00.000Z" },
+      "title": "合成路线图",
+      "instance": { "key": "roadmap", "view": "overview" },
+      "eventCreated": false,
+      "pin": true,
+      "views": [
+        {
+          "key": "overview", "title": "合成路线图总览", "buttons": true,
+          "sections": [
+            { "key": "goal", "label": "目标", "maxItems": 1 },
+            { "key": "progress", "label": "进展", "maxItems": 3 }
+          ]
+        },
+        {
+          "key": "detail", "title": "合成路线图详情", "buttons": false,
+          "sections": [
+            { "key": "goal", "label": "目标", "maxItems": 1 },
+            { "key": "steps", "label": "步骤", "maxItems": 5 }
+          ]
+        }
+      ],
+      "commands": [
+        { "alias": "roadmap", "view": "overview" },
+        { "alias": "roadmap-detail", "view": "detail" }
+      ],
+      "actions": [ { "id": "detail", "kind": "detail", "label": "详情", "view": "detail" } ]
+    }
+  ]
+}
+```
+
+事件由 G6 按操作者声明校验生产者、期限和去重后，经注入端口转给本能力；本能力再次校验 payload、视图引用、期限和单调版本。
+
 ## Development
 
 Use Node.js 24.22.2 and its bundled npm. From this directory:
