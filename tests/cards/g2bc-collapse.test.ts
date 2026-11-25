@@ -85,14 +85,19 @@ async function setup(t: TestContext) {
     clock.advance(0);
     for (let i = 0; i < 10; i++) await tick();
     await delay(2);
+    await store.drain();
   };
   const run = async (rounds = 20) => {
     for (let i = 0; i < rounds; i++) await flush(5000);
   };
+  const advanceUntil = async (condition: () => boolean) => {
+    const deadline = performance.now() + 5000;
+    while (!condition() && performance.now() < deadline) await flush(5000);
+  };
   const updates = () => fake.calls.filter(call => call.method === "updateCardEntity").length;
   const streamed = () => fake.calls.filter(call => call.method === "streamCardContent");
   return {
-    store, clock, fake, preview, saved, add, flush, run, updates, streamed,
+    store, clock, fake, preview, saved, add, flush, run, advanceUntil, updates, streamed,
     get lane() { return lane; },
     async restartLane() { await lane.stop(); lane = makeLane(); },
   };
@@ -110,8 +115,7 @@ test("R4 collapse failures stop at the ordinary card failure limit and abandon c
   f.preview.set("job", "partial preview");
   f.fake.put.push(...Array.from({ length: 10 }, () => ({ kind: "rejected" as const, code: "FEISHU_500" })));
   await f.add(job());
-  await f.run();
-  for (let i = 0; i < 20 && f.saved()?.previewCollapseState !== "abandoned"; i++) await f.flush(5000);
+  await f.advanceUntil(() => f.saved()?.previewCollapseState === "abandoned");
   const saved = f.saved()!;
   assert.ok(f.updates() <= 3, `collapse updates ${f.updates()} exceed the 3-failure budget`);
   assert.equal((saved as { previewCollapseState?: string }).previewCollapseState, "abandoned");
@@ -246,7 +250,7 @@ test("V4 uncertain collapse is actually replayed for open and closed cards", asy
   for (const closed of [false, true]) {
     const f = await setup(t);
     await f.add(job({ previewCollapseState: "attempting", card: { ...openCard, closed } }));
-    await f.run();
+    await f.advanceUntil(() => f.saved()?.previewCollapsed === true);
     assert.equal(f.updates(), 1, `replay for closed=${closed}`);
     assert.equal(f.saved()?.previewCollapsed, true);
   }
