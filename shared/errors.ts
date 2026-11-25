@@ -34,6 +34,11 @@ export const errorCodes = [
   "F7_GROUP_UNVERIFIED",
   "F7_REQUEST_CONFLICT",
   "F7_BUSY",
+  "G_CONFIG_INVALID",
+  "G_INVALID_DATA",
+  "G_NOT_AUTHORIZED",
+  "G_REQUEST_CONFLICT",
+  "G_BUSY",
 ] as const;
 
 export type ErrorCode = (typeof errorCodes)[number];
