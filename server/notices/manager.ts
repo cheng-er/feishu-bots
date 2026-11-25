@@ -16,7 +16,6 @@ import {
 import type { ErrorCode } from "../../shared/errors.ts";
 import {
   GEventProbeSchema,
-  G_EVENT_CLAIM_STALE_MS,
   G_NOTICE_CLAIM_RETRIES,
   G_NOTICE_CLOSE_BUDGET_MS,
   G_NOTICE_EVENT_TYPE,
@@ -39,7 +38,7 @@ import type { SendResult } from "../core/types.ts";
 import { backoff } from "../core/backoff.ts";
 import { renderReply } from "../core/render.ts";
 import { logDiagnostic } from "../diag/log.ts";
-import { adoptClaimedFile, ensureEventInbox, claimEventFile, listClaimedFiles, listEventFiles, NoticeStore,
+import { adoptClaimedFile, ensureEventInbox, claimEventFile, hasRetryClaim, listClaimedFiles, listEventFiles, NoticeStore,
   type ClaimedEvent } from "../store/event-inbox.ts";
 import { enqueueNotice, findEventJournal, findRequest, pruneEventJournal, pruneRequests, settleEvicted,
   type NoticeScope } from "./queue.ts";
@@ -212,6 +211,23 @@ function noticeUuid(item: GNoticeQueueItem): string {
     item.originId])).slice(0, 40);
 }
 
+function eventKeyDigest(key: string): string {
+  if (!key.trimStart().startsWith("[")) return key;
+  try {
+    const parts = JSON.parse(key);
+    if (Array.isArray(parts) && parts.length === 3 && parts.every(value => typeof value === "string")) {
+      return sha256(JSON.stringify(parts));
+    }
+  } catch {
+    // Unrecognized legacy keys still retain their journal entry.
+  }
+  return key;
+}
+
+function findJournal(data: GNoticeData, key: string) {
+  return findEventJournal(data, key) ?? data.events.find(entry => eventKeyDigest(entry.key) === key);
+}
+
 export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   const clock = deps.clock;
   const random = deps.random ?? (() => randomBytes(16).toString("hex"));
@@ -233,6 +249,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   let pollTimer: unknown;
   let wakeTimer: unknown;
   let scanCursor: string | null = null;
+  let claimCursor: string | null = null;
 
   function declaration(): GCapabilitiesV1 | null {
     return deps.declaration ? deps.declaration() : declared;
@@ -324,29 +341,30 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     scheduleWake(Math.max(0, next - now));
   }
 
-  async function migrateLegacyEventKeys() {
-    if (!store) return;
-    const data = store.get();
-    if (data.events.every(entry => /^[0-9a-f]{64}$/.test(entry.key))) return;
-    await store.update(draft => {
-      const seen = new Set<string>();
-      draft.events = draft.events.flatMap(entry => {
-        let key = entry.key;
-        if (!/^[0-9a-f]{64}$/.test(key)) {
-          try {
-            const parsed = JSON.parse(key);
-            if (Array.isArray(parsed) && parsed.every(value => typeof value === "string")) {
-              key = sha256(JSON.stringify(parsed));
-            }
-          } catch {
-            // Keep unknown legacy keys; they can never match a new digest.
-          }
+  async function migrateLegacyEventKeys(): Promise<boolean> {
+    if (!store) return false;
+    let snapshot: GNoticeData;
+    try {
+      snapshot = store.get();
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "notices.migrate" });
+      return false;
+    }
+    if (!snapshot.events.some(entry => eventKeyDigest(entry.key) !== entry.key)) return true;
+    try {
+      await store.update(draft => {
+        const migrated = new Map(draft.events.filter(entry => eventKeyDigest(entry.key) === entry.key)
+          .map(entry => [entry.key, entry]));
+        for (const entry of draft.events) {
+          const key = eventKeyDigest(entry.key);
+          if (!migrated.has(key)) migrated.set(key, { ...entry, key });
         }
-        if (seen.has(key)) return [];
-        seen.add(key);
-        return [{ ...entry, key }];
+        draft.events = [...migrated.values()];
       });
-    });
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "notices.migrate" });
+    }
+    return true;
   }
 
   async function recover() {
@@ -644,7 +662,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
           box.outcome = "busy";
           return;
         }
-        if (findEventJournal(draft, key)) {
+        if (findJournal(draft, key)) {
           box.outcome = "duplicate";
           return;
         }
@@ -664,7 +682,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     return box.outcome;
   }
 
-  async function reserveJournal(key: string, expiresAt: string):
+  async function reserveJournal(key: string, expiresAt: string, claimName: string):
     Promise<"reserved" | "duplicate" | "busy" | "error"> {
     if (!store) return "error";
     const box: { outcome: "reserved" | "duplicate" | "busy" } = { outcome: "busy" };
@@ -674,20 +692,12 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
           box.outcome = "busy";
           return;
         }
-        const existing = findEventJournal(draft, key);
-        if (existing) {
-          if (existing.status === "processing" &&
-              nowMs() - Date.parse(existing.startedAt) > G_EVENT_CLAIM_STALE_MS) {
-            existing.startedAt = clock.now();
-            existing.expiresAt = expiresAt;
-            box.outcome = "reserved";
-          } else {
-            box.outcome = "duplicate";
-          }
+        if (findJournal(draft, key)) {
+          box.outcome = "duplicate";
           return;
         }
         if (!pruneEventJournal(draft, nowMs())) return;
-        draft.events.push({ key, expiresAt, status: "processing", startedAt: clock.now() });
+        draft.events.push({ key, expiresAt, status: "processing", startedAt: clock.now(), claimName });
         box.outcome = "reserved";
       });
     } catch {
@@ -700,8 +710,11 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     if (!store) return false;
     try {
       await store.update(draft => {
-        const entry = findEventJournal(draft, key);
-        if (entry) entry.status = "settled";
+        const entry = findJournal(draft, key);
+        if (entry) {
+          entry.status = "settled";
+          delete entry.claimName;
+        }
       });
       return true;
     } catch {
@@ -709,15 +722,32 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     }
   }
 
-  async function releaseJournal(key: string) {
-    if (!store) return;
+  async function releaseJournal(key: string, claimName: string): Promise<boolean> {
+    if (!store) return false;
     try {
+      const entry = findJournal(store.get(), key);
+      if (entry?.status !== "processing" || entry.claimName !== claimName) return true;
       await store.update(draft => {
-        draft.events = draft.events.filter(entry => !(entry.key === key && entry.status === "processing"));
+        const current = findJournal(draft, key);
+        if (current?.status === "processing" && current.claimName === claimName) {
+          draft.events = draft.events.filter(entry => entry !== current);
+        }
       });
+      return true;
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "notices.event" });
+      return false;
+    }
+  }
+
+  async function returnForRetry(key: string, claimed: ClaimedEvent) {
+    // The claim rename makes the retry recoverable even when the journal write fails.
+    try {
+      await claimed.markRetry();
     } catch {
       logDiagnostic("INTERNAL", { operation: "notices.event" });
     }
+    if (await releaseJournal(key, claimed.claimName)) await claimed.abandon();
   }
 
   function freshEventFailure(event: { producerId: string; destinationAlias: string; type: string;
@@ -746,7 +776,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   async function processClaimed(claimed: ClaimedEvent, declaration: GCapabilitiesV1,
     session: Extract<NoticeSessionSnapshot, { kind: "ready" }>) {
     if (closed || suspended) {
-      await claimed.abandon();
+      if (!claimed.retryPending) await claimed.abandon();
       return;
     }
     const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(claimed.bytes);
@@ -794,6 +824,10 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       return;
     }
     const key = sha256(JSON.stringify([session.appId, event.producerId, event.eventId]));
+    if (claimed.retryPending) {
+      if (await releaseJournal(key, claimed.claimName)) await claimed.abandon();
+      return;
+    }
     const notice = probe.data.type === G_NOTICE_EVENT_TYPE;
     if (notice) {
       if (!resolved.binding) {
@@ -825,16 +859,22 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       return;
     }
     if (!store) return;
-    const existing = findEventJournal(store.get(), key);
+    const existing = findJournal(store.get(), key);
     if (existing) {
-      if (existing.status === "processing" && !await settleJournal(key)) {
-        logDiagnostic("INTERNAL", { operation: "notices.event" });
-        return;
+      if (existing.status === "processing") {
+        if (existing.claimName && await hasRetryClaim(deps.root, existing.claimName)) {
+          await claimed.abandon();
+          return;
+        }
+        if (!await settleJournal(key)) {
+          logDiagnostic("INTERNAL", { operation: "notices.event" });
+          return;
+        }
       }
       await claimed.remove();
       return;
     }
-    const reserved = await reserveJournal(key, event.expiresAt);
+    const reserved = await reserveJournal(key, event.expiresAt, claimed.claimName);
     if (reserved === "duplicate") {
       await claimed.remove();
       return;
@@ -847,8 +887,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     }
     const failure = freshEventFailure(event, session, resolved);
     if (failure) {
-      await releaseJournal(key);
-      await claimed.abandon();
+      await returnForRetry(key, claimed);
       logDiagnostic(failure, { operation: "notices.event" });
       return;
     }
@@ -876,14 +915,12 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         GEventConsumption | void | Promise<GEventConsumption | void>;
       consumption = await consume(delivery);
     } catch {
-      await releaseJournal(key);
-      await claimed.abandon();
+      await returnForRetry(key, claimed);
       logDiagnostic("INTERNAL", { operation: "notices.event" });
       return;
     }
     if (consumption === "retry") {
-      await releaseJournal(key);
-      await claimed.abandon();
+      await returnForRetry(key, claimed);
       return;
     }
     if (!await settleJournal(key)) {
@@ -895,9 +932,10 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
 
   async function runScan(): Promise<void> {
     const current = declaration();
-    if (!current || closed || suspended) return;
+    if (!current || !store || closed || suspended) return;
     const session = deps.readSession();
     if (session.kind !== "ready" || session.appId !== current.appId) return;
+    if (!await migrateLegacyEventKeys() || !store || closed || suspended) return;
     try {
       await ensureEventInbox(deps.root);
     } catch {
@@ -910,10 +948,6 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     } catch {
       logDiagnostic("INTERNAL", { operation: "notices.inbox" });
       return;
-    }
-    if (files.length === 0 && scanCursor !== null) {
-      scanCursor = null;
-      files = await listEventFiles(deps.root, declarationLoader.signal, null);
     }
     for (const name of files) {
       if (closed || suspended) return;
@@ -929,20 +963,21 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         await processClaimed(claimed, current, session);
       } catch {
         logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
-        await claimed.abandon();
+        if (!claimed.retryPending) await claimed.abandon();
       } finally {
         await claimed.release();
       }
     }
     let claims: string[];
     try {
-      claims = await listClaimedFiles(deps.root, declarationLoader.signal);
+      claims = await listClaimedFiles(deps.root, declarationLoader.signal, claimCursor);
     } catch {
       logDiagnostic("INTERNAL", { operation: "notices.inbox" });
       return;
     }
     for (const claimName of claims) {
       if (closed || suspended) return;
+      claimCursor = claimName;
       let claimed: ClaimedEvent | null = null;
       try {
         claimed = await adoptClaimedFile(deps.root, claimName, declarationLoader.signal, random);
@@ -954,7 +989,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         await processClaimed(claimed, current, session);
       } catch {
         logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
-        await claimed.abandon();
+        if (!claimed.retryPending) await claimed.abandon();
       } finally {
         await claimed.release();
       }
@@ -1067,11 +1102,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     broken = false;
     suspended = false;
     resumed = true;
-    try {
-      await migrateLegacyEventKeys();
-    } catch {
-      logDiagnostic("INTERNAL", { operation: "notices.migrate" });
-    }
+    await migrateLegacyEventKeys();
     try {
       await recover();
     } catch {

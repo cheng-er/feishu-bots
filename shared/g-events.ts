@@ -146,16 +146,19 @@ export const GNoticeRequestSchema = z
   })
   .strict();
 
+export const G_EVENT_CLAIM_NAME = /^[^/\\:]{0,194}\.claim$/;
+
 export const GEventJournalSchema = z
   .object({
     key: z.string().min(1).max(320),
     expiresAt: isoTime,
     status: z.enum(["processing", "settled"]),
     startedAt: isoTime,
+    claimName: z.string().regex(G_EVENT_CLAIM_NAME).optional(),
   })
   .strict();
 
-const legacyEventKey = z.string().min(1).max(320).transform(key => ({
+const legacyEventKey = z.string().min(1).max(320).transform((key): z.output<typeof GEventJournalSchema> => ({
   key,
   expiresAt: "9999-12-31T23:59:59.999Z",
   status: "settled" as const,

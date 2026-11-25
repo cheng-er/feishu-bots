@@ -948,3 +948,215 @@ test("G6-R10 a later batch is reached after the first 100 claims fail", async t 
     syncBuiltinESMExports();
   }
 });
+
+test("Q11 concurrent publication survives cancelled claim restoration", async t => {
+  const { home } = await harness(t).setup();
+  const inbox = join(home, "events");
+  const processing = eventProcessingDir(home);
+  const target = join(inbox, "shared.json");
+  const temporary = join(inbox, "publish.tmp");
+  await eventFile(home, "shared.json", event({ eventId: "older" }));
+  await eventFile(home, "publish.tmp", event({ eventId: "newer" }));
+  const controller = new AbortController();
+  const originalOpen = fsPromises.open;
+  const originalLink = fsPromises.link;
+  const originalRename = fsPromises.rename;
+  let published = false;
+  async function publishFirst(source: unknown, destination: unknown) {
+    if (!published && String(source).startsWith(processing) && destination === target) {
+      await originalRename(temporary, target);
+      published = true;
+    }
+  }
+  const openMock = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await originalOpen(...args);
+    if (String(args[0]).startsWith(processing)) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...readArgs: Parameters<typeof handle.read>) => {
+        const result = await read(...readArgs);
+        if (result.bytesRead === 0) controller.abort();
+        return result;
+      };
+    }
+    return handle;
+  });
+  const renameMock = t.mock.method(fsPromises, "rename", async (...args: Parameters<typeof fsPromises.rename>) => {
+    await publishFirst(...args);
+    return originalRename(...args);
+  });
+  const linkMock = t.mock.method(fsPromises, "link", async (...args: Parameters<typeof fsPromises.link>) => {
+    await publishFirst(...args);
+    return originalLink(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const claimed = await claimEventFile(home, "shared.json", () => "c".repeat(32), controller.signal);
+    await claimed?.release();
+    assert.equal(claimed, null);
+    assert.equal(published, true);
+    assert.equal(JSON.parse(await readFile(target, "utf8")).eventId, "newer");
+    const ids: string[] = [];
+    for (const directory of [inbox, processing]) {
+      for (const name of await readdir(directory)) {
+        ids.push(JSON.parse(await readFile(join(directory, name), "utf8")).eventId);
+      }
+    }
+    assert.deepEqual(ids.sort(), ["newer", "older"]);
+  } finally {
+    openMock.mock.restore();
+    renameMock.mock.restore();
+    linkMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("Q12 a definite retry survives a failed journal release and restart", async t => {
+  let calls = 0;
+  const f = harness(t, { consumers: [{
+    type: "card-update", payload: z.object({ key: z.string() }).strict(),
+    consume: () => ++calls === 1 ? "retry" : "settled",
+  }] });
+  const { manager, store, home } = await f.setup();
+  const update = store.update.bind(store);
+  t.mock.method(store, "update", (fn: Parameters<NoticeStore["update"]>[0]) =>
+    calls > 0 ? Promise.reject(new Error("synthetic retry release failure")) : update(fn));
+  const value = event({ type: "card-update", destinationAlias: "card-sync", payload: { key: "k" } });
+  await eventFile(home, "retry.json", value);
+  await manager.scan();
+  assert.equal(calls, 1);
+  await manager.close();
+
+  // A duplicate queued ahead of recovery must not settle the old reservation.
+  await eventFile(home, "duplicate.json", value);
+  const restarted = await f.makeManager(home);
+  try {
+    await restarted.manager.scan();
+    await restarted.manager.scan();
+    assert.equal(calls, 2, "the explicit retry must be delivered after restart");
+    await restarted.manager.scan();
+    assert.equal(calls, 2, "the duplicate must not trigger another delivery");
+    assert.deepEqual(restarted.store.get().events.map(entry => entry.status), ["settled"]);
+    assert.deepEqual(await readdir(join(home, "events")), []);
+    assert.deepEqual(await readdir(eventProcessingDir(home)), []);
+  } finally {
+    await restarted.manager.close();
+  }
+});
+
+test("Q13 failed legacy-key migration cannot allow a duplicate POST", async t => {
+  const f = harness(t, { seed: data => {
+    data.events.push({ key: JSON.stringify([appId, "scheduler", "old-key"]),
+      expiresAt: "2026-01-01T01:00:00.000Z", startedAt: boundAt, status: "settled" });
+  } });
+  const { home, manager } = await f.setup();
+  await manager.close();
+  const legacyKey = JSON.stringify([appId, "scheduler", "old-key"]);
+  const diskPath = join(home, "notices.json");
+  const disk = JSON.parse(await readFile(diskPath, "utf8"));
+  disk.events = [legacyKey];
+  await writeFile(diskPath, JSON.stringify(disk));
+  const store = new NoticeStore({ root: home });
+  const update = store.update.bind(store);
+  const digest = createHash("sha256").update(legacyKey).digest("hex");
+  let failMigration = true;
+  let failures = 0;
+  t.mock.method(store, "update", (fn: Parameters<NoticeStore["update"]>[0]) => update(draft => {
+    fn(draft);
+    if (failMigration && draft.events.length === 1 && draft.events[0].key === digest) {
+      failures++;
+      throw new Error("synthetic migration write failure");
+    }
+  }));
+  const restarted = await f.makeManager(home, { store });
+  try {
+    assert.equal(failures, 1);
+    await eventFile(home, "old.json", event({ eventId: "old-key" }));
+    await restarted.manager.scan();
+    await until(() => restarted.manager.counts().items === 0, "legacy replay disposition");
+    assert.equal(f.sent.length, 0);
+    assert.deepEqual(store.get().events.map(entry => entry.key), [legacyKey]);
+    failMigration = false;
+    await eventFile(home, "fresh.json", event({ eventId: "fresh" }));
+    await restarted.manager.scan();
+    await until(() => restarted.manager.counts().items === 0, "fresh event disposition");
+    assert.equal(f.sent.length, 1);
+    assert.equal(store.get().events.some(entry => entry.key === digest), true);
+
+    await eventFile(home, "waiting.json", event({ eventId: "waiting" }));
+    const getMock = t.mock.method(store, "get", () => { throw new Error("synthetic unreadable journal"); });
+    try {
+      await restarted.manager.scan();
+      assert.equal(f.sent.length, 1);
+      assert.deepEqual(await readdir(join(home, "events")), ["waiting.json"]);
+      assert.deepEqual(await readdir(eventProcessingDir(home)), []);
+    } finally {
+      getMock.mock.restore();
+    }
+  } finally {
+    await restarted.manager.close();
+  }
+});
+
+test("Q14 the first 100 locked claims do not block restart recovery", async t => {
+  const f = harness(t);
+  const { home, manager } = await f.setup();
+  await manager.close();
+  const processing = eventProcessingDir(home);
+  const names = Array.from({ length: 101 }, (_, index) =>
+    String(index).padStart(3, "0") + ".json." + "a".repeat(32) + ".claim");
+  for (const name of names) await writeFile(join(processing, name), JSON.stringify(event({ eventId: name })));
+  const originalOpendir = fsPromises.opendir;
+  const originalOpen = fsPromises.open;
+  const dirMock = t.mock.method(fsPromises, "opendir", async (...args: Parameters<typeof fsPromises.opendir>) => {
+    if (args[0] !== processing) return originalOpendir(...args);
+    return {
+      async *[Symbol.asyncIterator]() {
+        for (const name of names) yield { name, isFile: () => true };
+      },
+      async close() {},
+    } as never;
+  });
+  const openMock = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    if (String(args[0]).startsWith(processing) && args[0] !== join(processing, names[100])) {
+      throw Object.assign(new Error("synthetic claim sharing lock"), { code: "EBUSY" });
+    }
+    return originalOpen(...args);
+  });
+  t.mock.method(console, "warn", () => {});
+  syncBuiltinESMExports();
+  const restarted = await f.makeManager(home);
+  try {
+    for (let round = 0; round < 3; round++) await restarted.manager.scan();
+    await until(() => restarted.manager.counts().items === 0, "later claim disposition");
+    assert.equal(f.sent.length, 1);
+    assert.deepEqual((await readdir(processing)).sort(), names.slice(0, 100));
+  } finally {
+    dirMock.mock.restore();
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+    await restarted.manager.close();
+  }
+});
+
+test("Q15 removing a claim replaced by a file link reports an identity mismatch", async t => {
+  const { home } = await harness(t).setup();
+  await eventFile(home, "original.json", event());
+  const claimed = await claimEventFile(home, "original.json", () => "c".repeat(32));
+  assert.ok(claimed);
+  const warn = t.mock.method(console, "warn", () => {});
+  try {
+    const sentinel = join(home, "sentinel.txt");
+    await writeFile(sentinel, "synthetic sentinel");
+    await rename(claimed.path, join(home, "moved-claim.tmp"));
+    await symlink(sentinel, claimed.path, "file");
+    assert.equal(await claimed.remove(), false);
+    assert.equal((await fsPromises.lstat(claimed.path)).isSymbolicLink(), true);
+    assert.equal(await readFile(sentinel, "utf8"), "synthetic sentinel");
+    assert.ok(warn.mock.calls.some(call =>
+      call.arguments[1] === "G_INVALID_DATA" && call.arguments[2]?.operation === "notices.inbox.identity"));
+    await unlink(claimed.path);
+    assert.equal(await claimed.remove(), true, "an absent file is already removed");
+  } finally {
+    await claimed.release();
+  }
+});

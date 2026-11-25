@@ -1,8 +1,8 @@
-import { lstat, open, opendir, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { link, lstat, open, opendir, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
+import { basename, join, relative } from "node:path";
 import type { ZodType } from "zod";
 import { G_EVENT_MAX_BYTES } from "../../shared/g-common.ts";
-import { G_EVENT_BATCH, G_EVENT_FILE_SUFFIX, G_EVENT_INBOX_DIR, G_EVENT_PROCESSING_DIR,
+import { G_EVENT_BATCH, G_EVENT_CLAIM_NAME, G_EVENT_FILE_SUFFIX, G_EVENT_INBOX_DIR, G_EVENT_PROCESSING_DIR,
   GNoticeDataSchema, emptyNoticeData, type GNoticeData } from "../../shared/g-events.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { WriteChain } from "./chain.ts";
@@ -10,6 +10,7 @@ import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 
 const eventFileName = /^[A-Za-z0-9._-]{1,128}\.json$/;
+const retrySuffix = ".retry";
 
 export class InboxPathError extends Error {}
 export class InboxIdentityError extends Error {}
@@ -36,16 +37,18 @@ async function inspectDirectory(path: string): Promise<DirectoryState> {
   }
 }
 
-async function inspect(file: string, kind: "directory" | "file") {
+async function statIfPresent(file: string) {
   try {
-    const stat = await lstat(file, { bigint: true });
-    if (kind === "directory" ? !stat.isDirectory() : !stat.isFile()) return undefined;
-    if (stat.isSymbolicLink()) return undefined;
-    return stat;
+    return await lstat(file, { bigint: true });
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+async function inspectFile(path: string) {
+  const stat = await statIfPresent(path);
+  return stat?.isFile() && !stat.isSymbolicLink() ? stat : undefined;
 }
 
 function validName(name: string): boolean {
@@ -68,19 +71,19 @@ export async function ensureEventInbox(root: string): Promise<void> {
   await assertDirs(root);
 }
 
-export async function listEventFiles(root: string, signal?: AbortSignal, after: string | null = null):
-  Promise<string[]> {
+async function listFiles(path: string, accepts: (name: string) => boolean,
+  signal?: AbortSignal, after: string | null = null): Promise<string[]> {
   if (signal?.aborted) return [];
-  if (await inspectDirectory(eventInboxDir(root)) !== "ok") return [];
+  if (await inspectDirectory(path) !== "ok") return [];
   async function collect(startAfter: string | null): Promise<{ names: string[]; found: boolean }> {
-    const directory = await opendir(eventInboxDir(root));
+    const directory = await opendir(path);
     const names: string[] = [];
     let skipped = startAfter === null;
     let found = startAfter === null;
     try {
       for await (const entry of directory) {
         if (signal?.aborted) return { names: [], found: true };
-        if (!entry.isFile() || !validName(entry.name) || !entry.name.endsWith(G_EVENT_FILE_SUFFIX)) continue;
+        if (!entry.isFile() || !accepts(entry.name)) continue;
         if (!skipped) {
           if (entry.name === startAfter) {
             skipped = true;
@@ -103,37 +106,32 @@ export async function listEventFiles(root: string, signal?: AbortSignal, after: 
     return { names, found };
   }
   const first = await collect(after);
-  if (after !== null && !first.found) {
+  if (after !== null && (!first.found || first.names.length === 0) && !signal?.aborted) {
     const wrapped = await collect(null);
     return wrapped.names.sort();
   }
   return first.names.sort();
 }
 
-export async function listClaimedFiles(root: string, signal?: AbortSignal): Promise<string[]> {
-  if (signal?.aborted) return [];
-  if (await inspectDirectory(eventProcessingDir(root)) !== "ok") return [];
-  const directory = await opendir(eventProcessingDir(root));
-  const names: string[] = [];
-  try {
-    for await (const entry of directory) {
-      if (signal?.aborted) return [];
-      if (entry.isFile() && entry.name.endsWith(".claim") && !entry.name.includes("/") &&
-          !entry.name.includes("\\") && entry.name.length <= 200) {
-        names.push(entry.name);
-        if (names.length >= G_EVENT_BATCH) break;
-      }
-    }
-  } finally {
-    try {
-      await directory.close();
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ERR_DIR_CLOSED")) {
-        logDiagnostic("INTERNAL", { operation: "notices.inbox.close" });
-      }
-    }
+export function listEventFiles(root: string, signal?: AbortSignal, after: string | null = null): Promise<string[]> {
+  return listFiles(eventInboxDir(root), name => validName(name) && name.endsWith(G_EVENT_FILE_SUFFIX), signal, after);
+}
+
+function baseClaimName(name: string): string {
+  return name.endsWith(retrySuffix) ? name.slice(0, -retrySuffix.length) : name;
+}
+
+export function listClaimedFiles(root: string, signal?: AbortSignal, after: string | null = null): Promise<string[]> {
+  return listFiles(eventProcessingDir(root), name => G_EVENT_CLAIM_NAME.test(baseClaimName(name)), signal, after);
+}
+
+export async function hasRetryClaim(root: string, claimName: string): Promise<boolean> {
+  if (!G_EVENT_CLAIM_NAME.test(claimName) || await inspectDirectory(eventProcessingDir(root)) !== "ok") {
+    throw new InboxIdentityError("Unsafe retry claim path");
   }
-  return names.sort();
+  const stat = await statIfPresent(join(eventProcessingDir(root), claimName + retrySuffix));
+  if (stat && (!stat.isFile() || stat.isSymbolicLink())) throw new InboxIdentityError("Invalid retry claim");
+  return stat !== undefined;
 }
 
 // Returns null when the named file is absent, is not an ordinary file, or the
@@ -144,7 +142,7 @@ export async function readEventFile(root: string, name: string, signal?: AbortSi
   const directory = eventInboxDir(root);
   if (await inspectDirectory(directory) !== "ok") return null;
   const path = join(directory, name);
-  const fileBefore = await inspect(path, "file");
+  const fileBefore = await inspectFile(path);
   if (!fileBefore) return null;
   if (fileBefore.size > BigInt(G_EVENT_MAX_BYTES)) throw new RangeError("Event file exceeds the size limit");
 
@@ -154,7 +152,7 @@ export async function readEventFile(root: string, name: string, signal?: AbortSi
   try {
     const opened = await handle.stat({ bigint: true });
     if (!opened.isFile() || !sameFile(opened, fileBefore)) return null;
-    const fileNow = await inspect(path, "file");
+    const fileNow = await inspectFile(path);
     if (!fileNow || !sameFile(fileNow, opened)) return null;
     const buffer = Buffer.alloc(G_EVENT_MAX_BYTES + 1);
     let offset = 0;
@@ -188,7 +186,7 @@ export async function removeEventFile(root: string, name: string): Promise<void>
   if (!validName(name)) return;
   if (await inspectDirectory(eventInboxDir(root)) !== "ok") return;
   const path = join(eventInboxDir(root), name);
-  if (!await inspect(path, "file")) return;
+  if (!await inspectFile(path)) return;
   try {
     await unlink(path);
   } catch (error) {
@@ -200,7 +198,10 @@ export async function removeEventFile(root: string, name: string): Promise<void>
 export type ClaimedEvent = {
   name: string;
   path: string;
+  claimName: string;
+  retryPending: boolean;
   bytes: Buffer;
+  markRetry(): Promise<boolean>;
   remove(): Promise<boolean>;
   abandon(): Promise<boolean>;
   release(): Promise<void>;
@@ -223,69 +224,73 @@ function alternateName(name: string, random: () => string): string {
   return base + "." + suffix + ".restored.json";
 }
 
-async function restoreClaim(root: string, path: string, name: string, handle: FileHandle, opened: { dev: bigint; ino: bigint },
-  random: () => string): Promise<boolean> {
-  if (await inspectDirectory(eventProcessingDir(root)) !== "ok" ||
-      await inspectDirectory(eventInboxDir(root)) !== "ok") {
-    logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-    return false;
-  }
-  const named = await inspect(path, "file");
-  if (!named) return true;
-  const current = await handle.stat({ bigint: true });
-  if (!sameFile(current, named) || !sameFile(current, opened)) {
-    logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-    return false;
-  }
-  const inbox = eventInboxDir(root);
-  let destination = join(inbox, name);
-  if (await inspect(destination, "file")) destination = join(inbox, alternateName(name, random));
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const target = attempt === 0 ? destination : join(inbox, alternateName(name, random));
-    if (attempt > 0 && await inspect(target, "file")) continue;
-    try {
-      await rename(path, target);
-      return true;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== "EEXIST" && code !== "EPERM" && code !== "EBUSY") break;
-    }
+type FileIdentity = { dev: bigint; ino: bigint };
+
+async function claimIdentity(root: string, path: string, handle: FileHandle,
+  opened: FileIdentity): Promise<DirectoryState> {
+  const current = await handle.stat({ bigint: true }).catch(() => undefined);
+  if (current && sameFile(current, opened) && await inspectDirectory(eventProcessingDir(root)) === "ok") {
+    const named = await statIfPresent(path);
+    if (!named) return "missing";
+    if (named.isFile() && !named.isSymbolicLink() && sameFile(current, named)) return "ok";
   }
   logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+  return "invalid";
+}
+
+async function removeClaim(root: string, path: string, handle: FileHandle, opened: FileIdentity): Promise<boolean> {
+  const identity = await claimIdentity(root, path, handle, opened);
+  if (identity !== "ok") return identity === "missing";
+  try {
+    await unlink(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return true;
+    throw error;
+  }
+}
+
+async function restoreClaim(root: string, path: string, name: string, handle: FileHandle, opened: FileIdentity,
+  random: () => string): Promise<boolean> {
+  const inbox = eventInboxDir(root);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const target = join(inbox, attempt === 0 ? name : alternateName(name, random));
+    if (await inspectDirectory(inbox) !== "ok") {
+      logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+      return false;
+    }
+    const identity = await claimIdentity(root, path, handle, opened);
+    if (identity !== "ok") return identity === "missing";
+    try {
+      await link(path, target);
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "EEXIST") continue;
+      break;
+    }
+    return await removeClaim(root, path, handle, opened);
+  }
+  logDiagnostic("INTERNAL", { operation: "notices.inbox.restore" });
   return false;
 }
 
 function claimedObject(root: string, path: string, name: string, handle: FileHandle,
-  opened: { dev: bigint; ino: bigint }, bytes: Buffer, random: () => string): ClaimedEvent {
+  opened: FileIdentity, bytes: Buffer, random: () => string): ClaimedEvent {
+  const claimName = baseClaimName(basename(path));
   return {
     name,
-    path,
+    get path() { return path; },
+    claimName,
+    get retryPending() { return path.endsWith(retrySuffix); },
     bytes,
+    async markRetry() {
+      if (await claimIdentity(root, path, handle, opened) !== "ok") return false;
+      const retryPath = path + retrySuffix;
+      await rename(path, retryPath);
+      path = retryPath;
+      return true;
+    },
     async remove() {
-      let current: { dev: bigint; ino: bigint };
-      try {
-        current = await handle.stat({ bigint: true });
-      } catch {
-        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-        return false;
-      }
-      if (await inspectDirectory(eventProcessingDir(root)) !== "ok") {
-        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-        return false;
-      }
-      const named = await inspect(path, "file");
-      if (!named) return true;
-      if (!sameFile(current, named) || !sameFile(current, opened)) {
-        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-        return false;
-      }
-      try {
-        await unlink(path);
-        return true;
-      } catch (error) {
-        if (error instanceof Error && "code" in error && error.code === "ENOENT") return true;
-        throw error;
-      }
+      return await removeClaim(root, path, handle, opened);
     },
     async abandon() {
       return await restoreClaim(root, path, name, handle, opened, random);
@@ -302,7 +307,7 @@ function claimedObject(root: string, path: string, name: string, handle: FileHan
 
 async function openClaim(root: string, path: string, name: string, signal?: AbortSignal,
   random: () => string = () => "restored"): Promise<ClaimedEvent | null> {
-  const before = await inspect(path, "file");
+  const before = await inspectFile(path);
   if (!before) return null;
   const handle = await open(path, "r");
   let owned = false;
@@ -314,7 +319,7 @@ async function openClaim(root: string, path: string, name: string, signal?: Abor
     if (opened.size > BigInt(G_EVENT_MAX_BYTES)) {
       await handle.close().catch(() => {});
       owned = true;
-      const named = await inspect(path, "file");
+      const named = await inspectFile(path);
       if (named && sameFile(named, opened) &&
           await inspectDirectory(eventProcessingDir(root)) === "ok") {
         await unlink(path).catch(() => {});
@@ -325,7 +330,7 @@ async function openClaim(root: string, path: string, name: string, signal?: Abor
     let offset = 0;
     while (offset < buffer.length) {
       if (signal?.aborted) {
-        await restoreClaim(root, path, name, handle, opened, random);
+        if (!path.endsWith(retrySuffix)) await restoreClaim(root, path, name, handle, opened, random);
         await handle.close().catch(() => logDiagnostic("INTERNAL", { operation: "notices.inbox.close" }));
         owned = true;
         return null;
@@ -337,7 +342,7 @@ async function openClaim(root: string, path: string, name: string, signal?: Abor
     if (offset > G_EVENT_MAX_BYTES) {
       await handle.close().catch(() => {});
       owned = true;
-      const named = await inspect(path, "file");
+      const named = await inspectFile(path);
       if (named && sameFile(named, opened) &&
           await inspectDirectory(eventProcessingDir(root)) === "ok") {
         await unlink(path).catch(() => {});
@@ -345,7 +350,7 @@ async function openClaim(root: string, path: string, name: string, signal?: Abor
       throw new RangeError("Event file exceeds the size limit");
     }
     if (signal?.aborted) {
-      await restoreClaim(root, path, name, handle, opened, random);
+      if (!path.endsWith(retrySuffix)) await restoreClaim(root, path, name, handle, opened, random);
       await handle.close().catch(() => logDiagnostic("INTERNAL", { operation: "notices.inbox.close" }));
       owned = true;
       return null;
@@ -376,7 +381,7 @@ export async function claimEventFile(
   if (!validName(name) || signal?.aborted) return null;
   await assertDirs(root);
   const source = join(eventInboxDir(root), name);
-  const before = await inspect(source, "file");
+  const before = await inspectFile(source);
   if (!before) return null;
   if (signal?.aborted) return null;
   const claimedPath = join(eventProcessingDir(root), name + "." + random() + ".claim");
@@ -386,16 +391,17 @@ export async function claimEventFile(
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
     throw error;
   }
-  const after = await inspect(claimedPath, "file");
+  const after = await inspectFile(claimedPath);
   if (!after) throw new InboxIdentityError("Claimed file is not an ordinary file");
   return await openClaim(root, claimedPath, name, signal, random);
 }
 
 export async function adoptClaimedFile(root: string, name: string, signal?: AbortSignal,
   random: () => string = () => "restored"): Promise<ClaimedEvent | null> {
-  if (!name.endsWith(".claim") || name.includes("/") || name.includes("\\") || name.length > 200) return null;
+  const claimName = baseClaimName(name);
+  if (!G_EVENT_CLAIM_NAME.test(claimName)) return null;
   await assertDirs(root);
-  return await openClaim(root, join(eventProcessingDir(root), name), originalName(name), signal, random);
+  return await openClaim(root, join(eventProcessingDir(root), name), originalName(claimName), signal, random);
 }
 
 export class NoticeStore {
