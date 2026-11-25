@@ -11,6 +11,9 @@ export class FakePaseo implements AgentPort {
   receipts = true;
   missing = false;
   archived = false;
+  agentTitles = new Map<string, string | null>();
+  archivedAgents = new Set<string>();
+  missingAgents = new Set<string>();
   finish: "timeout" | "permission" | "error" | "idle" = "idle";
   response = "reply";
   responseItems?: Item[];
@@ -92,11 +95,14 @@ export class FakePaseo implements AgentPort {
     refresh: async () => {
       if (this.refreshGate) await this.awaitGate(this.refreshGate);
       if (!this.online) throw Error("DAEMON_CONNECTION_LOST");
-      if (this.missing) return null;
+      if (this.missing || this.missingAgents.has(id)) return null;
       const perms = this.pendingPermissionsByAgent.has(id) ? this.pendingPermissionsByAgent.get(id) : this.pendingPermissions;
-      return { agent: { archivedAt: this.archived ? "date" : null,
+      return { agent: {
+        archivedAt: (this.archived || this.archivedAgents.has(id)) ? "date" : null,
+        ...(this.agentTitles.has(id) ? { title: this.agentTitles.get(id) } : {}),
         status: this.finish === "timeout" ? "running" : "idle",
-        ...(perms !== undefined ? { pendingPermissions: perms } : {}) } };
+        ...(perms !== undefined ? { pendingPermissions: perms } : {}),
+      } };
     },
     send: async (text: string, options: {messageId: string; activeTurnBehavior: string}) => {
       const key = options.messageId;

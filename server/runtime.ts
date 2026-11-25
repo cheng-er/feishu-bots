@@ -24,6 +24,7 @@ import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
+import { createF6Controller } from "./f6/controller.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -84,6 +85,16 @@ export function createRuntime(deps: Dependencies) {
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
+  const f6 = createF6Controller({
+    clock,
+    runtimeState: () => state,
+    runtimeCode: () => code,
+    generation: () => generation,
+    isLoaded: () => loaded,
+    isLive: () => live,
+    isStopping: () => !!stopping,
+    hasChannel: () => !!channel,
+  });
 
   function hasActiveApprovals(agentId: string): boolean {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
@@ -343,7 +354,7 @@ export function createRuntime(deps: Dependencies) {
     await update(core.queueReply(job, text, clock.now(), outcome));
     return 0;
   }
-  async function receive(m: NormalizedMessage, token: number, source: FeishuChannel) {
+  async function receive(m: NormalizedMessage, token: number, source: FeishuChannel, appId: string) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
     if (core.isSeen(store.get().seen, m.messageId)) return;
     const message = { ...m, text: core.stripMentions(m.text, m.mentions, source.botOpenId()) };
@@ -356,17 +367,22 @@ export function createRuntime(deps: Dependencies) {
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
+      const now = clock.now();
+      if (f6.handleInboundIdentity(draft, appId, m, now)) return;
       const result = core.attemptPairing(draft, {
         chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
-      }, clock.now());
+      }, now);
       Object.assign(draft, result.state);
       outcome = result.outcome;
+      if (outcome.kind === "paired") f6.onF1Paired(draft, appId, message.senderOpenId, now);
       if (outcome.kind !== "pass") {
-        hint = wantsHint && !draft.bindings.some(b => b.chatId === message.chatId);
+        hint = wantsHint && !draft.bindings.some(b => b.chatId === message.chatId)
+          && !core.suppressUnboundHint(draft, appId, message.chatId, now);
         return;
       }
       const route = core.route(message, draft.bindings);
-      hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT";
+      hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
+        && !core.suppressUnboundHint(draft, appId, message.chatId, now);
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
@@ -375,7 +391,7 @@ export function createRuntime(deps: Dependencies) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
         if (completed >= 0) draft.jobs.splice(completed, 1);
       }
-      draft.jobs.push(core.createJob(message, agent, clock.now()));
+      draft.jobs.push(core.createJob(message, agent, now));
     });
     if (agent && token === generation) {
       schedule(agent);
@@ -409,12 +425,13 @@ export function createRuntime(deps: Dependencies) {
           case "BINDING_LIMIT": active.notify(chatId, texts().bindingLimit, key); break;
           case "INVALID": if (hint) active.notify(chatId, texts().pairInvalid, key); break;
           case "LOCKED_NOW": if (hint) active.notify(chatId, texts().pairLocked, key); break;
+          case "F6_ACTIVE":
           case "LOCKED": break;
         }
       }
     });
   }
-  async function membership(event: MembershipEvent, token: number) {
+  async function membership(event: MembershipEvent, token: number, appId: string) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
     const key = "event:" + event.eventId;
     if (key.length > 128) {
@@ -422,12 +439,19 @@ export function createRuntime(deps: Dependencies) {
       return;
     }
     let hint = false;
+    let cancelOpId: string | null = null;
     await store.update(draft => {
       if (core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
-      if (event.kind === "bot_removed") Object.assign(draft, core.removeBinding(draft, event.chatId).state);
-      else hint = !draft.bindings.some(binding => binding.chatId === event.chatId);
+      if (event.kind === "bot_removed") {
+        Object.assign(draft, core.removeBinding(draft, event.chatId).state);
+        cancelOpId = f6.onBotRemoved(draft, appId, event.chatId, clock.now());
+      } else {
+        hint = !draft.bindings.some(binding => binding.chatId === event.chatId)
+          && !core.suppressUnboundHint(draft, appId, event.chatId, clock.now());
+      }
     });
+    if (cancelOpId && generation === token) f6.cancelOperation(cancelOpId);
     if (hint) whenLive(token, active => active.hint(event.chatId, "hint:" + key));
   }
   function requireLoaded() {
@@ -535,6 +559,8 @@ export function createRuntime(deps: Dependencies) {
       loaded = true;
       const cred = await readAppSecret(deps.root);
       if (generation !== token) return;
+      await f6.onSessionStart(token, store, cred?.appId ?? null);
+      if (generation !== token) return;
       if (!cred) { state = "not_configured"; return; }
       for (const job of core.resumable(store.get())) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
@@ -565,8 +591,8 @@ export function createRuntime(deps: Dependencies) {
         if (live) state = ready ? "running" : "starting";
       }
       await source.start(
-        m => receive(m, token, source),
-        event => membership(event, token),
+        m => receive(m, token, source, cred.appId),
+        event => membership(event, token, cred.appId),
         connectionChanged,
         ...(deps.approvals === true ? [(action: CardAction) => cardAction(action, token)] : []),
       );
@@ -574,6 +600,7 @@ export function createRuntime(deps: Dependencies) {
       bot = source.botName() ?? bot;
       live = true;
       state = ready ? "running" : "starting";
+      f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -653,6 +680,7 @@ export function createRuntime(deps: Dependencies) {
       loaded = false;
       state = "starting";
       code = null;
+      f6.onSessionReset();
       startup = startSession(++generation);
     }
     return startup;
@@ -678,6 +706,7 @@ export function createRuntime(deps: Dependencies) {
     }
     live = false;
     accepting = false;
+    const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;
     const pendingCards = statusLane?.stop();
@@ -691,7 +720,7 @@ export function createRuntime(deps: Dependencies) {
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -766,13 +795,18 @@ export function createRuntime(deps: Dependencies) {
     save: (input: ProbeInput) => enqueue(async () => {
       const { cred, name } = await verify(input);
       await writeAppSecret(deps.root, cred);
-      await restart(() => { credentialVersion++; bot = name; });
+      await restart(async () => {
+        await f6.onCredentialsChanged(deps.root, cred.appId);
+        credentialVersion++;
+        bot = name;
+      });
       return { botName: name };
     }),
     clear: () => enqueue(async () => {
       let removed = false;
       await restart(async () => {
         removed = await deleteAppSecret(deps.root);
+        await f6.onCredentialsChanged(deps.root, null);
         credentialVersion++;
         bot = null;
       });
@@ -788,7 +822,7 @@ export function createRuntime(deps: Dependencies) {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, start, stop, dispose };
+  return { status, pairing, credentials, f6: f6.api, start, stop, dispose };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;

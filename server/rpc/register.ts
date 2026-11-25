@@ -1,6 +1,10 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { agentsList, bindingsList, bindingsRemove, pairingCreate, pairingCancel, credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status } from "../../shared/contracts.ts";
+import {
+  agentsList, bindingsList, bindingsRemove, pairingCreate, pairingCancel,
+  credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status,
+  f6Get, f6StartIdentity, f6CreateChat, f6Retry, f6Abandon,
+} from "../../shared/contracts.ts";
 import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -103,4 +107,32 @@ export function registerCredentials(server: Pick<PluginServerContext, "handle">,
     return { ok: true };
   });
   return () => { active = false; };
+}
+
+export function registerF6(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["f6"]) {
+  const lifetime = new AbortController();
+  function guard() {
+    if (lifetime.signal.aborted) throw new UserFacingError("STOPPED");
+  }
+  registerRpc<typeof f6Get>(server, f6Get, () => {
+    guard();
+    return { ok: true, ...api.get() };
+  });
+  registerRpc<typeof f6StartIdentity>(server, f6StartIdentity, async () => {
+    guard();
+    return { ok: true, ...await api.startIdentity() };
+  });
+  registerRpc<typeof f6CreateChat>(server, f6CreateChat, async (input, context) => {
+    guard();
+    return { ok: true, ...await api.create(input, context.paseo, lifetime.signal) };
+  });
+  registerRpc<typeof f6Retry>(server, f6Retry, async input => {
+    guard();
+    return { ok: true, ...await api.retry(input) };
+  });
+  registerRpc<typeof f6Abandon>(server, f6Abandon, async input => {
+    guard();
+    return { ok: true, ...await api.abandon(input) };
+  });
+  return () => lifetime.abort();
 }
