@@ -55,7 +55,7 @@ export interface MediaOutboundDeps {
 
 type RejectionCode = Extract<GOperationResult, { status: "rejected" }>["code"];
 
-const sharedInFlight = new WeakMap<MediaRequestStore, Map<string, { fingerprint: string; promise: Promise<MediaSendResult> }>>();
+const sharedInFlight = new Map<string, Map<string, { fingerprint: string; promise: Promise<MediaSendResult> }>>();
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -357,10 +357,10 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
     const fingerprint = gInputFingerprint("send_file", input, sha256);
     const key = gRequestKey(scope);
 
-    let map = inFlight.get(deps.requests);
+    let map = inFlight.get(deps.requests.key);
     if (!map) {
       map = new Map();
-      inFlight.set(deps.requests, map);
+      inFlight.set(deps.requests.key, map);
     }
     const existing = map.get(key);
     if (existing) {

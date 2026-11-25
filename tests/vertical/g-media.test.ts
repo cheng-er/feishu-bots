@@ -237,7 +237,7 @@ test("G1-06a replaying the same message event does not queue or submit a second 
   assert.equal((await f.state()).jobs.length, 1);
 });
 
-test("G1-06b restart after upload resumes the submit with the frozen reference and no second upload", async t => {
+test("G1-06b restart after an attempted submit does not resend when the timeline is empty", async t => {
   const f = await setup(t);
   await f.start();
   f.lark.resource("om_image_3", imageKey, "image", { kind: "bytes", chunks: [PNG] });
@@ -251,11 +251,13 @@ test("G1-06b restart after upload resumes the submit with the frozen reference a
   await f.stopRuntime();
   f.paseo.sendGate = undefined;
   await f.start();
-  await f.waitFor(() => f.paseo.received.size === 1, "resumed submission accepted once");
+  await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_image_3:0"), "unconfirmed settlement sent");
+  assert.equal(f.paseo.received.size, 0);
+  assert.equal(f.paseo.calls.length, 1);
   assert.equal(f.paseo.uploads.length, 1);
-  assert.equal(f.paseo.calls.length, 2);
-  assert.equal(f.paseo.mediaSends.at(-1)?.attachments[0].size, PNG.byteLength);
-  await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_image_3:0"), "reply after resume");
+  const job = (await f.state()).jobs[0];
+  assert.equal(job.dispatch, "failed");
+  assert.match(job.reply?.text ?? "", /unconfirmed/i);
 });
 
 test("G1-03d an expired pending attachment settles with a resend prompt and is removed", async t => {
@@ -419,7 +421,7 @@ test("G1-R1-20 an accepted host submit with a lost ACK is reconciled before any 
   await f.waitFor(async () => (await f.state()).jobs[0]?.dispatch === "sent", "job settled after reconciliation");
   await delay(30);
   assert.equal(calls, 1);
-  assert.equal(reconciled, 2);
+  assert.equal(reconciled, 1);
   assert.equal(f.paseo.uploads.length, 1);
 });
 
@@ -483,4 +485,51 @@ test("G1-R1-15 an oversized inbound image gets a explicit size prompt and no upl
   assert.equal(f.paseo.uploads.length, 0);
   assert.equal(f.paseo.mediaSends.length, 0);
   assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_big:0")?.card), /too large/i);
+});
+
+test("G1-R2-03 unbinding during the submit reconciliation blocks the old attachment", async t => {
+  const f = await setup(t);
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  f.paseo.submitted = async () => { entered.resolve(); await gate.promise; return "absent"; };
+  await f.seedJob({
+    id: "om_unbind_reconcile", chatId: f.binding.chatId, agentId: f.binding.agentId, text: "", createdAt: boundAt,
+    dispatch: "sending", after: { epoch: "e", seq: 0 }, reply: null, card: null,
+    media: {
+      kind: "file", fileKey: "file_key", fileName: "note.txt", appId, binding: f.binding, stage: "uploaded",
+      path: "media/abcd/abcd.txt", savedAt: boundAt, mimeType: "text/plain",
+      upload: { id: "uf_old", fileName: "note.txt", mimeType: "text/plain", size: TEXT.length, path: join(f.home, "ref") },
+    },
+  });
+  await f.start();
+  f.clock.advance(1000);
+  await entered.promise;
+  assert.deepEqual(await f.runtime.pairing.remove(f.binding.chatId), { removed: true });
+  gate.resolve();
+  await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_unbind_reconcile:0"), "old job settled after unbind");
+  assert.equal(f.paseo.received.size, 0);
+  assert.equal((await f.state()).jobs[0].dispatch, "failed");
+});
+
+test("G1-R2-04 an empty timeline after a lost ACK never resubmits", async t => {
+  const f = await setup(t);
+  await f.start();
+  const original = f.paseo.send.bind(f.paseo);
+  let calls = 0;
+  f.paseo.submitted = async () => "absent";
+  f.paseo.send = async (...args) => {
+    calls++;
+    const result = await original(...args);
+    return calls === 1 ? "uncertain" : result;
+  };
+  f.lark.resource("om_empty_timeline", imageKey, "image", { kind: "bytes", chunks: [PNG] });
+  await f.send("image", "om_empty_timeline", { image_key: imageKey });
+  await f.waitFor(() => f.paseo.received.size === 1, "host accepted the first submit");
+  for (let index = 0; index < 3; index++) {
+    f.clock.advance(2000);
+    await delay(20);
+  }
+  assert.equal(calls, 1);
+  assert.equal((await f.state()).jobs[0].dispatch, "failed");
+  assert.match(JSON.stringify((await f.state()).jobs[0].reply?.text), /unconfirmed/i);
 });

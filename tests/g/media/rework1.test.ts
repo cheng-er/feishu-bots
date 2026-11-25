@@ -6,6 +6,8 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import type { MediaChannelPort, MediaSourcePort, MediaUploadResult, SendResult } from "../../../server/core/types.ts";
+import { createHash } from "node:crypto";
+import { gInputFingerprint } from "../../../shared/g-common.ts";
 import { acquireInbound, newInboundMedia, uploadInbound } from "../../../server/media/inbound.ts";
 import { readOutboundFile } from "../../../server/media/file-source.ts";
 import { validateRelativePath } from "../../../server/media/model.ts";
@@ -103,23 +105,20 @@ test("G1-R1-01 a same requestId is single in-flight across controllers sharing t
 
 test("G1-R1-02 a persisted sending intent freezes after restart instead of resending", async t => {
   const f = await outbound(t);
-  const first = deferred(), gate = deferred<SendResult>();
-  f.session.source.sendMediaMessage = async (chat, kind, key, uuid) => {
-    f.sends.push({ chatId: chat, kind, key, uuid });
-    first.resolve();
-    return gate.promise as Promise<SendResult>;
-  };
-  const a = f.send(f.controller());
-  await first.promise;
+  const store = new MediaRequestStore({ root: f.root, now: () => boundAt });
+  const scope = { appId, agentId: binding.agentId, chatId: binding.chatId, boundAt, operation: "send_file" as const, requestId };
+  const hash = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  const fingerprint = gInputFingerprint("send_file", { requestId, relativePath: "note.txt" }, hash);
+  await store.admit(scope, fingerprint);
+  await store.markUploaded(scope, fingerprint, "key-1");
+  await store.markSending(scope, fingerprint, "key-1", "media:uuid");
   const restarted = new MediaRequestStore({ root: f.root, now: () => boundAt });
-  const b = createMediaOutbound({ ...f.deps, requests: restarted }).send({
+  const result = await createMediaOutbound({ ...f.deps, requests: restarted }).send({
     agentId: binding.agentId, input: { requestId, relativePath: "note.txt" },
   });
-  await delay(20);
-  assert.equal(f.sends.length, 1, "restart must not POST again");
-  assert.deepEqual(await b, { status: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null });
-  gate.resolve({ kind: "sent", messageId: "m" });
-  assert.deepEqual(await a, { status: "confirmed" });
+  assert.deepEqual(result, { status: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null });
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.uploads.length, 0);
 });
 
 test("G1-R1-03 confirmed is monotonic and late unknown cannot overwrite it", async t => {

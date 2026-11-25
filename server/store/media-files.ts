@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { lstat, open, readdir, rename, rm, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
   GOperationResultSchema,
@@ -342,6 +343,17 @@ export type MediaAdmission =
 
 type StoredRecord = z.infer<typeof StoredRecordSchema>;
 
+type SharedRequestState = { records: StoredRecord[] | null; chain: WriteChain };
+const sharedRequestStates = new Map<string, SharedRequestState>();
+
+function canonicalRootKey(root: string): string {
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return resolve(root);
+  }
+}
+
 function terminal(state: MediaStoredStage): boolean {
   return state.status === "confirmed" || state.status === "rejected" || state.status === "uncertain";
 }
@@ -350,13 +362,13 @@ function terminal(state: MediaStoredStage): boolean {
 // serializes admission and settlement; persisted uploaded/sending stages make
 // restart recovery safe without asking Feishu again.
 export class MediaRequestStore {
+  readonly key: string;
   private readonly root: string;
   private readonly path: string;
-  private readonly chain = new WriteChain();
+  private readonly shared: SharedRequestState;
   private readonly now: () => string;
   private readonly maxRecords: number;
   private readonly ttlMs: number;
-  private records: StoredRecord[] | null = null;
 
   constructor({ root, now, maxRecords = MEDIA_REQUEST_MAX_RECORDS, ttlMs = MEDIA_REQUEST_TTL_MS }: {
     root: string;
@@ -365,10 +377,30 @@ export class MediaRequestStore {
     ttlMs?: number;
   }) {
     this.root = root;
+    this.key = canonicalRootKey(root);
     this.path = join(root, MEDIA_ROOT_NAME, MEDIA_REQUEST_FILE);
+    const existing = sharedRequestStates.get(this.key);
+    if (existing) {
+      this.shared = existing;
+    } else {
+      this.shared = { records: null, chain: new WriteChain() };
+      sharedRequestStates.set(this.key, this.shared);
+    }
     this.now = now ?? (() => new Date().toISOString());
     this.maxRecords = maxRecords;
     this.ttlMs = ttlMs;
+  }
+
+  private get chain(): WriteChain {
+    return this.shared.chain;
+  }
+
+  private get records(): StoredRecord[] | null {
+    return this.shared.records;
+  }
+
+  private set records(value: StoredRecord[] | null) {
+    this.shared.records = value;
   }
 
   private async reload(): Promise<void> {

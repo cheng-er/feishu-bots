@@ -97,6 +97,7 @@ export function createRuntime(deps: Dependencies) {
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
   const mediaAttempts = new Map<string, number>();
+  const mediaFirstSend = new Set<string>();
   const mediaFiles = new MediaFileStore({ root: deps.root });
   let mediaCleanupTimer: unknown;
   let mediaCleanupUnsubscribe: (() => void) | undefined;
@@ -303,6 +304,7 @@ export function createRuntime(deps: Dependencies) {
     const failMedia = async (text: string) => {
       retries.delete(job.id);
       mediaAttempts.delete(job.id);
+      mediaFirstSend.delete(job.id);
       await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error"));
       return 0;
     };
@@ -367,20 +369,33 @@ export function createRuntime(deps: Dependencies) {
       }
       if (job.dispatch === "pending") {
         await update(core.markSending(job, await agent.tail(job.agentId, signal)));
+        if (job.media) mediaFirstSend.add(job.id);
         return 0;
       }
       if (job.media && (!mediaStillCurrent(job.media) || !mediaGrantActive(job.media) || mediaExpired(job.media, clock.now()))) {
         return failMedia(mediaExpired(job.media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
       }
-      if (job.media) {
+      if (job.media && !mediaFirstSend.has(job.id)) {
         const reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
         if (generation !== token || !live) return 0;
         if (reconciled === "found") {
           retries.delete(job.id);
+          mediaFirstSend.delete(job.id);
           await update(core.markSent(job));
           return 0;
         }
-        if (reconciled === "unknown") return retry(false);
+        if (!mediaStillCurrent(job.media) || !mediaGrantActive(job.media) || mediaExpired(job.media, clock.now())) {
+          return failMedia(mediaExpired(job.media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+        }
+        // An empty or unreadable timeline cannot prove that the first host
+        // submit was absent, so freeze for the user to check.
+        return failMedia(texts().mediaUncertain);
+      }
+      if (job.media) {
+        if (generation !== token || !live || signal.aborted) return 0;
+        if (!mediaStillCurrent(job.media) || !mediaGrantActive(job.media) || mediaExpired(job.media, clock.now())) {
+          return failMedia(mediaExpired(job.media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+        }
       }
       const attachments = job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined;
       const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
@@ -391,14 +406,16 @@ export function createRuntime(deps: Dependencies) {
           if (generation !== token) return 0;
           if (reconciled === "found") {
             retries.delete(job.id);
+            mediaFirstSend.delete(job.id);
             await update(core.markSent(job));
             return 0;
           }
-          if (reconciled === "unknown") return retry(false);
+          return failMedia(texts().mediaUncertain);
         }
         return retry(false);
       }
       retries.delete(job.id);
+      mediaFirstSend.delete(job.id);
       await update(core.markSent(job));
       return 0;
     }
@@ -939,6 +956,7 @@ export function createRuntime(deps: Dependencies) {
     workers.clear();
     retries.clear();
     mediaAttempts.clear();
+    mediaFirstSend.clear();
     replyFailures.clear();
     waitingAgents.clear();
     channel = undefined;
