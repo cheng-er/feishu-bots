@@ -66,6 +66,7 @@ function harness(t: TestContext, options: {
   resolveSlot?: (slotId: string) => { bindingId: string | null; agentId: string; chatId: string; boundAt: string } | null;
   declaration?: () => GCapabilitiesV1 | null;
   outcomes?: SendOutcome[];
+  throwValue?: unknown;
   hold?: boolean;
   seed?: (data: GNoticeData) => void;
 } = {}) {
@@ -78,6 +79,7 @@ function harness(t: TestContext, options: {
   const source = {
     async sendCard(chatId: string, card: Record<string, unknown>, uuid: string): Promise<SendOutcome> {
       sent.push({ chatId, card, uuid });
+      if ("throwValue" in options) throw options.throwValue;
       if (options.hold) await new Promise<void>(resolve => waiters.push(resolve));
       const configured = options.outcomes;
       if (configured && configured.length > 0) return configured[Math.min(outcomeIndex++, configured.length - 1)];
@@ -295,6 +297,36 @@ test("G6-05a rate limits retry within budget, definitive rejections stop and unk
   assert.equal(exhausted.sent.length, 3);
   assert.equal(fourth.store.get().requests[0].code, "FEISHU_RATE_LIMIT");
   assert.equal(fourth.store.get().items.length, 0);
+});
+
+test("G6-05d non-Error channel throws settle uncertain with one POST and no retry", async t => {
+  for (const [index, throwValue] of [undefined, null, "boom", 42].entries()) {
+    const f = harness(t, { throwValue });
+    const { manager, store } = await f.setup();
+    await manager.submitTool({
+      agentId: question.agentId, background: false,
+      input: { requestId: requestId(70 + index), text: "Throw " + index },
+    });
+    await until(() => store.get().requests[0]?.result === "uncertain", "throw settles uncertain");
+    assert.equal(f.sent.length, 1, String(throwValue));
+    assert.equal(store.get().requests[0].code, "SEND_UNCERTAIN");
+    assert.equal(store.get().items.length, 0);
+  }
+});
+
+test("G6-05h a rebind during a rate-limit wait ends in one honest rejection instead of a retry", async t => {
+  const f = harness(t, { outcomes: [{ kind: "rate_limited", retryAfterMs: 1000 }] });
+  const { manager, store } = await f.setup();
+  await manager.submitTool({
+    agentId: question.agentId, background: false, input: { requestId: requestId(80), text: "Rebind later" },
+  });
+  await until(() => f.sent.length === 1, "first limited attempt");
+  f.sessions.bindings = [{ ...question, boundAt: "2026-01-01T00:00:01.000Z" }];
+  f.clock.advance(1000);
+  await until(() => store.get().requests[0]?.result === "rejected", "retry rejected after rebind");
+  assert.equal(store.get().requests[0].code, "G_NOT_AUTHORIZED");
+  assert.equal(f.sent.length, 1);
+  assert.equal(store.get().items.length, 0);
 });
 
 test("G6-05c a stored in-flight notice becomes uncertain after restart and pending work resumes without duplicates", async t => {
