@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { FakeSettings } from "../fakes/fake-settings.ts";
 
-test("F5d2-14 server entry enables streaming and approvals", async t => {
+test("F5d2-14 server entry keeps status-only cards and enables approvals", async t => {
   const temp = await mkdtemp(join(tmpdir(), "feishu-entry-guard-"));
   const previous = process.env.PASEO_HOME;
   process.env.PASEO_HOME = temp;
@@ -51,6 +51,6 @@ test("F5d2-14 server entry enables streaming and approvals", async t => {
   await cleanup();
 
   assert.equal(captured.length, 1);
-  assert.equal(captured[0].streaming, true);
+  assert.equal(captured[0].streaming, false);
   assert.equal(captured[0].approvals, true);
 });
