@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { errorCodes } from "./errors.ts";
+import { G_TRANSFER_RECORD_LIMIT, GTransferRecordSchema } from "./g-transfer.ts";
 
 const id = z.string().min(1).max(128);
 const isoTime = z.string().min(1).max(40);
@@ -210,6 +211,9 @@ export const PluginStateSchema = z
     verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
     feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
+    // G3: transfer requests. Optional (not defaulted) so legacy states parse to their
+    // existing shape; consumers treat an absent field as an empty list.
+    gTransferRequests: z.array(GTransferRecordSchema).max(G_TRANSFER_RECORD_LIMIT).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -257,5 +261,6 @@ export function emptyState(): PluginState {
   return {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
+    gTransferRequests: [],
   };
 }

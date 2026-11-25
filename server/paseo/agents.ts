@@ -108,6 +108,10 @@ export interface AgentPort {
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
   send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
+  // G3: hands a prompt to another agent on this host. Omitting activeTurnBehavior is
+  // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
+  transfer?(agentId: string, text: string, requestKey: string, sourceAgentId: string,
+    signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
   permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
@@ -208,6 +212,15 @@ export function createAgentPort(conn: {
     async send(id, text, requestKey, signal) {
       try {
         await within(ref(id).send(text, { messageId: requestKey, activeTurnBehavior: "steer" }), timeout, signal);
+        return "accepted";
+      } catch (error) {
+        return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
+      }
+    },
+    async transfer(id, text, requestKey, sourceAgentId, signal) {
+      try {
+        // No activeTurnBehavior: the host queues behind the target's current turn and approval.
+        await within(ref(id).send(text, { messageId: requestKey, sourceAgentId }), timeout, signal);
         return "accepted";
       } catch (error) {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";

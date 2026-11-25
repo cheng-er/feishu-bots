@@ -8,7 +8,7 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
+import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
 import type { Approval, Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
@@ -23,9 +23,10 @@ import { probe } from "./channel/feishu/probe.ts";
 import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
-import { createStatusLane } from "./cards/status-lane.ts";
+import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
+import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -87,6 +88,7 @@ export function createRuntime(deps: Dependencies) {
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
+  let noteSender: ReturnType<typeof createNoteSender> | undefined;
   const f6 = createF6Controller({
     clock,
     runtimeState: () => state,
@@ -108,6 +110,37 @@ export function createRuntime(deps: Dependencies) {
     }
     return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
   }
+
+  function readTransferSession(): TransferSession {
+    return readF7Session();
+  }
+
+  async function sendTransferCard(
+    chatId: string, card: object, uuid: string, signal: AbortSignal,
+  ): Promise<SendResult> {
+    const sender = noteSender;
+    if (!live || !sender) throw new UserFacingError("STOPPED");
+    const token = generation;
+    return sender(chatId, card, uuid, signal, () => live && generation === token);
+  }
+
+  // G3 sees only the narrow store, session, card and agent ports. Closures follow the
+  // current store and connection across a restart.
+  const transferStore: TransferStore = {
+    get: () => store.get(),
+    update: mutator => store.update(mutator),
+  };
+  const transferAgent: TransferPort = {
+    snapshot: (agentId, signal) => {
+      if (!port) throw new UserFacingError("PASEO_UNAVAILABLE");
+      return port.snapshot(agentId, signal);
+    },
+    transfer: (agentId, text, requestKey, sourceAgentId, signal) => {
+      const active = port;
+      if (!active?.transfer) throw new UserFacingError("PASEO_UNAVAILABLE");
+      return active.transfer(agentId, text, requestKey, sourceAgentId, signal);
+    },
+  };
 
   function hasActiveApprovals(agentId: string): boolean {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
@@ -624,6 +657,7 @@ export function createRuntime(deps: Dependencies) {
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
       const limiter = deps.approvals === true ? createRateLimiter(clock) : undefined;
+      noteSender = createNoteSender(source, limiter);
       if (deps.statusCards !== false) {
         const reader = deps.streaming === true ? createPreviewReader({
           port: connection,
@@ -729,6 +763,7 @@ export function createRuntime(deps: Dependencies) {
     previewReader = undefined;
     const pendingApprovals = approvalLane?.stop();
     approvalLane = undefined;
+    noteSender = undefined;
     progressMap.clear();
     progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
@@ -837,7 +872,13 @@ export function createRuntime(deps: Dependencies) {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose };
+  return {
+    status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose,
+    transfer: {
+      readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
+      agent: transferAgent, locale: prefs.locale,
+    },
+  };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;

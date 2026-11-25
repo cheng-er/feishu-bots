@@ -1,5 +1,5 @@
 import * as core from "../core/index.ts";
-import type { ErrorCode } from "../core/errors.ts";
+import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import {
   applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor, BODY_GAP_MS, STREAM_OFF_MS, type StreamMemory, type StreamOp,
 } from "../core/stream-card.ts";
@@ -535,3 +535,18 @@ export interface StatusChannel {
 }
 
 type StreamRequest = Exclude<StreamOp, { kind: "none" | "wait" }>;
+
+export type NoteSender = (
+  chatId: string, card: object, uuid: string, signal: AbortSignal, isActive: () => boolean,
+) => Promise<SendResult>;
+
+// G3: a transfer receipt is not a job status card, but it uses the same Feishu channel
+// and the shared call budget as the status lane.
+export function createNoteSender(channel: StatusChannel, limiter?: RateLimiter): NoteSender {
+  return async (chatId, card, uuid, signal, isActive) => {
+    if (limiter) await limiter.waitForSlot(signal, isActive);
+    if (!isActive()) throw new UserFacingError("STOPPED");
+    if (limiter) limiter.record();
+    return channel.sendCard(chatId, card, uuid, { silent: true });
+  };
+}
