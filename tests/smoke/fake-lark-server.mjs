@@ -101,33 +101,74 @@ function tryJsonParse(text) {
 
 const SENSITIVE_KEY_RE = /^(?:app[_-]?secret|appsecret|secret|tenant_access_token|access_token|authorization|ticket|client_assertion)$/i;
 
-function createRedactor(getKnownSecrets) {
-  function redactText(text) {
-    let out = String(text)
-      .replace(/F8-SYNTHETIC-[^\s"'&,;)}\]]*/g, "[REDACTED]")
-      .replace(/t-f8-[0-9a-f]+/g, "[REDACTED]")
-      .replace(/\b(Bearer)\s+\S+/gi, "$1 [REDACTED]")
-      .replace(/(app[_-]?secret|AppSecret|appSecret)\s*([:=])\s*([^\s"'&,;)}\]]+)/gi, "$1$2[REDACTED]");
-    for (const val of getKnownSecrets()) {
-      if (typeof val === "string" && val.length > 0 && out.includes(val)) {
-        out = out.replaceAll(val, "[REDACTED]");
+function createRedactor(getKnownItems) {
+  function addVariants(pairs, rawVal, placeholder) {
+    if (typeof rawVal !== "string" || rawVal.length === 0) return;
+    const candidates = [
+      JSON.stringify(JSON.stringify(rawVal)).slice(1, -1),
+      JSON.stringify(rawVal).slice(1, -1),
+      encodeURIComponent(rawVal),
+      rawVal,
+    ];
+    const seen = new Set();
+    for (const needle of candidates) {
+      if (needle && !seen.has(needle)) {
+        seen.add(needle);
+        pairs.push({ needle, placeholder });
       }
     }
-    return out;
+  }
+
+  function buildReplacementPairs() {
+    const known = getKnownItems();
+    const pairs = [];
+    for (const val of known.secrets ?? []) addVariants(pairs, val, "<redacted:secret>");
+    for (const val of known.tokens ?? []) addVariants(pairs, val, "<redacted:token>");
+    for (const val of known.tickets ?? []) addVariants(pairs, val, "<redacted:ticket>");
+    pairs.sort((a, b) => b.needle.length - a.needle.length);
+    return pairs;
+  }
+
+  function scrubSerializedString(serialized) {
+    let out = String(serialized);
+    for (const { needle, placeholder } of buildReplacementPairs()) {
+      if (out.includes(needle)) {
+        out = out.split(needle).join(placeholder);
+      }
+    }
+    return out
+      .replace(/F8-SYNTHETIC-[^\s"'&,;)}\]\\]*/g, "<redacted:secret>")
+      .replace(/t-f8-[0-9a-f]+/g, "<redacted:token>")
+      .replace(/\b(Bearer)\s+[^\s"'&,;)}\]\\]+/gi, "$1 <redacted:token>")
+      .replace(/(app[_-]?secret|AppSecret|appSecret)\s*([:=])\s*([^\s"'&,;)}\]\\]+)/gi, "$1$2<redacted:secret>");
+  }
+
+  function redactText(text) {
+    return scrubSerializedString(String(text));
   }
 
   function redactValue(value) {
-    if (typeof value === "string") return redactText(value);
+    if (typeof value === "string") return scrubSerializedString(value);
     if (!value || typeof value !== "object") return value;
     if (Array.isArray(value)) return value.map(redactValue);
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = SENSITIVE_KEY_RE.test(k) ? "[REDACTED]" : redactValue(v);
+      const cleanKey = scrubSerializedString(k);
+      out[cleanKey] = SENSITIVE_KEY_RE.test(k) ? "[REDACTED]" : redactValue(v);
     }
     return out;
   }
 
-  return { redactText, redactValue };
+  function scrubExport(value) {
+    if (value === undefined) return undefined;
+    if (typeof value === "string") return scrubSerializedString(value);
+    if (typeof value !== "object" || value === null) return value;
+    const json = JSON.stringify(value);
+    if (json === undefined) return value;
+    return JSON.parse(scrubSerializedString(json));
+  }
+
+  return { scrubSerializedString, redactText, redactValue, scrubExport };
 }
 
 function parseBearerAuthorization(rawAuth, issuedTokens) {
@@ -148,16 +189,6 @@ function parseBearerAuthorization(rawAuth, issuedTokens) {
     valid: Boolean(tokenEntry),
     tokenFingerprint: tokenEntry?.fingerprint ?? null,
   };
-}
-
-function redactObject(value) {
-  if (!value || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(redactObject);
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = SENSITIVE_KEY_RE.test(k) ? "[REDACTED]" : redactObject(v);
-  }
-  return out;
 }
 
 function redactWsUrl(wsUrl) {
@@ -291,8 +322,17 @@ export async function startFakeLark(options = {}) {
   const activeTimers = new Set();
 
   const requests = [];
+  const knownSecrets = new Set();
+  if (pinnedCredentials?.appSecret) {
+    knownSecrets.add(pinnedCredentials.appSecret);
+  }
   const issuedTokens = new Map();
   const issuedTickets = new Map();
+  const { scrubSerializedString, redactText, redactValue, scrubExport } = createRedactor(() => ({
+    secrets: knownSecrets,
+    tokens: issuedTokens.keys(),
+    tickets: issuedTickets.keys(),
+  }));
   const uploads = [];
   const chats = new Map();
   const messages = [];
@@ -362,7 +402,7 @@ export async function startFakeLark(options = {}) {
   function createDeadlineWaiter(set, check, deadline, label) {
     const existing = check();
     if (existing !== undefined) return Promise.resolve(existing);
-    if (closed) return Promise.reject(new Error(`FakeLark closed before ${label}`));
+    if (closed) return Promise.reject(new Error(scrubSerializedString(`FakeLark closed before ${label}`)));
     const timeoutMs = resolveDeadlineMs(deadline);
     return new Promise((resolve, reject) => {
       const entry = {
@@ -386,7 +426,7 @@ export async function startFakeLark(options = {}) {
         }
       };
       entry.timer = setTimeout(() => {
-        entry.reject(new Error(`Timed out after deadline (${timeoutMs}ms) waiting for ${label}`));
+        entry.reject(new Error(scrubSerializedString(`Timed out after deadline (${timeoutMs}ms) waiting for ${label}`)));
       }, timeoutMs);
       activeTimers.add(entry.timer);
       set.add(entry);
@@ -435,12 +475,6 @@ export async function startFakeLark(options = {}) {
     return null;
   }
 
-  const { redactText, redactValue } = createRedactor(() => [
-    ...(pinnedCredentials?.appSecret ? [pinnedCredentials.appSecret] : []),
-    ...issuedTokens.keys(),
-    ...issuedTickets.keys(),
-  ]);
-
   let port = 0;
 
   async function handleHttpRequest(req, res) {
@@ -452,7 +486,7 @@ export async function startFakeLark(options = {}) {
       const rawBody = await parseBodyChunks(req).catch(() => Buffer.alloc(0));
       const rawText = rawBody.length > 0 ? rawBody.toString("utf8") : "";
       const parsedRejectedBody = rawText ? tryJsonParse(rawText) ?? rawText : {};
-      const record = {
+      const record = scrubExport({
         seq: ++requestSeq,
         method,
         path: redactText(cleanPath),
@@ -464,7 +498,7 @@ export async function startFakeLark(options = {}) {
         responseStatus: 400,
         responseSummary: { code: 400 },
         receivedAt: Date.now(),
-      };
+      });
       requests.push(record);
       notifyWaiters(requestWaiters);
       res.writeHead(400, { "content-type": "application/json" });
@@ -497,6 +531,7 @@ export async function startFakeLark(options = {}) {
     } else if (route.kind === "token") {
       const id = parsedBody?.app_id;
       const sec = parsedBody?.app_secret;
+      if (isSyntheticAppSecret(sec)) knownSecrets.add(sec);
       if (!credentialsMatch(id, sec)) {
         status = 400;
         body = { code: 10014, msg: "invalid_synthetic_credentials" };
@@ -520,6 +555,7 @@ export async function startFakeLark(options = {}) {
     } else if (route.kind === "ws_endpoint") {
       const id = parsedBody?.AppID;
       const sec = parsedBody?.AppSecret;
+      if (isSyntheticAppSecret(sec)) knownSecrets.add(sec);
       if (!credentialsMatch(id, sec)) {
         status = 403;
         body = { code: 514, msg: "invalid_synthetic_credentials", data: {} };
@@ -611,7 +647,7 @@ export async function startFakeLark(options = {}) {
             const items = allMembers.slice(offset, offset + pageSize);
             const nextOffset = offset + items.length;
             const hasMore = nextOffset < allMembers.length;
-            memberLookups.push({ chatId, query: { ...query } });
+            memberLookups.push(scrubExport({ chatId: redactText(chatId), query: redactValue(query) }));
             body = {
               code: 0,
               msg: "ok",
@@ -638,22 +674,25 @@ export async function startFakeLark(options = {}) {
             const cardId = parsedContent?.type === "card" && typeof parsedContent?.data?.card_id === "string"
               ? parsedContent.data.card_id
               : null;
-            const msgRecord = {
+            const scrubbedMsgCard = parsedContent && typeof parsedContent === "object"
+              ? scrubExport(redactValue(parsedContent))
+              : null;
+            const msgRecord = scrubExport({
               messageId,
-              chatId,
-              msgType: parsedBody?.msg_type ?? "",
-              card: parsedContent && typeof parsedContent === "object" ? parsedContent : null,
-              cardId,
-              uuid: parsedBody?.uuid ?? null,
+              chatId: redactText(chatId),
+              msgType: redactText(parsedBody?.msg_type ?? ""),
+              card: scrubbedMsgCard,
+              cardId: cardId ? redactText(cardId) : null,
+              uuid: parsedBody?.uuid != null ? redactText(parsedBody.uuid) : null,
               seq: requestSeq + 1,
               patches: [],
-            };
+            });
             messages.push(msgRecord);
             messageById.set(messageId, msgRecord);
             if (cardId && cards.has(cardId)) {
               const cardRec = cards.get(cardId);
               if (!cardRec.messageIds.includes(messageId)) cardRec.messageIds.push(messageId);
-              if (!cardRec.chatIds.includes(chatId)) cardRec.chatIds.push(chatId);
+              if (!cardRec.chatIds.includes(msgRecord.chatId)) cardRec.chatIds.push(msgRecord.chatId);
             }
             body = { code: 0, msg: "ok", data: { message_id: messageId } };
             break;
@@ -664,12 +703,15 @@ export async function startFakeLark(options = {}) {
               ? tryJsonParse(parsedBody.content) ?? parsedBody.content
               : parsedBody?.content;
             const existingMsg = messageById.get(messageId) ?? null;
-            const patchRecord = {
-              messageId,
+            const scrubbedPatchCard = parsedContent && typeof parsedContent === "object"
+              ? scrubExport(redactValue(parsedContent))
+              : null;
+            const patchRecord = scrubExport({
+              messageId: redactText(messageId),
               chatId: existingMsg?.chatId ?? null,
-              card: parsedContent && typeof parsedContent === "object" ? parsedContent : null,
+              card: scrubbedPatchCard,
               seq: requestSeq + 1,
-            };
+            });
             patches.push(patchRecord);
             existingMsg?.patches.push(patchRecord);
             body = { code: 0, msg: "ok", data: {} };
@@ -686,8 +728,8 @@ export async function startFakeLark(options = {}) {
             const imageKey = `img_f8_${++imageSeq}`;
             uploads.push({
               imageKey,
-              imageType,
-              filename: imagePart.filename,
+              imageType: redactText(imageType),
+              filename: redactText(imagePart.filename),
               bytes: imagePart.bytes,
               byteLength: imagePart.bytes.length,
               sha256: sha256Hex(imagePart.bytes).slice(0, 16),
@@ -699,22 +741,24 @@ export async function startFakeLark(options = {}) {
           case "cardkit_create": {
             const cardId = `card_f8_${++cardSeq}`;
             const cardData = typeof parsedBody?.data === "string" ? tryJsonParse(parsedBody.data) : parsedBody?.data;
+            const scrubbedCardData = cardData != null ? scrubExport(redactValue(cardData)) : null;
+            const scrubbedBody = scrubExport(redactValue(parsedBody));
             const cardRec = {
               cardId,
-              initialCard: cardData ?? null,
+              initialCard: scrubbedCardData,
               messageIds: [],
               chatIds: [],
               ops: [],
             };
-            const opRec = {
+            const opRec = scrubExport({
               op: "create",
               cardId,
               elementId: null,
               sequence: null,
-              card: cardData ?? null,
-              body: redactObject(parsedBody),
+              card: scrubbedCardData,
+              body: scrubbedBody,
               seq: requestSeq + 1,
-            };
+            });
             cardRec.ops.push(opRec);
             cards.set(cardId, cardRec);
             cardkitOps.push(opRec);
@@ -726,15 +770,15 @@ export async function startFakeLark(options = {}) {
             const updatedCard = typeof parsedBody?.card?.data === "string"
               ? tryJsonParse(parsedBody.card.data)
               : parsedBody?.card?.data;
-            const opRec = {
+            const opRec = scrubExport({
               op: "update",
-              cardId,
+              cardId: redactText(cardId),
               elementId: null,
               sequence: parsedBody?.sequence ?? null,
-              card: updatedCard ?? null,
-              body: redactObject(parsedBody),
+              card: updatedCard != null ? scrubExport(redactValue(updatedCard)) : null,
+              body: scrubExport(redactValue(parsedBody)),
               seq: requestSeq + 1,
-            };
+            });
             cardkitOps.push(opRec);
             if (cards.has(cardId)) cards.get(cardId).ops.push(opRec);
             body = { code: 0, msg: "ok", data: {} };
@@ -748,16 +792,16 @@ export async function startFakeLark(options = {}) {
             const streamingMode = typeof parsedSettings?.config?.streaming_mode === "boolean"
               ? parsedSettings.config.streaming_mode
               : null;
-            const opRec = {
+            const opRec = scrubExport({
               op: "settings",
-              cardId,
+              cardId: redactText(cardId),
               elementId: null,
               sequence: parsedBody?.sequence ?? null,
-              settings: parsedSettings ?? null,
+              settings: parsedSettings != null ? scrubExport(redactValue(parsedSettings)) : null,
               streamingMode,
-              body: redactObject(parsedBody),
+              body: scrubExport(redactValue(parsedBody)),
               seq: requestSeq + 1,
-            };
+            });
             cardkitOps.push(opRec);
             if (cards.has(cardId)) cards.get(cardId).ops.push(opRec);
             body = { code: 0, msg: "ok", data: {} };
@@ -765,15 +809,15 @@ export async function startFakeLark(options = {}) {
           }
           case "cardkit_content": {
             const { cardId, elementId } = route.params;
-            const opRec = {
+            const opRec = scrubExport({
               op: "content",
-              cardId,
-              elementId,
+              cardId: redactText(cardId),
+              elementId: redactText(elementId),
               sequence: parsedBody?.sequence ?? null,
-              content: parsedBody?.content ?? null,
-              body: redactObject(parsedBody),
+              content: parsedBody?.content != null ? scrubExport(redactValue(parsedBody.content)) : null,
+              body: scrubExport(redactValue(parsedBody)),
               seq: requestSeq + 1,
-            };
+            });
             cardkitOps.push(opRec);
             if (cards.has(cardId)) cards.get(cardId).ops.push(opRec);
             body = { code: 0, msg: "ok", data: {} };
@@ -783,7 +827,7 @@ export async function startFakeLark(options = {}) {
       }
     }
 
-    const reqRecord = {
+    const reqRecord = scrubExport({
       seq: ++requestSeq,
       method,
       path: redactText(cleanPath),
@@ -795,7 +839,7 @@ export async function startFakeLark(options = {}) {
       responseStatus: status,
       responseSummary: redactValue(summarizeResponseForRecord(status, body, issuedTokens)),
       receivedAt: Date.now(),
-    };
+    });
     requests.push(reqRecord);
     notifyWaiters(requestWaiters);
 
@@ -891,7 +935,7 @@ export async function startFakeLark(options = {}) {
           decoded.messageId.length > 0 &&
           decoded.messageId === pending.messageId,
         );
-        const ackRec = {
+        const ackRec = scrubExport({
           connectionId: connId,
           seqId: decoded.seqId,
           messageId: decoded.messageId,
@@ -905,35 +949,35 @@ export async function startFakeLark(options = {}) {
           code: decoded.code,
           ok: decoded.code === 200,
           dataBase64: decoded.dataBase64,
-          data: decoded.data,
-          ack: decoded.ack,
+          data: redactValue(decoded.data),
+          ack: redactValue(decoded.ack),
           receivedAt: Date.now(),
-        };
+        });
         acks.push(ackRec);
         if (matched) {
           clearTimeout(pending.timer);
           activeTimers.delete(pending.timer);
           pendingAcks.delete(decoded.seqId);
-          pending.resolve(ackRec);
+          pending.resolve(scrubExport(ackRec));
         }
       }
     });
 
     ws.on("close", (code, reason) => {
       activeWsClients.delete(connEntry);
-      const closeRec = {
+      const closeRec = scrubExport({
         id: connId,
         code,
-        reason: Buffer.isBuffer(reason) ? reason.toString("utf8") : String(reason ?? ""),
+        reason: redactText(Buffer.isBuffer(reason) ? reason.toString("utf8") : String(reason ?? "")),
         closedAt: Date.now(),
-      };
+      });
       wsCloses.push(closeRec);
       for (const [seqId, waiter] of pendingAcks.entries()) {
         if (waiter.connectionId === connId) {
           clearTimeout(waiter.timer);
           activeTimers.delete(waiter.timer);
           pendingAcks.delete(seqId);
-          waiter.reject(new Error(`WebSocket connection ${connId} closed before ACK for seqId=${seqId}`));
+          waiter.reject(new Error(scrubSerializedString(`WebSocket connection ${connId} closed before ACK for seqId=${seqId}`)));
         }
       }
       notifyWaiters(wsCloseWaiters);
@@ -998,24 +1042,24 @@ export async function startFakeLark(options = {}) {
       type: opts.type ?? MESSAGE_TYPE.EVENT,
     });
 
-    const eventRec = {
+    const eventRec = scrubExport({
       seqId,
       messageId,
       traceId,
       ...meta,
       sentAt: Date.now(),
-    };
+    });
     emittedEvents.push(eventRec);
     if (meta.eventType === "card.action.trigger") {
-      cardActions.push({
+      cardActions.push(scrubExport({
         seqId,
         eventId: meta.eventId,
         chatId: meta.chatId,
         targetMessageId: meta.targetMessageId,
         operatorOpenId: event?.event?.operator?.open_id ?? null,
-        value: event?.event?.action?.value ?? null,
+        value: redactValue(event?.event?.action?.value ?? null),
         sentAt: eventRec.sentAt,
-      });
+      }));
     }
 
     const timeoutMs = resolveDeadlineMs(opts.timeoutMs ?? 5000);
@@ -1023,7 +1067,7 @@ export async function startFakeLark(options = {}) {
       const timer = setTimeout(() => {
         activeTimers.delete(timer);
         pendingAcks.delete(seqId);
-        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ACK seqId=${seqId} eventId=${meta.eventId ?? ""}`));
+        reject(new Error(scrubSerializedString(`Timed out after ${timeoutMs}ms waiting for ACK seqId=${seqId} eventId=${meta.eventId ?? ""}`)));
       }, timeoutMs);
       activeTimers.add(timer);
       pendingAcks.set(seqId, {
@@ -1052,7 +1096,13 @@ export async function startFakeLark(options = {}) {
   function waitForRequest(predicate, deadline = 5000) {
     return createDeadlineWaiter(
       requestWaiters,
-      () => requests.find(r => predicate(r)),
+      () => {
+        for (const r of requests) {
+          const safe = scrubExport(r);
+          if (predicate(safe)) return safe;
+        }
+        return undefined;
+      },
       deadline,
       "matching HTTP request",
     );
@@ -1061,7 +1111,7 @@ export async function startFakeLark(options = {}) {
   function waitForWsOpen(deadline = 5000, minCount = 1) {
     return createDeadlineWaiter(
       wsOpenWaiters,
-      () => (wsOpens.length >= minCount ? wsOpens[minCount - 1] : undefined),
+      () => (wsOpens.length >= minCount ? scrubExport(wsOpens[minCount - 1]) : undefined),
       deadline,
       `WS open (count=${minCount})`,
     );
@@ -1070,7 +1120,7 @@ export async function startFakeLark(options = {}) {
   function waitForPing(count = 1, deadline = 5000) {
     return createDeadlineWaiter(
       pingWaiters,
-      () => (pings.length >= count ? pings.slice(0, count) : undefined),
+      () => (pings.length >= count ? scrubExport(pings.slice(0, count)) : undefined),
       deadline,
       `WS ping (count=${count})`,
     );
@@ -1079,7 +1129,7 @@ export async function startFakeLark(options = {}) {
   function waitForWsClose(deadline = 5000, minCount = 1) {
     return createDeadlineWaiter(
       wsCloseWaiters,
-      () => (wsCloses.length >= minCount ? wsCloses[minCount - 1] : undefined),
+      () => (wsCloses.length >= minCount ? scrubExport(wsCloses[minCount - 1]) : undefined),
       deadline,
       `WS close (count=${minCount})`,
     );
@@ -1099,7 +1149,7 @@ export async function startFakeLark(options = {}) {
   function getByChatId(chatId) {
     const chatMessages = messages.filter(m => m.chatId === chatId);
     const cardIds = new Set(chatMessages.map(m => m.cardId).filter(Boolean));
-    return {
+    return scrubExport({
       chat: chats.get(chatId) ?? null,
       messages: chatMessages,
       patches: patches.filter(p => p.chatId === chatId),
@@ -1107,12 +1157,12 @@ export async function startFakeLark(options = {}) {
       memberLookups: memberLookups.filter(l => l.chatId === chatId),
       events: emittedEvents.filter(e => e.chatId === chatId),
       acks: acks.filter(a => a.chatId === chatId),
-    };
+    });
   }
 
   function getByMessageId(messageId) {
     const msg = messageById.get(messageId) ?? null;
-    return {
+    return scrubExport({
       message: msg,
       patches: patches.filter(p => p.messageId === messageId),
       chatId: msg?.chatId ?? null,
@@ -1120,17 +1170,17 @@ export async function startFakeLark(options = {}) {
       cardActions: cardActions.filter(a => a.targetMessageId === messageId),
       events: emittedEvents.filter(e => e.targetMessageId === messageId),
       acks: acks.filter(a => a.targetMessageId === messageId),
-    };
+    });
   }
 
   function getByCardId(cardId) {
     const card = cards.get(cardId) ?? null;
-    return {
+    return scrubExport({
       card,
       messageIds: card ? [...card.messageIds] : [],
       chatIds: card ? [...card.chatIds] : [],
       ops: cardkitOps.filter(op => op.cardId === cardId),
-    };
+    });
   }
 
   function activeResourceCounts() {
@@ -1142,7 +1192,7 @@ export async function startFakeLark(options = {}) {
   }
 
   function snapshot() {
-    return {
+    return scrubExport({
       origin,
       boundAddress,
       port,
@@ -1168,13 +1218,13 @@ export async function startFakeLark(options = {}) {
       memberLookups: [...memberLookups],
       uploads: uploads.map(({ bytes: _bytes, ...meta }) => meta),
       activeResources: activeResourceCounts(),
-    };
+    });
   }
 
   async function close() {
     if (closed) return;
     closed = true;
-    rejectAllWaiters(new Error("FakeLark server closed"));
+    rejectAllWaiters(new Error(scrubSerializedString("FakeLark server closed")));
     for (const conn of [...activeWsClients]) {
       try {
         conn.ws.terminate();
@@ -1205,8 +1255,8 @@ export async function startFakeLark(options = {}) {
     setHandler,
     queueResponse,
     setChat,
-    getRequests: () => [...requests],
-    getUploads: () => [...uploads],
+    getRequests: () => scrubExport(requests),
+    getUploads: () => uploads.map(({ bytes, ...meta }) => ({ ...scrubExport(meta), bytes: new Uint8Array(bytes) })),
     getByChatId,
     getByMessageId,
     getByCardId,

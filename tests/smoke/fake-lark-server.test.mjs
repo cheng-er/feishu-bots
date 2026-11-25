@@ -1239,3 +1239,243 @@ test("F8a-12 I6 client peer receives wire protobuf pong frame matching ClientCon
   assert.equal(headersToMap(pong.headers).type, MESSAGE_TYPE.PONG);
   assert.deepEqual(JSON.parse(Buffer.from(pong.payload).toString("utf8")), customCfg);
 });
+
+async function sendRawHttpRequest(port, rawRequest) {
+  return new Promise((resolve, reject) => {
+    const sock = createConnection({ host: "127.0.0.1", port }, () => {
+      sock.write(rawRequest);
+    });
+    let out = "";
+    sock.on("data", chunk => { out += chunk.toString("utf8"); });
+    sock.on("end", () => resolve(out));
+    sock.on("error", reject);
+  });
+}
+
+test("F8a-13 I4 value-based redaction scrubs secrets and tokens from rejected keys, query names, and CardKit views", async t => {
+  setupNoProxy(t);
+  const cred = createSyntheticCredentials("abcd1001", "rework2pinned");
+  const sec = cred.appSecret;
+  const server = await startFakeLark({ credentials: cred });
+  t.after(() => server.close());
+
+  const tokRes = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: cred.appId, app_secret: sec }),
+  });
+  assert.equal(tokRes.status, 200);
+  const tok = (await tokRes.json()).tenant_access_token;
+  assert.equal(typeof tok, "string");
+
+  const wsEpRes = await fetch(`${server.origin}/callback/ws/endpoint`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ AppID: cred.appId, AppSecret: sec }),
+  });
+  assert.equal(wsEpRes.status, 200);
+  const wsEpJson = await wsEpRes.json();
+  const wsQueryStr = wsEpJson.data.URL.split("?")[1] ?? "";
+  const ticket = new URLSearchParams(wsQueryStr).get("ticket");
+  assert.ok(ticket && ticket.length > 0);
+
+  // P9: rejected proxy request carrying secret, token, and ticket inside JSON key names, query param names, and URL path.
+  const rejectedBody = JSON.stringify({
+    app_secret: sec,
+    [sec]: "in-key",
+    [tok]: "in-key-tok",
+    nested: { [sec]: tok, [tok]: sec, arr: [sec, tok] },
+  });
+  const bearerHeader = ["Bearer", tok].join(" ");
+  const rejectedPath =
+    `http://127.0.0.1:${server.port}/open-apis/im/v1/messages/${encodeURIComponent(sec)}` +
+    `?${encodeURIComponent(tok)}=q1&${encodeURIComponent(sec)}=q2&ticket=${encodeURIComponent(ticket)}`;
+  const absRes = await sendRawHttpRequest(
+    server.port,
+    `POST ${rejectedPath} HTTP/1.1\r\n` +
+    `Host: evil.example\r\n` +
+    `Authorization: ${bearerHeader}\r\n` +
+    `Content-Type: application/json\r\n` +
+    `Content-Length: ${Buffer.byteLength(rejectedBody)}\r\n` +
+    `Connection: close\r\n\r\n` +
+    rejectedBody,
+  );
+  assert.match(absRes, /^HTTP\/1\.1 400 /);
+
+  // P10: CardKit + IM correlated views embedding secret/token in markdown content, keys, settings, and message payloads.
+  const authHeaders = { "content-type": "application/json", Authorization: bearerHeader };
+  const ckCreateRes = await fetch(`${server.origin}/open-apis/cardkit/v1/cards`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      type: "card_json",
+      data: JSON.stringify({
+        schema: "2.0",
+        [sec]: tok,
+        body: { elements: [{ tag: "markdown", content: `card ${sec} ${tok} ${ticket}` }] },
+      }),
+    }),
+  });
+  assert.equal(ckCreateRes.status, 200);
+  const cardId = (await ckCreateRes.json()).data.card_id;
+
+  const ckUpdateRes = await fetch(`${server.origin}/open-apis/cardkit/v1/cards/${cardId}`, {
+    method: "PUT",
+    headers: authHeaders,
+    body: JSON.stringify({
+      card: {
+        type: "card_json",
+        data: JSON.stringify({
+          schema: "2.0",
+          [tok]: sec,
+          body: { elements: [{ tag: "markdown", content: `upd ${sec} ${tok}` }] },
+        }),
+      },
+      sequence: 2,
+    }),
+  });
+  assert.equal(ckUpdateRes.status, 200);
+
+  const ckSettingsRes = await fetch(`${server.origin}/open-apis/cardkit/v1/cards/${cardId}/settings`, {
+    method: "PATCH",
+    headers: authHeaders,
+    body: JSON.stringify({
+      settings: JSON.stringify({ config: { streaming_mode: true }, [sec]: "cfg", leakTok: tok }),
+      sequence: 3,
+    }),
+  });
+  assert.equal(ckSettingsRes.status, 200);
+
+  const ckContentRes = await fetch(`${server.origin}/open-apis/cardkit/v1/cards/${cardId}/elements/el_1/content`, {
+    method: "PUT",
+    headers: authHeaders,
+    body: JSON.stringify({ content: `stream ${sec} ${tok}`, sequence: 4 }),
+  });
+  assert.equal(ckContentRes.status, 200);
+
+  server.setChat("oc_rework2", { name: "r2", members: ["ou_u1"] });
+  const cardMsgRes = await fetch(`${server.origin}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      receive_id: "oc_rework2",
+      msg_type: "interactive",
+      content: JSON.stringify({ type: "card", data: { card_id: cardId, [sec]: tok } }),
+    }),
+  });
+  assert.equal(cardMsgRes.status, 200);
+  const cardMsgId = (await cardMsgRes.json()).data.message_id;
+
+  const textMsgRes = await fetch(
+    `${server.origin}/open-apis/im/v1/messages?receive_id_type=chat_id&${encodeURIComponent(sec)}=${encodeURIComponent(tok)}`,
+    {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        receive_id: "oc_rework2",
+        msg_type: "text",
+        content: JSON.stringify({ text: `msg ${sec} ${tok}`, [tok]: sec }),
+      }),
+    },
+  );
+  assert.equal(textMsgRes.status, 200);
+  const textMsgId = (await textMsgRes.json()).data.message_id;
+
+  const patchRes = await fetch(`${server.origin}/open-apis/im/v1/messages/${textMsgId}`, {
+    method: "PATCH",
+    headers: authHeaders,
+    body: JSON.stringify({ content: JSON.stringify({ text: `patch ${sec} ${tok}` }) }),
+  });
+  assert.equal(patchRes.status, 200);
+
+  const memRes = await fetch(
+    `${server.origin}/open-apis/im/v1/chats/oc_rework2/members?${encodeURIComponent(sec)}=${encodeURIComponent(tok)}`,
+    { headers: { Authorization: bearerHeader } },
+  );
+  assert.equal(memRes.status, 200);
+
+  // Also trigger WS emit timeout error with secret/token embedded in eventId.
+  const ws = new WebSocket(wsEpJson.data.URL);
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  await server.waitForWsOpen(3000, 1);
+  let emitErr = null;
+  try {
+    await server.emit(
+      buildGroupTextEvent({ chatId: "oc_rework2", eventId: `evt_${sec}_${tok}` }),
+      { timeoutMs: 80 },
+    );
+  } catch (err) {
+    emitErr = err;
+  }
+
+  const surfaces = {
+    requests: server.getRequests(),
+    waitedReq: await server.waitForRequest(r => r.routeKey === "POST /open-apis/cardkit/v1/cards"),
+    byCard: server.getByCardId(cardId),
+    byChat: server.getByChatId("oc_rework2"),
+    byCardMsg: server.getByMessageId(cardMsgId),
+    byTextMsg: server.getByMessageId(textMsgId),
+    snapshot: server.snapshot(),
+  };
+
+  for (const [name, obj] of Object.entries(surfaces)) {
+    const serialized = JSON.stringify(obj);
+    assert.equal(serialized.includes(sec), false, `${name} leaked raw secret`);
+    assert.equal(serialized.includes(tok), false, `${name} leaked raw token`);
+    assert.equal(serialized.includes(ticket), false, `${name} leaked raw ticket`);
+  }
+
+  assert.ok(emitErr instanceof Error);
+  assert.equal(emitErr.message.includes(sec), false, "emit error leaked raw secret");
+  assert.equal(emitErr.message.includes(tok), false, "emit error leaked raw token");
+  assert.equal(emitErr.message.includes("<redacted:secret>"), true);
+  assert.equal(emitErr.message.includes("<redacted:token>"), true);
+
+  const reqs = surfaces.requests;
+  const rejectedReq = reqs.find(r => r.responseStatus === 400);
+  assert.ok(rejectedReq);
+  const rejJson = JSON.stringify(rejectedReq);
+  assert.equal(rejJson.includes("<redacted:secret>"), true);
+  assert.equal(rejJson.includes("<redacted:token>"), true);
+  assert.equal(rejectedReq.body.app_secret, "[REDACTED]");
+
+  const tokenReq = reqs.find(r => r.routeKey === "POST /open-apis/auth/v3/tenant_access_token/internal");
+  const wsReq = reqs.find(r => r.routeKey === "POST /callback/ws/endpoint");
+  assert.equal(tokenReq.body.app_secret, "[REDACTED]");
+  assert.equal(wsReq.body.AppSecret, "[REDACTED]");
+  assert.match(wsReq.responseSummary.wsUrl, /^ws:\/\/127\.0\.0\.1:\d+\/ws\?.*ticket=\[REDACTED\]/);
+
+  const cardJson = JSON.stringify(surfaces.byCard);
+  assert.equal(cardJson.includes("<redacted:secret>"), true);
+  assert.equal(cardJson.includes("<redacted:token>"), true);
+
+  // Unpinned startFakeLark() mode must also scrub seen secrets and issued tokens.
+  const cred2 = createSyntheticCredentials("abcd1002", "rework2unpin");
+  const server2 = await startFakeLark();
+  t.after(() => server2.close());
+  const tok2Res = await fetch(`${server2.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: cred2.appId, app_secret: cred2.appSecret }),
+  });
+  const tok2 = (await tok2Res.json()).tenant_access_token;
+  const rej2Body = JSON.stringify({ [cred2.appSecret]: tok2 });
+  await sendRawHttpRequest(
+    server2.port,
+    `POST http://127.0.0.1:${server2.port}/open-apis/cardkit/v1/cards?${encodeURIComponent(cred2.appSecret)}=1 HTTP/1.1\r\n` +
+    `Host: evil.example\r\n` +
+    `Content-Type: application/json\r\n` +
+    `Content-Length: ${Buffer.byteLength(rej2Body)}\r\n` +
+    `Connection: close\r\n\r\n` +
+    rej2Body,
+  );
+  const snap2Json = JSON.stringify(server2.snapshot());
+  assert.equal(snap2Json.includes(cred2.appSecret), false, "unpinned snapshot leaked raw secret");
+  assert.equal(snap2Json.includes(tok2), false, "unpinned snapshot leaked raw token");
+  assert.equal(snap2Json.includes("<redacted:secret>"), true);
+  assert.equal(snap2Json.includes("<redacted:token>"), true);
+});
