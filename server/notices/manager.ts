@@ -171,7 +171,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
 
   let store: NoticeStore | null = deps.store ?? null;
   let declared: GCapabilitiesV1 | null = null;
-  let loadPromise: Promise<void>;
+  let loadPromise: Promise<void> | null = null;
   let resumed = false;
   let suspended = true;
   let closed = false;
@@ -204,9 +204,13 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       }
     }
   }
-  loadPromise = loadDeclaration();
+  function ensureDeclaration(): Promise<void> {
+    if (!loadPromise) loadPromise = loadDeclaration();
+    return loadPromise;
+  }
 
   function approved(agentId: string): boolean {
+    void ensureDeclaration();
     const current = declaration();
     return current !== null && hasGrant(current, agentId);
   }
@@ -382,10 +386,6 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     while (!closed && !suspended) {
       if (!store) return;
       const session = deps.readSession();
-      if (session.kind !== "ready") {
-        scheduleWake(pollMs);
-        return;
-      }
       const now = nowMs();
       const data = store.get();
       const item = data.items
@@ -393,6 +393,10 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         .sort((left, right) => left.seq - right.seq)[0];
       if (!item) {
         scheduleNext(data);
+        return;
+      }
+      if (session.kind !== "ready") {
+        scheduleWake(pollMs);
         return;
       }
       const failure = authorize(item, session);
@@ -707,6 +711,8 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
 
   async function resume() {
     if (closed) return;
+    await ensureDeclaration();
+    if (closed) return;
     if (!store) store = new NoticeStore({ root: deps.root });
     try {
       await store.load();
@@ -765,7 +771,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
 
   return {
     approved,
-    ready: () => loadPromise,
+    ready: () => ensureDeclaration(),
     submitTool,
     kick,
     resume,
