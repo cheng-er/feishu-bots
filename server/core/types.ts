@@ -17,7 +17,63 @@ export type NormalizedMessage = {
   text: string;
   mentions: Mention[];
   createdAt: string;
+  // G1: one attachment per message. fileKey is only valid for this message.
+  media?: MediaAttachment | null;
 };
+
+// G1: the one resource key extracted from an image or file message.
+export type MediaAttachment = {
+  kind: "image" | "file";
+  fileKey: string;
+  fileName: string | null;
+};
+
+// G1: opening a Feishu message resource yields a bounded stream to read.
+export type MediaResourceOpen =
+  | { kind: "opened"; stream: AsyncIterable<Uint8Array>; contentType: string | null; declaredSize: number | null }
+  | { kind: "rate_limited"; retryAfterMs: number | null }
+  | { kind: "rejected"; code: string }
+  | { kind: "unknown" };
+
+export interface MediaSourcePort {
+  openResource(
+    input: { messageId: string; fileKey: string; kind: "image" | "file" },
+    signal?: AbortSignal,
+  ): Promise<MediaResourceOpen>;
+}
+
+// G1: the host connection uploads bytes and returns a frozen uploaded_file reference.
+export type HostUploadResult =
+  | { kind: "uploaded"; file: { id: string; fileName: string; mimeType: string; size: number; path: string } }
+  | { kind: "failed"; error: string }
+  | { kind: "unknown" };
+
+export interface HostMediaPort {
+  uploadFile(
+    input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string },
+    signal?: AbortSignal,
+  ): Promise<HostUploadResult>;
+}
+
+export type MediaUploadResult =
+  | { kind: "uploaded"; key: string }
+  | { kind: "rate_limited"; retryAfterMs: number | null }
+  | { kind: "rejected"; code: string }
+  | { kind: "unknown" };
+
+export interface MediaChannelPort extends MediaSourcePort {
+  uploadMedia(
+    input: { kind: "image" | "file"; fileName: string; bytes: Uint8Array },
+    signal?: AbortSignal,
+  ): Promise<MediaUploadResult>;
+  sendMediaMessage(
+    chatId: string,
+    kind: "image" | "file",
+    key: string,
+    uuid: string,
+    signal?: AbortSignal,
+  ): Promise<SendResult>;
+}
 
 export type SendResult =
   | { kind: "sent"; messageId: string }

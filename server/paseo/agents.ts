@@ -1,6 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
 import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
+import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
 type Cursor = { epoch: string; seq: number };
@@ -106,8 +107,15 @@ export function isConnectionError(error: unknown): boolean {
 export interface AgentPort {
   receiptsSupported(): Promise<boolean>;
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
+  agentInfo(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; cwd: string | null } | null>;
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
-  send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
+  send(
+    agentId: string,
+    text: string,
+    requestKey: string,
+    signal?: AbortSignal,
+    attachments?: readonly UploadedFileRef[],
+  ): Promise<"accepted" | "duplicate" | "uncertain">;
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
   permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
@@ -199,15 +207,31 @@ export function createAgentPort(conn: {
     async receiptsSupported() { return conn.receiptsSupported(); },
     async snapshot(id, signal) {
       const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
-      return agent ? { archived: !!agent.archivedAt, busy: !!agent.activeTurn || agent.status === "running" } : null;
+      return agent ? {
+        archived: !!agent.archivedAt,
+        busy: !!agent.activeTurn || agent.status === "running",
+      } : null;
+    },
+    async agentInfo(id, signal) {
+      const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
+      return agent ? {
+        archived: !!agent.archivedAt,
+        cwd: typeof agent.cwd === "string" && agent.cwd.length > 0 ? agent.cwd : null,
+      } : null;
     },
     async tail(id, signal) {
       const page = await within(ref(id).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1 }), timeout, signal);
       return { epoch: page.epoch, seq: page.window.maxSeq };
     },
-    async send(id, text, requestKey, signal) {
+    async send(id, text, requestKey, signal, attachments) {
       try {
-        await within(ref(id).send(text, { messageId: requestKey, activeTurnBehavior: "steer" }), timeout, signal);
+        await within(ref(id).send(text, {
+          messageId: requestKey,
+          activeTurnBehavior: "steer",
+          ...(attachments && attachments.length > 0
+            ? { attachments: attachments.map(file => ({ type: "uploaded_file" as const, ...file })) }
+            : {}),
+        }), timeout, signal);
         return "accepted";
       } catch (error) {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";

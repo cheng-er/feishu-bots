@@ -9,6 +9,9 @@ import type {
   F7ChannelPort,
   GroupCreatePort,
   GroupRequestError,
+  MediaChannelPort,
+  MediaResourceOpen,
+  MediaUploadResult,
   MembershipEvent,
   NormalizedMessage,
   SendResult,
@@ -70,7 +73,7 @@ interface ClientLike {
         params: { receive_id_type: "chat_id" };
         data: {
           receive_id: string;
-          msg_type: "interactive";
+          msg_type: "interactive" | "image" | "file";
           content: string;
           uuid: string;
           [F7_REQUEST_GUARD]?: () => boolean;
@@ -81,9 +84,20 @@ interface ClientLike {
         data: { content: string };
       }): Promise<unknown>;
     };
+    messageResource: {
+      get(options: {
+        path: { message_id: string; file_key: string };
+        params: { type: string };
+      }): Promise<unknown>;
+    };
     image: {
       create(options: {
         data: { image_type: "message"; image: Buffer };
+      }): Promise<unknown>;
+    };
+    file: {
+      create(options: {
+        data: { file_type: "stream"; file_name: string; file: Buffer };
       }): Promise<unknown>;
     };
   } };
@@ -518,7 +532,7 @@ function classifyGroupFailure(
   }
 }
 
-export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
+export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChannelPort {
   readonly #cred: Credentials;
   readonly #deps: FeishuDeps;
   #client: ClientLike;
@@ -526,6 +540,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
   #statusClient?: ClientLike;
   #groupClient?: ClientLike;
   #f7Client?: ClientLike;
+  #mediaClient?: ClientLike;
   #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
@@ -695,6 +710,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     this.#statusClient = undefined;
     this.#groupClient = undefined;
     this.#f7Client = undefined;
+    this.#mediaClient = undefined;
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
@@ -786,6 +802,90 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
       return typeof key === "string" && key.length > 0 ? key : null;
     } catch {
       return null;
+    }
+  }
+
+  #media(): ClientLike {
+    this.#mediaClient ??= this.#deps.createClient(this.#cred, this.#requests.signal);
+    return this.#mediaClient;
+  }
+
+  async openResource(
+    input: { messageId: string; fileKey: string; kind: "image" | "file" },
+    signal?: AbortSignal,
+  ): Promise<MediaResourceOpen> {
+    if (this.#requests.signal.aborted || signal?.aborted) return { kind: "unknown" };
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const response = await this.#media().im.v1.messageResource.get({
+        path: { message_id: input.messageId, file_key: input.fileKey },
+        params: { type: input.kind },
+      });
+      const stream = fields(response).getReadableStream;
+      if (typeof stream !== "function") return { kind: "unknown" };
+      const headers = fields(fields(response).headers);
+      const contentType = typeof headers["content-type"] === "string" ? headers["content-type"] : null;
+      const rawLength = headers["content-length"];
+      const declared = typeof rawLength === "string" && /^\d+$/.test(rawLength) ? Number(rawLength) : null;
+      return {
+        kind: "opened",
+        stream: (stream as () => AsyncIterable<Uint8Array>).call(response),
+        contentType,
+        declaredSize: declared !== null && Number.isSafeInteger(declared) ? declared : null,
+      };
+    } catch (error) {
+      const limited = rateLimitResult(error, now);
+      if (limited?.kind === "rate_limited") return limited;
+      const classified = classifyFailure(error, now);
+      if (classified.kind === "rejected") return { kind: "rejected", code: classified.code };
+      return { kind: "unknown" };
+    }
+  }
+
+  async uploadMedia(
+    input: { kind: "image" | "file"; fileName: string; bytes: Uint8Array },
+    signal?: AbortSignal,
+  ): Promise<MediaUploadResult> {
+    if (this.#requests.signal.aborted || signal?.aborted) return { kind: "rejected", code: "STOPPED" };
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const client = this.#media();
+      const result = input.kind === "image"
+        ? await client.im.v1.image.create({ data: { image_type: "message", image: Buffer.from(input.bytes) } })
+        : await client.im.v1.file.create({
+          data: { file_type: "stream", file_name: input.fileName, file: Buffer.from(input.bytes) },
+        });
+      const key = input.kind === "image" ? fields(result).image_key : fields(result).file_key;
+      return typeof key === "string" && key.length > 0 ? { kind: "uploaded", key } : { kind: "unknown" };
+    } catch (error) {
+      const limited = rateLimitResult(error, now);
+      if (limited?.kind === "rate_limited") return limited;
+      const classified = classifyFailure(error, now);
+      if (classified.kind === "rejected") return { kind: "rejected", code: classified.code };
+      return { kind: "unknown" };
+    }
+  }
+
+  async sendMediaMessage(
+    chatId: string,
+    kind: "image" | "file",
+    key: string,
+    uuid: string,
+    signal?: AbortSignal,
+  ): Promise<SendResult> {
+    if (this.#requests.signal.aborted || signal?.aborted) return { kind: "unknown" };
+    const data = {
+      receive_id: chatId,
+      msg_type: kind,
+      content: JSON.stringify(kind === "image" ? { image_key: key } : { file_key: key }),
+      uuid,
+    };
+    const now = this.#deps.now ?? Date.now;
+    try {
+      const result = await this.#client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
+      return classify(result, false, now);
+    } catch (error) {
+      return classifyFailure(error, now);
     }
   }
 

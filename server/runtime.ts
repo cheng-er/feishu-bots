@@ -8,7 +8,7 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
+import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest } from "./core/types.ts";
 import type { Approval, Job } from "../shared/state.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
@@ -29,8 +29,19 @@ import type { F7SessionSnapshot } from "./f7/send.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
-type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
+import { MediaFileStore } from "./store/media-files.ts";
+import type { MediaCapabilitySource } from "./media/capabilities.ts";
+import type { MediaSessionSnapshot } from "./media/outbound.ts";
+import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound } from "./media/inbound.ts";
+type Port = AgentPort & {
+  connected?(): boolean;
+  close(): Promise<void>;
+  uploadFile?: (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }) =>
+    Promise<HostUploadResult>;
+};
 type Clock = TimerClock & { now(): string };
+
+const MEDIA_MAX_ATTEMPTS = 5;
 
 const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
@@ -84,6 +95,8 @@ export function createRuntime(deps: Dependencies) {
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
+  const mediaAttempts = new Map<string, number>();
+  const mediaFiles = new MediaFileStore({ root: deps.root });
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
@@ -107,6 +120,36 @@ export function createRuntime(deps: Dependencies) {
       return { kind: "unavailable" };
     }
     return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
+  }
+
+  // G1: outbound media uses the same live session as F7, plus the host snapshot
+  // that supplies the caller's cwd.
+  function readMediaSession(): MediaSessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId || !port) {
+      return { kind: "unavailable" };
+    }
+    const active = port;
+    return {
+      kind: "ready",
+      appId: channelAppId,
+      generation,
+      source: channel,
+      bindings: store.get().bindings,
+      async snapshot(agentId, signal) {
+        if (typeof active.agentInfo === "function") return active.agentInfo(agentId, signal);
+        const snapshot = await active.snapshot(agentId, signal);
+        return snapshot ? { archived: snapshot.archived, cwd: null } : null;
+      },
+    };
+  }
+
+  function mediaStillCurrent(media: NonNullable<Job["media"]>): boolean {
+    if (channelAppId !== media.appId) return false;
+    return bindingStillMatches(media, store.get().bindings);
   }
 
   function hasActiveApprovals(agentId: string): boolean {
@@ -223,6 +266,18 @@ export function createRuntime(deps: Dependencies) {
       retries.set(job.id, count + 1);
       return poll ? Math.min(5000, 2000 * 2 ** count) : core.backoff(count);
     };
+    const failMedia = async (text: string) => {
+      retries.delete(job.id);
+      mediaAttempts.delete(job.id);
+      await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error"));
+      return 0;
+    };
+    const retryMedia = async (retryAfterMs?: number | null): Promise<number> => {
+      const count = (mediaAttempts.get(job.id) ?? 0) + 1;
+      mediaAttempts.set(job.id, count);
+      if (count > MEDIA_MAX_ATTEMPTS) return failMedia(texts().mediaUncertain);
+      return Math.max(core.backoff(count - 1), Math.min(60_000, Math.max(0, retryAfterMs ?? 0)));
+    };
     if (job.reply) {
       const now = clock.now();
       if (!core.dueReplies(store.get(), now).some(j => j.id === job.id)) return Date.parse(job.reply.nextAt) - Date.parse(now);
@@ -233,6 +288,37 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
+      if (job.media) {
+        const media = job.media;
+        if (!mediaStillCurrent(media)) return failMedia(texts().mediaRejected);
+        if (media.stage === "queued") {
+          if (!port?.uploadFile || !channel) return failMedia(texts().mediaRejected);
+          const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal);
+          if (generation !== token || !live) return 0;
+          if (acquired.kind === "rejected") return failMedia(texts().mediaRejected);
+          if (acquired.kind === "retry") {
+            logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
+            return retryMedia(acquired.retryAfterMs);
+          }
+          await update({ ...job, media: {
+            ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
+            mimeType: acquired.mimeType, fileName: acquired.fileName,
+          } });
+          return 0;
+        }
+        if (media.stage === "saved") {
+          if (mediaExpired(media, clock.now()) || !port?.uploadFile) return failMedia(texts().mediaRejected);
+          const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal);
+          if (generation !== token || !live) return 0;
+          if (uploaded.kind === "expired" || uploaded.kind === "rejected") return failMedia(texts().mediaRejected);
+          if (uploaded.kind === "retry") {
+            logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
+            return retryMedia();
+          }
+          await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
+          return 0;
+        }
+      }
       const snapshot = await agent.snapshot(job.agentId, signal);
       if (generation !== token || !live) return 0;
       code = null;
@@ -245,7 +331,9 @@ export function createRuntime(deps: Dependencies) {
         await update(core.markSending(job, await agent.tail(job.agentId, signal)));
         return 0;
       }
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal);
+      if (job.media && !mediaStillCurrent(job.media)) return failMedia(texts().mediaRejected);
+      const attachments = job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined;
+      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
       if (generation !== token) return 0;
       if (result === "uncertain") return retry(false);
       retries.delete(job.id);
@@ -377,6 +465,7 @@ export function createRuntime(deps: Dependencies) {
     let agent: string | undefined;
     let outcome: Outcome | undefined;
     let hint = false;
+    let queuedMedia = false;
     await store.update(draft => {
       if (core.isSeen(draft.seen, m.messageId)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
@@ -393,22 +482,39 @@ export function createRuntime(deps: Dependencies) {
           && !core.suppressUnboundHint(draft, appId, message.chatId, now);
         return;
       }
-      const route = core.route(message, draft.bindings);
+      let route = core.route(message, draft.bindings);
+      if (route.kind === "ignore" && route.reason === "EMPTY" && message.media) {
+        route = core.route({ ...message, text: "media" }, draft.bindings);
+      }
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
       agent = route.agentId;
+      const binding = draft.bindings.find(entry => entry.chatId === message.chatId);
+      if (message.media) {
+        // G1: media stays disabled unless the operator declaration grants the
+        // current binding generation.
+        if (!binding || !deps.mediaCapabilities?.approve(binding, appId, "receive_media")) {
+          agent = undefined;
+          return;
+        }
+        queuedMedia = true;
+      }
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
         if (completed >= 0) draft.jobs.splice(completed, 1);
       }
-      draft.jobs.push(core.createJob(message, agent, now));
+      const job = core.createJob(message, agent!, now);
+      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
     });
     if (agent && token === generation) {
       schedule(agent);
       statusLane?.kick(m.messageId);
+      if (queuedMedia) {
+        whenLive(token, active => active.notify(message.chatId, texts().mediaQueued, "media:" + m.messageId));
+      }
     }
     if (outcome) announce(outcome, hint, message, token);
   }
@@ -570,6 +676,18 @@ export function createRuntime(deps: Dependencies) {
       await store.load();
       if (generation !== token) return;
       loaded = true;
+      try {
+        await deps.mediaCapabilities?.load();
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
+      }
+      if (generation !== token) return;
+      try {
+        await mediaFiles.cleanup(clock.now());
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+      }
+      if (generation !== token) return;
       const cred = await readAppSecret(deps.root);
       if (generation !== token) return;
       await f6.onSessionStart(token, store, cred?.appId ?? null);
@@ -743,6 +861,7 @@ export function createRuntime(deps: Dependencies) {
     await settle(store.close(), "store.close");
     workers.clear();
     retries.clear();
+    mediaAttempts.clear();
     replyFailures.clear();
     waitingAgents.clear();
     channel = undefined;
@@ -837,7 +956,7 @@ export function createRuntime(deps: Dependencies) {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose };
+  return { status, pairing, credentials, f6: f6.api, readF7Session, readMediaSession, locale: prefs.locale, start, stop, dispose };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
@@ -852,6 +971,7 @@ interface Dependencies {
   streaming?: boolean;
   approvals?: boolean;
   random?: () => string;
+  mediaCapabilities?: MediaCapabilitySource;
 }
 
 export type RuntimeStatus = {
