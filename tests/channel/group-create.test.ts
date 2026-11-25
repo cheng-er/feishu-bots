@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { Socket } from "node:net";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import { createFeishuDeps, FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import { UserFacingError } from "../../server/core/errors.ts";
 import type { CardAction, GroupCreatePort, MembershipEvent, NormalizedMessage } from "../../server/core/types.ts";
 import { FakeLark, wireCardAction, wireEvent } from "../fakes/fake-lark.ts";
@@ -585,4 +588,171 @@ test("F6b-15 light FakeLark supports createChat and chatHasMember while keeping 
     channel.chatName("oc_created_1"),
     err => err instanceof UserFacingError && err.code === "FEISHU_REJECTED",
   );
+});
+
+test("F6b-16 createChat and chatHasMember disable HTTP redirects on real Axios HTTP adapter", async t => {
+  const prevLower = process.env.no_proxy;
+  const prevUpper = process.env.NO_PROXY;
+  process.env.no_proxy = "127.0.0.1";
+  process.env.NO_PROXY = "127.0.0.1";
+  t.after(() => {
+    if (prevLower === undefined) delete process.env.no_proxy;
+    else process.env.no_proxy = prevLower;
+    if (prevUpper === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = prevUpper;
+  });
+
+  const seen: { method: string; pathname: string }[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((req, res) => {
+    const pathname = (req.url ?? "/").split("?")[0];
+    seen.push({ method: req.method ?? "", pathname });
+    req.resume();
+    req.on("end", () => {
+      if (req.method === "POST" && pathname === "/open-apis/auth/v3/tenant_access_token/internal") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0, tenant_access_token: "local-tok", expire: 7200 }));
+        return;
+      }
+      if (req.method === "POST" && pathname === "/open-apis/im/v1/chats") {
+        res.writeHead(307, { "content-type": "application/json", location: "/fixture/chats" });
+        res.end("{}");
+        return;
+      }
+      if (req.method === "POST" && pathname === "/fixture/chats") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0, data: { chat_id: "oc_fixture", external: false } }));
+        return;
+      }
+      if (req.method === "GET" && pathname === "/open-apis/im/v1/chats/oc_1/members") {
+        res.writeHead(307, { "content-type": "application/json", location: "/fixture/members" });
+        res.end("{}");
+        return;
+      }
+      if (req.method === "GET" && pathname === "/fixture/members") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0, data: { items: [{ member_id: "ou_1" }], has_more: false } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  server.on("connection", socket => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    server.closeAllConnections?.();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const domain = `http://127.0.0.1:${address.port}`;
+  const lark = await loadLark();
+  class LocalClient extends lark.Client {
+    constructor(options: ConstructorParameters<typeof lark.Client>[0]) {
+      super({ ...options, domain });
+    }
+  }
+  const deps = createFeishuDeps({ ...lark, Client: LocalClient });
+  const channel = new FeishuChannel(credentials, deps);
+  t.after(() => channel.stop());
+
+  assert.deepEqual(
+    await channel.createChat({
+      name: "G",
+      openId: "ou_1",
+      uuid: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    }),
+    { kind: "unknown", code: "F6_CREATE_UNCERTAIN" },
+  );
+  assert.equal(seen.filter(r => r.method === "POST" && r.pathname === "/open-apis/im/v1/chats").length, 1);
+  assert.equal(seen.filter(r => r.pathname === "/fixture/chats").length, 0);
+
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_1"), { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" });
+  assert.equal(seen.filter(r => r.method === "GET" && r.pathname === "/open-apis/im/v1/chats/oc_1/members").length, 1);
+  assert.equal(seen.filter(r => r.pathname === "/fixture/members").length, 0);
+});
+
+test("F6b-17 chatHasMember validates next-page cursor before returning present when has_more is true", async t => {
+  const { lark, channel } = await httpChannel(t);
+
+  lark.memberResults.push({
+    body: { code: 0, data: { has_more: true, items: [{ member_id: "ou_target" }] } },
+  });
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_target"), { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" });
+
+  lark.memberResults.push(
+    { body: { code: 0, data: { has_more: true, page_token: "p2", items: [{ member_id: "ou_other" }] } } },
+    { body: { code: 0, data: { has_more: true, page_token: "p2", items: [{ member_id: "ou_target" }] } } },
+  );
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_target"), { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" });
+
+  lark.memberResults.push({
+    body: { code: 0, data: { has_more: false, items: [{ member_id: "ou_target" }] } },
+  });
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_target"), { kind: "present" });
+
+  const lookupsBefore = lark.memberLookups.length;
+  lark.memberResults.push(
+    { body: { code: 0, data: { has_more: true, page_token: "p_next", items: [{ member_id: "ou_target" }] } } },
+    { body: { code: 0, data: { has_more: false, items: [] } } },
+  );
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_target"), { kind: "present" });
+  assert.equal(lark.memberLookups.length, lookupsBefore + 1);
+});
+
+test("F6b-18 createChat and chatHasMember preserve retry headers on HTTP 200 business rate limits", async t => {
+  const { lark, channel, deps } = await httpChannel(t, { now: () => 1000 });
+  const input = { name: "Group", openId: "ou_1", uuid: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" };
+
+  lark.createChatResults.push(
+    { status: 200, headers: { "x-ogw-ratelimit-reset": "7" }, body: { code: 232019 } },
+    { status: 200, headers: { "Retry-After": "Thu, 01 Jan 1970 00:00:10 GMT" }, body: { code: 99991400 } },
+  );
+  assert.deepEqual(await channel.createChat(input), { kind: "rate_limited", retryAfterMs: 7000 });
+  assert.deepEqual(await channel.createChat(input), { kind: "rate_limited", retryAfterMs: 9000 });
+
+  lark.memberResults.push(
+    { status: 200, headers: { "x-ogw-ratelimit-reset": "7" }, body: { code: 232019 } },
+    { status: 200, headers: { "Retry-After": "3" }, body: { code: 99991400 } },
+  );
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_1"), { kind: "rate_limited", retryAfterMs: 7000 });
+  assert.deepEqual(await channel.chatHasMember("oc_1", "ou_1"), { kind: "rate_limited", retryAfterMs: 3000 });
+
+  const createdBefore = lark.createdChats.length;
+  lark.token = () => ({ status: 200, headers: { "x-ogw-ratelimit-reset": "5" }, body: { code: 99991400 } });
+  const fresh = new FeishuChannel(credentials, deps);
+  assert.deepEqual(await fresh.createChat(input), { kind: "rate_limited", retryAfterMs: 5000 });
+  assert.equal(lark.createdChats.length, createdBefore);
+});
+
+test("F6b-19 unclassified token endpoint business responses resolve to unknown with zero create POSTs", async t => {
+  const { lark, deps } = await httpChannel(t);
+  const input = { name: "Group", openId: "ou_1", uuid: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" };
+
+  for (const tokenResp of [
+    { status: 200, body: { code: 999999, msg: "unclassified fixture" } },
+    { status: 400, body: { code: 999999, msg: "unclassified 400" } },
+    { status: 400, body: {} },
+  ]) {
+    lark.token = () => tokenResp;
+    const ch = new FeishuChannel(credentials, deps);
+    assert.deepEqual(await ch.createChat(input), { kind: "unknown", code: "F6_CREATE_UNCERTAIN" });
+    assert.equal(lark.createdChats.length, 0);
+    assert.deepEqual(await ch.chatHasMember("oc_1", "ou_1"), { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" });
+    assert.equal(lark.memberLookups.length, 0);
+  }
+
+  lark.token = () => ({ status: 200, body: { code: 10003, msg: "invalid param" } });
+  const authCh = new FeishuChannel(credentials, deps);
+  assert.deepEqual(await authCh.createChat(input), { kind: "rejected", code: "FEISHU_AUTH" });
+  assert.equal(lark.createdChats.length, 0);
 });

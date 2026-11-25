@@ -114,15 +114,46 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  const transport = (signal?: AbortSignal): HttpInstance => {
-    const limits = { signal, timeout: timeoutMs };
+  const transport = (signal?: AbortSignal, groupCreate = false): HttpInstance => {
+    if (!groupCreate) {
+      const limits = { signal, timeout: timeoutMs };
+      return {
+        request: opts => http.request({ ...opts, ...limits }),
+        get: (url, opts) => http.get(url, { ...opts, ...limits }),
+        delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
+        head: (url, opts) => http.head(url, { ...opts, ...limits }),
+        options: (url, opts) => http.options(url, { ...opts, ...limits }),
+        post: (url, data, opts) => http.post(url, data, { ...opts, ...limits }),
+        put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
+        patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
+      };
+    }
+    const limits = { signal, timeout: timeoutMs, maxRedirects: 0 };
     return {
-      request: opts => http.request({ ...opts, ...limits }),
+      request: (async (opts: Parameters<HttpInstance["request"]>[0]) => {
+        const res = await http.request({ ...opts, ...limits, $return_headers: true });
+        const envelope = fields(res);
+        return { [GROUP_HTTP_ENVELOPE]: true, body: envelope.data, headers: envelope.headers };
+      }) as HttpInstance["request"],
       get: (url, opts) => http.get(url, { ...opts, ...limits }),
       delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
       head: (url, opts) => http.head(url, { ...opts, ...limits }),
       options: (url, opts) => http.options(url, { ...opts, ...limits }),
-      post: (url, data, opts) => http.post(url, data, { ...opts, ...limits }),
+      post: (async (url: string, data?: unknown, opts?: Parameters<HttpInstance["post"]>[2]) => {
+        const res = await http.post(url, data, { ...opts, ...limits, $return_headers: true });
+        const envelope = fields(res);
+        const body = envelope.data;
+        if (
+          typeof url === "string" &&
+          url.split("?")[0].endsWith("/auth/v3/tenant_access_token/internal") &&
+          !(isRecord(body) && typeof body.tenant_access_token === "string" && body.tenant_access_token.length > 0)
+        ) {
+          throw Object.assign(new Error("token_request_failed"), {
+            [GROUP_TOKEN_RESPONSE]: { body, headers: envelope.headers },
+          });
+        }
+        return body;
+      }) as HttpInstance["post"],
       put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
       patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
     };
@@ -138,7 +169,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   const silent = { ...options, logger: { ...options.logger, error: () => {} } };
   const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate") => new lark.Client({
     ...cred, ...(purpose ? silent : options),
-    cache: new lark.DefaultCache(), httpInstance: transport(signal),
+    cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose === "groupCreate"),
   });
   return {
     createClient: makeClient,
@@ -251,7 +282,10 @@ async function closeSocket(socket: WSClientLike) {
   }
 }
 
+const GROUP_HTTP_ENVELOPE = Symbol("groupHttpEnvelope");
+const GROUP_TOKEN_RESPONSE = Symbol("groupTokenResponse");
 const GROUP_RATE_LIMIT_CODES = new Set([99991400, 232019]);
+const GROUP_TOKEN_AUTH_CODES = new Set([10003, 10014, 10015]);
 const GROUP_AUTH_CODES = new Set([99991661, 99991663, 99991664]);
 const GROUP_REJECTED_CODES = new Set([232001, 232004, 232021, 232025, 232034]);
 const GROUP_RECIPIENT_UNKNOWN_CODES = new Set([232022, 232030, 232043]);
@@ -260,6 +294,13 @@ const MAX_CHAT_ID_LENGTH = 128;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapGroupResponse(raw: unknown): { body: unknown; headers: unknown } {
+  if (isRecord(raw) && GROUP_HTTP_ENVELOPE in raw) {
+    return { body: raw.body, headers: raw.headers };
+  }
+  return { body: raw, headers: undefined };
 }
 
 function groupBody(value: unknown) {
@@ -286,10 +327,17 @@ function classifyGroupFailure(
   now: () => number,
   op: GroupDiagOp,
   defaultUnknown: "F6_CREATE_UNCERTAIN" | "F6_MEMBER_UNCONFIRMED",
+  extraHeaders?: unknown,
 ): ClassifiedGroupFailure {
   const detail: Record<string, string | number | boolean> = { op };
   try {
-    const { outer, response, body } = groupBody(value);
+    const tokenEnvelope =
+      isRecord(value) && GROUP_TOKEN_RESPONSE in value && isRecord(value[GROUP_TOKEN_RESPONSE])
+        ? (value[GROUP_TOKEN_RESPONSE] as { body: unknown; headers: unknown })
+        : null;
+    const { outer, response, body } = tokenEnvelope
+      ? { outer: {}, response: {}, body: fields(tokenEnvelope.body) }
+      : groupBody(value);
     const status =
       typeof response.status === "number"
         ? response.status
@@ -298,15 +346,19 @@ function classifyGroupFailure(
         : undefined;
     if (status !== undefined) detail.status = status;
     const tokenMatch =
-      value instanceof Error ? /^failed to get tenant_access_token, code: (-?\d+),/.exec(value.message) : null;
+      !tokenEnvelope && value instanceof Error
+        ? /^failed to get tenant_access_token, code: (-?\d+),/.exec(value.message)
+        : null;
     const code = tokenMatch ? Number(tokenMatch[1]) : body.code;
     if (typeof code === "number" && Number.isFinite(code)) detail.feishuCode = code;
-    const headers = response.headers ?? outer.headers;
+    const headers = tokenEnvelope?.headers ?? response.headers ?? outer.headers ?? extraHeaders;
     const configUrl = fields(outer.config).url;
     const tokenRequest =
-      typeof configUrl === "string" && configUrl.split("?")[0].endsWith("/auth/v3/tenant_access_token/internal");
+      tokenEnvelope !== null ||
+      tokenMatch !== null ||
+      (typeof configUrl === "string" && configUrl.split("?")[0].endsWith("/auth/v3/tenant_access_token/internal"));
 
-    if (status !== undefined && (status >= 500 || status === 408)) {
+    if (status !== undefined && (status >= 500 || (status >= 300 && status < 400) || status === 408)) {
       return { result: { kind: "unknown", code: defaultUnknown }, diagCode: defaultUnknown, detail };
     }
     if (status === 429 || (typeof code === "number" && GROUP_RATE_LIMIT_CODES.has(code))) {
@@ -316,10 +368,20 @@ function classifyGroupFailure(
         detail,
       };
     }
-    if ((tokenMatch && code !== 0) || (tokenRequest && status !== undefined && status >= 400)) {
+    if (tokenRequest) {
+      if (
+        (typeof code === "number" && (GROUP_TOKEN_AUTH_CODES.has(code) || GROUP_AUTH_CODES.has(code))) ||
+        (status === 401 && code === undefined)
+      ) {
+        return {
+          result: { kind: "rejected", code: "FEISHU_AUTH" },
+          diagCode: "FEISHU_AUTH",
+          detail: { ...detail, reason: "token_error" },
+        };
+      }
       return {
-        result: { kind: "rejected", code: "FEISHU_AUTH" },
-        diagCode: "FEISHU_AUTH",
+        result: { kind: "unknown", code: defaultUnknown },
+        diagCode: defaultUnknown,
         detail: { ...detail, reason: "token_error" },
       };
     }
@@ -635,7 +697,7 @@ export class FeishuChannel implements GroupCreatePort {
       return { kind: "unknown", code: "F6_CREATE_UNCERTAIN" };
     }
     try {
-      const raw = await chatApi.create({
+      const { body: raw, headers } = unwrapGroupResponse(await chatApi.create({
         params: { user_id_type: "open_id", uuid: input.uuid },
         data: {
           name: input.name,
@@ -644,7 +706,7 @@ export class FeishuChannel implements GroupCreatePort {
           chat_type: "private",
           group_message_type: "chat",
         },
-      });
+      }));
       if (isRecord(raw) && raw.code === 0) {
         const data = isRecord(raw.data) ? raw.data : null;
         const chatId = data?.chat_id;
@@ -660,7 +722,7 @@ export class FeishuChannel implements GroupCreatePort {
         logDiagnostic("F6_CREATE_UNCERTAIN", { op: "feishu.createChat", reason: "missing_chat_id" });
         return { kind: "unknown", code: "F6_CREATE_UNCERTAIN" };
       }
-      const classified = classifyGroupFailure(raw, now, "feishu.createChat", "F6_CREATE_UNCERTAIN");
+      const classified = classifyGroupFailure(raw, now, "feishu.createChat", "F6_CREATE_UNCERTAIN", headers);
       logDiagnostic(classified.diagCode, classified.detail);
       return classified.result;
     } catch (error) {
@@ -700,8 +762,9 @@ export class FeishuChannel implements GroupCreatePort {
       if (pageToken !== undefined) params.page_token = pageToken;
 
       let raw: unknown;
+      let headers: unknown;
       try {
-        raw = await membersApi.get({ path: { chat_id: chatId }, params });
+        ({ body: raw, headers } = unwrapGroupResponse(await membersApi.get({ path: { chat_id: chatId }, params })));
       } catch (error) {
         const classified = classifyGroupFailure(error, now, "feishu.chatHasMember", "F6_MEMBER_UNCONFIRMED");
         logDiagnostic(classified.diagCode, classified.detail);
@@ -709,7 +772,7 @@ export class FeishuChannel implements GroupCreatePort {
       }
 
       if (!isRecord(raw) || raw.code !== 0) {
-        const classified = classifyGroupFailure(raw, now, "feishu.chatHasMember", "F6_MEMBER_UNCONFIRMED");
+        const classified = classifyGroupFailure(raw, now, "feishu.chatHasMember", "F6_MEMBER_UNCONFIRMED", headers);
         logDiagnostic(classified.diagCode, classified.detail);
         return classified.result;
       }
@@ -733,19 +796,24 @@ export class FeishuChannel implements GroupCreatePort {
         }
         if (item.member_id === openId) found = true;
       }
+
+      let nextToken: string | undefined;
+      if (data.has_more) {
+        const token = data.page_token;
+        if (typeof token !== "string" || token.trim().length === 0) {
+          logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "missing_page_token" });
+          return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+        }
+        if (seenTokens.has(token)) {
+          logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "cursor_loop" });
+          return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+        }
+        nextToken = token;
+      }
       if (found) return { kind: "present" };
       if (!data.has_more) return { kind: "absent" };
 
-      const nextToken = data.page_token;
-      if (typeof nextToken !== "string" || nextToken.trim().length === 0) {
-        logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "missing_page_token" });
-        return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
-      }
-      if (seenTokens.has(nextToken)) {
-        logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "cursor_loop" });
-        return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
-      }
-      seenTokens.add(nextToken);
+      seenTokens.add(nextToken!);
       pageToken = nextToken;
     }
 
