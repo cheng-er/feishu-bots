@@ -30,7 +30,12 @@ export function pendingCount(data: GNoticeData, scope: NoticeScope): number {
 // Drops only expired request results. Live results are never forgotten for
 // capacity; a full table rejects the new request instead.
 export function pruneRequests(data: GNoticeData, nowMs: number, limit = G_NOTICE_REQUEST_LIMIT): boolean {
-  data.requests = data.requests.filter(request => Date.parse(request.expiresAt) > nowMs);
+  const pending = new Set(data.items
+    .filter(item => item.origin === "tool")
+    .map(item => JSON.stringify([item.appId, item.agentId, item.chatId, item.boundAt, item.originId])));
+  data.requests = data.requests.filter(request =>
+    Date.parse(request.expiresAt) > nowMs ||
+    pending.has(JSON.stringify([request.appId, request.agentId, request.chatId, request.boundAt, request.requestId])));
   return data.requests.length < limit;
 }
 

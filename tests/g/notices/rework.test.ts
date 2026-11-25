@@ -678,3 +678,273 @@ test("G6-R15 a close failure keeps the original inbox read error", async t => {
     syncBuiltinESMExports();
   }
 });
+
+test("G6-R01 a processing-directory junction swapped after the identity check is not unlinked through", async t => {
+  const f = harness(t);
+  const { manager, home } = await f.setup();
+  const directory = join(home, "event-processing");
+  const retired = join(home, "retired-processing");
+  const outside = await mkdtemp(join(tmpdir(), "g6-rework2-outside-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await eventFile(home, "same.json", event());
+  const originalOpen = fsPromises.open;
+  let claimName = "";
+  let swapped = false;
+  const openMock = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await originalOpen(...args);
+    if (typeof args[0] === "string" && args[0].startsWith(directory) && args[1] === "r") {
+      claimName = args[0].split(/[\\/]/).at(-1)!;
+      const stat = handle.stat.bind(handle);
+      let calls = 0;
+      handle.stat = async (...statArgs: Parameters<typeof handle.stat>) => {
+        const result = await stat(...statArgs);
+        if (++calls === 2) {
+          await writeFile(join(outside, claimName), "synthetic out-of-root sentinel");
+          await rename(join(directory, claimName), join(home, "pinned-claim.tmp"));
+          await rename(directory, retired);
+          await symlink(outside, directory, "junction");
+          swapped = true;
+        }
+        return result;
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    await manager.scan();
+    assert.equal(swapped, true);
+    assert.deepEqual(await readdir(outside), [claimName], "out-of-root sentinel must survive");
+  } finally {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+    await unlink(directory).catch(() => {});
+  }
+});
+
+test("G6-R03 a cancellation at claimed EOF preserves a new file using the same inbox name", async t => {
+  const f = harness(t);
+  const { home } = await f.setup();
+  await eventFile(home, "shared.json", event({ eventId: "old-at-eof" }));
+  const controller = new AbortController();
+  const originalOpen = fsPromises.open;
+  const openMock = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof fsPromises.open>) => {
+    const handle = await originalOpen(...args);
+    if (String(args[0]).startsWith(join(home, "event-processing", "shared.json."))) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...readArgs: Parameters<typeof handle.read>) => {
+        const result = await read(...readArgs);
+        if (result.bytesRead === 0) {
+          await eventFile(home, "shared.json", event({ eventId: "new-at-eof" }));
+          controller.abort();
+        }
+        return result;
+      };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try {
+    const claimed = await claimEventFile(home, "shared.json", () => "c".repeat(32), controller.signal);
+    await claimed?.release();
+    const names = await readdir(join(home, "events"));
+    assert.equal(names.includes("shared.json"), true);
+    assert.equal(JSON.parse(await readFile(join(home, "events", "shared.json"), "utf8")).eventId, "new-at-eof");
+    const restored = await Promise.all(names.filter(name => name !== "shared.json")
+      .map(name => readFile(join(home, "events", name), "utf8")));
+    assert.equal(restored.some(text => JSON.parse(text).eventId === "old-at-eof"), true,
+      "the cancelled claim is restored under a non-conflicting name");
+  } finally {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("G6-R04 a rate-limited slot notice re-resolves the current target before retry", async t => {
+  let binding: Binding = { ...assistant };
+  let revision = 4;
+  const f = harness(t, {
+    resolveSlot: () => ({ bindingId: "assistant", ...scopeOf(binding), appId, revision }),
+    outcomes: [{ kind: "rate_limited", retryAfterMs: 1000 }, { kind: "sent", messageId: "om" }],
+  });
+  const { manager, home, store } = await f.setup();
+  await eventFile(home, "slot.json", event({ destinationAlias: "assistant-reminder" }));
+  await manager.scan();
+  await until(() => store.get().items.some(row => row.attempts === 1), "initial slot retry scheduled");
+  binding = { ...question };
+  revision = 5;
+  f.clock.advance(1100);
+  await until(() => store.get().items.length === 0, "slot retry disposition");
+  assert.deepEqual(f.sent.map(row => row.chatId), [assistant.chatId]);
+});
+
+test("G6-R05 a previous plaintext event key is migrated and prevents a duplicate delivery", async t => {
+  const f = harness(t, {
+    seed: data => {
+      data.events.push(JSON.stringify([appId, "scheduler", "prior-event"]) as never);
+    },
+  });
+  const { manager, home } = await f.setup();
+  await eventFile(home, "old.json", event({ eventId: "prior-event" }));
+  await manager.scan();
+  await until(() => manager.counts().items === 0, "legacy replay disposition");
+  assert.equal(f.sent.length, 0);
+});
+
+test("G6-R05 a still-pending tool request is not pruned by the retention window", async t => {
+  const oldId = requestId(80);
+  const f = harness(t, {
+    hold: true,
+    seed: data => {
+      data.seq = 1;
+      data.items.push({
+        id: "a".repeat(32), appId, ...scopeOf(question), origin: "tool", originId: oldId, event: null,
+        text: "synthetic", status: "pending", attempts: 0, seq: 1,
+        nextAt: "2025-12-30T00:00:00.000Z", createdAt: "2025-12-30T00:00:00.000Z",
+      });
+      data.requests.push({
+        appId, ...scopeOf(question), requestId: oldId, result: "queued",
+        fingerprint: gInputFingerprint("notify", { requestId: oldId, text: "synthetic" },
+          text => createHash("sha256").update(text).digest("hex")),
+        code: null, retryAfterMs: null, expiresAt: "2025-12-31T00:00:00.000Z",
+      });
+    },
+  });
+  f.sessions.kind = "unavailable";
+  const { manager, store } = await f.setup();
+  await delay(10);
+  f.sessions.kind = "ready";
+  try {
+    await manager.submitTool({ agentId: question.agentId, background: false,
+      input: { requestId: requestId(81), text: "different" } });
+    await until(() => f.sent.length === 1, "different ID in-flight");
+    const replay = await manager.submitTool({ agentId: question.agentId, background: false,
+      input: { requestId: oldId, text: "synthetic" } });
+    assert.deepEqual(replay, { status: "queued" });
+    assert.equal(store.get().items.filter(row => row.originId === oldId).length, 1);
+  } finally {
+    f.release();
+  }
+});
+
+test("G6-R06 a claim interrupted right after rename is recovered after restart", async t => {
+  const f = harness(t);
+  const { manager, home } = await f.setup();
+  await manager.close();
+  const directory = join(home, "event-processing");
+  const name = "crash.json." + "a".repeat(32) + ".claim";
+  await writeFile(join(directory, name), JSON.stringify(event({ eventId: "interrupted-claim" })));
+  const restarted = await f.makeManager(home);
+  try {
+    await restarted.manager.scan();
+    await until(() => restarted.manager.counts().items === 0, "interrupted claim disposition");
+    assert.equal(f.sent.length, 1);
+    assert.deepEqual(await readdir(directory), []);
+  } finally {
+    await restarted.manager.close();
+  }
+});
+
+test("G6-R06 a settled consumer whose terminal write failed recovers without redelivery", async t => {
+  let calls = 0;
+  const consumer: GEventConsumer = {
+    type: "card-update", payload: z.object({ key: z.string() }).strict(),
+    consume: () => { calls++; return "settled"; },
+  };
+  const f = harness(t, { consumers: [consumer] });
+  const { manager, store, home } = await f.setup();
+  const update = store.update.bind(store);
+  let writes = 0;
+  t.mock.method(store, "update", (fn: Parameters<NoticeStore["update"]>[0]) =>
+    ++writes === 2 ? Promise.reject(new Error("synthetic settle write")) : update(fn));
+  const value = event({ eventId: "pending-settle", type: "card-update", destinationAlias: "card-sync", payload: { key: "k" } });
+  await eventFile(home, "first.json", value);
+  await manager.scan();
+  await manager.close();
+  let replayCalls = 0;
+  const restarted = await f.makeManager(home, { consumers: [{
+    type: "card-update", payload: z.object({ key: z.string() }).strict(),
+    consume: () => { replayCalls++; return "settled"; },
+  }] });
+  try {
+    f.clock.advance(11 * 60 * 1000);
+    await restarted.manager.scan();
+    await eventFile(home, "copy.json", value);
+    await restarted.manager.scan();
+    const disk = JSON.parse(await readFile(join(home, "notices.json"), "utf8"));
+    assert.equal(disk.events[0]?.status, "settled");
+    assert.deepEqual(await readdir(join(home, "event-processing")), []);
+    assert.equal(replayCalls, 0);
+  } finally {
+    await restarted.manager.close();
+  }
+});
+
+test("G6-R07 session.check reports changed slot revision and binding generation", async t => {
+  const current = structuredClone(declaration);
+  current.roleSlots[0].allowFollow = true;
+  current.producers[0].destinations.find(row => row.destinationAlias === "card-sync")!.target = { slotId: "assistant" };
+  let binding: Binding = { ...assistant };
+  let revision = 4;
+  const seen: Record<string, unknown> = {};
+  const f = harness(t, {
+    declaration: () => current,
+    resolveSlot: () => ({ bindingId: "assistant", ...scopeOf(binding), appId, revision }),
+    consumers: [{
+      type: "card-update", payload: z.object({ key: z.string() }).strict(),
+      async consume(delivery) {
+        seen.start = delivery.session.check();
+        seen.deliveredRevision = delivery.binding?.revision ?? null;
+        await Promise.resolve();
+        revision = 5;
+        seen.afterRevision = delivery.session.check();
+        binding = { ...assistant, boundAt: "2026-01-01T00:00:01.000Z" };
+        f.sessions.bindings = [question, binding];
+        seen.afterRebind = delivery.session.check();
+        return "settled";
+      },
+    }],
+  });
+  const { manager, home } = await f.setup();
+  await eventFile(home, "port.json", event({ type: "card-update", destinationAlias: "card-sync", payload: { key: "k" } }));
+  await manager.scan();
+  assert.equal(seen.start, null);
+  assert.equal(seen.deliveredRevision, 4);
+  assert.deepEqual([seen.afterRevision, seen.afterRebind], ["G_NOT_AUTHORIZED", "G_NOT_AUTHORIZED"]);
+});
+
+test("G6-R10 a later batch is reached after the first 100 claims fail", async t => {
+  const f = harness(t);
+  const { manager, home } = await f.setup();
+  const inbox = join(home, "events");
+  const names = Array.from({ length: 101 }, (_, index) => String(index).padStart(3, "0") + ".json");
+  for (const name of names) await eventFile(home, name, event({ eventId: name }));
+  const originalOpendir = fsPromises.opendir;
+  const originalRename = fsPromises.rename;
+  const dirMock = t.mock.method(fsPromises, "opendir", async (...args: Parameters<typeof fsPromises.opendir>) => {
+    if (args[0] !== inbox) return originalOpendir(...args);
+    return {
+      async *[Symbol.asyncIterator]() {
+        for (const name of names) yield { name, isFile: () => true };
+      },
+      async close() {},
+    } as never;
+  });
+  const renameMock = t.mock.method(fsPromises, "rename", async (...args: Parameters<typeof fsPromises.rename>) => {
+    if (String(args[0]).startsWith(inbox) && !String(args[0]).endsWith("100.json")) {
+      throw Object.assign(new Error("synthetic inbox sharing lock"), { code: "EBUSY" });
+    }
+    return originalRename(...args);
+  });
+  t.mock.method(console, "warn", () => {});
+  syncBuiltinESMExports();
+  try {
+    for (let round = 0; round < 3; round++) await manager.scan();
+    await until(() => manager.counts().items === 0, "later batch disposition");
+    assert.equal(f.sent.length, 1);
+  } finally {
+    dirMock.mock.restore();
+    renameMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});

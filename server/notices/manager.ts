@@ -39,7 +39,8 @@ import type { SendResult } from "../core/types.ts";
 import { backoff } from "../core/backoff.ts";
 import { renderReply } from "../core/render.ts";
 import { logDiagnostic } from "../diag/log.ts";
-import { ensureEventInbox, claimEventFile, listEventFiles, NoticeStore, type ClaimedEvent } from "../store/event-inbox.ts";
+import { adoptClaimedFile, ensureEventInbox, claimEventFile, listClaimedFiles, listEventFiles, NoticeStore,
+  type ClaimedEvent } from "../store/event-inbox.ts";
 import { enqueueNotice, findEventJournal, findRequest, pruneEventJournal, pruneRequests, settleEvicted,
   type NoticeScope } from "./queue.ts";
 
@@ -142,6 +143,50 @@ function validTarget(value: GEventBindingTarget | null): GEventBindingTarget | n
   if (value.appId !== undefined && !/^cli_[A-Za-z0-9]{1,60}$/.test(value.appId)) return null;
   if (value.revision !== undefined && (!Number.isInteger(value.revision) || value.revision < 0)) return null;
   return value;
+}
+
+type ResolvedTarget = { target: GEventDelivery["target"]; binding: GEventBindingTarget | null };
+
+function sameResolved(expected: ResolvedTarget, current: ResolvedTarget): boolean {
+  if (expected.target.kind !== current.target.kind) return false;
+  if (expected.target.kind === "binding" && current.target.kind === "binding" &&
+      expected.target.bindingId !== current.target.bindingId) return false;
+  if (expected.target.kind === "slot" && current.target.kind === "slot" &&
+      expected.target.slotId !== current.target.slotId) return false;
+  const left = expected.binding;
+  const right = current.binding;
+  if (!left || !right) return left === right;
+  if (left.agentId !== right.agentId || left.chatId !== right.chatId || left.boundAt !== right.boundAt) return false;
+  if (left.revision !== undefined && left.revision !== right.revision) return false;
+  if (left.appId !== undefined && left.appId !== right.appId) return false;
+  return true;
+}
+
+function expectedResolved(item: GNoticeQueueItem, declaration: GCapabilitiesV1): ResolvedTarget | null {
+  const meta = item.event!;
+  let target: GEventDelivery["target"] | null = null;
+  if (meta.slotId) {
+    target = { kind: "slot", slotId: meta.slotId };
+  } else {
+    const producer = declaration.producers.find(entry => entry.producerId === meta.producerId);
+    const destination = producer?.destinations.find(entry =>
+      entry.destinationAlias === meta.destinationAlias && entry.type === meta.type);
+    if (destination && "bindingId" in destination.target) {
+      target = { kind: "binding", bindingId: destination.target.bindingId };
+    }
+  }
+  if (!target) return null;
+  return {
+    target,
+    binding: {
+      bindingId: null,
+      agentId: item.agentId,
+      chatId: item.chatId,
+      boundAt: item.boundAt,
+      ...(meta.revision === undefined ? {} : { revision: meta.revision }),
+      ...(meta.targetAppId === undefined ? {} : { appId: meta.targetAppId }),
+    },
+  };
 }
 
 async function readDeclaration(root: string, signal: AbortSignal) {
@@ -279,6 +324,31 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     scheduleWake(Math.max(0, next - now));
   }
 
+  async function migrateLegacyEventKeys() {
+    if (!store) return;
+    const data = store.get();
+    if (data.events.every(entry => /^[0-9a-f]{64}$/.test(entry.key))) return;
+    await store.update(draft => {
+      const seen = new Set<string>();
+      draft.events = draft.events.flatMap(entry => {
+        let key = entry.key;
+        if (!/^[0-9a-f]{64}$/.test(key)) {
+          try {
+            const parsed = JSON.parse(key);
+            if (Array.isArray(parsed) && parsed.every(value => typeof value === "string")) {
+              key = sha256(JSON.stringify(parsed));
+            }
+          } catch {
+            // Keep unknown legacy keys; they can never match a new digest.
+          }
+        }
+        if (seen.has(key)) return [];
+        seen.add(key);
+        return [{ ...entry, key }];
+      });
+    });
+  }
+
   async function recover() {
     if (!store) return;
     const data = store.get();
@@ -326,6 +396,9 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       if (!item.event || Date.parse(item.event.expiresAt) <= nowMs()) return "G_INVALID_DATA";
       if (!current || current.appId !== session.appId) return "G_NOT_AUTHORIZED";
       if (!eventTargetDeclared(current, item)) return "G_NOT_AUTHORIZED";
+      const expected = expectedResolved(item, current);
+      const resolved = expected ? resolveTarget(current, item.event, session) : null;
+      if (!expected || !resolved || !sameResolved(expected, resolved)) return "G_NOT_AUTHORIZED";
       return null;
     }
     if (!current || current.appId !== session.appId) return "G_NOT_AUTHORIZED";
@@ -369,6 +442,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         request.result = result.result;
         request.code = result.code;
         request.retryAfterMs = result.retryAfterMs;
+        request.expiresAt = isoAfter(G_NOTICE_RETENTION_MS);
       });
       return true;
     } catch {
@@ -552,7 +626,9 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     return {
       target: { kind: "slot", slotId: slot.slotId },
       binding: binding ? { bindingId: resolved!.bindingId, agentId: binding.agentId, chatId: binding.chatId,
-        boundAt: binding.boundAt, ...(resolved!.revision === undefined ? {} : { revision: resolved!.revision }) } : null,
+        boundAt: binding.boundAt,
+        ...(resolved!.appId === undefined ? {} : { appId: resolved!.appId }),
+        ...(resolved!.revision === undefined ? {} : { revision: resolved!.revision }) } : null,
     };
   }
 
@@ -645,7 +721,8 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   }
 
   function freshEventFailure(event: { producerId: string; destinationAlias: string; type: string;
-    expiresAt: string }, session: Extract<NoticeSessionSnapshot, { kind: "ready" }>): ErrorCode | null {
+    expiresAt: string }, session: Extract<NoticeSessionSnapshot, { kind: "ready" }>,
+    expected?: ResolvedTarget): ErrorCode | null {
     if (closed || suspended) return "STOPPED";
     const currentSession = deps.readSession();
     if (currentSession.kind !== "ready") return "G_NOT_AUTHORIZED";
@@ -658,6 +735,10 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     const destination = producer?.destinations.find(entry =>
       entry.destinationAlias === event.destinationAlias && entry.type === event.type);
     if (!destination) return "G_NOT_AUTHORIZED";
+    if (expected) {
+      const resolved = resolveTarget(current, event, currentSession);
+      if (!resolved || !sameResolved(expected, resolved)) return "G_NOT_AUTHORIZED";
+    }
     if (Date.parse(event.expiresAt) <= nowMs()) return "G_INVALID_DATA";
     return null;
   }
@@ -725,7 +806,12 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         agentId: resolved.binding.agentId, chatId: resolved.binding.chatId, boundAt: resolved.binding.boundAt,
         origin: "event", originId: event.producerId + ":" + event.eventId,
         event: { producerId: event.producerId, type: event.type, destinationAlias: event.destinationAlias,
-          version: event.version, expiresAt: event.expiresAt },
+          version: event.version, expiresAt: event.expiresAt,
+          ...(resolved.target.kind === "slot" ? {
+            slotId: resolved.target.slotId,
+            ...(resolved.binding.revision === undefined ? {} : { revision: resolved.binding.revision }),
+            ...(resolved.binding.appId === undefined ? {} : { targetAppId: resolved.binding.appId }),
+          } : {}) },
         text: (event.payload as { text: string }).text,
         status: "pending", attempts: 0, nextAt: clock.now(), createdAt: clock.now(),
       });
@@ -739,7 +825,12 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       return;
     }
     if (!store) return;
-    if (findEventJournal(store.get(), key)) {
+    const existing = findEventJournal(store.get(), key);
+    if (existing) {
+      if (existing.status === "processing" && !await settleJournal(key)) {
+        logDiagnostic("INTERNAL", { operation: "notices.event" });
+        return;
+      }
       await claimed.remove();
       return;
     }
@@ -754,7 +845,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       await claimed.abandon();
       return;
     }
-    const failure = freshEventFailure(event, session);
+    const failure = freshEventFailure(event, session, resolved);
     if (failure) {
       await releaseJournal(key);
       await claimed.abandon();
@@ -775,7 +866,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
       session: {
         appId: session.appId,
         generation: session.generation,
-        check: () => freshEventFailure(event, session),
+        check: () => freshEventFailure(event, session, resolved),
       },
       payload: event.payload,
     };
@@ -815,17 +906,18 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     }
     let files: string[];
     try {
-      files = await listEventFiles(deps.root, declarationLoader.signal);
+      files = await listEventFiles(deps.root, declarationLoader.signal, scanCursor);
     } catch {
       logDiagnostic("INTERNAL", { operation: "notices.inbox" });
       return;
     }
-    if (scanCursor) {
-      const index = files.indexOf(scanCursor);
-      if (index >= 0) files = [...files.slice(index + 1), ...files.slice(0, index + 1)];
+    if (files.length === 0 && scanCursor !== null) {
+      scanCursor = null;
+      files = await listEventFiles(deps.root, declarationLoader.signal, null);
     }
     for (const name of files) {
       if (closed || suspended) return;
+      scanCursor = name;
       let claimed: ClaimedEvent | null = null;
       try {
         claimed = await claimEventFile(deps.root, name, random, declarationLoader.signal);
@@ -833,7 +925,31 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
       }
       if (!claimed) continue;
-      scanCursor = name;
+      try {
+        await processClaimed(claimed, current, session);
+      } catch {
+        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+        await claimed.abandon();
+      } finally {
+        await claimed.release();
+      }
+    }
+    let claims: string[];
+    try {
+      claims = await listClaimedFiles(deps.root, declarationLoader.signal);
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "notices.inbox" });
+      return;
+    }
+    for (const claimName of claims) {
+      if (closed || suspended) return;
+      let claimed: ClaimedEvent | null = null;
+      try {
+        claimed = await adoptClaimedFile(deps.root, claimName, declarationLoader.signal, random);
+      } catch {
+        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox" });
+      }
+      if (!claimed) continue;
       try {
         await processClaimed(claimed, current, session);
       } catch {
@@ -951,6 +1067,11 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     broken = false;
     suspended = false;
     resumed = true;
+    try {
+      await migrateLegacyEventKeys();
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "notices.migrate" });
+    }
     try {
       await recover();
     } catch {

@@ -17,7 +17,7 @@
 投递约定：
 
 1. 先在同一目录写普通临时文件（扩展名不要用 `.json`），写完关闭后再原子改名为 `<name>.json`。插件只读取 `events/` 下普通 `.json` 文件，忽略临时文件、子目录、符号链接和 junction。收件目录与插件处理目录本身、以及数据根以下的这两个目录，都会用 `lstat` 核对；任一级是符号链接或 junction 就停手并记诊断。
-2. 每个文件先在同一卷内原子改名为 `<dataRoot>/event-processing/<name>.<随机>.claim`，之后只通过打开的文件句柄读取。删除前用句柄的 `fstat` dev/ino 与改名后的 `lstat` 核对；文件被替换、变成链接或父目录被换走时不删除，记 `G_INVALID_DATA`（`operation=notices.inbox.identity`）并保留现场。处理失败、暂满或消费者要求重试时，把认领文件改名回 `events/`；其它情况只清理插件处理目录内的认领件。
+2. 每个文件先在同一卷内原子改名为 `<dataRoot>/event-processing/<name>.<随机>.claim`，之后只通过打开的文件句柄读取。删除前**立即**重新 `lstat` 数据根以下到目标文件的每一级，并把句柄的 `fstat` dev/ino 与最终 `lstat` 核对；文件被替换、变成链接、处理目录变成 junction 或 dev/ino 不符时不删除，记 `G_INVALID_DATA`（`operation=notices.inbox.identity`）并保留现场。检查与 unlink 之间仍有极短窗口，这是本机信任模型下的已知限制。处理失败、暂满或消费者要求重试时，把认领文件改名回 `events/`；若原文件名已被新件占用，返还件使用不冲突的 `<原名>.<随机>.restored.json`，两份都保留。启动扫描会把 `event-processing` 中的认领件接回继续处理；已有 `processing` 终态记录的认领件按“可能已开始”结算为 `settled`，不重投。
 3. 单个文件最多 64 KiB。超过上限的文件不会被解析，记 `G_INVALID_DATA` 诊断后只清理该认领件。
 4. 文件内容是一个事件信封：
 
@@ -33,7 +33,7 @@
 }
 ```
 
-`producerId`、`type`、`destinationAlias` 取 `extensions/capabilities.v1.json` 中登记的有限值；`eventId` 由生产者生成并在重投时保持不变。插件用 App ID、生产者与事件 ID 的 SHA-256 作去重键：同一事件只结算一次，重复文件不会再次发送。已处理键至少保留到该事件的 `expiresAt`；达到 2000 条且没有过期键时，新事件按忙碌处理并留在 `events/` 等下一轮，不会淘汰仍然有效的键。`expiresAt` 在每次消费和重试前比较，已过期的事件丢弃。处理完成后只删除已认领的原件。
+`producerId`、`type`、`destinationAlias` 取 `extensions/capabilities.v1.json` 中登记的有限值；`eventId` 由生产者生成并在重投时保持不变。插件用 App ID、生产者与事件 ID 的 SHA-256 作去重键：同一事件只结算一次，重复文件不会再次发送。上一版 `notices.json` 里的明文 JSON 键在启动时迁移为同一摘要，迁移后的重复事件不再投递。已处理键至少保留到该事件的 `expiresAt`；达到 2000 条且没有过期键时，新事件按忙碌处理并留在 `events/` 等下一轮，不会淘汰仍然有效的键。`expiresAt` 在每次消费和重试前比较，已过期的事件丢弃。处理完成后只删除已认领的原件。
 
 `payload` 按事件类型严格校验。内置 `notice` 类型只接受 `{ "text": "..." }`，与工具相同的 8 KiB 文本上限。`type` 为 `card-update`、`role-follow` 等其它事件时，事件交给启动时注入的 G4/G5 事件端口消费（见第 4 节）；没有消费方的事件按无效数据处理。
 
@@ -54,12 +54,12 @@
 - 飞书确认消息 ID 才记为 `confirmed`。明确拒绝记 `FEISHU_REJECTED`；限频按飞书给出的等待时间或退避重试，等待时间上限 60 秒，最多 3 次发送尝试，超过预算记 `FEISHU_RATE_LIMIT`；超时或无法确认 POST 结果记 `SEND_UNCERTAIN`，不盲目重发。
 - 每个绑定最多保留 **200 条待发通知**。第 201 条到达时删除该绑定最旧的 `pending` 项、保留新项，并记 `G_BUSY`（`operation=notices.evict`）。已经交给通道的 `sending` 项不参与淘汰；没有可淘汰的 `pending` 项时拒绝新项；其它绑定的队列不受影响。
 - 所有待发项、请求记录和已处理事件键都持久化在 `<dataRoot>/notices.json`，写入沿用 `server/store/` 的原子写和写链。事件去重、入队和淘汰请求记录在同一次提交完成；提交失败时保留认领文件等待重投。文件损坏时记 `STORE_CORRUPT` 并关闭通知能力，不覆盖原文件。
-- 工具请求结果保留 24 小时且最多 2000 条；保留窗口内不因容量遗忘，满表且无可清理项时拒绝新请求（`G_BUSY`）。
-- 重启或重连后，`pending` 项继续投递。停机前已经标记 `sending` 的项在下次启动时转为 `SEND_UNCERTAIN`，不自动补发；工具请求记录会保留该结果供同一 `requestId` 查询。断连期间队列保留，连接恢复后继续。退载等待有固定预算，超时后停止旧代写入和发送，把在途项留给恢复对账。
+- 工具请求结果保留 24 小时且最多 2000 条；保留窗口内不因容量遗忘，满表且无可清理项时拒绝新请求（`G_BUSY`）。仍对应待发队列项的请求不受保留窗口清理，避免同一 `requestId` 产生第二个队列项；结算后重新计算保留期。
+- 重启或重连后，`pending` 项继续投递；`event-processing` 中的认领件会被接回。停机前已经标记 `sending` 的项在下次启动时转为 `SEND_UNCERTAIN`，不自动补发；工具请求记录会保留该结果供同一 `requestId` 查询。断连期间队列保留，连接恢复后继续。退载等待有固定预算，超时后停止旧代写入和发送，把在途项留给恢复对账。
 
 ## 4. 跨单事件端口
 
-`shared/g-events.ts` 导出 `GEventConsumer`：消费方提供 `type`、严格 `payload` schema 和 `consume(delivery)`，返回 `"settled" | "retry" | "uncertain"` 或 `void`（等同 `settled`）。`GEventDelivery` 含 App ID、生产者、事件 ID、版本、期限、目标（binding 或 slot）、解析到的当前绑定（slot 未解析时为 `null`）、`payload` 和 `session`。`session` 带扫描时的 App 与 generation，以及同步 `check()`；消费方在每次 `await` 后、外部效果前调用 `check()`，非 `null` 即停止。返回 `retry` 或抛错时不写终态、把文件放回收件目录重投；`uncertain` 保留去重键但不再重投。G6 在调用消费方前也会复核一次会话与声明。
+`shared/g-events.ts` 导出 `GEventConsumer`：消费方提供 `type`、严格 `payload` schema 和 `consume(delivery)`，返回 `"settled" | "retry" | "uncertain"` 或 `void`（等同 `settled`）。`GEventDelivery` 含 App ID、生产者、事件 ID、版本、期限、目标（binding 或 slot）、解析到的当前绑定（slot 未解析时为 `null`）、`payload` 和 `session`。`session` 带扫描时的 App 与 generation，以及同步 `check()`；`check()` 会重新解析当前槽位/绑定，并与交付快照比较 App、generation、binding、boundAt、slot revision 和 `appId`，任一变化返回 `G_NOT_AUTHORIZED`。消费方在每次 `await` 后、外部效果前调用 `check()`，非 `null` 即停止。返回 `retry` 或抛错时不写终态、把文件放回收件目录重投；`uncertain` 保留去重键但不再重投。G6 在调用消费方前也会复核一次会话、声明与实时目标。
 
 G4 用 `card-update` 类事件做卡片原地更新；G5 用 `role-follow` 类事件做换任，并提供 `slotResolver` 返回当前有效槽位绑定（可带 `appId`、`revision`）。两者通过 `createRuntime` 的 `eventConsumers` 与 `slotResolver` 注入，不需要读写通知队列或核心 state。
 

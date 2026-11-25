@@ -103,6 +103,9 @@ const eventMeta = z
     destinationAlias: alias,
     version: z.number().int().positive(),
     expiresAt: isoTime,
+    slotId: alias.optional(),
+    revision: z.number().int().nonnegative().optional(),
+    targetAppId: AppIdSchema.optional(),
   })
   .strict();
 

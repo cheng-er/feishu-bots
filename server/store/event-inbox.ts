@@ -1,4 +1,4 @@
-import { lstat, open, opendir, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, open, opendir, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
 import { join, relative } from "node:path";
 import type { ZodType } from "zod";
 import { G_EVENT_MAX_BYTES } from "../../shared/g-common.ts";
@@ -68,15 +68,58 @@ export async function ensureEventInbox(root: string): Promise<void> {
   await assertDirs(root);
 }
 
-export async function listEventFiles(root: string, signal?: AbortSignal): Promise<string[]> {
+export async function listEventFiles(root: string, signal?: AbortSignal, after: string | null = null):
+  Promise<string[]> {
   if (signal?.aborted) return [];
   if (await inspectDirectory(eventInboxDir(root)) !== "ok") return [];
-  const directory = await opendir(eventInboxDir(root));
+  async function collect(startAfter: string | null): Promise<{ names: string[]; found: boolean }> {
+    const directory = await opendir(eventInboxDir(root));
+    const names: string[] = [];
+    let skipped = startAfter === null;
+    let found = startAfter === null;
+    try {
+      for await (const entry of directory) {
+        if (signal?.aborted) return { names: [], found: true };
+        if (!entry.isFile() || !validName(entry.name) || !entry.name.endsWith(G_EVENT_FILE_SUFFIX)) continue;
+        if (!skipped) {
+          if (entry.name === startAfter) {
+            skipped = true;
+            found = true;
+          }
+          continue;
+        }
+        names.push(entry.name);
+        if (names.length >= G_EVENT_BATCH) break;
+      }
+    } finally {
+      try {
+        await directory.close();
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ERR_DIR_CLOSED")) {
+          logDiagnostic("INTERNAL", { operation: "notices.inbox.close" });
+        }
+      }
+    }
+    return { names, found };
+  }
+  const first = await collect(after);
+  if (after !== null && !first.found) {
+    const wrapped = await collect(null);
+    return wrapped.names.sort();
+  }
+  return first.names.sort();
+}
+
+export async function listClaimedFiles(root: string, signal?: AbortSignal): Promise<string[]> {
+  if (signal?.aborted) return [];
+  if (await inspectDirectory(eventProcessingDir(root)) !== "ok") return [];
+  const directory = await opendir(eventProcessingDir(root));
   const names: string[] = [];
   try {
     for await (const entry of directory) {
       if (signal?.aborted) return [];
-      if (entry.isFile() && validName(entry.name) && entry.name.endsWith(G_EVENT_FILE_SUFFIX)) {
+      if (entry.isFile() && entry.name.endsWith(".claim") && !entry.name.includes("/") &&
+          !entry.name.includes("\\") && entry.name.length <= 200) {
         names.push(entry.name);
         if (names.length >= G_EVENT_BATCH) break;
       }
@@ -167,6 +210,163 @@ export type ClaimedEvent = {
 // directory. The returned object owns the only open handle; callers must
 // release() it. remove() re-checks the handle identity against lstat and refuses
 // to unlink a replaced file or a file outside the processing directory.
+function originalName(claimName: string): string {
+  const match = /^(.+\.json)\.[0-9a-f]{32}\.claim$/.exec(claimName);
+  if (match) return match[1];
+  const base = claimName.replace(/\.claim$/, "").replace(/\.json$/, "").slice(0, 60);
+  return base + ".restored.json";
+}
+
+function alternateName(name: string, random: () => string): string {
+  const base = name.replace(/\.json$/, "").slice(0, 60);
+  const suffix = random().replace(/[^a-z0-9]/gi, "").slice(0, 16) || "restored";
+  return base + "." + suffix + ".restored.json";
+}
+
+async function restoreClaim(root: string, path: string, name: string, handle: FileHandle, opened: { dev: bigint; ino: bigint },
+  random: () => string): Promise<boolean> {
+  if (await inspectDirectory(eventProcessingDir(root)) !== "ok" ||
+      await inspectDirectory(eventInboxDir(root)) !== "ok") {
+    logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+    return false;
+  }
+  const named = await inspect(path, "file");
+  if (!named) return true;
+  const current = await handle.stat({ bigint: true });
+  if (!sameFile(current, named) || !sameFile(current, opened)) {
+    logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+    return false;
+  }
+  const inbox = eventInboxDir(root);
+  let destination = join(inbox, name);
+  if (await inspect(destination, "file")) destination = join(inbox, alternateName(name, random));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const target = attempt === 0 ? destination : join(inbox, alternateName(name, random));
+    if (attempt > 0 && await inspect(target, "file")) continue;
+    try {
+      await rename(path, target);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "EEXIST" && code !== "EPERM" && code !== "EBUSY") break;
+    }
+  }
+  logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+  return false;
+}
+
+function claimedObject(root: string, path: string, name: string, handle: FileHandle,
+  opened: { dev: bigint; ino: bigint }, bytes: Buffer, random: () => string): ClaimedEvent {
+  return {
+    name,
+    path,
+    bytes,
+    async remove() {
+      let current: { dev: bigint; ino: bigint };
+      try {
+        current = await handle.stat({ bigint: true });
+      } catch {
+        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+        return false;
+      }
+      if (await inspectDirectory(eventProcessingDir(root)) !== "ok") {
+        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+        return false;
+      }
+      const named = await inspect(path, "file");
+      if (!named) return true;
+      if (!sameFile(current, named) || !sameFile(current, opened)) {
+        logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
+        return false;
+      }
+      try {
+        await unlink(path);
+        return true;
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return true;
+        throw error;
+      }
+    },
+    async abandon() {
+      return await restoreClaim(root, path, name, handle, opened, random);
+    },
+    async release() {
+      try {
+        await handle.close();
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "notices.inbox.close" });
+      }
+    },
+  };
+}
+
+async function openClaim(root: string, path: string, name: string, signal?: AbortSignal,
+  random: () => string = () => "restored"): Promise<ClaimedEvent | null> {
+  const before = await inspect(path, "file");
+  if (!before) return null;
+  const handle = await open(path, "r");
+  let owned = false;
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || !sameFile(opened, before)) {
+      throw new InboxIdentityError("Claimed file identity changed");
+    }
+    if (opened.size > BigInt(G_EVENT_MAX_BYTES)) {
+      await handle.close().catch(() => {});
+      owned = true;
+      const named = await inspect(path, "file");
+      if (named && sameFile(named, opened) &&
+          await inspectDirectory(eventProcessingDir(root)) === "ok") {
+        await unlink(path).catch(() => {});
+      }
+      throw new RangeError("Event file exceeds the size limit");
+    }
+    const buffer = Buffer.alloc(G_EVENT_MAX_BYTES + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      if (signal?.aborted) {
+        await restoreClaim(root, path, name, handle, opened, random);
+        await handle.close().catch(() => logDiagnostic("INTERNAL", { operation: "notices.inbox.close" }));
+        owned = true;
+        return null;
+      }
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > G_EVENT_MAX_BYTES) {
+      await handle.close().catch(() => {});
+      owned = true;
+      const named = await inspect(path, "file");
+      if (named && sameFile(named, opened) &&
+          await inspectDirectory(eventProcessingDir(root)) === "ok") {
+        await unlink(path).catch(() => {});
+      }
+      throw new RangeError("Event file exceeds the size limit");
+    }
+    if (signal?.aborted) {
+      await restoreClaim(root, path, name, handle, opened, random);
+      await handle.close().catch(() => logDiagnostic("INTERNAL", { operation: "notices.inbox.close" }));
+      owned = true;
+      return null;
+    }
+    owned = true;
+    return claimedObject(root, path, name, handle, opened, buffer.subarray(0, offset), random);
+  } finally {
+    if (!owned) {
+      try {
+        await handle.close();
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "notices.inbox.close" });
+      }
+    }
+  }
+}
+
+// Claims one inbox file by renaming it into the plugin-owned processing
+// directory. The returned object owns the only open handle; callers must
+// release() it. remove() re-checks every level below the data root immediately
+// before unlink and refuses a replaced file or a replaced directory.
 export async function claimEventFile(
   root: string,
   name: string,
@@ -179,7 +379,6 @@ export async function claimEventFile(
   const before = await inspect(source, "file");
   if (!before) return null;
   if (signal?.aborted) return null;
-
   const claimedPath = join(eventProcessingDir(root), name + "." + random() + ".claim");
   try {
     await rename(source, claimedPath);
@@ -189,120 +388,16 @@ export async function claimEventFile(
   }
   const after = await inspect(claimedPath, "file");
   if (!after) throw new InboxIdentityError("Claimed file is not an ordinary file");
-
-  const handle = await open(claimedPath, "r");
-  let owned = false;
-  try {
-    const opened = await handle.stat({ bigint: true });
-    if (!opened.isFile() || !sameFile(opened, after)) {
-      throw new InboxIdentityError("Claimed file identity changed");
-    }
-    if (opened.size > BigInt(G_EVENT_MAX_BYTES)) {
-      await handle.close().catch(() => {});
-      owned = true;
-      const named = await inspect(claimedPath, "file");
-      if (named && sameFile(named, opened)) await unlink(claimedPath).catch(() => {});
-      throw new RangeError("Event file exceeds the size limit");
-    }
-    const buffer = Buffer.alloc(G_EVENT_MAX_BYTES + 1);
-    let offset = 0;
-    while (offset < buffer.length) {
-      if (signal?.aborted) {
-        await handle.close().catch(() => logDiagnostic("INTERNAL", { operation: "notices.inbox.close" }));
-        owned = true;
-        await rename(claimedPath, source).catch(() => {});
-        return null;
-      }
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (offset > G_EVENT_MAX_BYTES) {
-      await handle.close().catch(() => {});
-      owned = true;
-      await unlink(claimedPath).catch(() => {});
-      throw new RangeError("Event file exceeds the size limit");
-    }
-    if (signal?.aborted) {
-      await handle.close().catch(() => logDiagnostic("INTERNAL", { operation: "notices.inbox.close" }));
-      owned = true;
-      await rename(claimedPath, source).catch(() => {});
-      return null;
-    }
-    owned = true;
-    return {
-      name,
-      path: claimedPath,
-      bytes: buffer.subarray(0, offset),
-      async remove() {
-        if (await inspectDirectory(eventProcessingDir(root)) !== "ok") {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-          return false;
-        }
-        const named = await inspect(claimedPath, "file");
-        if (!named) return true;
-        let current: { dev: bigint; ino: bigint };
-        try {
-          current = await handle.stat({ bigint: true });
-        } catch {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-          return false;
-        }
-        if (!sameFile(current, named) || !sameFile(current, opened)) {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-          return false;
-        }
-        try {
-          await unlink(claimedPath);
-          return true;
-        } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") return true;
-          throw error;
-        }
-      },
-      async abandon() {
-        if (await inspectDirectory(eventProcessingDir(root)) !== "ok" ||
-            await inspectDirectory(eventInboxDir(root)) !== "ok") {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-          return false;
-        }
-        const named = await inspect(claimedPath, "file");
-        if (!named) return true;
-        const current = await handle.stat({ bigint: true });
-        if (!sameFile(current, named) || !sameFile(current, opened)) {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-          return false;
-        }
-        if (await inspect(source, "file")) return false;
-        try {
-          await rename(claimedPath, source);
-          return true;
-        } catch {
-          logDiagnostic("G_INVALID_DATA", { operation: "notices.inbox.identity" });
-          return false;
-        }
-      },
-      async release() {
-        try {
-          await handle.close();
-        } catch {
-          logDiagnostic("INTERNAL", { operation: "notices.inbox.close" });
-        }
-      },
-    };
-  } finally {
-    if (!owned) {
-      try {
-        await handle.close();
-      } catch {
-        logDiagnostic("INTERNAL", { operation: "notices.inbox.close" });
-      }
-    }
-  }
+  return await openClaim(root, claimedPath, name, signal, random);
 }
 
-// G6 keeps its notification queue beside the plugin state. It never touches
-// state.json, so older state files keep loading unchanged.
+export async function adoptClaimedFile(root: string, name: string, signal?: AbortSignal,
+  random: () => string = () => "restored"): Promise<ClaimedEvent | null> {
+  if (!name.endsWith(".claim") || name.includes("/") || name.includes("\\") || name.length > 200) return null;
+  await assertDirs(root);
+  return await openClaim(root, join(eventProcessingDir(root), name), originalName(name), signal, random);
+}
+
 export class NoticeStore {
   private readonly chain = new WriteChain();
   private readonly fence: StateWriteFence;
