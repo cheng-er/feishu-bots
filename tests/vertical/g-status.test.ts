@@ -1,17 +1,75 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createRuntime } from "../../server/runtime.ts";
-import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import { FeishuChannel, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { logDiagnostic } from "../../server/diag/log.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 import type { PluginState } from "../../shared/state.ts";
+
+type MessageSend = { chatId: string; msgType: string; uuid: string; content: string; text: string };
+type SendOptions = { failStatus?: boolean; sdkLogOnDefault?: boolean };
+
+// Wraps the shared fake channel so a plain text message can be observed without
+// changing tests/fakes. Interactive traffic still goes through FakeLark.
+function captureDeps(base: FeishuDeps, lark: FakeLark, sent: MessageSend[], options: SendOptions = {}): FeishuDeps {
+  const wrap = (client: any, purpose?: string): any => ({
+    ...client,
+    im: {
+      ...client.im,
+      v1: {
+        ...client.im.v1,
+        message: {
+          ...client.im.v1.message,
+          create: async ({ params, data }: any) => {
+            const uuid = typeof data?.uuid === "string" ? data.uuid : "";
+            const isStatus = uuid.startsWith("status:");
+            if (isStatus) {
+              const msgType = String(data.msg_type);
+              let text = "";
+              try {
+                const body = JSON.parse(String(data.content));
+                text = msgType === "text" ? String(body.text ?? "") :
+                  String(body?.body?.elements?.[0]?.content ?? "");
+              } catch {
+                text = "";
+              }
+              sent.push({ chatId: String(data.receive_id), msgType, uuid, content: String(data.content), text });
+            }
+            if (options.failStatus && isStatus) {
+              // Mirrors createFeishuDeps: the default SDK client reports errors, the silent one does not.
+              if (options.sdkLogOnDefault && purpose === undefined) logDiagnostic("FEISHU_UNAVAILABLE");
+              return { code: 500, msg: "rejected" };
+            }
+            if (data?.msg_type === "text") {
+              const custom = lark.onSend
+                ? await lark.onSend({ chatId: String(data.receive_id), card: { content: data.content }, uuid })
+                : undefined;
+              return custom !== undefined ? custom : { code: 0, data: { message_id: `text-${sent.length}` } };
+            }
+            return client.im.v1.message.create({ params, data });
+          },
+        },
+      },
+    },
+  });
+  const deps: FeishuDeps = {
+    ...base,
+    createClient: (cred, signal, purpose) => wrap(base.createClient(cred, signal, purpose), purpose),
+  };
+  if (base.createStatusClient) {
+    deps.createStatusClient = (cred, signal) => wrap(base.createStatusClient!(cred, signal), "statusCard");
+  }
+  return deps;
+}
+
 
 function event(id: string, text: string, owner = "owner", chat = "chat") {
   return wireEvent({
@@ -28,7 +86,10 @@ function statusEvent(id: string, text = "@_bot 状态", owner = "owner", chat = 
   return event(id, text, owner, chat);
 }
 
-async function fixture(t: TestContext, options: { initial?: (draft: PluginState) => void } = {}) {
+async function fixture(t: TestContext, options: {
+  initial?: (draft: PluginState) => void;
+  sending?: SendOptions;
+} = {}) {
   const home = await mkdtemp(join(tmpdir(), "feishu-g7-"));
   const root = join(home, "plugin-data", "feishu-bots");
   const store = new StateStore({ root });
@@ -44,11 +105,14 @@ async function fixture(t: TestContext, options: { initial?: (draft: PluginState)
   await writeAppSecret(root, { appId: "cli_0000000000000002", appSecret: "example" });
   const file = join(root, "state.json");
   let monotonic = 0;
+  const sent: MessageSend[] = [];
+  const deps = captureDeps(lark.deps, lark, sent, options.sending ?? {});
   const runtime = createRuntime({
     home, root, clock, timeZone: "UTC",
     monotonic: () => monotonic,
+    feishu: deps,
     connect: async () => paseo,
-    channel: cred => new FeishuChannel(cred, lark.deps),
+    channel: cred => new FeishuChannel(cred, deps),
   });
   t.after(async () => { await runtime.stop(); await rm(home, { recursive: true, force: true }); });
   await runtime.start();
@@ -57,15 +121,14 @@ async function fixture(t: TestContext, options: { initial?: (draft: PluginState)
     while (!condition() && performance.now() < end) { clock.advance(0); await tick(); }
     assert.ok(condition(), label + " did not become true");
   }
-  const summaries = () => lark.sent.filter(item => item.uuid.startsWith("status:"));
+  const summaries = () => sent;
   const replies = () => lark.sent.filter(item =>
     !item.uuid.startsWith("st:") && !item.uuid.startsWith("fs-") && !item.uuid.startsWith("status:") &&
     !item.uuid.startsWith("notice:"));
-  const summaryTexts = () => summaries().map(item =>
-    (item.card as { body: { elements: { content: string }[] } }).body.elements[0].content);
+  const summaryTexts = () => sent.map(item => item.text);
   async function settle() { await tick(); await tick(); await tick(); }
   return {
-    clock, lark, paseo, store, file, runtime, until, settle,
+    clock, lark, paseo, store, file, runtime, until, settle, sent,
     summaries, summaryTexts, replies,
     setMonotonic(value: number) { monotonic = value; },
     async emit(raw = event("in", "@_bot hello")) { assert.deepEqual(await lark.emit(raw), { acked: true }); },
@@ -235,9 +298,130 @@ test("G7-S15 a rejected summary is logged once and later messages still work", a
   await f.emit(statusEvent("st15"));
   await f.until(() => warn.mock.callCount() > 0, "diagnostic");
   await f.settle();
-  assert.equal(f.lark.sent.filter(item => item.uuid.startsWith("status:")).length, 1);
+  assert.equal(f.sent.length, 1);
   assert.equal(warn.mock.calls[0].arguments[1], "FEISHU_REJECTED");
   await f.emit(event("n15", "@_bot hello"));
   await f.until(() => f.replies().length === 1, "reply after failure");
   await f.done();
+});
+
+test("G7-R01 the summary leaves as a plain text message", async t => {
+  const f = await fixture(t);
+  await f.emit(statusEvent("r01"));
+  await f.until(() => f.sent.length === 1, "summary");
+  const message = f.sent[0];
+  assert.equal(message.msgType, "text");
+  assert.equal(message.chatId, "chat");
+  assert.equal(message.uuid, "status:r01:0");
+  assert.deepEqual(JSON.parse(message.content), { text: message.text });
+  assert.equal(message.text.split("\n").length, 8);
+});
+
+test("G7-R02 a summary started before an app switch is dropped", async t => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  t.mock.method(f.paseo, "snapshot", () => {
+    calls += 1;
+    return calls === 1 ? gate.promise.then(() => ({ busy: false })) : Promise.resolve({ busy: false });
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  await f.emit(statusEvent("r02"));
+  await f.until(() => calls === 1, "refresh");
+  await f.runtime.credentials.save({ appId: "cli_0000000000000003", appSecret: "example" });
+  await f.until(() => f.runtime.status().state === "running", "app restart");
+  gate.resolve();
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+});
+
+test("G7-R03 a summary for a removed binding is dropped", async t => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  t.mock.method(f.paseo, "snapshot", () => {
+    calls += 1;
+    return calls === 1 ? gate.promise.then(() => ({ busy: false })) : Promise.resolve({ busy: false });
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  await f.emit(statusEvent("r03"));
+  await f.until(() => calls === 1, "refresh");
+  assert.deepEqual(await f.runtime.pairing.remove("chat"), { removed: true });
+  gate.resolve();
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+});
+
+test("G7-R03b a summary for a rebound group with a new boundAt is dropped", async t => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  t.mock.method(f.paseo, "snapshot", () => {
+    calls += 1;
+    return calls === 1 ? gate.promise.then(() => ({ busy: false })) : Promise.resolve({ busy: false });
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  await f.emit(statusEvent("r03b"));
+  await f.until(() => calls === 1, "refresh");
+  f.clock.advance(1000);
+  const { pairCode } = await f.runtime.pairing.create("agent");
+  await f.emit(event("rebind", pairCode));
+  const rebound = (await f.saved()).bindings.find((row: { chatId: string }) => row.chatId === "chat");
+  assert.equal(rebound.ownerOpenId, "owner");
+  assert.equal(rebound.agentId, "agent");
+  assert.notEqual(rebound.boundAt, "2026-01-01T00:00:00.000Z");
+  gate.resolve();
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+});
+
+test("G7-R04 a summary from a stopped session is dropped after restart", async t => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  t.mock.method(f.paseo, "snapshot", () => {
+    calls += 1;
+    return calls === 1 ? gate.promise.then(() => ({ busy: false })) : Promise.resolve({ busy: false });
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  await f.emit(statusEvent("r04"));
+  await f.until(() => calls === 1, "refresh");
+  await f.runtime.stop();
+  await f.runtime.start();
+  assert.equal(f.runtime.status().state, "running");
+  gate.resolve();
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+});
+
+test("G7-R05 the answered message ID survives the seen ring and a restart", async t => {
+  const f = await fixture(t);
+  const raw = statusEvent("r05");
+  f.setMonotonic(0);
+  await f.emit(raw);
+  await f.until(() => f.sent.length === 1, "summary");
+  await f.runtime.stop();
+  const saved = JSON.parse(await readFile(f.file, "utf8"));
+  saved.seen = Array.from({ length: 1000 }, (_, index) => "filler-" + index);
+  await writeFile(f.file, JSON.stringify(saved));
+  await f.runtime.start();
+  f.setMonotonic(20_000);
+  await f.emit(raw);
+  await f.settle();
+  assert.equal(f.sent.length, 1);
+  assert.ok((await f.saved()).seen.includes("r05"), "the replay is still remembered by the ordinary ring");
+});
+
+test("G7-R08 one failed summary logs exactly one diagnostic", async t => {
+  const f = await fixture(t, { sending: { failStatus: true, sdkLogOnDefault: true } });
+  const warn = t.mock.method(console, "warn", () => {});
+  await f.emit(statusEvent("r08"));
+  await f.until(() => f.sent.length === 1, "attempt");
+  await f.settle();
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(warn.mock.calls[0].arguments[1], "FEISHU_REJECTED");
 });

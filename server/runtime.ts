@@ -24,7 +24,8 @@ import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
-import { createGroupStatus, isGroupStatusCommand, type GroupStatusRequest } from "./commands/status.ts";
+import { createGroupStatus, hasGroupStatusReply, isGroupStatusCommand, matchesGroupStatusScope, rememberGroupStatusReply,
+  type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -117,12 +118,18 @@ export function createRuntime(deps: Dependencies) {
     state: () => loaded ? store.get() : null,
     texts: () => texts(),
     timeZone: deps.timeZone,
-    send: async (chatId, text, key) => {
-      const source = channel;
-      if (!source) return { kind: "unknown" };
-      return source.sendCard(chatId, core.renderReply(text)[0], core.cardUuid(key, 0));
-    },
+    verify: scope => statusScopeValid(scope),
   });
+
+  function statusScopeValid(scope: GroupStatusScope): boolean {
+    if (!live || !accepting || !loaded) return false;
+    return matchesGroupStatusScope(scope, {
+      appId: channelAppId ?? null,
+      generation,
+      signal: session.signal,
+      binding: store.get().bindings.find(binding => binding.chatId === scope.chatId) ?? null,
+    });
+  }
 
   function readF7Session(): F7SessionSnapshot {
     if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
@@ -428,11 +435,24 @@ export function createRuntime(deps: Dependencies) {
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
       if (isGroupStatusCommand(message.text)) {
-        if (groupStatus.allow(message.chatId)) {
-          statusRequest = { chatId: message.chatId, agentId: route.agentId, messageId: message.messageId };
-        } else {
+        const binding = draft.bindings.find(row => row.chatId === message.chatId);
+        if (!binding) return;
+        if (hasGroupStatusReply(draft.groupStatusReplies ?? [], appId, message.messageId, now)) return;
+        if (!groupStatus.allow(message.chatId)) {
           statusLimited = true;
+          return;
         }
+        statusRequest = {
+          scope: {
+            appId, chatId: message.chatId, agentId: binding.agentId,
+            ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt,
+            generation: token, signal: session.signal,
+          },
+          messageId: message.messageId,
+          send: (text, key) => source.sendText(message.chatId, text, core.cardUuid(key, 0)),
+        };
+        draft.groupStatusReplies = rememberGroupStatusReply(draft.groupStatusReplies ?? [],
+          { appId, messageId: message.messageId }, now);
         return;
       }
       agent = route.agentId;

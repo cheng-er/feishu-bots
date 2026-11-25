@@ -2,15 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import {
-  createGroupStatus, createStatusGate, isGroupStatusCommand, type GroupStatusDeps,
+  createGroupStatus, createStatusGate, hasGroupStatusReply, isGroupStatusCommand, matchesGroupStatusScope,
+  rememberGroupStatusReply, type GroupStatusDeps, type GroupStatusRequest, type GroupStatusScope,
 } from "../../server/commands/status.ts";
-import { emptyState, type Approval, type Job, type PluginState } from "../../shared/state.ts";
+import { emptyState, type Approval, type GroupStatusReply, type Job, type PluginState } from "../../shared/state.ts";
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 
 const AT = "2026-01-01T00:00:00.000Z";
-const REQUEST = { chatId: "chat", agentId: "agent", messageId: "st1" };
 
 function approval(id: string, chatId: string, state: Approval["state"]): Approval {
   return {
@@ -20,9 +20,9 @@ function approval(id: string, chatId: string, state: Approval["state"]): Approva
   };
 }
 
-function sentJob(id: string, chatId: string, endedAt: string | null): Job {
+function sentJob(id: string, chatId: string, endedAt: string | null, createdAt = AT): Job {
   return {
-    id, chatId, agentId: "agent", text: "hello", createdAt: AT, dispatch: "sent",
+    id, chatId, agentId: "agent", text: "hello", createdAt, dispatch: "sent",
     after: { epoch: "e", seq: 1 },
     reply: { text: "hi", state: "sent", attempts: 0, cardsSent: 1, nextAt: AT, code: null,
       messageId: "m-" + id, outcome: "reply" },
@@ -70,13 +70,26 @@ function fixture(overrides: (clock: FakeClock) => Partial<GroupStatusDeps> = () 
     state: () => emptyState(),
     texts: () => en,
     timeZone: "UTC",
-    send: async (chatId, text, key) => {
-      outbox.push({ chatId, text, key });
-      return { kind: "sent", messageId: "out-1" };
-    },
+    verify: () => true,
     ...overrides(clock),
   };
-  return { clock, outbox, deps, command: createGroupStatus(deps) };
+  const scope: GroupStatusScope = {
+    appId: "cli_0000000000000002", chatId: "chat", agentId: "agent",
+    ownerOpenId: "owner", boundAt: AT, generation: 1, signal: new AbortController().signal,
+  };
+  const command = createGroupStatus(deps);
+  function request(overrides: Partial<GroupStatusRequest> = {}): GroupStatusRequest {
+    const merged = { scope, messageId: "st1", ...overrides };
+    const send = merged.send ?? (async (text: string, key: string) => {
+      outbox.push({ chatId: merged.scope.chatId, text, key });
+      return { kind: "sent" as const, messageId: "out-1" };
+    });
+    return { ...merged, send };
+  }
+  function run(overrides: Partial<GroupStatusRequest> = {}) {
+    return command.run(request(overrides));
+  }
+  return { clock, outbox, deps, command, scope, request, run };
 }
 
 function lines(text: string): string[] {
@@ -88,7 +101,7 @@ test("G7-S01 exact command is recognized and the summary carries seven fields", 
     assert.equal(isGroupStatusCommand(text), true, JSON.stringify(text));
   }
   const f = fixture();
-  await f.command.run(REQUEST);
+  await f.run();
   assert.equal(f.outbox.length, 1);
   assert.equal(f.outbox[0].chatId, "chat");
   assert.deepEqual(lines(f.outbox[0].text), [
@@ -135,7 +148,7 @@ test("G7-S09 a refresh slower than two seconds reports an unknown turn", async (
       clock.setTimeout(() => resolve({ busy: true }), 3000);
     }),
   }));
-  const running = f.command.run(REQUEST);
+  const running = f.run();
   f.clock.advance(1999);
   await tick();
   assert.equal(f.outbox.length, 0);
@@ -153,7 +166,7 @@ test("G7-S10 any refresh failure is contained as an unknown turn", async () => {
     const f = fixture(() => ({
       refresh: () => { throw thrown; },
     }));
-    await assert.doesNotReject(f.command.run(REQUEST));
+    await assert.doesNotReject(f.run());
     assert.equal(f.outbox.length, 1);
     assert.match(f.outbox[0].text, /^Current turn: Unknown$/m);
   }
@@ -170,7 +183,7 @@ test("G7-S11 counts and the last confirmed reply come from this group exactly", 
       queuedJob("x2", "other"));
   });
   const f = fixture(() => ({ state: () => state }));
-  await f.command.run(REQUEST);
+  await f.run();
   assert.deepEqual(lines(f.outbox[0].text), [
     "Group status",
     "Connection: Connected",
@@ -186,7 +199,7 @@ test("G7-S11 counts and the last confirmed reply come from this group exactly", 
 test("G7-S12 a group that never delivered a reply shows none", async () => {
   const state = stateWith(draft => { draft.jobs.push(queuedJob("q1", "chat")); });
   const f = fixture(() => ({ state: () => state }));
-  await f.command.run(REQUEST);
+  await f.run();
   assert.match(f.outbox[0].text, /^Last confirmed reply: None$/m);
 });
 
@@ -207,14 +220,14 @@ test("G7-S13 groups keep separate rate limits and separate numbers", async () =>
     draft.approvals.push(approval("a4", "a", "open"), approval("a5", "a", "open"));
   });
   const f = fixture(() => ({ state: () => state }));
-  await f.command.run({ chatId: "b", agentId: "agent-b", messageId: "st-b" });
+  await f.run({ scope: { ...f.scope, chatId: "b", agentId: "agent-b" }, messageId: "st-b" });
   assert.deepEqual(lines(f.outbox[0].text).slice(3, 7), [
     "Pending approvals: 0",
     "Queued for Feishu: 0",
     "Waiting for agent: 0",
     "Last confirmed reply: None",
   ]);
-  await f.command.run({ chatId: "a", agentId: "agent", messageId: "st-a" });
+  await f.run({ scope: { ...f.scope, chatId: "a", agentId: "agent" }, messageId: "st-a" });
   assert.deepEqual(lines(f.outbox[1].text).slice(3, 6), [
     "Pending approvals: 2",
     "Queued for Feishu: 3",
@@ -225,13 +238,13 @@ test("G7-S13 groups keep separate rate limits and separate numbers", async () =>
 test("G7-S15 a failed summary send logs once and never retries", async t => {
   const warn = t.mock.method(console, "warn", () => {});
   let attempts = 0;
-  const f = fixture(() => ({
+  const f = fixture();
+  await f.run({
     send: async () => {
       attempts += 1;
       return { kind: "rejected", code: "FEISHU_REJECTED" };
     },
-  }));
-  await f.command.run(REQUEST);
+  });
   assert.equal(attempts, 1);
   assert.equal(warn.mock.callCount(), 1);
   assert.equal(warn.mock.calls[0].arguments[1], "FEISHU_REJECTED");
@@ -243,17 +256,17 @@ test("G7-S16 an active turn shows the start time of the submitted job", async ()
     draft.jobs.push(activeJob("live", "chat", "2026-01-01T08:30:00.000Z"));
   });
   const running = fixture(() => ({ state: () => state, refresh: async () => ({ busy: true }) }));
-  await running.command.run(REQUEST);
+  await running.run();
   assert.match(running.outbox[0].text, /^Current turn: Running \(started 08:30\)$/m);
 
   const idle = fixture(() => ({ state: () => state, refresh: async () => ({ busy: false }) }));
-  await idle.command.run(REQUEST);
+  await idle.run();
   assert.match(idle.outbox[0].text, /^Current turn: Idle$/m);
 });
 
 test("G7-S17 the Chinese summary uses the same seven fields", async () => {
   const f = fixture(() => ({ texts: () => zhCN }));
-  await f.command.run(REQUEST);
+  await f.run();
   assert.deepEqual(lines(f.outbox[0].text), [
     "群状态",
     "连接：已连接",
@@ -268,7 +281,7 @@ test("G7-S17 the Chinese summary uses the same seven fields", async () => {
 
 test("G7-S18 an unloaded state reports unknown numbers instead of zero", async () => {
   const f = fixture(() => ({ state: () => null }));
-  await f.command.run(REQUEST);
+  await f.run();
   assert.deepEqual(lines(f.outbox[0].text), [
     "Group status",
     "Connection: Connected",
@@ -286,16 +299,14 @@ test("G7-S19 a delivered reply without a status-card time is unknown, not invent
     draft.jobs.push(sentJob("s1", "chat", null));
   });
   const f = fixture(() => ({ state: () => state }));
-  await f.command.run(REQUEST);
+  await f.run();
   assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
 });
 
 test("G7-S20 send errors never escape the command", async t => {
   const warn = t.mock.method(console, "warn", () => {});
-  const f = fixture(() => ({
-    send: async () => { throw new Error("socket closed"); },
-  }));
-  await assert.doesNotReject(f.command.run(REQUEST));
+  const f = fixture();
+  await assert.doesNotReject(f.run({ send: async () => { throw new Error("socket closed"); } }));
   assert.equal(warn.mock.callCount(), 1);
   assert.equal(warn.mock.calls[0].arguments[1], "INTERNAL");
 });
@@ -303,9 +314,86 @@ test("G7-S20 send errors never escape the command", async t => {
 test("G7-S21 a command that arrives while the runtime is not active sends nothing", async () => {
   let active = false;
   const f = fixture(() => ({ active: () => active }));
-  await f.command.run(REQUEST);
+  await f.run();
   assert.equal(f.outbox.length, 0);
   active = true;
-  await f.command.run(REQUEST);
+  await f.run();
   assert.equal(f.outbox.length, 1);
+});
+
+test("G7-R06 the newest delivered reply without a time is unknown, not an older time", async () => {
+  const state = stateWith(draft => {
+    draft.jobs.push(sentJob("old", "chat", "2026-01-01T09:05:00.000Z", "2026-01-01T08:00:00.000Z"));
+    draft.jobs.push(sentJob("new", "chat", null, "2026-01-01T09:06:00.000Z"));
+  });
+  const f = fixture(() => ({ state: () => state }));
+  await f.run();
+  assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
+});
+
+test("G7-R03c the scope matcher requires app, generation, signal and the bound identity", () => {
+  const signal = new AbortController().signal;
+  const scope: GroupStatusScope = {
+    appId: "cli_a", chatId: "chat", agentId: "agent", ownerOpenId: "owner", boundAt: AT,
+    generation: 7, signal,
+  };
+  const live = {
+    appId: "cli_a", generation: 7, signal,
+    binding: { agentId: "agent", ownerOpenId: "owner", boundAt: AT },
+  };
+  assert.equal(matchesGroupStatusScope(scope, live), true);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, appId: "cli_b" }), false);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, generation: 8 }), false);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, signal: new AbortController().signal }), false);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, binding: null }), false);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, binding: { ...live.binding, agentId: "other" } }), false);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, binding: { ...live.binding, ownerOpenId: "other" } }), false);
+  assert.equal(matchesGroupStatusScope(scope, { ...live, binding: { ...live.binding, boundAt: "2026-01-02T00:00:00.000Z" } }), false);
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(matchesGroupStatusScope({ ...scope, signal: aborted.signal }, { ...live, signal: aborted.signal }), false);
+});
+
+test("G7-R05b replied records are keyed by app and message, kept 24 hours and capped at 200", () => {
+  const now = "2026-01-02T00:00:00.000Z";
+  assert.equal(hasGroupStatusReply([], "cli_a", "m1", now), false);
+  let replies = rememberGroupStatusReply([], { appId: "cli_a", messageId: "m1" }, now);
+  assert.equal(hasGroupStatusReply(replies, "cli_a", "m1", now), true);
+  assert.equal(hasGroupStatusReply(replies, "cli_b", "m1", now), false);
+  const later = "2026-01-03T00:00:00.000Z";
+  assert.equal(hasGroupStatusReply(replies, "cli_a", "m1", later), false);
+  replies = rememberGroupStatusReply(replies, { appId: "cli_a", messageId: "m2" }, later);
+  assert.equal(replies.length, 1);
+  let many: GroupStatusReply[] = [];
+  for (let index = 0; index < 205; index++) {
+    many = rememberGroupStatusReply(many, { appId: "cli_a", messageId: "m" + index },
+      new Date(Date.parse(now) + index * 1000).toISOString());
+  }
+  assert.equal(many.length, 200);
+  const after = new Date(Date.parse(now) + 204_000).toISOString();
+  assert.equal(hasGroupStatusReply(many, "cli_a", "m0", after), false);
+  assert.equal(hasGroupStatusReply(many, "cli_a", "m204", after), true);
+});
+
+test("G7-R07 clock cleanup failure cannot escape or hang the command", async () => {
+  const f = fixture(clock => {
+    clock.clearTimeout = () => { throw new Error("clear failed"); };
+    return { refresh: () => Promise.reject(new Error("refresh failed")) };
+  });
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", listener);
+  try {
+    const outcome = await Promise.race([
+      f.run().then(() => "done"),
+      new Promise<string>(resolve => setTimeout(() => resolve("timeout"), 300)),
+    ]);
+    await tick();
+    assert.equal(outcome, "done");
+    assert.equal(f.outbox.length, 1);
+    assert.match(f.outbox[0].text, /^Current turn: Unknown$/m);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
 });

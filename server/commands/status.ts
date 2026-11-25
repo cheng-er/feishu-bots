@@ -1,6 +1,6 @@
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
-import type { Approval, Job, PluginState } from "../../shared/state.ts";
+import type { Approval, Binding, GroupStatusReply, Job, PluginState } from "../../shared/state.ts";
 import { cardTime } from "../core/status-card.ts";
 import type { SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -10,6 +10,9 @@ import type { TimerClock } from "../paseo/deadline.ts";
 export const STATUS_RATE_LIMIT_MS = 10_000;
 // A single read-only refresh may delay the summary by at most this long.
 export const STATUS_REFRESH_TIMEOUT_MS = 2_000;
+// Answered status queries are kept apart from the shared seen ring.
+export const STATUS_REPLY_LIMIT = 200;
+export const STATUS_REPLY_TTL_MS = 86_400_000;
 
 const TIMEOUT = Symbol("status-refresh-timeout");
 const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
@@ -54,7 +57,56 @@ export type GroupStatusFacts = {
   sampledAt: string;
 };
 
-export type GroupStatusRequest = { chatId: string; agentId: string; messageId: string };
+export type GroupStatusRequest = {
+  scope: GroupStatusScope;
+  messageId: string;
+  send: (text: string, key: string) => Promise<SendResult>;
+};
+
+export type GroupStatusScope = {
+  appId: string;
+  chatId: string;
+  agentId: string;
+  ownerOpenId: string;
+  boundAt: string;
+  generation: number;
+  signal: AbortSignal;
+};
+
+export type GroupStatusLive = {
+  appId: string | null;
+  generation: number;
+  signal: AbortSignal;
+  binding: Pick<Binding, "agentId" | "ownerOpenId" | "boundAt"> | null;
+};
+
+// One synchronous comparison of everything captured when the request was accepted.
+export function matchesGroupStatusScope(scope: GroupStatusScope, live: GroupStatusLive): boolean {
+  return live.appId === scope.appId && live.generation === scope.generation &&
+    live.signal === scope.signal && !scope.signal.aborted && !live.signal.aborted &&
+    live.binding !== null && live.binding.agentId === scope.agentId &&
+    live.binding.ownerOpenId === scope.ownerOpenId && live.binding.boundAt === scope.boundAt;
+}
+
+export function hasGroupStatusReply(replies: readonly GroupStatusReply[], appId: string, messageId: string,
+  now: string): boolean {
+  const at = millis(now);
+  if (!Number.isFinite(at)) return false;
+  return replies.some(reply => reply.appId === appId && reply.messageId === messageId &&
+    Number.isFinite(millis(reply.repliedAt)) && at - millis(reply.repliedAt) < STATUS_REPLY_TTL_MS);
+}
+
+export function rememberGroupStatusReply(replies: readonly GroupStatusReply[],
+  entry: { appId: string; messageId: string }, now: string): GroupStatusReply[] {
+  const at = millis(now);
+  const cutoff = Number.isFinite(at) ? at - STATUS_REPLY_TTL_MS : -Infinity;
+  const kept = replies.filter(reply =>
+    !(reply.appId === entry.appId && reply.messageId === entry.messageId) &&
+    Number.isFinite(millis(reply.repliedAt)) && millis(reply.repliedAt) > cutoff);
+  kept.push({ appId: entry.appId, messageId: entry.messageId, repliedAt: now });
+  kept.sort((left, right) => millis(left.repliedAt) - millis(right.repliedAt));
+  return kept.slice(Math.max(0, kept.length - STATUS_REPLY_LIMIT));
+}
 
 // The command words live with the other user-facing text; either dictionary token is accepted.
 export function isGroupStatusCommand(text: string): boolean {
@@ -114,18 +166,15 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
   let approvals = 0;
   let sending = 0;
   let pending = 0;
-  let delivered = false;
-  let lastAt: string | null = null;
+  let latestSent: Job | null = null;
   let active: Job | null = null;
   for (const job of state.jobs) {
     if (job.chatId !== chatId) continue;
     if (job.dispatch === "pending" || job.dispatch === "sending") pending += 1;
     if (job.reply?.state === "pending") sending += 1;
-    if (job.reply?.state === "sent") {
-      delivered = true;
-      // reply has no confirmedAt field; the final status-card update is the recorded Feishu confirmation.
-      const at = job.card?.shown?.endedAt ?? null;
-      if (at !== null && Number.isFinite(millis(at)) && (lastAt === null || newer(at, lastAt))) lastAt = at;
+    if (job.reply?.state === "sent" && (latestSent === null || newer(job.createdAt, latestSent.createdAt) ||
+        (job.createdAt === latestSent.createdAt && job.id > latestSent.id))) {
+      latestSent = job;
     }
     if (job.dispatch === "sent" && job.reply === null && (active === null || newer(job.createdAt, active.createdAt))) {
       active = job;
@@ -134,8 +183,10 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
   for (const approval of state.approvals) {
     if (approval.chatId === chatId && ACTIVE_APPROVAL_STATES.has(approval.state)) approvals += 1;
   }
-  const lastReply: GroupStatusLastReply = lastAt !== null ? { kind: "at", at: lastAt } :
-    delivered ? { kind: "unknown" } : { kind: "never" };
+  // reply has no confirmedAt field; only the newest delivered reply's final status-card update is evidence.
+  const endedAt = latestSent?.card?.shown?.endedAt ?? null;
+  const lastReply: GroupStatusLastReply = latestSent === null ? { kind: "never" } :
+    endedAt !== null && Number.isFinite(millis(endedAt)) ? { kind: "at", at: endedAt } : { kind: "unknown" };
   return { approvals, sending, pending, lastReply, activeStartedAt: active?.createdAt ?? null };
 }
 
@@ -174,10 +225,10 @@ export type GroupStatusDeps = {
   state: () => PluginState | null;
   texts: () => GroupStatusTexts;
   timeZone?: string;
-  send: (chatId: string, text: string, key: string) => Promise<SendResult>;
+  verify: (scope: GroupStatusScope) => boolean;
 };
 
-// Resolves with the timeout sentinel instead of rejecting; a late settlement is ignored.
+// Resolves with the timeout sentinel instead of rejecting; late settlements and cleanup failures are contained.
 function limit<T>(operation: Promise<T>, ms: number, clock: TimerClock): Promise<T | typeof TIMEOUT> {
   return new Promise(resolve => {
     let settled = false;
@@ -187,8 +238,17 @@ function limit<T>(operation: Promise<T>, ms: number, clock: TimerClock): Promise
       resolve(value);
     };
     const timer = clock.setTimeout(() => settle(TIMEOUT), ms);
-    operation.then(value => { clock.clearTimeout(timer); settle(value); },
-      () => { clock.clearTimeout(timer); settle(TIMEOUT); });
+    const clear = () => {
+      try {
+        clock.clearTimeout(timer);
+      } catch {
+        // Cleanup runs after the main result; its failure must not escape.
+      }
+    };
+    operation.then(
+      value => { settle(value); clear(); },
+      () => { settle(TIMEOUT); clear(); },
+    );
   });
 }
 
@@ -221,16 +281,21 @@ export function createGroupStatus(deps: GroupStatusDeps) {
   async function run(request: GroupStatusRequest): Promise<void> {
     try {
       if (!deps.active()) return;
-      const local = readGroupStatusLocal(deps.state(), request.chatId);
+      const { scope } = request;
+      const local = readGroupStatusLocal(deps.state(), scope.chatId);
       const connection = deps.connection();
-      const turn = await readTurn(deps, connection, request.agentId, local.activeStartedAt);
+      const turn = await readTurn(deps, connection, scope.agentId, local.activeStartedAt);
       const text = renderGroupStatus({
         connection, turn,
         approvals: local.approvals, sending: local.sending, pending: local.pending,
         lastReply: local.lastReply, sampledAt: deps.clock.now(),
       }, deps.texts(), deps.timeZone);
-      if (!deps.active()) return;
-      report(await deps.send(request.chatId, text, "status:" + request.messageId));
+      // One synchronous recheck immediately before the send: app, binding owner/boundAt, generation and signal.
+      if (!deps.active() || !deps.verify(scope)) {
+        logDiagnostic("G_NOT_AUTHORIZED", { operation: "status.stale" });
+        return;
+      }
+      report(await request.send(text, "status:" + request.messageId));
     } catch {
       logDiagnostic("INTERNAL", { operation: "status" });
     }

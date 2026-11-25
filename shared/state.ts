@@ -118,6 +118,14 @@ export const ApprovalSchema = z
   .strict();
 
 export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
+// G7: one answered status query. Kept apart from the bounded shared seen ring.
+export const GroupStatusReplySchema = z
+  .object({
+    appId: AppIdSchema,
+    messageId: id,
+    repliedAt: isoTime,
+  })
+  .strict();
 const f6Time = z.iso.datetime();
 const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
@@ -210,6 +218,8 @@ export const PluginStateSchema = z
     verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
     feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
+    // Optional so older v1 files load unchanged; readers use `?? []`.
+    groupStatusReplies: z.array(GroupStatusReplySchema).max(200).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -220,6 +230,8 @@ export const PluginStateSchema = z
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
     unique(state.approvals, a => a.id, "approvals", ctx);
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
+    unique(state.groupStatusReplies ?? [], entry => JSON.stringify([entry.appId, entry.messageId]),
+      "groupStatusReplies", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -251,11 +263,13 @@ export type VerifiedFeishuIdentity = z.infer<typeof VerifiedFeishuIdentitySchema
 export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSchema>;
 export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
+export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
   return {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
+    groupStatusReplies: [],
   };
 }
