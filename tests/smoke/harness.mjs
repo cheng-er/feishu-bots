@@ -473,7 +473,7 @@ export async function preflight(opts) {
       await visible("未配置").waitFor();
     } catch (error) {
       const text = await page.locator("body").innerText({ timeout: 2000 });
-      throw new Error(error.message + "\nWebUI path: " + new URL(page.url()).pathname + "\n" + text.slice(-1800));
+      throw new Error(error.message + "\nWebUI URL: " + page.url().split(/[?#]/, 1)[0] + "\n" + text.slice(-1800));
     }
     await visible("已绑定 · 1 / 500").waitFor();
     assert(!fs.existsSync(credentialFile), "unexpected plugin credential file");
