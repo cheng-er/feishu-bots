@@ -78,6 +78,24 @@ async function selfTest() {
         "%USERPROFILE%/out %USERPROFILE%\\out %USERPROFILE%/out %COMPUTERNAME% C:/Profiles/F8XTest/out",
       );
     }],
+    ["F8c-S1-01 comparison evidence is returned only after comparing snapshots", () => {
+      assert.deepEqual(driver.guardLiveBaseline(baseline, structuredClone(baseline)), { result: "pass" });
+      assert.throws(() => driver.guardLiveBaseline(baseline, { ...baseline, listeners: [] }), baselineChanged);
+    }],
+    ["F8c-S1-02 scenario selects only the requested checks", () => {
+      assert.deepEqual(driver.scenarioChecks("base", "production", 16891), { lark: false, mock: false });
+      assert.deepEqual(driver.scenarioChecks("lark", "development", 16891, 16892), { lark: true, mock: false });
+      assert.deepEqual(driver.scenarioChecks("mock", "development", 16891), { lark: false, mock: true });
+      assert.deepEqual(driver.scenarioChecks("full", "development", 16891, 16892), { lark: true, mock: true });
+    }],
+    ["F8c-S1-03 invalid scenario, listener and mock mode are rejected", () => {
+      assert.throws(() => driver.scenarioChecks("unknown", "development", 16891), /invalid scenario/);
+      assert.throws(() => driver.scenarioChecks("full", "production", 16891, 16892), /requires development/);
+      assert.throws(() => driver.scenarioChecks("lark", "development", 16891), /requires --lark-port/);
+      assert.throws(() => driver.scenarioChecks("lark", "development", 16891, 16868), /reserved port/);
+      assert.throws(() => driver.scenarioChecks("lark", "development", 16891, 16891), /must differ/);
+      assert.throws(() => driver.scenarioChecks("base", "development", 16891, 16892), /only valid with/);
+    }],
   ];
 
   // Report each independent assertion and preserve all failures.
@@ -91,7 +109,7 @@ async function selfTest() {
 const argumentNames = {
   "--cli": "cli", "--run-root": "root", "--source": "source", "--commit": "commit",
   "--npm-cache": "npmCache", "--port": "port", "--mode": "mode",
-  "--playwright": "playwright", "--browser": "browser",
+  "--playwright": "playwright", "--browser": "browser", "--scenario": "scenario", "--lark-port": "larkPort",
 };
 
 function parseArgs(args) {
@@ -106,9 +124,14 @@ function parseArgs(args) {
       options[key] = args[++i];
     }
   }
-  for (const [arg, key] of Object.entries(argumentNames)) assert(options[key], "missing option: " + arg);
-  assert.match(options.port, /^[0-9]+$/, "port must be a decimal integer");
-  options.port = Number(options.port);
+  for (const [arg, key] of Object.entries(argumentNames)) {
+    if (key !== "scenario" && key !== "larkPort") assert(options[key], "missing option: " + arg);
+  }
+  for (const key of ["port", "larkPort"]) {
+    if (options[key] === undefined) continue;
+    assert.match(options[key], /^[0-9]+$/, "port must be a decimal integer");
+    options[key] = Number(options[key]);
+  }
   return options;
 }
 

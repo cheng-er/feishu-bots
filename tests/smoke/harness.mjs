@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { get } from "node:http";
 import { createServer } from "node:net";
@@ -84,6 +84,22 @@ export function browserTarget(value, port) {
 
 export function guardLiveBaseline(before, after) {
   assert.deepEqual(after, before, "BLOCKED: production baseline changed");
+  return { result: "pass" };
+}
+
+export function scenarioChecks(scenario, mode, port, larkPort) {
+  assert(["base", "lark", "mock", "full"].includes(scenario), "invalid scenario");
+  const lark = scenario === "lark" || scenario === "full";
+  const mock = scenario === "mock" || scenario === "full";
+  if (mock) assert.equal(mode, "development", "mock scenario requires development mode");
+  if (lark) {
+    assert(larkPort !== undefined, "Lark scenario requires --lark-port");
+    guardPort(larkPort);
+    assert.notEqual(larkPort, port, "daemon and Lark ports must differ");
+  } else {
+    assert(larkPort === undefined, "--lark-port is only valid with lark or full");
+  }
+  return { lark, mock };
 }
 
 function command(exe, args, options = {}) {
@@ -247,7 +263,8 @@ function pipeNames(home) {
 }
 
 export async function preflight(opts) {
-  const { root, source, cli, port, mode, commit, npmCache, playwright, browser: browserPath, injectFailure } = opts;
+  const { root, source, cli, port, mode, commit, npmCache, playwright, browser: browserPath, injectFailure,
+    scenario = "base", larkPort } = opts;
   assert.equal(process.platform, "win32", "preflight requires Windows");
   assert.equal(process.version, "v24.22.2", "preflight requires pinned Node");
   guardRoot(root);
@@ -256,6 +273,11 @@ export async function preflight(opts) {
   assert.equal(source, path.join(root, "src", "feishu-bots"), "source must be the isolated archive destination");
   assert.match(commit, /^[0-9a-f]{40}$/, "expected full Git commit");
   assert(["production", "development"].includes(mode), "invalid daemon mode");
+  const checks = scenarioChecks(scenario, mode, port, larkPort);
+  const dedicatedPorts = checks.lark ? [9, port, larkPort] : [9, port];
+  if (checks.lark) {
+    await command("git.exe", ["merge-base", "--is-ancestor", "bc46a41a691e43e96ba7e2108124bf4a4b2f64cf", commit]);
+  }
   const home = path.join(root, "home");
   const lockFile = path.join(home, "paseo.pid");
   const logPath = path.join(home, "daemon.log");
@@ -282,7 +304,7 @@ export async function preflight(opts) {
   assert.equal(typeof chromium.launchPersistentContext, "function", "Playwright Chromium is missing");
   const checkPorts = async () => {
     const all = await listeners();
-    assert(!all.some(item => [9, port].includes(item.port)), "proxy or daemon port already occupied");
+    assert(!all.some(item => dedicatedPorts.includes(item.port)), "a dedicated smoke port is already occupied");
   };
   await checkPorts();
 
@@ -298,13 +320,18 @@ export async function preflight(opts) {
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify(config), { flag: "wx" });
   emit("F8c-12 isolated launch inputs", {
     cli, executable, runner, node: process.execPath, nodeRealPath: fs.realpathSync(process.execPath), version, root: fs.realpathSync(root), config,
-    mode, home, profile: env.USERPROFILE, appdata: env.APPDATA, temp: env.TEMP,
+    mode, scenario, larkPort, home, profile: env.USERPROFILE, appdata: env.APPDATA, temp: env.TEMP,
     cache: env.npm_config_cache, proxy: proxyUrl, cliTimeoutMs: timeout, daemonTimeoutSeconds: 45,
     browserTimeoutMs: 20_000, browserPath, playwright,
   });
 
   const proxy = rejectProxy();
-  let context, client, launchPid, launchTime, supervisor, worker;
+  const credentials = checks.lark ? {
+    appId: "cli_f8f8f8f8" + randomBytes(4).toString("hex"),
+    appSecret: "F8-SYNTHETIC-" + randomBytes(24).toString("hex"),
+  } : undefined;
+  const credentialFile = path.join(home, "plugin-data", "feishu-bots", "secrets", "app.json");
+  let context, client, launchPid, launchTime, supervisor, worker, fakeLark;
   const owned = new Map();
   const browserPids = new Map();
   const base = new Map((await processes()).map(proc => [proc.pid, proc.started]));
@@ -317,6 +344,7 @@ export async function preflight(opts) {
       return command(executable, ["--disable-warning=DEP0040", runner, "node-script", cliEntry, ...args], {
         cwd: path.join(root, "workspace"), env: {
           ...env, ELECTRON_RUN_AS_NODE: "1", PASEO_NODE_ENV: mode, PASEO_CLI: cli, PASEO_NODE_INSPECT: "0",
+          ...(fakeLark ? { FEISHU_BOTS_F8_ORIGIN: fakeLark.origin } : {}),
         },
         onSpawn: pid => { launchPid = pid; },
       });
@@ -376,6 +404,13 @@ export async function preflight(opts) {
     await checkPorts();
     await proxy.start();
     await proxyProbe();
+    if (checks.lark) {
+      const { startFakeLark } = await import("./fake-lark-server.mjs");
+      fakeLark = await startFakeLark({ host: "127.0.0.1", port: larkPort, credentials });
+      assert.equal(fakeLark.boundAddress, "127.0.0.1");
+      assert.equal(fakeLark.origin, "http://127.0.0.1:" + larkPort);
+      emit("F8c-21 fake Feishu listening", { origin: fakeLark.origin });
+    }
     context = await chromium.launchPersistentContext(path.join(env.USERPROFILE, "browser"), {
       headless: true, executablePath: browserPath, env, timeout: 20_000,
       proxy: { server: proxyUrl, bypass: "127.0.0.1" },
@@ -436,7 +471,6 @@ export async function preflight(opts) {
 
     const dataRoot = path.join(home, "plugin-data", "feishu-bots");
     const stateFile = path.join(dataRoot, "state.json");
-    const credentialFile = path.join(dataRoot, "secrets", "app.json");
     fs.mkdirSync(dataRoot, { recursive: true });
     fs.writeFileSync(stateFile, JSON.stringify({
       version: 1, seen: [], jobs: [], bindings: [{
@@ -492,6 +526,36 @@ export async function preflight(opts) {
     assert(!fs.existsSync(credentialFile), "unexpected plugin credential file");
     await page.screenshot({ path: path.join(root, "unconfigured.png"), animations: "disabled" });
     emit("F8c-16 real WebUI unconfigured", { stateFile, syntheticBindingCount: 1, credentialFilePresent: false });
+    if (fakeLark) {
+      assert.equal(fakeLark.snapshot().ws.openCount, 0, "WebSocket opened before saving credentials");
+      await page.getByPlaceholder("cli_…").fill(credentials.appId);
+      await page.locator('input[type="password"]').fill(credentials.appSecret);
+      await page.getByRole("button", { name: "保存并连接", exact: true }).click();
+      const accepted = (route, filter = () => true) => fakeLark.waitForRequest(request =>
+        request.routeKey === route && request.responseStatus === 200 &&
+        request.responseSummary.code === 0 && filter(request), 20_000);
+      const token = await accepted("POST /open-apis/auth/v3/tenant_access_token/internal");
+      const bot = await accepted("GET /open-apis/bot/v3/info", request => request.auth.valid);
+      const endpoint = await accepted("POST /callback/ws/endpoint");
+      assert(token.seq < bot.seq && bot.seq < endpoint.seq, "Feishu setup requests were out of order");
+      await fakeLark.waitForWsOpen(20_000);
+      await visible("运行中").waitFor();
+      const [ping] = await fakeLark.waitForPing(1, 20_000);
+      const { ws } = fakeLark.snapshot();
+      assert(ws.activeConnections > 0, "fake Feishu WebSocket is no longer active");
+      emit("F8c-25 WebUI saved and Feishu WS ready", {
+        tokenSeq: token.seq, botInfoSeq: bot.seq, wsEndpointSeq: endpoint.seq,
+        openCount: ws.openCount, activeConnections: ws.activeConnections, pingConnectionId: ping.connectionId,
+        webUiStatus: "运行中",
+      });
+    }
+    if (checks.mock) {
+      // The browser's workspace view starts Git watches on newly created agents.
+      // The mock check uses the authenticated client and needs no workspace view.
+      await page.goto("about:blank");
+      const { runMockAgents } = await import("./mock-agent.mjs");
+      await runMockAgents(client, path.join(root, "workspace"), emit);
+    }
     if (injectFailure) throw new Error("F8c-17 injected failure with browser, sockets and daemon active");
   } catch (error) {
     errors.push(error);
@@ -526,6 +590,16 @@ export async function preflight(opts) {
       assert(tcp.every(row => row.address === "127.0.0.1" && owned.has(row.pid)), "listener ownership changed");
       await cliJson("daemon", "stop", "--timeout", "20");
     });
+    if (fakeLark) {
+      await attempt("fake Feishu WS closed by daemon", async () => {
+        const { openCount } = fakeLark.snapshot().ws;
+        if (!openCount) return;
+        await fakeLark.waitForWsClose(5000, openCount);
+        assert.equal(fakeLark.activeResourceCounts().wsClients, 0);
+        emit("fake Feishu WS close evidence", { openCount, closeCount: fakeLark.snapshot().ws.closeCount });
+      });
+      await attempt("fake Feishu HTTP close", () => fakeLark.close());
+    }
     await attempt("rejection HTTP server close", () => proxy.close());
     await attempt("F8c-18 isolated cleanup verified", async () => {
       const expires = Date.now() + 8000;
@@ -538,21 +612,30 @@ export async function preflight(opts) {
       assert.deepEqual(remaining, [], "owned processes survived");
       assert(!fs.existsSync(lockFile), "isolated PID lock survived");
       assert.deepEqual(pipeNames(home), [], "isolated named pipes survived");
-      const tcp = (await listeners()).filter(row => [port, 9].includes(row.port));
+      const tcp = (await listeners()).filter(row => dedicatedPorts.includes(row.port));
       assert.deepEqual(tcp, [], "dedicated listeners survived");
+      if (fakeLark) {
+        const resources = fakeLark.activeResourceCounts();
+        assert.deepEqual(resources, { sockets: 0, wsClients: 0, waiters: 0 }, "fake Feishu resources survived");
+        emit("fake Feishu resources released", resources);
+      }
       emit("owned process evidence", { daemon: [...owned.values()], browser: [...browserPids.values()] });
-      for (const name of ["local-credential", "daemon-keypair.json"]) {
-        const file = path.join(home, name);
+      for (const file of [path.join(home, "local-credential"), path.join(home, "daemon-keypair.json"), credentialFile]) {
         if (!fs.existsSync(file)) continue;
         await plainPaths([file]);
         fs.unlinkSync(file);
       }
     });
-    await attempt("production comparison", async () => {
+    try {
       const after = await liveIdentity();
       emit("production after", after);
-      guardLiveBaseline(before, after);
-    });
+      emit("production comparison", guardLiveBaseline(before, after));
+    } catch (error) {
+      errors.push(new Error("production comparison: " + error.message));
+    }
   }
-  if (errors.length) throw new Error(errors.map(error => redact(error.message)).join("\n"));
+  if (errors.length) {
+    const message = redact(errors.map(error => error.message).join("\n"));
+    throw new Error(credentials ? message.replaceAll(credentials.appSecret, "[REDACTED]") : message);
+  }
 }
