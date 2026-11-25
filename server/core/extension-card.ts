@@ -11,8 +11,9 @@ const arrayIndex = /^(?:0|[1-9]\d*)$/;
 
 // Zod validates array elements and discards custom properties on the array.
 function hasExtraArrayProperties(array: unknown[]): boolean {
-  return Reflect.ownKeys(array).some(key => key !== "length" &&
-    (typeof key !== "string" || !arrayIndex.test(key) || Number(key) >= array.length));
+  return Object.getOwnPropertySymbols(array).length > 0 ||
+    Object.getOwnPropertyNames(array).some(key => key !== "length" &&
+      (!arrayIndex.test(key) || Number(key) >= array.length));
 }
 
 export const renderExtensionCard: RenderExtensionCard = (template, input) => {
