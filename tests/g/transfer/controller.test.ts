@@ -36,6 +36,7 @@ function harness(options: {
   manifest?: typeof declaration | null;
   store?: MemoryStore;
   locale?: "en" | "zh-CN";
+  slots?: { resolve(slotId: string): { slotId: string; agentId: string; displayName: string } | null };
 } = {}) {
   const store = options.store ?? new MemoryStore();
   const port = new FakeTransferPort();
@@ -52,6 +53,7 @@ function harness(options: {
     sendCard: cards.send,
     texts: () => messages(options.locale ?? "zh-CN"),
     sha256,
+    ...(options.slots ? { slots: options.slots } : {}),
   });
   const run = (text = "请处理", routeId = "to-assistant", id = REQUEST_ID,
     agentId = QUESTION.agentId, signal?: AbortSignal) =>
@@ -316,6 +318,16 @@ test("G3-01e a binding, app or generation change during the target check stops t
     assert.equal(h.port.sends.length, 0);
     assert.equal(h.cards.sent.length, 0);
   }
+});
+
+test("G3-03j a settled request replays before the current target slot is resolved", async () => {
+  const store = new MemoryStore({ gTransferRequests: [seeded({ status: "confirmed" })] });
+  const h = harness({ store, slots: { resolve: () => null } });
+  const out = await h.run();
+  assert.deepEqual(out.result, { status: "confirmed" });
+  assert.equal(out.text, "已转给 助理");
+  assert.equal(h.port.sends.length, 0);
+  assert.equal(h.cards.sent.length, 0);
 });
 
 test("G3-08a non-Error throws after submission stay uncertain and are never retried", async () => {
