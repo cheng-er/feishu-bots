@@ -99,18 +99,63 @@ function tryJsonParse(text) {
   }
 }
 
+const SENSITIVE_KEY_RE = /^(?:app[_-]?secret|appsecret|secret|tenant_access_token|access_token|authorization|ticket|client_assertion)$/i;
+
+function createRedactor(getKnownSecrets) {
+  function redactText(text) {
+    let out = String(text)
+      .replace(/F8-SYNTHETIC-[^\s"'&,;)}\]]*/g, "[REDACTED]")
+      .replace(/t-f8-[0-9a-f]+/g, "[REDACTED]")
+      .replace(/\b(Bearer)\s+\S+/gi, "$1 [REDACTED]")
+      .replace(/(app[_-]?secret|AppSecret|appSecret)\s*([:=])\s*([^\s"'&,;)}\]]+)/gi, "$1$2[REDACTED]");
+    for (const val of getKnownSecrets()) {
+      if (typeof val === "string" && val.length > 0 && out.includes(val)) {
+        out = out.replaceAll(val, "[REDACTED]");
+      }
+    }
+    return out;
+  }
+
+  function redactValue(value) {
+    if (typeof value === "string") return redactText(value);
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(redactValue);
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = SENSITIVE_KEY_RE.test(k) ? "[REDACTED]" : redactValue(v);
+    }
+    return out;
+  }
+
+  return { redactText, redactValue };
+}
+
+function parseBearerAuthorization(rawAuth, issuedTokens) {
+  if (typeof rawAuth !== "string" || !rawAuth) {
+    return { present: false, scheme: null, valid: false, tokenFingerprint: null };
+  }
+  const firstWord = rawAuth.trim().split(/\s+/, 1)[0] ?? "";
+  const safeScheme = /^(?:Bearer|Basic|Digest|Token)$/i.test(firstWord) ? firstWord : "malformed";
+  const exact = /^Bearer ([^\s,]+)$/.exec(rawAuth);
+  if (!exact) {
+    return { present: true, scheme: safeScheme, valid: false, tokenFingerprint: null };
+  }
+  const tok = exact[1];
+  const tokenEntry = issuedTokens.get(tok) ?? null;
+  return {
+    present: true,
+    scheme: "Bearer",
+    valid: Boolean(tokenEntry),
+    tokenFingerprint: tokenEntry?.fingerprint ?? null,
+  };
+}
+
 function redactObject(value) {
   if (!value || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(redactObject);
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (k === "app_secret" || k === "AppSecret" || k === "appSecret") {
-      out[k] = "[REDACTED]";
-    } else if (k === "tenant_access_token") {
-      out[k] = "[REDACTED]";
-    } else {
-      out[k] = redactObject(v);
-    }
+    out[k] = SENSITIVE_KEY_RE.test(k) ? "[REDACTED]" : redactObject(v);
   }
   return out;
 }
@@ -390,22 +435,32 @@ export async function startFakeLark(options = {}) {
     return null;
   }
 
+  const { redactText, redactValue } = createRedactor(() => [
+    ...(pinnedCredentials?.appSecret ? [pinnedCredentials.appSecret] : []),
+    ...issuedTokens.keys(),
+    ...issuedTickets.keys(),
+  ]);
+
   let port = 0;
 
   async function handleHttpRequest(req, res) {
     const method = (req.method ?? "GET").toUpperCase();
     const { path: cleanPath, query, params: queryParams } = splitRequestUrl(req.url ?? "/");
+    const authRecord = parseBearerAuthorization(req.headers.authorization, issuedTokens);
 
     if (isProxyOrExternalRequest(req)) {
       const rawBody = await parseBodyChunks(req).catch(() => Buffer.alloc(0));
+      const rawText = rawBody.length > 0 ? rawBody.toString("utf8") : "";
+      const parsedRejectedBody = rawText ? tryJsonParse(rawText) ?? rawText : {};
       const record = {
         seq: ++requestSeq,
         method,
-        path: cleanPath,
-        query,
+        path: redactText(cleanPath),
+        routeKey: null,
+        query: redactValue(query),
         registered: false,
-        auth: { present: false, scheme: null, valid: false, tokenFingerprint: null },
-        body: tryJsonParse(rawBody.toString("utf8")) ?? null,
+        auth: authRecord,
+        body: redactValue(parsedRejectedBody),
         responseStatus: 400,
         responseSummary: { code: 400 },
         receivedAt: Date.now(),
@@ -431,25 +486,6 @@ export async function startFakeLark(options = {}) {
       parsedBody = tryJsonParse(text) ?? text;
     }
 
-    const rawAuth = req.headers.authorization;
-    let authScheme = null;
-    let authToken = null;
-    if (typeof rawAuth === "string" && rawAuth.trim()) {
-      const parts = rawAuth.trim().split(/\s+/);
-      authScheme = parts[0] ?? null;
-      authToken = parts[1] ?? null;
-    }
-    const tokenEntry =
-      authScheme?.toLowerCase() === "bearer" && authToken
-        ? issuedTokens.get(authToken) ?? null
-        : null;
-    const authRecord = {
-      present: Boolean(rawAuth),
-      scheme: authScheme,
-      valid: Boolean(tokenEntry),
-      tokenFingerprint: tokenEntry?.fingerprint ?? null,
-    };
-
     let status = 200;
     let headers = { "content-type": "application/json" };
     let body = { code: 0, msg: "ok", data: {} };
@@ -461,52 +497,56 @@ export async function startFakeLark(options = {}) {
     } else if (route.kind === "token") {
       const id = parsedBody?.app_id;
       const sec = parsedBody?.app_secret;
-      const override = nextOverride(route.routeKey, exactKey);
-      if (override) {
-        const custom = override.kind === "handler"
-          ? await override.value({ method, path: cleanPath, query, body: parsedBody, params: route.params })
-          : override.value;
-        status = custom.status ?? 200;
-        headers = { ...headers, ...(custom.headers ?? {}) };
-        body = custom.body;
-      } else if (!credentialsMatch(id, sec)) {
+      if (!credentialsMatch(id, sec)) {
         status = 400;
         body = { code: 10014, msg: "invalid_synthetic_credentials" };
       } else {
-        const tok = `t-f8-${randomBytes(12).toString("hex")}`;
-        const fingerprint = sha256Hex(tok).slice(0, 12);
-        issuedTokens.set(tok, { appId: id, fingerprint, issuedAt: Date.now() });
-        status = 200;
-        body = { code: 0, msg: "ok", tenant_access_token: tok, expire: 7200 };
+        const override = nextOverride(route.routeKey, exactKey);
+        if (override) {
+          const custom = override.kind === "handler"
+            ? await override.value({ method, path: cleanPath, query, body: parsedBody, params: route.params })
+            : override.value;
+          status = custom.status ?? 200;
+          headers = { ...headers, ...(custom.headers ?? {}) };
+          body = custom.body;
+        } else {
+          const tok = `t-f8-${randomBytes(12).toString("hex")}`;
+          const fingerprint = sha256Hex(tok).slice(0, 12);
+          issuedTokens.set(tok, { appId: id, fingerprint, issuedAt: Date.now() });
+          status = 200;
+          body = { code: 0, msg: "ok", tenant_access_token: tok, expire: 7200 };
+        }
       }
     } else if (route.kind === "ws_endpoint") {
       const id = parsedBody?.AppID;
       const sec = parsedBody?.AppSecret;
-      const override = nextOverride(route.routeKey, exactKey);
-      if (override) {
-        const custom = override.kind === "handler"
-          ? await override.value({ method, path: cleanPath, query, body: parsedBody, params: route.params })
-          : override.value;
-        status = custom.status ?? 200;
-        headers = { ...headers, ...(custom.headers ?? {}) };
-        body = custom.body;
-      } else if (!credentialsMatch(id, sec)) {
+      if (!credentialsMatch(id, sec)) {
         status = 403;
         body = { code: 514, msg: "invalid_synthetic_credentials", data: {} };
       } else {
-        const ticket = randomBytes(12).toString("hex");
-        issuedTickets.set(ticket, { appId: id, issuedAt: Date.now() });
-        // Note: leading f8=1 ensures SDK 1.76.0 querystring.parse(URL) does not swallow service_id into the URL prefix.
-        const wsUrl = `ws://127.0.0.1:${port}/ws?f8=1&service_id=${serviceId}&device_id=${encodeURIComponent(deviceId)}&ticket=${ticket}`;
-        status = 200;
-        body = {
-          code: 0,
-          msg: "ok",
-          data: {
-            URL: wsUrl,
-            ClientConfig: clientConfig,
-          },
-        };
+        const override = nextOverride(route.routeKey, exactKey);
+        if (override) {
+          const custom = override.kind === "handler"
+            ? await override.value({ method, path: cleanPath, query, body: parsedBody, params: route.params })
+            : override.value;
+          status = custom.status ?? 200;
+          headers = { ...headers, ...(custom.headers ?? {}) };
+          body = custom.body;
+        } else {
+          const ticket = randomBytes(12).toString("hex");
+          issuedTickets.set(ticket, { appId: id, issuedAt: Date.now() });
+          // Note: leading f8=1 ensures SDK 1.76.0 querystring.parse(URL) does not swallow service_id into the URL prefix.
+          const wsUrl = `ws://127.0.0.1:${port}/ws?f8=1&service_id=${serviceId}&device_id=${encodeURIComponent(deviceId)}&ticket=${ticket}`;
+          status = 200;
+          body = {
+            code: 0,
+            msg: "ok",
+            data: {
+              URL: wsUrl,
+              ClientConfig: clientConfig,
+            },
+          };
+        }
       }
     } else if (!authRecord.valid) {
       status = 401;
@@ -666,7 +706,15 @@ export async function startFakeLark(options = {}) {
               chatIds: [],
               ops: [],
             };
-            const opRec = { op: "create", cardId, elementId: null, sequence: null, body: redactObject(parsedBody), seq: requestSeq + 1 };
+            const opRec = {
+              op: "create",
+              cardId,
+              elementId: null,
+              sequence: null,
+              card: cardData ?? null,
+              body: redactObject(parsedBody),
+              seq: requestSeq + 1,
+            };
             cardRec.ops.push(opRec);
             cards.set(cardId, cardRec);
             cardkitOps.push(opRec);
@@ -675,11 +723,15 @@ export async function startFakeLark(options = {}) {
           }
           case "cardkit_update": {
             const cardId = route.params.cardId;
+            const updatedCard = typeof parsedBody?.card?.data === "string"
+              ? tryJsonParse(parsedBody.card.data)
+              : parsedBody?.card?.data;
             const opRec = {
               op: "update",
               cardId,
               elementId: null,
               sequence: parsedBody?.sequence ?? null,
+              card: updatedCard ?? null,
               body: redactObject(parsedBody),
               seq: requestSeq + 1,
             };
@@ -690,11 +742,19 @@ export async function startFakeLark(options = {}) {
           }
           case "cardkit_settings": {
             const cardId = route.params.cardId;
+            const parsedSettings = typeof parsedBody?.settings === "string"
+              ? tryJsonParse(parsedBody.settings)
+              : parsedBody?.settings;
+            const streamingMode = typeof parsedSettings?.config?.streaming_mode === "boolean"
+              ? parsedSettings.config.streaming_mode
+              : null;
             const opRec = {
               op: "settings",
               cardId,
               elementId: null,
               sequence: parsedBody?.sequence ?? null,
+              settings: parsedSettings ?? null,
+              streamingMode,
               body: redactObject(parsedBody),
               seq: requestSeq + 1,
             };
@@ -726,14 +786,14 @@ export async function startFakeLark(options = {}) {
     const reqRecord = {
       seq: ++requestSeq,
       method,
-      path: cleanPath,
+      path: redactText(cleanPath),
       routeKey: route?.routeKey ?? null,
-      query,
+      query: redactValue(query),
       registered: Boolean(route),
       auth: authRecord,
-      body: redactObject(parsedBody),
+      body: redactValue(parsedBody),
       responseStatus: status,
-      responseSummary: summarizeResponseForRecord(status, body, issuedTokens),
+      responseSummary: redactValue(summarizeResponseForRecord(status, body, issuedTokens)),
       receivedAt: Date.now(),
     };
     requests.push(reqRecord);
@@ -745,10 +805,10 @@ export async function startFakeLark(options = {}) {
   }
 
   const httpServer = createServer((req, res) => {
-    void handleHttpRequest(req, res).catch(err => {
+    void handleHttpRequest(req, res).catch(() => {
       if (!res.headersSent) {
         res.writeHead(500, { "content-type": "application/json" });
-        res.end(JSON.stringify({ code: 500, msg: err instanceof Error ? err.message : "internal_error" }));
+        res.end(JSON.stringify({ code: 500, msg: "internal_error" }));
       }
     });
   });
@@ -824,14 +884,22 @@ export async function startFakeLark(options = {}) {
           return;
         }
         const pending = pendingAcks.get(decoded.seqId);
+        const matched = Boolean(
+          pending &&
+          pending.connectionId === connId &&
+          typeof decoded.messageId === "string" &&
+          decoded.messageId.length > 0 &&
+          decoded.messageId === pending.messageId,
+        );
         const ackRec = {
           connectionId: connId,
           seqId: decoded.seqId,
           messageId: decoded.messageId,
-          eventId: pending?.eventId ?? null,
-          eventType: pending?.eventType ?? null,
-          chatId: pending?.chatId ?? null,
-          targetMessageId: pending?.targetMessageId ?? null,
+          matched,
+          eventId: matched ? pending.eventId : null,
+          eventType: matched ? pending.eventType : null,
+          chatId: matched ? pending.chatId : null,
+          targetMessageId: matched ? pending.targetMessageId : null,
           traceId: decoded.traceId,
           bizRt: decoded.bizRt,
           code: decoded.code,
@@ -842,7 +910,7 @@ export async function startFakeLark(options = {}) {
           receivedAt: Date.now(),
         };
         acks.push(ackRec);
-        if (pending && (!pending.messageId || pending.messageId === decoded.messageId)) {
+        if (matched) {
           clearTimeout(pending.timer);
           activeTimers.delete(pending.timer);
           pendingAcks.delete(decoded.seqId);
@@ -881,9 +949,14 @@ export async function startFakeLark(options = {}) {
   });
 
   const addr = httpServer.address();
-  if (!addr || typeof addr !== "object") {
-    throw new Error("FakeLark failed to bind TCP address");
+  if (!addr || typeof addr !== "object" || addr.address !== "127.0.0.1") {
+    for (const socket of [...activeSockets]) socket.destroy();
+    activeSockets.clear();
+    httpServer.closeAllConnections?.();
+    await new Promise(resolve => httpServer.close(() => resolve()));
+    throw new Error(`FakeLark refused non-loopback bind address: ${typeof addr === "object" && addr ? addr.address : String(addr)}`);
   }
+  const boundAddress = addr.address;
   port = addr.port;
   const origin = `http://127.0.0.1:${port}`;
   const wsUrlBase = `ws://127.0.0.1:${port}/ws`;
@@ -1071,6 +1144,7 @@ export async function startFakeLark(options = {}) {
   function snapshot() {
     return {
       origin,
+      boundAddress,
       port,
       wsUrlBase,
       requests: [...requests],
@@ -1120,6 +1194,7 @@ export async function startFakeLark(options = {}) {
 
   return {
     origin,
+    boundAddress,
     port,
     wsUrlBase,
     emit,

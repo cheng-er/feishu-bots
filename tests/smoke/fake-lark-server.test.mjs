@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
+import { createConnection, Server } from "node:net";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import * as lark from "@larksuiteoapi/node-sdk";
+import { WebSocket } from "ws";
 import { cardActionHandler } from "../../server/channel/feishu/card-action.ts";
 import { normalizeEvent, normalizeMembership } from "../../server/channel/feishu/normalize.ts";
 import { startFakeLark } from "./fake-lark-server.mjs";
@@ -150,19 +151,21 @@ test("F8a-00 lark-frame protobuf roundtrip encodes and decodes pbbp2 control and
   assert.deepEqual(ack.data, expectedToast);
 });
 
+async function assertStartRejects(options, expected) {
+  let leakedServer;
+  try {
+    await assert.rejects(async () => {
+      leakedServer = await startFakeLark(options);
+    }, expected);
+  } finally {
+    if (leakedServer) await leakedServer.close();
+  }
+}
+
 test("F8a-01a server listens only on 127.0.0.1 and rejects non-loopback host", async t => {
-  await assert.rejects(
-    () => startFakeLark({ host: "0.0.0.0" }),
-    /127\.0\.0\.1/,
-  );
-  await assert.rejects(
-    () => startFakeLark({ host: "localhost" }),
-    /127\.0\.0\.1/,
-  );
-  await assert.rejects(
-    () => startFakeLark({ credentials: { appId: "cli_0000000000000001", appSecret: "bad" } }),
-    /Non-synthetic/i,
-  );
+  await assertStartRejects({ host: "0.0.0.0" }, /127\.0\.0\.1/);
+  await assertStartRejects({ host: "localhost" }, /127\.0\.0\.1/);
+  await assertStartRejects({ credentials: { appId: "cli_0000000000000001", appSecret: "bad" } }, /Non-synthetic/i);
 
   const server = await startFakeLark();
   t.after(() => server.close());
@@ -444,9 +447,10 @@ test("F8a-03a real Client OpenAPI covers chat name, send/patch card, image multi
   });
   assert.equal(settingsRes.code, 0);
 
+  const finalCard = sampleCard("Stream Done", "Final");
   const updateRes = await client.cardkit.v1.card.update({
     path: { card_id: cardId },
-    data: { card: { type: "card_json", data: JSON.stringify(sampleCard("Stream Done", "Final")) }, sequence: 3 },
+    data: { card: { type: "card_json", data: JSON.stringify(finalCard) }, sequence: 3 },
   });
   assert.equal(updateRes.code, 0);
 
@@ -464,6 +468,19 @@ test("F8a-03a real Client OpenAPI covers chat name, send/patch card, image multi
   assert.deepEqual(byCard.messageIds, [streamMessageId]);
   assert.deepEqual(byCard.chatIds, ["oc_f8_existing"]);
   assert.deepEqual(byCard.ops.map(op => op.op), ["create", "content", "settings", "update"]);
+  assert.equal(byCard.ops[0].elementId, null);
+  assert.equal(byCard.ops[0].sequence, null);
+  assert.deepEqual(byCard.ops[0].card, streamCard);
+  assert.equal(byCard.ops[1].elementId, "body");
+  assert.equal(byCard.ops[1].sequence, 1);
+  assert.equal(byCard.ops[1].content, "Streaming delta 1");
+  assert.equal(byCard.ops[2].elementId, null);
+  assert.equal(byCard.ops[2].sequence, 2);
+  assert.deepEqual(byCard.ops[2].settings, { config: { streaming_mode: false } });
+  assert.equal(byCard.ops[2].streamingMode, false);
+  assert.equal(byCard.ops[3].elementId, null);
+  assert.equal(byCard.ops[3].sequence, 3);
+  assert.deepEqual(byCard.ops[3].card, finalCard);
 
   const sendReq = server.getRequests().find(r => r.path === "/open-apis/im/v1/messages" && r.body.uuid === "uuid-msg-1");
   assert.deepEqual(sendReq.query, { receive_id_type: "chat_id" });
@@ -563,7 +580,7 @@ test("F8a-04 real WSClient discovers endpoint, upgrades local WS, triggers onRea
   setupNoProxy(t);
   const server = await startFakeLark({
     credentials: DEFAULT_SYNTHETIC_CREDENTIALS,
-    clientConfig: { PingInterval: 5, ReconnectCount: 1, ReconnectInterval: 1, ReconnectNonce: 0 },
+    clientConfig: { PingInterval: 9, ReconnectCount: 1, ReconnectInterval: 1, ReconnectNonce: 0 },
   });
   t.after(() => server.close());
 
@@ -571,7 +588,17 @@ test("F8a-04 real WSClient discovers endpoint, upgrades local WS, triggers onRea
   let resolveReady;
   const readyPromise = new Promise(resolve => { resolveReady = resolve; });
 
+  const traceLogs = [];
+  const traceLogger = {
+    ...silentLogger,
+    trace: msg => {
+      traceLogs.push(Array.isArray(msg) ? msg.join(" ") : String(msg));
+    },
+  };
+
   const ws = makeWsClient(server.origin, DEFAULT_SYNTHETIC_CREDENTIALS, {
+    loggerLevel: lark.LoggerLevel.trace,
+    logger: traceLogger,
     onReady: () => {
       readyCount++;
       resolveReady();
@@ -599,6 +626,21 @@ test("F8a-04 real WSClient discovers endpoint, upgrades local WS, triggers onRea
   assert.equal(pings[0].type, "ping");
   assert.equal(pings[0].service, 1);
   assert.equal(server.snapshot().pongs.length, 1);
+
+  const pongDeadline = Date.now() + 3000;
+  while (
+    Date.now() < pongDeadline &&
+    (!traceLogs.some(line => line.includes("receive pong")) ||
+      !traceLogs.some(line => line.includes("update wsConfig with pong data")))
+  ) {
+    await delay(10);
+  }
+  assert.ok(traceLogs.some(line => line.includes("receive pong")), "SDK WSClient must receive wire pong frame");
+  assert.ok(
+    traceLogs.some(line => line.includes("update wsConfig with pong data")),
+    "SDK WSClient must apply ClientConfig from wire pong frame",
+  );
+  assert.equal(ws.wsConfig.getWS("pingInterval"), 9000);
 
   ws.close({ force: true });
   const closeInfo = await server.waitForWsClose(3000);
@@ -815,4 +857,385 @@ test("F8a-06b server rejects proxy-style and external-host requests locally with
   assert.match(externalHostResult, /^HTTP\/1\.1 400 /);
   assert.match(externalHostResult, /outbound_forwarding_disabled/);
   assert.equal(externalHitCount, 0);
+
+  // Also reject proxy-style POST carrying synthetic secret without exposing it in observations.
+  const synth = DEFAULT_SYNTHETIC_CREDENTIALS;
+  const proxySecretPayload = JSON.stringify({ app_id: synth.appId, app_secret: synth.appSecret });
+  const proxyPostResult = await new Promise((resolve, reject) => {
+    const sock = createConnection({ host: "127.0.0.1", port: server.port }, () => {
+      sock.write(
+        `POST http://127.0.0.1:${trapAddr.port}/open-apis/auth/v3/tenant_access_token/internal HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${trapAddr.port}\r\n` +
+        `Content-Type: application/json\r\n` +
+        `Content-Length: ${Buffer.byteLength(proxySecretPayload)}\r\n` +
+        `Connection: close\r\n\r\n` +
+        proxySecretPayload,
+      );
+    });
+    let raw = "";
+    sock.on("data", chunk => { raw += chunk.toString("utf8"); });
+    sock.on("end", () => resolve(raw));
+    sock.on("error", reject);
+  });
+  assert.match(proxyPostResult, /^HTTP\/1\.1 400 /);
+  assert.equal(externalHitCount, 0);
+  assert.equal(JSON.stringify(server.getRequests()).includes(synth.appSecret), false);
+  assert.equal(JSON.stringify(server.snapshot()).includes(synth.appSecret), false);
+});
+
+test("F8a-07 I1 listen call and bound socket address strictly target 127.0.0.1", async t => {
+  const listenCalls = [];
+  const origListen = Server.prototype.listen;
+  Server.prototype.listen = function (...args) {
+    let hostArg;
+    if (typeof args[0] === "object" && args[0] !== null) {
+      hostArg = args[0].host;
+    } else if (typeof args[1] === "string") {
+      hostArg = args[1];
+    }
+    listenCalls.push(hostArg);
+    return origListen.apply(this, args);
+  };
+  t.after(() => {
+    Server.prototype.listen = origListen;
+  });
+
+  let server;
+  try {
+    server = await startFakeLark();
+  } finally {
+    Server.prototype.listen = origListen;
+  }
+  t.after(() => server.close());
+
+  assert.equal(listenCalls.length, 1);
+  assert.equal(listenCalls[0], "127.0.0.1");
+  assert.equal(server.boundAddress, "127.0.0.1");
+});
+
+test("F8a-08 I2 synthetic secret prefix is enforced before fault injection overrides", async t => {
+  setupNoProxy(t);
+  const synth = DEFAULT_SYNTHETIC_CREDENTIALS;
+  const badSec = ["no", "prefix", "secret"].join("-");
+
+  // Start-time pinned credentials with valid appId and non-prefixed secret must reject.
+  await assertStartRejects({ credentials: { appId: synth.appId, appSecret: badSec } }, /Non-synthetic/i);
+
+  // Unpinned server: default rejection and override bypass prevention.
+  const server = await startFakeLark();
+  t.after(() => server.close());
+
+  const tokRes1 = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: synth.appId, app_secret: badSec }),
+  });
+  assert.equal(tokRes1.status, 400);
+  assert.equal((await tokRes1.json()).code, 10014);
+
+  const wsRes1 = await fetch(`${server.origin}/callback/ws/endpoint`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ AppID: synth.appId, AppSecret: badSec }),
+  });
+  assert.equal(wsRes1.status, 403);
+  assert.equal((await wsRes1.json()).code, 514);
+
+  // Queue fault injection overrides on token, ws discovery, and bot info.
+  server.queueResponse("POST /open-apis/auth/v3/tenant_access_token/internal", {
+    status: 200,
+    body: { code: 0, msg: "injected_after_auth", tenant_access_token: "t-f8-injected001", expire: 60 },
+  });
+  server.queueResponse("POST /callback/ws/endpoint", {
+    status: 200,
+    body: { code: 0, msg: "injected_ws_after_auth", data: { URL: `${server.wsUrlBase}?f8=1`, ClientConfig: DEFAULT_CLIENT_CONFIG } },
+  });
+  server.queueResponse("GET /open-apis/bot/v3/info", {
+    status: 200,
+    body: { code: 0, bot: { open_id: "ou_override", app_name: "Injected" } },
+  });
+
+  // Invalid credentials MUST still fail and NOT consume the queued overrides.
+  const tokRes2 = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: synth.appId, app_secret: badSec }),
+  });
+  assert.equal(tokRes2.status, 400);
+  assert.equal((await tokRes2.json()).code, 10014);
+
+  const wsRes2 = await fetch(`${server.origin}/callback/ws/endpoint`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ AppID: synth.appId, AppSecret: badSec }),
+  });
+  assert.equal(wsRes2.status, 403);
+  assert.equal((await wsRes2.json()).code, 514);
+
+  const infoUnauth = await fetch(`${server.origin}/open-apis/bot/v3/info`);
+  assert.equal(infoUnauth.status, 401);
+  assert.equal((await infoUnauth.json()).code, 99991663);
+
+  // Valid credentials DO reach and consume the queued overrides.
+  const tokValid = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: synth.appId, app_secret: synth.appSecret }),
+  });
+  assert.equal(tokValid.status, 200);
+  const tokValidJson = await tokValid.json();
+  assert.equal(tokValidJson.msg, "injected_after_auth");
+
+  const wsValid = await fetch(`${server.origin}/callback/ws/endpoint`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ AppID: synth.appId, AppSecret: synth.appSecret }),
+  });
+  assert.equal(wsValid.status, 200);
+  assert.equal((await wsValid.json()).msg, "injected_ws_after_auth");
+});
+
+test("F8a-09 I3 rejects malformed Bearer auth headers with issued token", async t => {
+  setupNoProxy(t);
+  const synth = DEFAULT_SYNTHETIC_CREDENTIALS;
+  const server = await startFakeLark({ credentials: synth });
+  t.after(() => server.close());
+
+  const tokRes = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: synth.appId, app_secret: synth.appSecret }),
+  });
+  assert.equal(tokRes.status, 200);
+  const tok = (await tokRes.json()).tenant_access_token;
+
+  const okRes = await fetch(`${server.origin}/open-apis/bot/v3/info`, {
+    headers: { Authorization: ["Bearer", tok].join(" ") },
+  });
+  assert.equal(okRes.status, 200);
+
+  const malformedHeaders = [
+    ["Bearer", tok, "extra"].join(" "),
+    ["Bearer", "", tok].join(" "),
+    ["Basic", tok].join(" "),
+    tok,
+    "Bearer",
+  ];
+  for (const authValue of malformedHeaders) {
+    const res = await fetch(`${server.origin}/open-apis/bot/v3/info`, {
+      headers: { Authorization: authValue },
+    });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).code, 99991663);
+  }
+
+  const reqJson = JSON.stringify(server.getRequests());
+  const snapJson = JSON.stringify(server.snapshot());
+  assert.equal(reqJson.includes(tok), false);
+  assert.equal(snapJson.includes(tok), false);
+});
+
+test("F8a-10 I4 redacts secrets and tokens across proxy rejections, non-JSON bodies, and unknown endpoints", async t => {
+  setupNoProxy(t);
+  const synth = DEFAULT_SYNTHETIC_CREDENTIALS;
+  const sec = synth.appSecret;
+  const server = await startFakeLark({ credentials: synth });
+  t.after(() => server.close());
+
+  const tokRes = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: synth.appId, app_secret: sec }),
+  });
+  const tok = (await tokRes.json()).tenant_access_token;
+
+  // 1. Absolute-URI proxy request with non-JSON body containing raw secret & token.
+  const rawBody = `app_id=${synth.appId}&app_secret=${sec}&tok=${tok}`;
+  const absRes = await new Promise((resolve, reject) => {
+    const sock = createConnection({ host: "127.0.0.1", port: server.port }, () => {
+      sock.write(
+        `POST http://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal HTTP/1.1\r\n` +
+        `Host: open.feishu.cn\r\n` +
+        `Authorization: Bearer ${tok}\r\n` +
+        `Content-Type: text/plain\r\n` +
+        `Content-Length: ${Buffer.byteLength(rawBody)}\r\n` +
+        `Connection: close\r\n\r\n` +
+        rawBody,
+      );
+    });
+    let out = "";
+    sock.on("data", c => { out += c.toString("utf8"); });
+    sock.on("end", () => resolve(out));
+    sock.on("error", reject);
+  });
+  assert.match(absRes, /^HTTP\/1\.1 400 /);
+
+  // 2. Unknown endpoint with secret in query string and JSON body.
+  const unkRes = await fetch(`${server.origin}/open-apis/unknown/v1/echo?secret=${encodeURIComponent(sec)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Authorization: ["Bearer", tok].join(" ") },
+    body: JSON.stringify({ app_secret: sec, raw: sec, token: tok }),
+  });
+  assert.equal(unkRes.status, 404);
+
+  const reqJson = JSON.stringify(server.getRequests());
+  const snapJson = JSON.stringify(server.snapshot());
+  assert.equal(reqJson.includes(sec), false);
+  assert.equal(snapJson.includes(sec), false);
+  assert.equal(reqJson.includes(tok), false);
+  assert.equal(snapJson.includes(tok), false);
+});
+
+async function connectRawWs(server, cred = DEFAULT_SYNTHETIC_CREDENTIALS) {
+  const res = await fetch(`${server.origin}/callback/ws/endpoint`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ AppID: cred.appId, AppSecret: cred.appSecret }),
+  });
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  const ws = new WebSocket(json.data.URL);
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  return ws;
+}
+
+test("F8a-11a I5 rejects cross-connection ACK spoofing and resolves only from target connection", async t => {
+  setupNoProxy(t);
+  const server = await startFakeLark({ credentials: DEFAULT_SYNTHETIC_CREDENTIALS });
+  t.after(() => server.close());
+
+  const ws1 = await connectRawWs(server);
+  t.after(() => ws1.terminate());
+  const ws2 = await connectRawWs(server);
+  t.after(() => ws2.terminate());
+  await server.waitForWsOpen(3000, 2);
+
+  // Case 1: event sent to ws1, ACK sent ONLY by ws2 -> emit must time out.
+  ws1.once("message", raw => {
+    const frame = decodeFrame(raw);
+    const ackFrame = {
+      ...frame,
+      headers: [...frame.headers, { key: HEADER_KEY.BIZ_RT, value: "0" }],
+      payload: Buffer.from(JSON.stringify({ code: 200 }), "utf8"),
+    };
+    ws2.send(encodeFrame(ackFrame));
+  });
+  await assert.rejects(
+    () => server.emit(buildGroupTextEvent({ eventId: "evt_cross_1" }), { connectionIndex: 0, timeoutMs: 250 }),
+    /Timed out/i,
+  );
+
+  // Case 2: ws2 sends spoofed ACK first, then ws1 sends real ACK -> must resolve from ws1 (connectionId=1).
+  ws1.once("message", raw => {
+    const frame = decodeFrame(raw);
+    const ackFrame = {
+      ...frame,
+      headers: [...frame.headers, { key: HEADER_KEY.BIZ_RT, value: "0" }],
+      payload: Buffer.from(JSON.stringify({ code: 200 }), "utf8"),
+    };
+    const encoded = encodeFrame(ackFrame);
+    ws2.send(encoded);
+    setTimeout(() => {
+      if (ws1.readyState === WebSocket.OPEN) ws1.send(encoded);
+    }, 30);
+  });
+  const ack = await server.emit(buildGroupTextEvent({ eventId: "evt_cross_2" }), { connectionIndex: 0, timeoutMs: 1000 });
+  assert.equal(ack.connectionId, 1);
+  assert.equal(ack.matched, true);
+  assert.equal(ack.eventId, "evt_cross_2");
+});
+
+test("F8a-11b I5 rejects same-connection ACK with mismatched message_id", async t => {
+  setupNoProxy(t);
+  const server = await startFakeLark({ credentials: DEFAULT_SYNTHETIC_CREDENTIALS });
+  t.after(() => server.close());
+
+  const ws = await connectRawWs(server);
+  t.after(() => ws.terminate());
+  await server.waitForWsOpen(3000, 1);
+
+  // Case 1: same connection returns same SeqID but wrong message_id -> emit must reject.
+  ws.once("message", raw => {
+    const frame = decodeFrame(raw);
+    const wrongHeaders = frame.headers.map(h =>
+      h.key === HEADER_KEY.MESSAGE_ID ? { key: HEADER_KEY.MESSAGE_ID, value: "wrong_msg_id" } : h,
+    );
+    ws.send(encodeFrame({
+      ...frame,
+      headers: [...wrongHeaders, { key: HEADER_KEY.BIZ_RT, value: "0" }],
+      payload: Buffer.from(JSON.stringify({ code: 200 }), "utf8"),
+    }));
+  });
+  await assert.rejects(
+    () => server.emit(buildGroupTextEvent({ eventId: "evt_bad_msgid_1" }), { timeoutMs: 250 }),
+    /Timed out/i,
+  );
+  const unmatched = server.snapshot().acks.find(a => a.messageId === "wrong_msg_id");
+  assert.equal(unmatched?.matched, false);
+  assert.equal(unmatched?.eventId, null);
+
+  // Case 2: wrong message_id first, then real message_id -> resolves only on real message_id.
+  ws.once("message", raw => {
+    const frame = decodeFrame(raw);
+    const wrongHeaders = frame.headers.map(h =>
+      h.key === HEADER_KEY.MESSAGE_ID ? { key: HEADER_KEY.MESSAGE_ID, value: "wrong_msg_id_2" } : h,
+    );
+    ws.send(encodeFrame({
+      ...frame,
+      headers: [...wrongHeaders, { key: HEADER_KEY.BIZ_RT, value: "0" }],
+      payload: Buffer.from(JSON.stringify({ code: 200 }), "utf8"),
+    }));
+    setTimeout(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(encodeFrame({
+          ...frame,
+          headers: [...frame.headers, { key: HEADER_KEY.BIZ_RT, value: "0" }],
+          payload: Buffer.from(JSON.stringify({ code: 200 }), "utf8"),
+        }));
+      }
+    }, 30);
+  });
+  const matchedAck = await server.emit(buildGroupTextEvent({ eventId: "evt_bad_msgid_2" }), { timeoutMs: 1000 });
+  assert.equal(matchedAck.matched, true);
+  assert.equal(matchedAck.eventId, "evt_bad_msgid_2");
+});
+
+test("F8a-12 I6 client peer receives wire protobuf pong frame matching ClientConfig", async t => {
+  setupNoProxy(t);
+  const customCfg = { PingInterval: 7, ReconnectCount: 3, ReconnectInterval: 2, ReconnectNonce: 1 };
+  const server = await startFakeLark({
+    credentials: DEFAULT_SYNTHETIC_CREDENTIALS,
+    clientConfig: customCfg,
+  });
+  t.after(() => server.close());
+
+  const ws = await connectRawWs(server);
+  t.after(() => ws.terminate());
+
+  const pongPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out waiting for wire pong")), 2000);
+    ws.once("message", data => {
+      clearTimeout(timer);
+      resolve(decodeFrame(data));
+    });
+  });
+
+  ws.send(encodeFrame({
+    SeqID: 42,
+    LogID: 99,
+    service: 1,
+    method: FRAME_METHOD.CONTROL,
+    headers: [{ key: HEADER_KEY.TYPE, value: MESSAGE_TYPE.PING }],
+  }));
+
+  const pong = await pongPromise;
+  assert.equal(pong.SeqID, 42);
+  assert.equal(pong.LogID, 99);
+  assert.equal(pong.service, 1);
+  assert.equal(pong.method, FRAME_METHOD.CONTROL);
+  assert.equal(headersToMap(pong.headers).type, MESSAGE_TYPE.PONG);
+  assert.deepEqual(JSON.parse(Buffer.from(pong.payload).toString("utf8")), customCfg);
 });
