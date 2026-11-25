@@ -156,7 +156,8 @@ test("R13 an old generation reply is not posted after follow and unbind", async 
   assert.equal(f.lark.requests.some(request =>
     request.method === "POST" && JSON.stringify(request.data).includes("synthetic old binding reply")), false);
   const row = (await state(f.root)).jobs.find(job => job.id === "job-started");
-  assert.equal(row?.reply?.state, "failed");
+  assert.equal(row?.legacyResult, "accepted");
+  assert.ok(row?.after);
 });
 
 test("R10 an old generation job cannot create or post a new approval", async t => {
@@ -244,7 +245,9 @@ test("R09 a send that is already in flight is retained for reconciliation", asyn
   }
   const row = (await state(f.root)).jobs.find(job => job.id === "job-pending");
   assert.ok(row, "in-flight old job row must survive for reconciliation");
-  assert.equal(row?.reply?.state, "failed");
+  assert.equal(row?.legacyResult, "accepted");
+  assert.ok(row?.after, "frozen cursor must survive the swap");
+  assert.equal(row?.id, "job-pending");
   assert.equal(f.lark.requests.some(request =>
     request.method === "POST" && JSON.stringify(request.data).includes("job-pending")), false);
 });

@@ -12,7 +12,7 @@ export const G_FOLLOW_EVENT_VERSION = 1;
 export const G_ROLE_FOLLOW_MAX_EVENTS = 1000;
 
 // Reject hidden formatting, separators and surrogate code points in identifiers.
-const forbiddenId = /[\p{C}]/u;
+const forbiddenId = /[\p{C}\p{Zl}\p{Zp}]/u;
 const id = z.string().min(1).max(128).refine(value => value.trim() === value && !forbiddenId.test(value));
 const alias = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
 
@@ -189,6 +189,12 @@ export function decideRoleFollow(input: {
   const payload = GRoleFollowPayloadSchema.safeParse(event.payload);
   if (!payload.success) return reject("G_INVALID_DATA", "payload");
   const follow = payload.data;
+
+  const slot = declaration.roleSlots.find(entry => entry.slotId === follow.slotId);
+  if (!slot) return reject("G_NOT_AUTHORIZED", "unknown_slot");
+  if (!producerAllows(declaration, event, slot.slotId)) return reject("G_NOT_AUTHORIZED", "producer");
+  if (!slot.allowFollow) return reject("G_NOT_AUTHORIZED", "follow_disabled");
+
   const key = followEventKey(appId, event.producerId, event.eventId);
   const recorded = (roleFollowOf(state).events ?? []).find(entry => entry.key === key);
   if (recorded) {
@@ -198,10 +204,6 @@ export function decideRoleFollow(input: {
       : reject("G_INVALID_DATA", "duplicate_event_conflict");
   }
 
-  const slot = declaration.roleSlots.find(entry => entry.slotId === follow.slotId);
-  if (!slot) return reject("G_NOT_AUTHORIZED", "unknown_slot");
-  if (!producerAllows(declaration, event, slot.slotId)) return reject("G_NOT_AUTHORIZED", "producer");
-  if (!slot.allowFollow) return reject("G_NOT_AUTHORIZED", "follow_disabled");
   if (follow.previousAgentId === follow.newAgentId) return reject("G_INVALID_DATA", "same_agent");
 
   const persistedSlot = (roleFollowOf(state).slots ?? []).find(entry => entry.slotId === slot.slotId);
@@ -233,7 +235,7 @@ export function decideRoleFollow(input: {
 
   if (follow.revision < currentRevision) return reject("G_REQUEST_CONFLICT", "rollback");
   if (follow.revision === currentRevision) {
-    return currentAgentId === follow.newAgentId
+    return currentAgentId === follow.newAgentId && follow.previousAgentId === currentAgentId
       ? { kind: "duplicate", slotId: slot.slotId, revision: currentRevision }
       : reject("G_REQUEST_CONFLICT", "conflict");
   }
@@ -331,13 +333,6 @@ export function decideRoleFollow(input: {
   };
 }
 
-function failedReply(now: string): NonNullable<Job["reply"]> {
-  return {
-    text: "", state: "failed", attempts: 0, cardsSent: 0, nextAt: now,
-    code: "BINDING_CHANGED", messageId: null, outcome: "error",
-  };
-}
-
 // Applies a plan to a StateStore draft in one mutator; callers decide before
 // touching the draft, so every rejection leaves the committed state unchanged.
 export function applyFollowPlan(draft: PluginState, plan: FollowPlan, now: string): void {
@@ -387,7 +382,9 @@ export function applyFollowPlan(draft: PluginState, plan: FollowPlan, now: strin
   const terminal = new Set(plan.terminalizeJobIds);
   draft.jobs = draft.jobs
     .filter(entry => !removed.has(entry.id))
-    .map(entry => terminal.has(entry.id) ? { ...entry, reply: failedReply(now) } : entry);
+    .map(entry => terminal.has(entry.id)
+      ? { ...entry, dispatch: "failed", legacyResult: "accepted" as const }
+      : entry);
 
   const dropped = new Set(plan.dropApprovalIds);
   draft.approvals = draft.approvals.map(entry => dropped.has(entry.id)

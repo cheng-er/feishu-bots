@@ -128,6 +128,23 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
+  // Per-request guard after earlier (e.g. test/proxy) interceptors and before
+  // the adapter. Synchronous so unguarded legacy requests keep their schedule.
+  const requestInterceptors = (http as unknown as {
+    interceptors: { request: {
+      use(handler: (config: { data?: unknown }) => unknown, rejected?: unknown, options?: { synchronous?: boolean }): number;
+    } };
+  }).interceptors.request;
+  requestInterceptors.use(config => {
+    const data = isRecord(config.data) ? (config.data as Record<PropertyKey, unknown>) : null;
+    const guard = data?.[F7_REQUEST_GUARD];
+    if (typeof guard !== "function") return config;
+    delete data![F7_REQUEST_GUARD];
+    if (!(guard as () => boolean)()) {
+      return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
+    }
+    return config;
+  }, undefined, { synchronous: true });
   const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
     if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
@@ -151,7 +168,6 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
           if (!rawData || typeof guard !== "function") {
             return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
           }
-          delete rawData[F7_REQUEST_GUARD];
           if (!(guard as () => boolean)()) {
             return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
           }
@@ -713,8 +729,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     }
   }
 
-  /** Sends one plain text message through the silent client with the same chat, uuid and result classification as sendCard. */
-  async sendText(chatId: string, text: string, uuid: string): Promise<SendResult> {
+  /** Sends one plain text message through the silent client with the same chat, uuid and result classification as sendCard. */  async sendText(chatId: string, text: string, uuid: string): Promise<SendResult> {
     const data = { receive_id: chatId, msg_type: "text" as const, content: JSON.stringify({ text }), uuid };
     const now = this.#deps.now ?? Date.now;
     try {
@@ -722,6 +737,36 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
       return classify(result, false, now);
     } catch (error) {
       return classify(error, true, now);
+    }
+  }
+
+  /**
+   * Sends a normal card through the regular client and runs `beforePost`
+   * synchronously at the wire dispatch boundary.
+   */
+  async sendGuardedCard(
+    chatId: string,
+    card: object,
+    uuid: string,
+    beforePost: () => boolean,
+  ): Promise<
+    | { kind: "cancelled_before_post" }
+    | { kind: "dispatched"; result: SendResult }
+  > {
+    const now = this.#deps.now ?? Date.now;
+    const data = {
+      receive_id: chatId,
+      msg_type: "interactive" as const,
+      content: JSON.stringify(card),
+      uuid,
+      [F7_REQUEST_GUARD]: beforePost,
+    };
+    try {
+      const result = await this.#client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
+      return { kind: "dispatched", result: classify(result, false, now) };
+    } catch (error) {
+      if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
+      return { kind: "dispatched", result: classifyFailure(error, now) };
     }
   }
 

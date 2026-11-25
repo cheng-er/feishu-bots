@@ -72,6 +72,9 @@ export const JobSchema = z
     appId: AppIdSchema.optional(),
     ownerOpenId: id.optional(),
     sendStartedAt: isoTime.optional(),
+    // G5: old-generation started result kept for reconciliation; the cursor
+    // and request id stay on the row and are never reused for delivery.
+    legacyResult: z.enum(["accepted", "uncertain"]).optional(),
   })
   .strict();
 
@@ -129,6 +132,7 @@ export const ApprovalSchema = z
     // G5: binding generation that opened this approval. Absent in older state files.
     boundAt: isoTime.nullable().optional(),
     appId: AppIdSchema.optional(),
+    ownerOpenId: id.optional(),
   })
   .strict();
 
@@ -281,7 +285,7 @@ export const RoleFollowSummarySchema = z
     attempts: z.number().int().nonnegative().max(10),
     nextAt: isoTime,
     createdAt: isoTime,
-    status: z.enum(["pending", "uncertain"]),
+    status: z.enum(["pending", "sending", "uncertain"]),
   })
   .strict();
 
@@ -291,6 +295,7 @@ export const RoleFollowStateSchema = z
     events: z.array(RoleFollowEventSchema).max(1000).optional(),
     authorizations: z.array(RoleFollowAuthorizationSchema).max(200).optional(),
     summaries: z.array(RoleFollowSummarySchema).max(500).optional(),
+    blocked: z.array(z.string().max(400)).max(1000).optional(),
   })
   .strict();
 
@@ -341,6 +346,7 @@ export const PluginStateSchema = z
     unique(state.roleFollow?.events ?? [], event => event.key, "roleFollow", ctx);
     unique(state.roleFollow?.authorizations ?? [], entry => entry.slotId, "roleFollow", ctx);
     unique(state.roleFollow?.summaries ?? [], entry => entry.key, "roleFollow", ctx);
+    unique(state.roleFollow?.blocked ?? [], key => key, "roleFollow", ctx);
     unique(state.groupStatusReplies ?? [], entry => JSON.stringify([entry.appId, entry.messageId]),
       "groupStatusReplies", ctx);
     unique(state.groupStatusRevoked ?? [],

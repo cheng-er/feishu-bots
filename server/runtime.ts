@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+﻿import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
@@ -32,6 +32,7 @@ import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import { createFollowController } from "./follow/controller.ts";
 import { loadFollowDeclaration } from "./follow/declaration.ts";
+import { nextBindingGeneration } from "../shared/g-follow.ts";
 import type { GCapabilitiesLoadResult } from "../shared/g-common.ts";
 import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
 import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
@@ -243,24 +244,43 @@ export function createRuntime(deps: Dependencies) {
   }
 
   function approvalBindingCurrent(approval: Approval): boolean {
-    if (approval.boundAt == null || channelAppId === undefined) return false;
+    if (approval.boundAt == null || approval.ownerOpenId == null || channelAppId === undefined) return false;
     if (approval.appId !== undefined && approval.appId !== channelAppId) return false;
     const binding = store.get().bindings.find(entry => entry.chatId === approval.chatId);
-    return binding !== undefined && binding.agentId === approval.agentId && binding.boundAt === approval.boundAt;
+    return binding !== undefined && binding.agentId === approval.agentId && binding.boundAt === approval.boundAt &&
+      binding.ownerOpenId === approval.ownerOpenId;
   }
 
-  async function terminalizeLegacyJob(jobId: string, code = "BINDING_CHANGED"): Promise<void> {
-    const now = clock.now();
-    await store.update(draft => {
+  function followDeclared(chatId: string): boolean {
+    const current = followDeclaration.status === "loaded" ? followDeclaration.declaration : null;
+    return current?.bindings.some(entry => entry.chatId === chatId && entry.followSlotId !== undefined) === true;
+  }
+
+  async function sendGuardedCard(chatId: string, card: object, uuid: string,
+    allowed: () => boolean): Promise<SendResult | "cancelled"> {
+    const source = channel;
+    if (!source) return "cancelled";
+    if (!followDeclared(chatId)) {
+      if (!allowed()) return "cancelled";
+      return await source.sendCard(chatId, card, uuid);
+    }
+    const wire = await source.sendF7Card(chatId, card, uuid, allowed);
+    return wire.kind === "cancelled_before_post" ? "cancelled" : wire.result;
+  }
+
+  async function terminalizeLegacyJob(jobId: string, code = "BINDING_CHANGED"): Promise<void> {    await store.update(draft => {
       const row = draft.jobs.find(entry => entry.id === jobId);
       if (!row || row.reply?.state === "sent") return;
       row.dispatch = "failed";
-      row.after = null;
-      row.reply = {
-        text: "", state: "failed", attempts: 0, cardsSent: 0, nextAt: now,
-        code, messageId: null, outcome: "error",
-      };
+      row.legacyResult = code === "SEND_UNCERTAIN" ? "uncertain"
+        : (row.sendStartedAt === undefined ? "uncertain" : "accepted");
+      // Keep the frozen cursor, request id and pending reply record for
+      // reconciliation; legacy rows are filtered out of the resumable queue.
     });
+  }
+
+  function resumableJobs(): Job[] {
+    return core.resumable(store.get()).filter(job => job.legacyResult === undefined);
   }
 
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
@@ -319,7 +339,8 @@ export function createRuntime(deps: Dependencies) {
     const data = loaded ? store.get() : null;
     const currentCode = state === "running" && port?.connected
       ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
-    return { state, code: currentCode, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
+    return { state, code: currentCode, bindings: data?.bindings.length ?? 0,
+      pendingJobs: data ? core.resumable(data).filter(job => job.legacyResult === undefined).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
     if (!live) { waitingAgents.add(agent); return; }
@@ -335,7 +356,7 @@ export function createRuntime(deps: Dependencies) {
     let delay = 0;
     try {
       while (live && generation === token) {
-        const job = core.resumable(store.get()).filter(j => j.agentId === agent)
+        const job = resumableJobs().filter(j => j.agentId === agent)
           .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
         if (!job) break;
         delay = await step(job, token);
@@ -352,7 +373,7 @@ export function createRuntime(deps: Dependencies) {
     } finally {
       if (generation === token) {
         workers.delete(agent);
-        if (live && core.resumable(store.get()).some(j => j.agentId === agent)) schedule(agent, delay);
+        if (live && resumableJobs().some(j => j.agentId === agent)) schedule(agent, delay);
       }
     }
   }
@@ -392,7 +413,12 @@ export function createRuntime(deps: Dependencies) {
       }
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
-      const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i));
+      const result = await sendGuardedCard(job.chatId, cards[i], core.cardUuid(job.id, i),
+        () => jobBindingCurrent(job));
+      if (result === "cancelled") {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       if (!jobBindingCurrent(job)) {
         await terminalizeLegacyJob(job.id);
         return 0;
@@ -550,6 +576,8 @@ export function createRuntime(deps: Dependencies) {
           const approval = core.newApproval(current, request, texts(), clock.now(), random);
           approval.boundAt = current.boundAt ?? null;
           approval.appId = channelAppId;
+          approval.ownerOpenId = current.ownerOpenId ??
+            draft.bindings.find(entry => entry.chatId === current.chatId && entry.agentId === current.agentId)?.ownerOpenId;
           draft.approvals.push(approval);
           created.push(approval.id);
         }
@@ -603,7 +631,12 @@ export function createRuntime(deps: Dependencies) {
       Object.assign(draft, result.state);
       outcome = result.outcome;
       if (outcome.kind === "paired") {
-        authorizeBindingStatus(draft, appId, outcome.chatId);
+        const paired = outcome;
+        const binding = draft.bindings.find(entry => entry.chatId === paired.chatId);
+        if (binding && followDeclared(paired.chatId)) {
+          binding.boundAt = nextBindingGeneration(binding.boundAt, now);
+        }
+        authorizeBindingStatus(draft, appId, paired.chatId);
         f6.onF1Paired(draft, appId, message.senderOpenId, now);
       }
       if (outcome.kind !== "pass") {
@@ -854,7 +887,7 @@ export function createRuntime(deps: Dependencies) {
         }
       });
       if (generation !== token) return;
-      for (const job of core.resumable(store.get())) waitingAgents.add(job.agentId);
+      for (const job of resumableJobs()) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
       const connection = await connectWithRetry(session.signal);
       if (generation !== token) { await connection.close(); return; }
@@ -939,7 +972,18 @@ export function createRuntime(deps: Dependencies) {
         const rawGate = limiter.gate();
         approvalLane = createApprovalLane({
           store,
-          channel: source,
+          channel: {
+            sendCard: async (chatId, card, uuid) => {
+              const id = uuid.startsWith("ap:") ? uuid.slice(3) : null;
+              const allowed = () => {
+                const row = id === null ? undefined : store.get().approvals.find(entry => entry.id === id);
+                return row !== undefined && approvalBindingCurrent(row);
+              };
+              const result = await sendGuardedCard(chatId, card, uuid, allowed);
+              return result === "cancelled" ? { kind: "rejected", code: "STOPPED" } : result;
+            },
+            patchCard: (messageId, card) => source.patchCard(messageId, card),
+          },
           port: {
             respondPermission: async (agentId, requestId, reply, signal) => {
               const approval = store.get().approvals.find(entry =>
@@ -1026,6 +1070,7 @@ export function createRuntime(deps: Dependencies) {
     noteSender = undefined;
     progressMap.clear();
     progressInflight.clear();
+    follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
@@ -1069,8 +1114,21 @@ export function createRuntime(deps: Dependencies) {
       whenLive(token, active => active.notify(chatId, text, key));
     },
     notifyBlocked: (chatId, text, key) => {
-      const token = generation;
-      whenLive(token, active => active.notify(chatId, text, key));
+      const source = channel;
+      if (!live || !accepting || !source || channelAppId === undefined) return;
+      const binding = store.get().bindings.find(entry => entry.chatId === chatId);
+      if (!binding) return;
+      const app = channelAppId;
+      const allowed = () => {
+        if (!live || !accepting || channelAppId !== app) return false;
+        const now = store.get().bindings.find(entry => entry.chatId === chatId);
+        return now !== undefined && now.ownerOpenId === binding.ownerOpenId &&
+          now.agentId === binding.agentId && now.boundAt === binding.boundAt;
+      };
+      const card = core.renderReply(text)[0];
+      void source.sendF7Card(chatId, card, core.cardUuid(key, 0), allowed).catch(() => {
+        if (live && accepting) logDiagnostic("INTERNAL", { operation: "follow.blocked" });
+      });
     },
     deliver: async (record, text) => {
       const source = channel;

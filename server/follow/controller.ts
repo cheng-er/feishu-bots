@@ -42,7 +42,11 @@ export interface FollowStore {
 
 export interface FollowControllerDeps {
   store: FollowStore | (() => FollowStore);
-  clock: { now(): string };
+  clock: {
+    now(): string;
+    setTimeout?(fn: () => void, ms: number): unknown;
+    clearTimeout?(handle: unknown): void;
+  };
   texts: () => { bindingFollowed: string; bindingFollowBlocked: string };
   declaration: () => GCapabilitiesV1 | null;
   session: () => FollowSession | null;
@@ -57,11 +61,12 @@ export interface FollowController {
   apply(event: FollowInput, context?: {
     session?: FollowSession; target?: FollowDelivery["target"]; binding?: FollowBindingTarget | null;
   }): Promise<FollowApplyOutcome>;
-  flush(): Promise<Set<string>>;
+  flush(force?: boolean): Promise<Set<string>>;
   resolveSlot(slotId: string): ResolvedFollowSlot | null;
   resolveBinding(slotId: string): FollowBindingTarget | null;
   isCurrentBinding(expected: { appId?: string; chatId: string; ownerOpenId?: string; agentId: string; boundAt: string }): boolean;
   consumer: FollowConsumer;
+  stop(): void;
 }
 
 const ABORT = Symbol("follow-abort");
@@ -91,6 +96,7 @@ function activeApproval(approval: Approval, binding: Binding | undefined, appId:
 export function createFollowController(deps: FollowControllerDeps): FollowController {
   const store = (): FollowStore => typeof deps.store === "function" ? deps.store() : deps.store;
   let flushing: Promise<Set<string>> | undefined;
+  let summaryTimer: unknown;
 
   function settle(decision: FollowDecision): FollowApplyOutcome {
     if (decision.kind === "duplicate") {
@@ -126,6 +132,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
   async function apply(event: FollowInput, context: {
     session?: FollowSession; target?: FollowDelivery["target"]; binding?: FollowBindingTarget | null;
   } = {}): Promise<FollowApplyOutcome> {
+    if (!event || typeof event !== "object") return rejected("G_INVALID_DATA", "payload");
     if (!deps.isActive()) return rejected("STOPPED", "stopped");
     const declaration = deps.declaration();
     if (!declaration) return rejected("G_NOT_AUTHORIZED", "not_loaded");
@@ -210,14 +217,11 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }
 
     const plan: FollowPlan = applied;
-    const committedFailure = sessionFailure(session);
     let delivered = new Set<string>();
-    if (!committedFailure) {
-      try {
-        delivered = await flush();
-      } catch {
-        logDiagnostic("INTERNAL", { operation: "follow.notify" });
-      }
+    try {
+      delivered = await flush();
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "follow.notify" });
     }
     const notification = plan.summaries.length > 0 &&
       plan.summaries.every(summary => delivered.has(summary.key));
@@ -245,17 +249,47 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }
   }
 
+  function clearSummaryTimer() {
+    if (summaryTimer !== undefined) {
+      deps.clock.clearTimeout?.(summaryTimer);
+      summaryTimer = undefined;
+    }
+  }
+
+  function scheduleSummaryWake(nextAt: string) {
+    clearSummaryTimer();
+    if (!deps.clock.setTimeout) return;
+    const delay = Math.max(0, Date.parse(nextAt) - Date.parse(deps.clock.now()));
+    summaryTimer = deps.clock.setTimeout(() => {
+      summaryTimer = undefined;
+      void flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
+    }, Math.min(delay, 60_000));
+  }
+
   async function doFlush(force = false): Promise<Set<string>> {
     const sent = new Set<string>();
     const activeStore = store();
     const now = deps.clock.now();
     const session = deps.session();
     if (sessionFailure(session)) return sent;
-    const due = roleFollowOf(activeStore.get()).summaries?.filter(entry =>
-      entry.status === "pending" && (force || Date.parse(entry.nextAt) <= Date.parse(now))) ?? [];
+    // A persisted "sending" means the POST may have been confirmed before the
+    // process stopped. Reconcile it as uncertain and never resend the same UUID.
+    const recovering = (roleFollowOf(activeStore.get()).summaries ?? []).filter(entry => entry.status === "sending");
+    if (recovering.length > 0) {
+      await activeStore.update(draft => {
+        const rf = roleFollowOf(draft);
+        draft.roleFollow = {
+          ...rf,
+          summaries: (rf.summaries ?? []).map(entry =>
+            entry.status === "sending" ? { ...entry, status: "uncertain" as const } : entry),
+        };
+      });
+    }
+    const due = (roleFollowOf(activeStore.get()).summaries ?? []).filter(entry =>
+      entry.status === "pending" && (force || Date.parse(entry.nextAt) <= Date.parse(now)));
     for (const summary of due) {
       if (sessionFailure(session)) break;
-      const current = roleFollowOf(activeStore.get()).summaries?.find(entry => entry.key === summary.key);
+      const current = (roleFollowOf(activeStore.get()).summaries ?? []).find(entry => entry.key === summary.key);
       if (!current || current.status !== "pending") continue;
       const binding = bindingFor(activeStore.get(), current.chatId);
       if (!binding || !authorizationMatches({
@@ -269,9 +303,21 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         logDiagnostic("G_NOT_AUTHORIZED", { operation: "follow.summary" });
         continue;
       }
+      await activeStore.update(draft => {
+        const rf = roleFollowOf(draft);
+        const summaries = [...(rf.summaries ?? [])];
+        const index = summaries.findIndex(entry => entry.key === current.key);
+        if (index < 0) return;
+        summaries[index] = {
+          ...summaries[index], status: "sending", attempts: Math.min(10, summaries[index].attempts + 1),
+          nextAt: now,
+        };
+        draft.roleFollow = { ...rf, summaries };
+      });
       const result = await deliver(current);
-      if (sessionFailure(session)) return sent;
+      if (sessionFailure(session)) break;
       if (result === "sent") sent.add(current.key);
+      let retryAt: string | undefined;
       await activeStore.update(draft => {
         const rf = roleFollowOf(draft);
         const summaries = [...(rf.summaries ?? [])];
@@ -279,24 +325,31 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         if (index < 0) return;
         if (result === "sent" || result === "rejected") {
           summaries.splice(index, 1);
+        } else if (result === "rate_limited") {
+          const attempts = Math.min(10, summaries[index].attempts);
+          retryAt = new Date(Date.parse(now) + Math.min(60_000, 1000 * 2 ** attempts)).toISOString();
+          summaries[index] = { ...summaries[index], status: "pending", nextAt: retryAt };
         } else {
-          const attempts = Math.min(10, summaries[index].attempts + 1);
-          summaries[index] = {
-            ...summaries[index],
-            attempts,
-            status: result === "unknown" ? "uncertain" : "pending",
-            nextAt: new Date(Date.parse(now) + Math.min(60_000, 1000 * 2 ** attempts)).toISOString(),
-          };
+          summaries[index] = { ...summaries[index], status: "uncertain" };
         }
         draft.roleFollow = { ...rf, summaries };
       });
+      if (retryAt) scheduleSummaryWake(retryAt);
     }
+    const waiting = (roleFollowOf(activeStore.get()).summaries ?? [])
+      .filter(entry => entry.status === "pending")
+      .sort((a, b) => Date.parse(a.nextAt) - Date.parse(b.nextAt))[0];
+    if (waiting) scheduleSummaryWake(waiting.nextAt);
     return sent;
   }
 
   function flush(force = false): Promise<Set<string>> {
     if (!flushing) flushing = doFlush(force).finally(() => { flushing = undefined; });
     return flushing;
+  }
+
+  function stop() {
+    clearSummaryTimer();
   }
 
   function declaration(): GCapabilitiesV1 | null {
@@ -307,28 +360,64 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }
   }
 
-  function appIdFor(declaration: GCapabilitiesV1): string {
-    return deps.session()?.appId ?? declaration.appId;
+  function runningApp(): string | undefined {
+    return deps.session()?.appId;
+  }
+
+  function authorizedView(current: GCapabilitiesV1, state: PluginState, slotId: string):
+    { authorization: RoleFollowAuthorization; binding?: Binding; agentId: string } | null {
+    const app = runningApp();
+    if (app !== undefined && app !== current.appId) return null;
+    const slot = current.roleSlots.find(entry => entry.slotId === slotId);
+    if (!slot) return null;
+    const declared = current.bindings.find(entry => entry.followSlotId === slotId);
+    const stateBinding = declared ? bindingFor(state, declared.chatId) : undefined;
+    const rf = roleFollowOf(state);
+    const persisted = rf.slots?.find(entry => entry.slotId === slotId);
+    const stored = persisted ? authorizationFor(rf, slotId, current.appId, persisted.revision) : undefined;
+    if (stored) {
+      if (stored.chatId === undefined) return { authorization: stored, agentId: persisted!.agentId };
+      if (!stateBinding || !authorizationMatches(stored, stateBinding)) return null;
+      return { authorization: stored, binding: stateBinding, agentId: persisted!.agentId };
+    }
+    if (persisted && stored === undefined && declared && stateBinding &&
+        stateBinding.agentId === persisted.agentId && stateBinding.boundAt === declared.boundAt) {
+      return {
+        authorization: {
+          slotId, appId: current.appId, revision: persisted.revision, updatedAt: persisted.updatedAt,
+          chatId: stateBinding.chatId, ownerOpenId: stateBinding.ownerOpenId,
+          agentId: stateBinding.agentId, boundAt: stateBinding.boundAt,
+        },
+        binding: stateBinding, agentId: persisted.agentId,
+      };
+    }
+    if (declared && stateBinding && stateBinding.agentId === slot.agentId &&
+        stateBinding.boundAt === declared.boundAt) {
+      return {
+        authorization: {
+          slotId, appId: current.appId, revision: persisted?.revision ?? 0,
+          updatedAt: persisted?.updatedAt ?? new Date(0).toISOString(),
+          chatId: stateBinding.chatId, ownerOpenId: stateBinding.ownerOpenId,
+          agentId: stateBinding.agentId, boundAt: stateBinding.boundAt,
+        },
+        binding: stateBinding, agentId: slot.agentId,
+      };
+    }
+    return { authorization: {
+      slotId, appId: current.appId, revision: persisted?.revision ?? 0,
+      updatedAt: persisted?.updatedAt ?? new Date(0).toISOString(),
+    }, agentId: slot.agentId };
   }
 
   function resolveSlot(slotId: string): ResolvedFollowSlot | null {
     const current = declaration();
     const slot = current?.roleSlots.find(entry => entry.slotId === slotId);
     if (!current || !slot) return null;
+    if (runningApp() !== undefined && runningApp() !== current.appId) return null;
     if (!slot.allowFollow) return { slotId, agentId: slot.agentId, displayName: slot.displayName };
     try {
-      const state = store().get();
-      const rf = roleFollowOf(state);
-      const persisted = rf.slots?.find(entry => entry.slotId === slotId);
-      const authorization = persisted ? authorizationFor(rf, slotId, appIdFor(current), persisted.revision) : undefined;
-      if (!persisted || !authorization) return { slotId, agentId: slot.agentId, displayName: slot.displayName };
-      if (authorization.chatId !== undefined) {
-        const binding = bindingFor(state, authorization.chatId);
-        if (!binding || !authorizationMatches(authorization, binding)) {
-          return { slotId, agentId: slot.agentId, displayName: slot.displayName };
-        }
-      }
-      return { slotId, agentId: persisted.agentId, displayName: slot.displayName };
+      const view = authorizedView(current, store().get(), slotId);
+      return { slotId, agentId: view?.agentId ?? slot.agentId, displayName: slot.displayName };
     } catch {
       return { slotId, agentId: slot.agentId, displayName: slot.displayName };
     }
@@ -336,20 +425,15 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
 
   function resolveBinding(slotId: string): FollowBindingTarget | null {
     const current = declaration();
-    const declared = current?.bindings.find(entry => entry.followSlotId === slotId);
-    const resolved = resolveSlot(slotId);
-    if (!current || !declared || !resolved) return null;
+    if (!current) return null;
+    if (runningApp() !== undefined && runningApp() !== current.appId) return null;
     try {
-      const state = store().get();
-      const binding = bindingFor(state, declared.chatId);
-      if (!binding || binding.agentId !== resolved.agentId) return null;
-      const rf = roleFollowOf(state);
-      const persisted = rf.slots?.find(entry => entry.slotId === slotId);
-      const authorization = persisted ? authorizationFor(rf, slotId, appIdFor(current), persisted.revision) : undefined;
-      if (authorization?.chatId !== undefined && !authorizationMatches(authorization, binding)) return null;
+      const view = authorizedView(current, store().get(), slotId);
+      if (!view?.binding || view.authorization.chatId === undefined) return null;
       return {
-        bindingId: null, agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
-        appId: appIdFor(current), ...(authorization ? { revision: authorization.revision } : {}),
+        bindingId: null, agentId: view.binding.agentId, chatId: view.binding.chatId,
+        boundAt: view.binding.boundAt, appId: current.appId,
+        revision: view.authorization.revision,
       };
     } catch {
       return null;
@@ -385,12 +469,20 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         }
         const outcome = await apply(event);
         if (outcome.status === "rejected" && (outcome.reason === "target" || outcome.reason === "unavailable") &&
-            event.binding !== null && event.binding !== undefined && deps.notifyBlocked && !sessionFailure(event.session ?? null)) {
+            event.binding !== null && event.binding !== undefined && deps.notifyBlocked &&
+            isCurrentBinding(event.binding) && !sessionFailure(event.session ?? null)) {
           const key = "follow-blocked:" + event.appId + ":" + event.producerId + ":" + event.eventId;
-          try {
-            deps.notifyBlocked(event.binding.chatId, deps.texts().bindingFollowBlocked, key);
-          } catch {
-            logDiagnostic("INTERNAL", { operation: "follow.blocked" });
+          const blocked = roleFollowOf(store().get()).blocked ?? [];
+          if (!blocked.includes(key)) {
+            try {
+              await store().update(draft => {
+                const rf = roleFollowOf(draft);
+                draft.roleFollow = { ...rf, blocked: [...(rf.blocked ?? []).filter(entry => entry !== key), key].slice(-1000) };
+              });
+              deps.notifyBlocked(event.binding.chatId, deps.texts().bindingFollowBlocked, key);
+            } catch {
+              logDiagnostic("INTERNAL", { operation: "follow.blocked" });
+            }
           }
         }
         return consumption(outcome);
@@ -401,5 +493,5 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     },
   };
 
-  return { apply, flush, resolveSlot, resolveBinding, isCurrentBinding, consumer };
+  return { apply, flush, resolveSlot, resolveBinding, isCurrentBinding, consumer, stop };
 }
