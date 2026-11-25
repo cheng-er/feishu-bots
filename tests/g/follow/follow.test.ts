@@ -398,7 +398,8 @@ test("G5 legacy state without roleFollow or job generation still loads and appli
     ...baseState(),
     jobs: [{ ...job("job-legacy"), boundAt: undefined }],
   } as unknown as PluginState;
-  assert.equal(PluginStateSchema.parse(legacy).roleFollow.slots.length, 0);
+  legacy.roleFollow = undefined;
+  assert.equal(PluginStateSchema.parse(legacy).roleFollow, undefined);
   const f = harness(legacy);
   assert.equal((await f.controller.apply(event())).status, "applied");
   assert.equal(f.store.raw().bindings[0].agentId, "agent-b");

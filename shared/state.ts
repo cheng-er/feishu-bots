@@ -247,7 +247,7 @@ export const PluginStateSchema = z
     verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
     feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
-    roleFollow: RoleFollowStateSchema.default({ slots: [], events: [] }),
+    roleFollow: RoleFollowStateSchema.optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -258,8 +258,8 @@ export const PluginStateSchema = z
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
     unique(state.approvals, a => a.id, "approvals", ctx);
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
-    unique(state.roleFollow.slots, slot => slot.slotId, "roleFollow", ctx);
-    unique(state.roleFollow.events, event => event.key, "roleFollow", ctx);
+    unique(state.roleFollow?.slots ?? [], slot => slot.slotId, "roleFollow", ctx);
+    unique(state.roleFollow?.events ?? [], event => event.key, "roleFollow", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );

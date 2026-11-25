@@ -152,7 +152,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     const slot = current?.roleSlots.find(entry => entry.slotId === slotId);
     if (!current || !slot) return null;
     try {
-      const persisted = deps.store.get().roleFollow.slots.find(entry => entry.slotId === slotId);
+      const persisted = (deps.store.get().roleFollow?.slots ?? []).find(entry => entry.slotId === slotId);
       return { slotId, agentId: persisted?.agentId ?? slot.agentId, displayName: slot.displayName };
     } catch {
       return null;

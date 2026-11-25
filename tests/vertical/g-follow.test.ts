@@ -111,13 +111,21 @@ async function setup(t: TestContext, options: { archivedTarget?: boolean; withAp
   await seed.update(state => { Object.assign(state, initial); });
   await seed.close();
 
+  const runtimes: Runtime[] = [];
   function runtime() {
-    return createRuntime({
+    const created = createRuntime({
       root, home, connect: async () => paseo, feishu, clock, preferences: settings.registerSettings(preferences),
       statusCards: false, approvals: true, streaming: false,
     });
+    runtimes.push(created);
+    return created;
   }
-  t.after(async () => { await rm(home, { recursive: true, force: true }); });
+  t.after(async () => {
+    for (const created of runtimes) {
+      try { await created.stop(); } catch { /* the test may already have stopped it */ }
+    }
+    await rm(home, { recursive: true, force: true });
+  });
   return { runtime, lark, paseo, clock, root, settings };
 }
 
@@ -137,7 +145,6 @@ async function started(runtime: Runtime) {
 test("G5-01/04/06 follows the slot, swaps the binding and reports the residue once", async t => {
   const f = await setup(t);
   const runtime = f.runtime();
-  t.after(async () => { await runtime.stop(); });
   await started(runtime);
 
   const outcome = await runtime.follow.apply(event());
@@ -182,7 +189,6 @@ test("G5-01/04/06 follows the slot, swaps the binding and reports the residue on
 test("G5-03 stops old work from starting I/O after the swap", async t => {
   const f = await setup(t);
   const runtime = f.runtime();
-  t.after(async () => { await runtime.stop(); });
   await started(runtime);
 
   assert.equal((await runtime.follow.apply(event())).status, "applied");
@@ -216,7 +222,6 @@ test("G5-05 keeps the persisted incumbent across a restart and rejects replays a
   await first.stop();
 
   const second = f.runtime();
-  t.after(async () => { await second.stop(); });
   await started(second);
   assert.deepEqual(second.follow.resolveSlot("assistant"),
     { slotId: "assistant", agentId: "agent-b", displayName: "Assistant" });
@@ -237,7 +242,6 @@ test("G5-05 keeps the persisted incumbent across a restart and rejects replays a
 test("G5-02 archived targets are rejected without touching the binding", async t => {
   const f = await setup(t, { archivedTarget: true });
   const runtime = f.runtime();
-  t.after(async () => { await runtime.stop(); });
   await started(runtime);
   assert.deepEqual(await runtime.follow.apply(event()),
     { status: "rejected", code: "AGENT_GONE", reason: "target" });

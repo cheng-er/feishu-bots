@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { ErrorCode } from "./errors.ts";
 import type { GCapabilitiesV1 } from "./g-common.ts";
-import type { Approval, Binding, Job, PluginState } from "./state.ts";
+import type { Approval, Binding, Job, PluginState, RoleFollowState } from "./state.ts";
+import { emptyRoleFollowState } from "./state.ts";
 
 export const G_FOLLOW_EVENT_TYPE = "role-follow";
 export const G_FOLLOW_EVENT_VERSION = 1;
@@ -104,6 +105,10 @@ export function followEventKey(producerId: string, eventId: string): string {
   return producerId + ":" + eventId;
 }
 
+export function roleFollowOf(state: PluginState): RoleFollowState {
+  return state.roleFollow ?? emptyRoleFollowState();
+}
+
 function producerAllows(declaration: GCapabilitiesV1, event: FollowEvent, slotId: string): boolean {
   return declaration.producers.some(producer =>
     producer.producerId === event.producerId &&
@@ -127,7 +132,7 @@ export function decideRoleFollow(input: {
   if (!Number.isFinite(expiry) || expiry <= Date.parse(now)) return reject("G_INVALID_DATA", "expired");
 
   const key = followEventKey(event.producerId, event.eventId);
-  const recorded = state.roleFollow.events.find(entry => entry.key === key);
+  const recorded = roleFollowOf(state).events.find(entry => entry.key === key);
   if (recorded) {
     return recorded.slotId === event.payload.slotId && recorded.revision === event.payload.revision &&
       recorded.newAgentId === event.payload.newAgentId
@@ -141,7 +146,7 @@ export function decideRoleFollow(input: {
   if (!slot.allowFollow) return reject("G_NOT_AUTHORIZED", "follow_disabled");
   if (event.payload.previousAgentId === event.payload.newAgentId) return reject("G_INVALID_DATA", "same_agent");
 
-  const persisted = state.roleFollow.slots.find(entry => entry.slotId === slot.slotId);
+  const persisted = roleFollowOf(state).slots.find(entry => entry.slotId === slot.slotId);
   const currentAgentId = persisted?.agentId ?? slot.agentId;
   const currentRevision = persisted?.revision ?? 0;
   if (event.payload.revision < currentRevision) return reject("G_REQUEST_CONFLICT", "rollback");
@@ -208,17 +213,19 @@ export function decideRoleFollow(input: {
 // Applies a plan to a StateStore draft in one mutator; callers decide before
 // touching the draft, so every rejection leaves the committed state unchanged.
 export function applyFollowPlan(draft: PluginState, plan: FollowPlan, now: string): void {
-  const slots = draft.roleFollow.slots.filter(entry => entry.slotId !== plan.slotId);
+  const current = draft.roleFollow ?? emptyRoleFollowState();
+  const slots = current.slots.filter(entry => entry.slotId !== plan.slotId);
   slots.push({ slotId: plan.slotId, agentId: plan.newAgentId, revision: plan.revision, updatedAt: now });
-  draft.roleFollow.slots = slots;
 
-  const events = draft.roleFollow.events.filter(entry => entry.key !== plan.eventKey);
+  const events = current.events.filter(entry => entry.key !== plan.eventKey);
   events.push({
     key: plan.eventKey, slotId: plan.slotId, revision: plan.revision,
     newAgentId: plan.newAgentId, at: now,
   });
-  draft.roleFollow.events = events.length > G_ROLE_FOLLOW_MAX_EVENTS
-    ? events.slice(events.length - G_ROLE_FOLLOW_MAX_EVENTS) : events;
+  draft.roleFollow = {
+    slots,
+    events: events.length > G_ROLE_FOLLOW_MAX_EVENTS ? events.slice(events.length - G_ROLE_FOLLOW_MAX_EVENTS) : events,
+  };
 
   const moved = new Map(plan.bindings.map(entry => [entry.chatId, entry.nextBoundAt]));
   draft.bindings = draft.bindings.map(entry => {
