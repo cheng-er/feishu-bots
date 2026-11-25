@@ -94,6 +94,8 @@ export function createRuntime(deps: Dependencies) {
   // An in-flight stop fences the reply but keeps the job at the head of its queue.
   const stopLatches = new Map<string, "inFlight" | "terminal">();
   const stopPreparing = new Set<string>();
+  const maxStopCleanupAttempts = 4;
+  const stopCleanups = new Map<string, { attempts: number; removing: boolean; timer?: unknown }>();
   const isStopped = (job: Job) => job.stoppedAt !== undefined || stopLatches.get(job.id) === "terminal";
   const stopPersistTimers = new Map<string, unknown>();
   const stopPersistAttempts = new Map<string, number>();
@@ -386,14 +388,50 @@ export function createRuntime(deps: Dependencies) {
       fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
   }
 
-  async function releaseStopIntent(jobId: string, token: number) {
-    if (generation !== token) return;
-    try {
-      await clearPendingStop(deps.root, jobId);
-      if (generation === token) stopLatches.delete(jobId);
-    } catch {
+  function forgetStopCleanup(jobId: string) {
+    const cleanup = stopCleanups.get(jobId);
+    if (cleanup?.timer !== undefined) clock.clearTimeout(cleanup.timer);
+    stopCleanups.delete(jobId);
+  }
+
+  function scheduleStopCleanup(jobId: string, token: number) {
+    const cleanup = stopCleanups.get(jobId);
+    if (!live || generation !== token || !cleanup || cleanup.removing || cleanup.timer !== undefined ||
+        cleanup.attempts >= maxStopCleanupAttempts || stopPreparing.has(jobId)) return;
+    cleanup.timer = clock.setTimeout(() => {
+      cleanup.timer = undefined;
+      void removeReleasedStop(jobId, token);
+    }, core.backoff(cleanup.attempts - 1));
+  }
+
+  function removeReleasedStop(jobId: string, token: number) {
+    const cleanup = stopCleanups.get(jobId);
+    if (!live || generation !== token || !cleanup || cleanup.removing || stopPreparing.has(jobId)) return;
+    if (cleanup.timer !== undefined) clock.clearTimeout(cleanup.timer);
+    cleanup.timer = undefined;
+    cleanup.removing = true;
+    cleanup.attempts += 1;
+    return clearPendingStop(deps.root, jobId).then(() => {
+      if (stopCleanups.get(jobId) === cleanup) forgetStopCleanup(jobId);
+    }, () => {
+      if (stopCleanups.get(jobId) !== cleanup) return;
       logDiagnostic("INTERNAL", { operation: "stop.journalClear" });
-    }
+      cleanup.removing = false;
+      if (cleanup.attempts >= maxStopCleanupAttempts && !store.get().jobs.some(job => job.id === jobId)) {
+        forgetStopCleanup(jobId);
+        return;
+      }
+      scheduleStopCleanup(jobId, token);
+    });
+  }
+
+  function releaseStopIntent(jobId: string, token: number) {
+    if (!live || generation !== token) return;
+    stopLatches.delete(jobId);
+    const cleanup = stopCleanups.get(jobId);
+    if (cleanup) cleanup.attempts = 0;
+    else stopCleanups.set(jobId, { attempts: 0, removing: false });
+    return removeReleasedStop(jobId, token);
   }
 
   async function persistStopped(job: Job, binding: Binding): Promise<StopPersistOutcome> {
@@ -601,7 +639,9 @@ export function createRuntime(deps: Dependencies) {
       }
       const current = store.get().jobs.find(j => j.id === job.id);
       if (!current || isStopped(current)) return 0;
-      await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
+      const settled = core.applyCardResult(job, i, cards.length, result, clock.now());
+      await update(settled);
+      if (settled.reply?.state === "sent" && stopCleanups.has(job.id)) void releaseStopIntent(job.id, token);
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
@@ -924,13 +964,12 @@ export function createRuntime(deps: Dependencies) {
         const evict = completed >= 0 ? completed : stoppedDone >= 0 ? stoppedDone : stopped;
         if (evict >= 0) {
           const [removed] = draft.jobs.splice(evict, 1);
-          if (stopLatches.has(removed.id)) evictedStop = removed.id;
+          if (stopLatches.has(removed.id) || stopCleanups.has(removed.id)) evictedStop = removed.id;
         }
       }
       const job = core.createJob(message, agent!, now);
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
     });
-    if (evictedStop !== undefined) await releaseStopIntent(evictedStop, token);
     if (stopRequest !== null) {
       if (!live) {
         if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
@@ -949,6 +988,7 @@ export function createRuntime(deps: Dependencies) {
     if (statusRequest && token === generation) void groupStatus.run(statusRequest);
     if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
+    if (evictedStop !== undefined) await releaseStopIntent(evictedStop, token);
   }
   function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
     const connection = port;
@@ -998,13 +1038,17 @@ export function createRuntime(deps: Dependencies) {
       const entry = { jobId: job.id, binding, turnId };
       try {
         await savePendingStop(deps.root, entry);
+        if (generation !== token) return "stopChanged";
+        forgetStopCleanup(job.id);
       } catch {
         logDiagnostic("INTERNAL", { operation: "stop.journal" });
         return "stopRecordFailed";
       } finally {
-        stopPreparing.delete(job.id);
+        if (generation === token) {
+          stopPreparing.delete(job.id);
+          scheduleStopCleanup(job.id, token);
+        }
       }
-      if (generation !== token) return "stopChanged";
       stopLatches.set(job.id, "inFlight");
       intent = entry;
       return null;
@@ -1430,6 +1474,7 @@ export function createRuntime(deps: Dependencies) {
     timers.clear();
     for (const timer of stopPersistTimers.values()) clock.clearTimeout(timer);
     stopPersistTimers.clear();
+    for (const jobId of stopCleanups.keys()) forgetStopCleanup(jobId);
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
     await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, startup]), "inflight", 1000);
     generation++;

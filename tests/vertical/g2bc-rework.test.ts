@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -322,6 +324,118 @@ test("X1 natural completion after an uncertain stop posts the reply once without
   assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 1, "the original reply still posts once");
   assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
   assert.deepEqual(await loadPendingStops(f.root), []);
+});
+
+function interceptStopRemoval(t: TestContext, root: string, remove: (unlink: () => Promise<void>) => Promise<void>) {
+  const original = fs.rm;
+  t.mock.method(fs, "rm", (path: Parameters<typeof fs.rm>[0], options?: Parameters<typeof fs.rm>[1]) => {
+    if (typeof path === "string" && dirname(path) === join(root, "pending-stops") && path.endsWith(".json")) {
+      return remove(() => original(path, options));
+    }
+    return original(path, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
+
+test("Y1 failed stop intent removal does not block the active turn or later work", async t => {
+  const f = await setup(t, { jobs: [job({ createdAt: boundAt })], turns: { m_active: "turn-1" } });
+  let canRemove = false;
+  let attempts = 0;
+  interceptStopRemoval(t, f.root, async unlink => {
+    attempts += 1;
+    if (!canRemove) throw new Error("stop journal busy");
+    await unlink();
+  });
+  let snapshot = busy();
+  let polls = 0;
+  f.port.stopSnapshot = async () => snapshot;
+  f.port.cancelError = new Error("cancel connection lost");
+  f.port.finalReply = async () => {
+    polls += 1;
+    return snapshot.busy ? { kind: "pending" } : { kind: "reply", text: "natural answer" };
+  };
+
+  await f.message("m_q4_stop", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
+  await f.waitFor(() => attempts === 1, "failed journal removal");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+  const pollsBeforeFailureSettled = polls;
+  await f.message("m_next_q4", "new work");
+  const deadline = Date.parse(f.clock.now()) + 60_000;
+  await f.advanceFor(() => Date.parse(f.clock.now()) >= deadline, "advance past cleanup backoff", 2000);
+  assert.ok(polls > pollsBeforeFailureSettled, "the original turn must keep polling while the file is busy");
+  assert.deepEqual(f.port.sends, [], "later work still waits for the active turn");
+  assert.equal(attempts, 4, "one removal plus three retries are allowed before reply settlement");
+  assert.deepEqual((await loadPendingStops(f.root)).map(row => row.jobId), ["m_active"]);
+
+  canRemove = true;
+  snapshot = idle;
+  await f.advanceFor(() => f.port.sends.some(row => row.key === "m_next_q4"), "later job dispatched");
+  assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 1);
+  assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
+  await f.waitFor(async () => (await loadPendingStops(f.root)).length === 0, "reply settlement clears the residual journal");
+});
+
+test("Y1 a second stop can replace the remaining intent without a stale deletion", async t => {
+  const f = await setup(t, { jobs: [job()], turns: { m_active: "turn-1" } });
+  let attempts = 0;
+  interceptStopRemoval(t, f.root, async unlink => {
+    if (++attempts === 1) throw new Error("stop journal busy once");
+    await unlink();
+  });
+  const secondCancel = deferred<void>();
+  t.after(() => { secondCancel.resolve(); });
+  let snapshot = busy();
+  f.port.stopSnapshot = async () => snapshot;
+  f.port.cancelAgent = async id => {
+    f.port.cancels.push(id);
+    if (f.port.cancels.length === 1) throw new Error("cancel connection lost");
+    await secondCancel.promise;
+    snapshot = idle;
+  };
+
+  await f.message("m_q4_first", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1 && attempts === 1, "first receipt and failed removal");
+  await f.message("m_q4_retry", "停止");
+  await f.waitFor(() => f.port.cancels.length === 2 || f.stopNotices().length === 2, "retry reached the host or replied");
+  assert.deepEqual(f.port.cancels, [agentId, agentId], "the remaining file must not prevent a second cancellation");
+  f.clock.advance(5_000);
+  await delay(20);
+  assert.equal(attempts, 1, "the old cleanup must not touch the new journal");
+  assert.deepEqual((await loadPendingStops(f.root)).map(row => row.jobId), ["m_active"]);
+  secondCancel.resolve();
+  await f.waitFor(() => f.stopNotices().length === 2, "second stop receipt");
+  assert.equal(f.noticeText(f.stopNotices()[1]), "Turn stopped");
+  await f.waitFor(async () => (await loadPendingStops(f.root)).length === 0, "settled stop journal cleared");
+});
+
+test("Y1 startup only cleans a residual intent once the reply is durably sent", async t => {
+  const f = await setup(t, { jobs: [job()], turns: { m_active: "turn-1" } });
+  let canRemove = false;
+  interceptStopRemoval(t, f.root, async unlink => {
+    if (!canRemove) throw new Error("stop journal busy");
+    await unlink();
+  });
+  f.port.stopSnapshot = async () => busy();
+  f.port.cancelError = new Error("cancel connection lost");
+  await f.message("m_q4_restart", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
+  f.port.finalReplyResult = { kind: "reply", text: "ordinary answer" };
+  await f.advanceFor(async () => (await f.state()).jobs[0].reply?.state === "sent", "ordinary reply settles despite failed removal");
+  assert.deepEqual((await loadPendingStops(f.root)).map(row => row.jobId), ["m_active"]);
+
+  let hostChecks = 0;
+  f.port.stopSnapshot = async () => { hostChecks += 1; return busy(); };
+  canRemove = true;
+  await f.restart();
+  await f.waitFor(async () => (await loadPendingStops(f.root)).length === 0, "cleanup after restart");
+  assert.equal(hostChecks, 0, "an already delivered reply must not be recovered as a pending stop");
+  assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 1);
+  assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
 });
 
 for (const check of ["cancellation", "group status", "eviction"] as const) {
