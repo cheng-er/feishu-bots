@@ -12,17 +12,19 @@ export const G_TOOL_NAMES = {
 } as const;
 
 const controlOrLineBreak = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const invalidBodyControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]|\r(?!\n)/;
+const loneSurrogate = /[\ud800-\udfff]/u;
 const alias = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
 const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
-function isSingleLineText(text: string): boolean {
-  return text.trim().length > 0 && !controlOrLineBreak.test(text);
+function isNonBlankText(text: string): boolean {
+  return text.trim().length > 0 && !loneSurrogate.test(text);
 }
 
 function boundedText(maxCodePoints: number) {
   return z.string().refine(
-    text => isSingleLineText(text) && [...text].length <= maxCodePoints,
-    "Expected non-blank text within the character limit, without control characters or line breaks",
+    text => isNonBlankText(text) && !controlOrLineBreak.test(text) && [...text].length <= maxCodePoints,
+    "Expected non-blank Unicode text within the character limit, without control characters or line breaks",
   );
 }
 
@@ -40,8 +42,8 @@ function utf8ByteLength(text: string): number {
 
 function boundedBody(maxBytes: number) {
   return z.string().refine(
-    text => isSingleLineText(text) && utf8ByteLength(text) <= maxBytes,
-    "Expected non-blank text within the UTF-8 byte limit, without control characters or line breaks",
+    text => isNonBlankText(text) && !invalidBodyControl.test(text) && utf8ByteLength(text) <= maxBytes,
+    "Expected non-blank Unicode text within the UTF-8 byte limit, with only LF, CRLF and tab as controls",
   );
 }
 
@@ -68,7 +70,7 @@ const capability = z.enum(["receive_media", "send_file", "stop", "transfer", "in
 export const GCapabilityGrantSchema = z.object({
   bindingId: alias,
   capability,
-  followSlot: z.literal(true).optional(),
+  followSlot: z.boolean().optional(),
 }).strict();
 
 export const GRouteSchema = z.object({
@@ -125,7 +127,7 @@ export const GCapabilitiesV1Schema = z.object({
   }
   for (const [index, grant] of declaration.capabilities.entries()) {
     const binding = bindings.get(grant.bindingId);
-    if (!binding || (grant.followSlot && !binding.followSlotId)) {
+    if (!binding || (grant.followSlot === true && !binding.followSlotId)) {
       ctx.addIssue({ code: "custom", path: ["capabilities", index], message: "Expected a binding that supports this grant" });
     }
   }
@@ -153,8 +155,8 @@ export type GRoute = z.infer<typeof GRouteSchema>;
 export type GProducer = z.infer<typeof GProducerSchema>;
 export type GCapabilitiesV1 = z.infer<typeof GCapabilitiesV1Schema>;
 
-function parseBoundedJson(raw: string, maxBytes: number): unknown {
-  if (utf8ByteLength(raw) > maxBytes) return undefined;
+function parseBoundedJson(raw: unknown, maxBytes: number): unknown {
+  if (typeof raw !== "string" || utf8ByteLength(raw) > maxBytes) return undefined;
   try {
     return JSON.parse(raw);
   } catch (error) {
@@ -169,7 +171,7 @@ export type GCapabilitiesLoadResult =
   | { status: "invalid"; diagnostic: { operation: "load-capabilities"; code: "G_CONFIG_INVALID" } };
 
 // The loader supplies a fresh JSON string on plugin load; undefined represents an absent file.
-export function parseGCapabilities(raw: string | undefined): GCapabilitiesLoadResult {
+export function parseGCapabilities(raw: unknown): GCapabilitiesLoadResult {
   if (raw === undefined) return { status: "disabled" };
   const parsed = GCapabilitiesV1Schema.safeParse(parseBoundedJson(raw, G_CAPABILITIES_MAX_BYTES));
   return parsed.success ? { status: "loaded", declaration: parsed.data } :
@@ -194,6 +196,22 @@ export type GSendFileInput = z.infer<typeof GSendFileInputSchema>;
 export type GTransferInput = z.infer<ReturnType<typeof gTransferInputSchema>>;
 export type GNotifyInput = z.infer<typeof GNotifyInputSchema>;
 
+function payloadHasLoneSurrogate(payload: object): boolean {
+  const pending: unknown[] = [payload];
+  const visited = new WeakSet<object>();
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (typeof value === "string" && loneSurrogate.test(value)) return true;
+    if (typeof value !== "object" || value === null || visited.has(value)) continue;
+    visited.add(value);
+    for (const [key, entry] of Object.entries(value)) {
+      if (loneSurrogate.test(key)) return true;
+      pending.push(entry);
+    }
+  }
+  return false;
+}
+
 // Each consumer pairs one event type with its payload schema. Expiry is checked at consumption time.
 export function gEventSchema<T extends string, P extends z.ZodRawShape>(
   declaration: GCapabilitiesV1,
@@ -214,10 +232,12 @@ export function gEventSchema<T extends string, P extends z.ZodRawShape>(
   }).strict().refine(
     event => destinations.get(event.producerId)?.has(event.destinationAlias) === true,
     "Expected a registered producer and destination for this event type",
-  );
+  ).refine(event => !payloadHasLoneSurrogate(event.payload), {
+    path: ["payload"], message: "Expected well-formed Unicode in the event payload",
+  });
 }
 
-export function parseGEvent<T>(raw: string, schema: z.ZodType<T>):
+export function parseGEvent<T>(raw: unknown, schema: z.ZodType<T>):
   { ok: true; event: T } | { ok: false; code: "G_INVALID_DATA" } {
   const parsed = schema.safeParse(parseBoundedJson(raw, G_EVENT_MAX_BYTES));
   return parsed.success ? { ok: true, event: parsed.data } : { ok: false, code: "G_INVALID_DATA" };

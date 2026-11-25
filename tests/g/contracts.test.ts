@@ -132,7 +132,7 @@ test("Gs-02b transfer and notify bound the UTF-8 bytes of text and reject contro
     const text = "😀".repeat(bytes / 4 - 1) + "éxx";
     assert.equal(Buffer.byteLength(text), bytes);
     assert.deepEqual(schema.parse({ ...input, text }), { ...input, text });
-    for (const invalid of [text + "x", " ", "a\u0000", "a\u0085", "a\r", "a\n", "a\u2028", "a\u2029"]) {
+    for (const invalid of [text + "x", " ", "a\u0000", "a\u0085", "a\r", "a\u2028", "a\u2029"]) {
       assert.equal(schema.safeParse({ ...input, text: invalid }).success, false);
     }
   }
@@ -243,4 +243,80 @@ test("Gs-05b all G messages and errors exist in both dictionaries and interpolat
   }
   assert.equal(en.transferSent, "Transferred to {{target}}");
   assert.equal(zhCN.transferSent, "已转给 {{target}}");
+});
+
+test("G-01 transfer and notify preserve LF, CRLF and tabs within the original byte limits", async () => {
+  const { gTransferInputSchema, GNotifyInputSchema, GCapabilitiesV1Schema } = await import("../../shared/g-common.ts");
+  for (const [schema, input, maxBytes] of [
+    [gTransferInputSchema(["to-assistant"]), transfer, 16384], [GNotifyInputSchema, notify, 8192],
+  ] as const) {
+    const text = "😀".repeat(maxBytes / 4 - 2) + "a\nb\r\n\tc!";
+    assert.equal(Buffer.byteLength(text, "utf8"), maxBytes);
+    assert.deepEqual(schema.safeParse({ ...input, text }), { success: true, data: { ...input, text } });
+    for (const invalid of [text + "x", "\n\r\n\t", "a\rb", "a\r\rb", "a\u000b", "a\u000c", "a\u001f", "a\u007f", "a\u009f"]) {
+      assert.equal(schema.safeParse({ ...input, text: invalid }).success, false);
+    }
+  }
+  for (const displayName of ["a\nb", "a\r\nb", "a\tb"]) {
+    const roleSlots = [{ ...declaration.roleSlots[0], displayName }, declaration.roleSlots[1]];
+    assert.equal(GCapabilitiesV1Schema.safeParse({ ...declaration, roleSlots }).success, false);
+  }
+});
+
+test("G-02 a capability with explicit false and one with no follow flag both work on a fixed binding", async () => {
+  const { GCapabilitiesV1Schema } = await import("../../shared/g-common.ts");
+  const fixed = { ...declaration, bindings: [{ bindingId: "question", ...binding }] };
+  const grant = { bindingId: "question", capability: "transfer" };
+  for (const capability of [grant, { ...grant, followSlot: false }]) {
+    const value = { ...fixed, capabilities: [capability] };
+    assert.deepEqual(GCapabilitiesV1Schema.safeParse(value), { success: true, data: value });
+  }
+  for (const followSlot of [true, null, "false", 0]) {
+    assert.equal(GCapabilitiesV1Schema.safeParse({ ...fixed, capabilities: [{ ...grant, followSlot }] }).success, false);
+  }
+});
+
+test("G-03 non-string declaration and event inputs return the structured failure", async () => {
+  const { parseGCapabilities, parseGEvent, gEventSchema } = await import("../../shared/g-common.ts");
+  const schema = gEventSchema(declaration, "notice", z.object({ text: z.string() }).strict());
+  assert.deepEqual(parseGCapabilities(undefined), { status: "disabled" });
+  assert.deepEqual(parseGEvent(undefined, schema), { ok: false, code: "G_INVALID_DATA" });
+  for (const value of [null, 1, false, {}, [JSON.stringify(declaration)], new String(JSON.stringify(declaration))]) {
+    assert.deepEqual(parseGCapabilities(value), {
+      status: "invalid", diagnostic: { operation: "load-capabilities", code: "G_CONFIG_INVALID" },
+    });
+    assert.deepEqual(parseGEvent(value, schema), { ok: false, code: "G_INVALID_DATA" });
+  }
+});
+
+test("G-04a tool and declaration text reject lone surrogates and preserve valid pairs and format characters", async () => {
+  const { GSendFileInputSchema, gTransferInputSchema, GNotifyInputSchema, parseGCapabilities } = await import("../../shared/g-common.ts");
+  const routeSchema = gTransferInputSchema(["to-assistant"]);
+  const renderDeclaration = (displayName: string) => ({
+    ...declaration, roleSlots: [{ ...declaration.roleSlots[0], displayName }, declaration.roleSlots[1]],
+  });
+  for (const text of ["\ud800", "x\udfff", "\udc00x\udbff"]) {
+    assert.equal(GSendFileInputSchema.safeParse({ ...sendFile, relativePath: text }).success, false);
+    assert.equal(routeSchema.safeParse({ ...transfer, text }).success, false);
+    assert.equal(GNotifyInputSchema.safeParse({ ...notify, text }).success, false);
+    assert.deepEqual(parseGCapabilities(JSON.stringify(renderDeclaration(text))), {
+      status: "invalid", diagnostic: { operation: "load-capabilities", code: "G_CONFIG_INVALID" },
+    });
+  }
+  for (const text of ["😀", "\u200b", "\u202e"]) {
+    assert.deepEqual(GNotifyInputSchema.parse({ ...notify, text }), { ...notify, text });
+    const value = renderDeclaration(text);
+    assert.deepEqual(parseGCapabilities(JSON.stringify(value)), { status: "loaded", declaration: value });
+  }
+});
+
+test("G-04b the event envelope and nested payload reject lone surrogates", async () => {
+  const { parseGEvent, gEventSchema } = await import("../../shared/g-common.ts");
+  const schema = gEventSchema(declaration, "notice", z.object({ items: z.array(z.object({ text: z.string() }).strict()) }));
+  const value = { ...event, payload: { items: [{ text: "😀" }, { text: "\u200b" }] } };
+  assert.deepEqual(parseGEvent(JSON.stringify(value), schema), { ok: true, event: value });
+  for (const invalid of [{ ...value, eventId: "\ud800" }, { ...value, payload: { items: [{ text: "\udfff" }] } }]) {
+    assert.equal(schema.safeParse(invalid).success, false);
+    assert.deepEqual(parseGEvent(JSON.stringify(invalid), schema), { ok: false, code: "G_INVALID_DATA" });
+  }
 });
