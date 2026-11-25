@@ -10,6 +10,7 @@ import { messages } from "../i18n.ts";
 import { createTransferController } from "./controller.ts";
 import { hasTransferGrant, loadTransferDeclaration } from "./declaration.ts";
 import { checkSession, currentBinding, type ReadySession } from "./plan.ts";
+import type { RoleSlotSource } from "./slots.ts";
 import type { TransferCardSender, TransferPort, TransferSession, TransferStore } from "./types.ts";
 
 export interface TransferToolDeps {
@@ -18,6 +19,7 @@ export interface TransferToolDeps {
   sendCard: TransferCardSender;
   store: TransferStore;
   agent: TransferPort;
+  slots?: RoleSlotSource;
   locale(): Locale;
 }
 
@@ -38,6 +40,7 @@ export function createTransferTool(deps: TransferToolDeps) {
     readSession: deps.readSession,
     getDeclaration: () => declaration,
     agent: deps.agent,
+    slots: deps.slots,
     sendCard: deps.sendCard,
     texts: () => messages(deps.locale()),
     sha256: text => createHash("sha256").update(text, "utf8").digest("hex"),

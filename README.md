@@ -193,6 +193,32 @@ Windows 插件数据目录位于 UNC 网络共享路径时，专用卡片功能�
 
 生产、投递、淘汰、重启行为与信任边界见 [docs/g-events.md](docs/g-events.md)。该机制不接管助理迁移前的守望提醒；守望仍走旧路径。
 
+## 图片与文件
+
+操作者在数据根安装 `extensions/capabilities.v1.json`（上限 64 KiB），插件重载后生效。只有声明中钉住 App、绑定和绑定代数的群才收发附件；缺少声明或声明损坏时关闭附件能力，文字收发不受影响。`capability` 取 `receive_media`（入站）和 `send_file`（出站）。
+
+```json
+{
+  "version": 1,
+  "appId": "cli_xxxxxxxxxxxxxxxx",
+  "bindings": [
+    { "bindingId": "question", "agentId": "example-question", "chatId": "oc_example_question", "boundAt": "2026-01-01T00:00:00.000Z" }
+  ],
+  "roleSlots": [],
+  "capabilities": [
+    { "bindingId": "question", "capability": "receive_media" },
+    { "bindingId": "question", "capability": "send_file" }
+  ],
+  "routes": [],
+  "producers": []
+}
+```
+
+- **入站**。绑定人在绑定群发一张图片或一个文件，每条消息只取一个资源。插件按消息 ID 和资源 key 下载，流式限制在图片 10 MB、文件 30 MB 以内，校验图片内容后存入 `<数据根>/media/<绑定>/`。落盘后经宿主 `uploadFile` 上传并冻结 `uploaded_file` 引用，再随本轮提交给绑定的 agent。文件自落盘起保留 7 天；到期未处理的作业明确拒绝并提示重发。图片和文件的消息以「附件已排队」「附件被拒绝」「附件待核对」提示。
+- **出站**。获准的前台交互会话获得工具 `feishu_bots_send_file`，输入为 `requestId`（UUID v4）和 `relativePath`。根目录取宿主返回的调用方 cwd；插件拒绝绝对路径、`..`、ADS、设备名、符号链接 / junction 逃逸和打开期间变化的读取对象，只用同一句柄有界读取普通文件（图片 10 MB、文件 30 MB），上传飞书后发往当前绑定群。`requestId` 相同且路径相同会复用已结算结果；同键不同路径返回冲突，不重复送件。
+- 结果状态为 `confirmed`、`rejected`（带封闭错误码）或 `uncertain`。`uncertain` 表示飞书可能已收到，先到原群核对，不要换请求 ID 重发。
+- M 阶段用真实飞书核对应用媒体权限、平台大小边界和群内呈现；入站还需验证 0.17.4 provider 实际读取图片 / 文件。
+
 ## Development
 
 Use Node.js 24.22.2 and its bundled npm. From this directory:

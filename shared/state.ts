@@ -55,6 +55,51 @@ export const StatusCardSchema = z
   })
   .strict();
 
+// G1: a host-returned uploaded_file reference, frozen before the job is submitted.
+export const UploadedFileRefSchema = z
+  .object({
+    id: id,
+    fileName: z.string().min(1).refine(name => Array.from(name).length <= 255),
+    mimeType: z.string().min(1).max(128),
+    size: z.number().int().nonnegative(),
+    path: z.string().min(1).max(4096),
+  })
+  .strict();
+
+// G1: one inbound attachment attached to a job. The binding snapshot pins the
+// generation and app that accepted it; later steps recheck both before any I/O.
+export const JobMediaSchema = z
+  .object({
+    kind: z.enum(["image", "file"]),
+    fileKey: z.string().min(1).max(512),
+    fileName: z.string().min(1).refine(name => Array.from(name).length <= 255).nullable(),
+    appId: z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/),
+    binding: BindingSchema,
+    stage: z.enum(["queued", "saved", "uploaded"]),
+    path: z.string().min(1).max(1024).nullable(),
+    savedAt: isoTime.nullable(),
+    mimeType: z.string().min(1).max(128).nullable(),
+    upload: UploadedFileRefSchema.nullable(),
+  })
+  .strict()
+  .superRefine((media, ctx) => {
+    if (media.stage === "queued") {
+      if (media.path !== null || media.savedAt !== null || media.mimeType !== null || media.upload !== null) {
+        ctx.addIssue({ code: "custom", message: "queued media has no saved file or upload", path: ["stage"] });
+      }
+      return;
+    }
+    if (media.path === null || media.savedAt === null || media.mimeType === null) {
+      ctx.addIssue({ code: "custom", message: "saved media requires path, savedAt and mimeType", path: ["stage"] });
+    }
+    if (media.stage === "saved" && media.upload !== null) {
+      ctx.addIssue({ code: "custom", message: "saved media has no upload", path: ["upload"] });
+    }
+    if (media.stage === "uploaded" && media.upload === null) {
+      ctx.addIssue({ code: "custom", message: "uploaded media requires an upload reference", path: ["upload"] });
+    }
+  });
+
 export const JobSchema = z
   .object({
     id,
@@ -66,6 +111,17 @@ export const JobSchema = z
     after: z.object({ epoch: z.string().max(128), seq: z.number().int().min(0) }).strict().nullable(),
     reply: ReplySchema.nullable(),
     card: StatusCardSchema.nullable().default(null),
+    // G5: binding generation that created this job. Absent in older state files.
+    boundAt: isoTime.nullable().optional(),
+    // G5: the App and owner that authorized the job, and the persisted send intent.
+    appId: AppIdSchema.optional(),
+    ownerOpenId: id.optional(),
+    sendStartedAt: isoTime.optional(),
+    // G5: old-generation started result kept for reconciliation; the cursor
+    // and request id stay on the row and are never reused for delivery.
+    legacyResult: z.enum(["accepted", "uncertain"]).optional(),
+    // G1: absent for text messages and for entries written before media support.
+    media: JobMediaSchema.nullable().optional(),
   })
   .strict();
 
@@ -120,9 +176,15 @@ export const ApprovalSchema = z
     attempts: z.number().int().min(0).max(10),
     nextAt: isoTime,
     createdAt: isoTime,
+    // G5: binding generation that opened this approval. Absent in older state files.
+    boundAt: isoTime.nullable().optional(),
+    appId: AppIdSchema.optional(),
+    ownerOpenId: id.optional(),
   })
   .strict();
 
+const f6Time = z.iso.datetime();
+const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 // G7: one answered status query. Kept apart from the bounded shared seen ring.
 export const GroupStatusReplySchema = z
   .object({
@@ -146,8 +208,15 @@ export const GroupStatusBindingKeySchema = z
     boundAt: isoTime,
   })
   .strict();
-const f6Time = z.iso.datetime();
-const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+// G2: one persisted stop intent. The key is (appId, messageId).
+export const StopRequestRecordSchema = z
+  .object({
+    appId: AppIdSchema,
+    messageId: id,
+    createdAt: isoTime,
+  })
+  .strict();
+
 
 export const VerifiedFeishuIdentitySchema = z
   .object({
@@ -357,6 +426,78 @@ function unique<T>(items: T[], key: (item: T) => string, path: string, ctx: z.Re
   }
 }
 
+const roleSlotId = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+const roleText60 = z.string().min(1).refine(value => [...value].length <= 60);
+
+// G5: the effective incumbent, its authorization evidence and consumed events.
+export const RoleFollowSlotSchema = z
+  .object({
+    slotId: roleSlotId,
+    agentId: id,
+    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    updatedAt: isoTime,
+  })
+  .strict();
+
+export const RoleFollowAuthorizationSchema = z
+  .object({
+    slotId: roleSlotId,
+    appId: AppIdSchema,
+    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    chatId: id.optional(),
+    ownerOpenId: id.optional(),
+    agentId: id.optional(),
+    boundAt: isoTime.optional(),
+    updatedAt: isoTime,
+  })
+  .strict();
+
+export const RoleFollowEventSchema = z
+  .object({
+    key: z.string().min(1).max(320),
+    slotId: roleSlotId,
+    revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    previousAgentId: id.optional(),
+    newAgentId: id,
+    appId: AppIdSchema.optional(),
+    at: isoTime,
+  })
+  .strict();
+
+export const ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS = 10;
+
+export const RoleFollowSummarySchema = z
+  .object({
+    key: z.string().min(1).max(400),
+    appId: AppIdSchema,
+    chatId: id,
+    ownerOpenId: id,
+    agentId: id,
+    boundAt: isoTime,
+    displayName: roleText60,
+    count: z.number().int().nonnegative().max(200),
+    attempts: z.number().int().nonnegative().max(ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS),
+    nextAt: isoTime,
+    createdAt: isoTime,
+    status: z.enum(["pending", "sending", "uncertain", "exhausted"]),
+  })
+  .strict();
+
+export const RoleFollowStateSchema = z
+  .object({
+    slots: z.array(RoleFollowSlotSchema).max(200).optional(),
+    events: z.array(RoleFollowEventSchema).max(1000).optional(),
+    authorizations: z.array(RoleFollowAuthorizationSchema).max(200).optional(),
+    summaries: z.array(RoleFollowSummarySchema).max(500).optional(),
+    bindingGenerations: z.record(id, isoTime).optional(),
+    blocked: z.array(z.string().max(400)).max(1000).optional(),
+  })
+  .strict();
+
+export function emptyRoleFollowState(): RoleFollowState {
+  return { slots: [], events: [], authorizations: [], summaries: [] };
+}
+
 const bindingLimit = 500;
 
 // Fields added after the first release use .default(...) so older v1 files still load.
@@ -380,6 +521,7 @@ export const PluginStateSchema = z
     gCardSends: z.array(GCardSendSchema).max(200).optional(),
     gCardVersions: z.array(GCardVersionSchema).max(1000).optional(),
     gCardActions: z.array(GCardActionRecordSchema).max(200).optional(),
+    roleFollow: RoleFollowStateSchema.optional(),
     // G3: transfer requests. Optional (not defaulted) so legacy states parse to their
     // existing shape; consumers treat an absent field as an empty list.
     gTransferRequests: z.array(GTransferRecordSchema).max(G_TRANSFER_RECORD_LIMIT).optional(),
@@ -391,6 +533,7 @@ export const PluginStateSchema = z
     groupStatusAppCleared: z.boolean().optional(),
     groupStatusAppAnchor: AppIdSchema.optional(),
     groupStatusAuthorizationGeneration: z.int().nonnegative().optional(),
+    stopRequests: z.array(StopRequestRecordSchema).max(200).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -413,10 +556,16 @@ export const PluginStateSchema = z
       version => JSON.stringify([version.appId, version.agentId, version.chatId, version.boundAt,
         version.templateId, version.instanceKey]), "gCardVersions", ctx);
     unique(state.gCardActions ?? [], action => JSON.stringify([action.appId, action.deliveryId]), "gCardActions", ctx);
+    unique(state.roleFollow?.slots ?? [], slot => slot.slotId, "roleFollow", ctx);
+    unique(state.roleFollow?.events ?? [], event => event.key, "roleFollow", ctx);
+    unique(state.roleFollow?.authorizations ?? [], entry => entry.slotId, "roleFollow", ctx);
+    unique(state.roleFollow?.summaries ?? [], entry => entry.key, "roleFollow", ctx);
+    unique(state.roleFollow?.blocked ?? [], key => key, "roleFollow", ctx);
     unique(state.groupStatusReplies ?? [], entry => JSON.stringify([entry.appId, entry.messageId]),
       "groupStatusReplies", ctx);
     unique(state.groupStatusRevoked ?? [],
       entry => JSON.stringify([entry.chatId, entry.agentId, entry.ownerOpenId, entry.boundAt]), "groupStatusRevoked", ctx);
+    unique(state.stopRequests ?? [], request => JSON.stringify([request.appId, request.messageId]), "stopRequests", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -438,6 +587,8 @@ export const PluginStateSchema = z
 export type Binding = z.infer<typeof StoredBindingSchema>;
 export type Reply = z.infer<typeof ReplySchema>;
 export type Job = z.infer<typeof JobSchema>;
+export type UploadedFileRef = z.infer<typeof UploadedFileRefSchema>;
+export type JobMedia = z.infer<typeof JobMediaSchema>;
 export type CardView = z.infer<typeof CardViewSchema>;
 export type StatusCard = z.infer<typeof StatusCardSchema>;
 export type Pairing = z.infer<typeof PairingSchema>;
@@ -455,9 +606,15 @@ export type GCardPin = z.infer<typeof GCardPinSchema>;
 export type GCardSend = z.infer<typeof GCardSendSchema>;
 export type GCardVersion = z.infer<typeof GCardVersionSchema>;
 export type GCardActionRecord = z.infer<typeof GCardActionRecordSchema>;
+export type RoleFollowSlot = z.infer<typeof RoleFollowSlotSchema>;
+export type RoleFollowAuthorization = z.infer<typeof RoleFollowAuthorizationSchema>;
+export type RoleFollowEvent = z.infer<typeof RoleFollowEventSchema>;
+export type RoleFollowSummary = z.infer<typeof RoleFollowSummarySchema>;
+export type RoleFollowState = z.infer<typeof RoleFollowStateSchema>;
 export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
 export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
 export type GroupStatusBindingKey = z.infer<typeof GroupStatusBindingKeySchema>;
+export type StopRequestRecord = z.infer<typeof StopRequestRecordSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
@@ -465,7 +622,9 @@ export function emptyState(): PluginState {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
     gCardInstances: [], gCardData: [], gCardPins: [], gCardSends: [], gCardVersions: [], gCardActions: [],
+    roleFollow: emptyRoleFollowState(),
     gTransferRequests: [],
     groupStatusReplies: [],
+    stopRequests: [],
   };
 }

@@ -9,12 +9,16 @@ import { logDiagnostic } from "./server/diag/log.ts";
 import { createF7AgentTool } from "./server/f7/agent-tool.ts";
 import { createTransferTool } from "./server/transfer/tool.ts";
 import { createNoticeAgentTool } from "./server/notices/tool.ts";
+import { createMediaAgentTool } from "./server/media/agent-tool.ts";
+import { createMediaCapabilities } from "./server/media/capabilities.ts";
 import { createSharedCardBudget } from "./server/extensions/budget.ts";
 import { createGCardsEventConsumer } from "./server/extensions/index.ts";
 import type { GEventConsumption, GEventDelivery } from "./shared/g-events.ts";
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
+  const mediaCapabilities = createMediaCapabilities(root);
+  void mediaCapabilities.load().catch(() => logDiagnostic("INTERNAL", { operation: "media.capabilities" }));
   const budget = createSharedCardBudget();
   let runtime: ReturnType<typeof createRuntime>;
   const cardConsumer = createGCardsEventConsumer(() => ({
@@ -23,7 +27,7 @@ export default function contribute(server: PluginServerContext) {
   }));
   runtime = createRuntime({
     root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)),
-    streaming: true, approvals: true, cardBudget: budget, eventConsumers: [cardConsumer],
+    streaming: true, approvals: true, mediaCapabilities, cardBudget: budget, eventConsumers: [cardConsumer],
   });
   const unregisterAgents = registerAgents(server);
   const unregister = registerStatus(server, runtime.status);
@@ -33,6 +37,7 @@ export default function contribute(server: PluginServerContext) {
   const f7 = createF7AgentTool(root, runtime.readF7Session, runtime.locale, budget);
   const transfer = createTransferTool({ root, ...runtime.transfer });
   const g6 = createNoticeAgentTool(runtime.notices, runtime.locale);
+  const media = createMediaAgentTool(root, mediaCapabilities, runtime.readMediaSession, runtime.locale, () => new Date().toISOString());
   let unregisterTools: (() => void) | undefined;
   try {
     unregisterTools = server.addHook("agent.open.before", async ({ request }, { signal }) => {
@@ -42,17 +47,20 @@ export default function contribute(server: PluginServerContext) {
       const transferTool = transfer.current(request.agentId);
       if (transferTool) tools.push(transferTool);
       if (g6.approved(request.agentId)) tools.push(g6.tool);
+      if (media.approved(request.agentId)) tools.push(media.tool);
       return tools.length === request.tools.length ? undefined : { ...request, tools };
     });
   } catch {
     f7.stop();
     transfer.stop();
+    void media.stop().catch(() => {});
     logDiagnostic("INTERNAL", { operation: "f7.register" });
   }
   void runtime.start().catch(() => logDiagnostic("INTERNAL"));
   return () => {
     f7.stop();
     transfer.stop();
+    const stoppingMedia = media.stop().catch(() => logDiagnostic("INTERNAL", { operation: "media.stop" }));
     try {
       unregisterTools?.();
     } catch {
@@ -63,6 +71,6 @@ export default function contribute(server: PluginServerContext) {
     unregisterPairing();
     unregisterCredentials();
     unregisterF6();
-    return runtime.dispose();
+    return Promise.all([stoppingMedia, runtime.dispose()]).then(() => {});
   };
 }

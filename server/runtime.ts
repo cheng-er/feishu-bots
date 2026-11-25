@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+﻿import { randomBytes } from "node:crypto";
 import { StateStore } from "./store/state-store.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
@@ -9,8 +9,11 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import type { Approval, Job } from "../shared/state.ts";
+import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
+import type { Approval, Binding, Job, PluginState } from "../shared/state.ts";
+import {
+  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, type StopAgent,
+} from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
@@ -30,6 +33,10 @@ import { createGroupStatus, groupStatusAuthorization, hasGroupStatusReply, isGro
   matchesGroupStatusScope, rememberGroupStatusReply, type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
+import { createFollowController } from "./follow/controller.ts";
+import { loadFollowDeclaration } from "./follow/declaration.ts";
+import { nextBindingGeneration, rememberFollowBinding } from "../shared/g-follow.ts";
+import type { GCapabilitiesLoadResult } from "../shared/g-common.ts";
 import { createExtensions } from "./extensions/index.ts";
 import type { GCardCommandMatch } from "./extensions/cards.ts";
 import type { SharedCardBudget } from "./extensions/budget.ts";
@@ -40,8 +47,21 @@ import type { GEventConsumption, GEventConsumer, GEventDelivery, GSlotBindingRes
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
-type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
+import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
+import type { MediaCapabilitySource } from "./media/capabilities.ts";
+import type { MediaSessionSnapshot } from "./media/outbound.ts";
+import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
+type Port = AgentPort & {
+  connected?(): boolean;
+  close(): Promise<void>;
+  uploadFile?: (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }) =>
+    Promise<HostUploadResult>;
+};
 type Clock = TimerClock & { now(): string };
+type StopRequest = { agentId: string; ownerOpenId: string; boundAt: string };
+
+const MEDIA_MAX_ATTEMPTS = 5;
+const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
 const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
@@ -66,6 +86,7 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
+  let followDeclaration: GCapabilitiesLoadResult = { status: "disabled" };
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
   const monotonic = deps.monotonic ?? (() => performance.now());
   const random = deps.random ?? (() => randomBytes(16).toString("hex"));
@@ -76,6 +97,7 @@ export function createRuntime(deps: Dependencies) {
   let accepting = false;
   const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
+  const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
@@ -97,6 +119,11 @@ export function createRuntime(deps: Dependencies) {
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
+  const mediaAttempts = new Map<string, number>();
+  const mediaFirstSend = new Set<string>();
+  const mediaFiles = new MediaFileStore({ root: deps.root });
+  let mediaCleanupTimer: unknown;
+  let mediaCleanupUnsubscribe: (() => void) | undefined;
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
@@ -111,14 +138,6 @@ export function createRuntime(deps: Dependencies) {
     isLive: () => live,
     isStopping: () => !!stopping,
     hasChannel: () => !!channel,
-  });
-  const noticeManager = createNoticeManager({
-    root: deps.root,
-    clock,
-    readSession: readNoticeSession,
-    consumers: deps.eventConsumers ?? [],
-    resolveSlot: deps.slotResolver,
-    ...(deps.noticePollMs === undefined ? {} : { pollMs: deps.noticePollMs }),
   });
   const groupStatus = createGroupStatus({
     now: monotonic,
@@ -227,8 +246,128 @@ export function createRuntime(deps: Dependencies) {
     return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
   }
 
+  // G1: outbound media uses the same live session as F7, plus the host snapshot
+  // that supplies the caller's cwd.
+  function readMediaSession(): MediaSessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId || !port) {
+      return { kind: "unavailable" };
+    }
+    const active = port;
+    return {
+      kind: "ready",
+      appId: channelAppId,
+      generation,
+      source: channel,
+      bindings: store.get().bindings,
+      async snapshot(agentId, signal) {
+        if (typeof active.agentInfo === "function") return active.agentInfo(agentId, signal);
+        const snapshot = await active.snapshot(agentId, signal);
+        return snapshot ? { archived: snapshot.archived, cwd: null } : null;
+      },
+    };
+  }
+
+  function mediaStillCurrent(media: NonNullable<Job["media"]>): boolean {
+    if (channelAppId !== media.appId) return false;
+    return bindingStillMatches(media, store.get().bindings);
+  }
+
+  function mediaGrantActive(media: NonNullable<Job["media"]>): boolean {
+    try {
+      return deps.mediaCapabilities?.approve(media.binding, media.appId, "receive_media") != null;
+    } catch {
+      return false;
+    }
+  }
+
+  function mediaBindingGuard(media: NonNullable<Job["media"]>, token: number, signal: AbortSignal) {
+    return () => live && generation === token && !signal.aborted &&
+      mediaStillCurrent(media) && mediaGrantActive(media);
+  }
+
+  function mediaFailureText(reason: InboundRejectionReason | "expired" | "host_failed"): string {
+    switch (reason) {
+      case "too_large": return texts().mediaTooLarge;
+      case "invalid_type":
+      case "empty": return texts().mediaInvalidType;
+      case "save_failed": return texts().mediaSaveFailed;
+      case "expired": return texts().mediaExpired;
+      default: return texts().mediaRejected;
+    }
+  }
+
+  function scheduleMediaCleanup(token: number) {
+    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+    mediaCleanupTimer = clock.setTimeout(() => {
+      mediaCleanupTimer = undefined;
+      if (!live || generation !== token) return;
+      scheduleMediaCleanup(token);
+      void mediaFiles.cleanup(clock.now()).catch(() => {
+        if (live && generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+      });
+    }, MEDIA_CLEANUP_INTERVAL_MS);
+  }
+
   function hasActiveApprovals(agentId: string): boolean {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
+  }
+
+  function followScoped(chatId: string, data = store.get()): boolean {
+    return followDeclared(chatId) || data.roleFollow?.bindingGenerations?.[chatId] !== undefined ||
+      (data.roleFollow?.authorizations ?? []).some(entry => entry.chatId === chatId);
+  }
+
+  // Keep F1 job movement semantics for groups outside a followed slot.
+  function jobBindingCurrent(job: Job): boolean {
+    if (!followScoped(job.chatId)) return true;
+    if (job.boundAt == null || job.appId === undefined || job.ownerOpenId === undefined) return false;
+    const binding = store.get().bindings.find(entry => entry.chatId === job.chatId);
+    return job.appId === channelAppId && binding !== undefined && binding.agentId === job.agentId &&
+      binding.ownerOpenId === job.ownerOpenId && binding.boundAt === job.boundAt;
+  }
+
+  function approvalBindingCurrent(approval: Approval): boolean {
+    if (approval.boundAt == null || approval.ownerOpenId == null || channelAppId === undefined) return false;
+    if (approval.appId !== undefined && approval.appId !== channelAppId) return false;
+    const binding = store.get().bindings.find(entry => entry.chatId === approval.chatId);
+    return binding !== undefined && binding.agentId === approval.agentId && binding.boundAt === approval.boundAt &&
+      binding.ownerOpenId === approval.ownerOpenId;
+  }
+
+  function followDeclared(chatId: string): boolean {
+    const current = followDeclaration.status === "loaded" ? followDeclaration.declaration : null;
+    return current?.bindings.some(entry => entry.chatId === chatId && entry.followSlotId !== undefined) === true;
+  }
+
+  async function sendGuardedCard(chatId: string, card: object, uuid: string,
+    allowed: () => boolean): Promise<SendResult | "cancelled"> {
+    const source = channel;
+    if (!source) return "cancelled";
+    if (!followScoped(chatId)) {
+      if (!allowed()) return "cancelled";
+      return await source.sendCard(chatId, card, uuid);
+    }
+    const wire = await source.sendGuardedCard(chatId, card, uuid, allowed);
+    return wire.kind === "cancelled_before_post" ? "cancelled" : wire.result;
+  }
+
+  async function terminalizeLegacyJob(jobId: string, receipt?: "accepted" | "uncertain"): Promise<void> {
+    await store.update(draft => {
+      const row = draft.jobs.find(entry => entry.id === jobId);
+      if (!row || row.reply?.state === "sent") return;
+      row.legacyResult = receipt ?? row.legacyResult ?? (row.dispatch === "sent" ? "accepted" : "uncertain");
+      row.dispatch = "failed";
+      // Keep the frozen cursor, request id and pending reply record for
+      // reconciliation; legacy rows are filtered out of the resumable queue.
+    });
+  }
+
+  function resumableJobs(): Job[] {
+    return core.resumable(store.get()).filter(job => job.legacyResult === undefined);
   }
 
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
@@ -247,7 +386,12 @@ export function createRuntime(deps: Dependencies) {
         case "stale": return { toast: { type: "error", content: texts().approvalStale } };
         case "forbidden": return { toast: { type: "error", content: texts().approvalForbidden } };
         case "settled": return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
-        case "accept": return await approvalLane.accept(verdict.approval.id, verdict.choice.id);
+        case "accept": {
+          if (!approvalBindingCurrent(verdict.approval)) {
+            return { toast: { type: "error", content: texts().approvalStale } };
+          }
+          return await approvalLane.accept(verdict.approval.id, verdict.choice.id);
+        }
       }
     } catch {
       return {};
@@ -287,7 +431,8 @@ export function createRuntime(deps: Dependencies) {
     const data = loaded ? store.get() : null;
     const currentCode = state === "running" && port?.connected
       ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
-    return { state, code: currentCode, bindings: data?.bindings.length ?? 0, pendingJobs: data ? core.resumable(data).length : 0 };
+    return { state, code: currentCode, bindings: data?.bindings.length ?? 0,
+      pendingJobs: data ? core.resumable(data).filter(job => job.legacyResult === undefined).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
     if (!live) { waitingAgents.add(agent); return; }
@@ -303,7 +448,7 @@ export function createRuntime(deps: Dependencies) {
     let delay = 0;
     try {
       while (live && generation === token) {
-        const job = core.resumable(store.get()).filter(j => j.agentId === agent)
+        const job = resumableJobs().filter(j => j.agentId === agent)
           .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
         if (!job) break;
         delay = await step(job, token);
@@ -320,18 +465,25 @@ export function createRuntime(deps: Dependencies) {
     } finally {
       if (generation === token) {
         workers.delete(agent);
-        if (live && core.resumable(store.get()).some(j => j.agentId === agent)) schedule(agent, delay);
+        if (live && resumableJobs().some(j => j.agentId === agent)) schedule(agent, delay);
       }
     }
   }
   async function step(job: Job, token: number): Promise<number> {
     const agent = port!;
     const signal = session.signal;
+    if (!store.get().jobs.some(entry => entry.id === job.id)) return 0;
+    if (!jobBindingCurrent(job)) {
+      await terminalizeLegacyJob(job.id);
+      return 0;
+    }
     const update = async (next: Job) => {
       if (generation !== token) return;
       await store.update(draft => {
         const index = draft.jobs.findIndex(j => j.id === job.id);
-        if (index >= 0) draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+        if (index >= 0 && draft.jobs[index].legacyResult === undefined) {
+          draft.jobs[index] = { ...next, card: draft.jobs[index].card };
+        }
       });
       if (generation === token) {
         if (next.reply !== null) {
@@ -346,18 +498,86 @@ export function createRuntime(deps: Dependencies) {
       retries.set(job.id, count + 1);
       return poll ? Math.min(5000, 2000 * 2 ** count) : core.backoff(count);
     };
+    const failMedia = async (text: string) => {
+      retries.delete(job.id);
+      mediaAttempts.delete(job.id);
+      mediaFirstSend.delete(job.id);
+      await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error"));
+      return 0;
+    };
+    const retryMedia = async (exhaustedText: string, retryAfterMs?: number | null): Promise<number> => {
+      const count = (mediaAttempts.get(job.id) ?? 0) + 1;
+      mediaAttempts.set(job.id, count);
+      if (count > MEDIA_MAX_ATTEMPTS) return failMedia(exhaustedText);
+      return Math.max(core.backoff(count - 1), Math.min(60_000, Math.max(0, retryAfterMs ?? 0)));
+    };
     if (job.reply) {
       const now = clock.now();
       if (!core.dueReplies(store.get(), now).some(j => j.id === job.id)) return Date.parse(job.reply.nextAt) - Date.parse(now);
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
-      const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i));
+      const result = await sendGuardedCard(job.chatId, cards[i], core.cardUuid(job.id, i),
+        () => live && generation === token && !signal.aborted && jobBindingCurrent(job));
+      if (generation !== token || !live) return 0;
+      if (result === "cancelled") {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
+      if (job.media) {
+        const media = job.media;
+        if (!mediaStillCurrent(media) || !mediaGrantActive(media)) return failMedia(texts().mediaRejected);
+        if (mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
+        if (media.stage === "queued") {
+          if (!port?.uploadFile || !channel) return failMedia(texts().mediaRejected);
+          const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal,
+            mediaBindingGuard(media, token, signal));
+          if (generation !== token || !live) return 0;
+          if (acquired.kind === "cancelled") return 0;
+          if (acquired.kind === "rejected") return failMedia(mediaFailureText(acquired.reason));
+          if (acquired.kind === "retry") {
+            logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
+            return retryMedia(texts().errFEISHU_UNAVAILABLE, acquired.retryAfterMs);
+          }
+          await update({ ...job, media: {
+            ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
+            mimeType: acquired.mimeType, fileName: acquired.fileName,
+          } });
+          return 0;
+        }
+        if (media.stage === "saved") {
+          if (!port?.uploadFile) return failMedia(texts().mediaRejected);
+          const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal,
+            mediaBindingGuard(media, token, signal));
+          if (generation !== token || !live) return 0;
+          if (uploaded.kind === "cancelled") return 0;
+          if (uploaded.kind === "expired") return failMedia(texts().mediaExpired);
+          if (uploaded.kind === "rejected") return failMedia(texts().mediaRejected);
+          if (uploaded.kind === "retry") {
+            logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
+            return retryMedia(texts().errPASEO_UNAVAILABLE);
+          }
+          await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
+          return 0;
+        }
+      }
       const snapshot = await agent.snapshot(job.agentId, signal);
       if (generation !== token || !live) return 0;
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       code = null;
       if (!snapshot || snapshot.archived) {
         retries.delete(job.id);
@@ -365,12 +585,86 @@ export function createRuntime(deps: Dependencies) {
         return 0;
       }
       if (job.dispatch === "pending") {
-        await update(core.markSending(job, await agent.tail(job.agentId, signal)));
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
+        const cursor = await agent.tail(job.agentId, signal);
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
+        await update(core.markSending(job, cursor));
+        if (job.media && generation === token && live && !signal.aborted) mediaFirstSend.add(job.id);
         return 0;
       }
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal);
-      if (generation !== token) return 0;
-      if (result === "uncertain") return retry(false);
+      const media = job.media;
+      if (media && (
+        !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
+      )) {
+        return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+      }
+      const recoveringMedia = media != null && !mediaFirstSend.has(job.id);
+      let result: Awaited<ReturnType<AgentPort["send"]>>;
+      if (recoveringMedia) {
+        // A durable sending job without a first-send permit must reconcile.
+        result = "uncertain";
+      } else {
+        if (media) {
+          if (generation !== token || !live || signal.aborted) return 0;
+          // The durable sending state survives restart. Consume the current
+          // runtime's one-shot permit before calling the host.
+          mediaFirstSend.delete(job.id);
+        }
+        // Persist the send intent immediately before the host call so a follow
+        // can distinguish an in-flight row from one that never started.
+        await store.update(draft => {
+          const row = draft.jobs.find(entry => entry.id === job.id);
+          if (row) row.sendStartedAt = clock.now();
+        });
+        if (generation !== token || !live || signal.aborted) return 0;
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
+        if (media && (!mediaBindingGuard(media, token, signal)() || mediaExpired(media, clock.now()))) {
+          return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+        }
+        const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
+        result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
+        if (generation !== token) return 0;
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id, result === "uncertain" ? "uncertain" : "accepted");
+          return 0;
+        }
+      }
+      if (result === "uncertain") {
+        if (!media) return retry(false);
+        if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
+        let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;
+        try {
+          reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
+        } catch {
+          if (generation !== token || !live) return 0;
+          if (!jobBindingCurrent(job)) {
+            await terminalizeLegacyJob(job.id, "uncertain");
+            return 0;
+          }
+          logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.reconcile" });
+          return failMedia(texts().mediaInboundUncertain);
+        }
+        if (generation !== token || !live || signal.aborted) return 0;
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id, reconciled === "found" ? "accepted" : "uncertain");
+          return 0;
+        }
+        if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
+        if (reconciled !== "found") {
+          if (recoveringMedia && mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
+          // An empty or unreadable timeline cannot rule out a host submit.
+          return failMedia(texts().mediaInboundUncertain);
+        }
+      }
       retries.delete(job.id);
       await update(core.markSent(job));
       return 0;
@@ -406,13 +700,25 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (generation !== token) return 0;
+    if (!jobBindingCurrent(job)) {
+      await terminalizeLegacyJob(job.id);
+      return 0;
+    }
     code = null;
     replyFailures.delete(job.id);
     const lane = approvalLane;
     if (reply.kind === "pending") {
       if (lane && hasActiveApprovals(job.agentId)) {
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
         try {
           const pending = await agent.permissions(job.agentId, signal);
+          if (!jobBindingCurrent(job)) {
+            await terminalizeLegacyJob(job.id);
+            return 0;
+          }
           if (live && generation === token) {
             await lane.reconcile(job.agentId, pending.map(r => r.requestId));
           }
@@ -434,13 +740,17 @@ export function createRuntime(deps: Dependencies) {
         return retry(false);
       }
       if (!live || generation !== token) return 0;
+      if (!jobBindingCurrent(job)) {
+        await terminalizeLegacyJob(job.id);
+        return 0;
+      }
       const pendingIds = requests.map(r => r.requestId);
       const pendingSet = new Set(pendingIds);
       const created: string[] = [];
       let fallback = false;
       let activeJob = false;
       await store.update(draft => {
-        if (!live || generation !== token) return;
+        if (!live || generation !== token || !jobBindingCurrent(job)) return;
         const current = draft.jobs.find(j => j.id === job.id);
         if (!current || current.reply !== null) return;
         activeJob = true;
@@ -460,6 +770,10 @@ export function createRuntime(deps: Dependencies) {
             draft.approvals.splice(evict, 1);
           }
           const approval = core.newApproval(current, request, texts(), clock.now(), random);
+          approval.boundAt = current.boundAt ?? null;
+          approval.appId = channelAppId;
+          approval.ownerOpenId = current.ownerOpenId ??
+            draft.bindings.find(entry => entry.chatId === current.chatId && entry.agentId === current.agentId)?.ownerOpenId;
           draft.approvals.push(approval);
           created.push(approval.id);
         }
@@ -492,8 +806,16 @@ export function createRuntime(deps: Dependencies) {
   }
   async function receive(m: NormalizedMessage, token: number, source: FeishuChannel, appId: string) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
-    if (core.isSeen(store.get().seen, m.messageId)) return;
     const message = { ...m, text: core.stripMentions(m.text, m.mentions, source.botOpenId()) };
+    const stopCommand = isStopCommand(message.text);
+    const currentState = store.get();
+    const boundOwner = stopCommand && currentState.bindings.some(row =>
+      row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+    if (stopCommand && boundOwner) {
+      if (hasStopRequest(currentState.stopRequests ?? [], appId, m.messageId, clock.now())) return;
+    } else if (core.isSeen(currentState.seen, m.messageId)) {
+      return;
+    }
     const candidate = core.pairCandidate(message.text);
     const candidateHash = candidate === null ? null : hashPairCode(candidate);
     const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
@@ -503,10 +825,15 @@ export function createRuntime(deps: Dependencies) {
     let command: GCardCommandMatch | undefined;
     let statusRequest: GroupStatusRequest | null = null;
     let statusLimited = false;
+    let queuedMedia = false;
+    let stopRequest: StopRequest | null = null;
     await store.update(draft => {
-      if (core.isSeen(draft.seen, m.messageId)) return;
-      draft.seen = core.remember(draft.seen, m.messageId);
       const now = clock.now();
+      const bypassSeen = stopCommand && draft.bindings.some(row =>
+        row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+      if (!bypassSeen && core.isSeen(draft.seen, m.messageId)) return;
+      if (stopCommand && hasStopRequest(draft.stopRequests ?? [], appId, m.messageId, now)) return;
+      draft.seen = core.remember(draft.seen, m.messageId);
       if (f6.handleInboundIdentity(draft, appId, m, now)) return;
       const result = core.attemptPairing(draft, {
         chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
@@ -514,7 +841,18 @@ export function createRuntime(deps: Dependencies) {
       Object.assign(draft, result.state);
       outcome = result.outcome;
       if (outcome.kind === "paired") {
-        authorizeBindingStatus(draft, appId, outcome.chatId);
+        const paired = outcome;
+        if (paired.previous && followScoped(paired.previous.chatId, draft)) {
+          rememberFollowBinding(draft, paired.previous);
+        }
+        const binding = draft.bindings.find(entry => entry.chatId === paired.chatId);
+        if (binding && followScoped(paired.chatId, draft)) {
+          const prior = draft.roleFollow?.bindingGenerations?.[paired.chatId] ??
+            draft.roleFollow?.authorizations?.find(row => row.chatId === paired.chatId)?.boundAt;
+          if (prior !== undefined) binding.boundAt = nextBindingGeneration(prior, prior);
+          rememberFollowBinding(draft, binding);
+        }
+        authorizeBindingStatus(draft, appId, paired.chatId);
         f6.onF1Paired(draft, appId, message.senderOpenId, now);
       }
       if (outcome.kind !== "pass") {
@@ -522,9 +860,19 @@ export function createRuntime(deps: Dependencies) {
           && !core.suppressUnboundHint(draft, appId, message.chatId, now);
         return;
       }
-      const route = core.route(message, draft.bindings);
+      let route = core.route(message, draft.bindings);
+      if (route.kind === "ignore" && route.reason === "EMPTY" && message.media) {
+        route = core.route({ ...message, text: "media" }, draft.bindings);
+      }
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
+      if (route.kind === "dispatch" && stopCommand) {
+        if (isStopEventExpired(message.createdAt, now)) return;
+        const binding = draft.bindings.find(row => row.chatId === message.chatId)!;
+        draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, m.messageId, now);
+        stopRequest = { agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
+        return;
+      }
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
@@ -565,22 +913,86 @@ export function createRuntime(deps: Dependencies) {
         }
       }
       agent = route.agentId;
+      const binding = draft.bindings.find(entry => entry.chatId === message.chatId);
+      if (message.media) {
+        // G1: media stays disabled unless the operator declaration grants the
+        // current binding generation.
+        if (!binding || !deps.mediaCapabilities?.approve(binding, appId, "receive_media")) {
+          agent = undefined;
+          return;
+        }
+        queuedMedia = true;
+      }
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
         if (completed >= 0) draft.jobs.splice(completed, 1);
       }
-      draft.jobs.push(core.createJob(message, agent, now));
+      const job = core.createJob(message, agent, now);
+      job.boundAt = binding?.boundAt ?? null;
+      job.appId = appId;
+      job.ownerOpenId = binding?.ownerOpenId;
+      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
     });
+    if (stopRequest !== null) {
+      if (!live) {
+        if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
+        return;
+      }
+      if (generation === token) void runStop(message, stopRequest, token);
+      return;
+    }
     if (command && token === generation) {
       void extensions?.openCommand(command, session.signal).catch(() => logDiagnostic("INTERNAL", { operation: "g4.command" }));
     }
     if (agent && token === generation) {
       schedule(agent);
       statusLane?.kick(m.messageId);
+      if (queuedMedia) {
+        whenLive(token, active => active.notify(message.chatId, texts().mediaQueued, "media:" + m.messageId));
+      }
     }
     if (statusRequest && token === generation) void groupStatus.run(statusRequest);
     if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
+  }
+  function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
+    const connection = port;
+    const stopSnapshot = connection?.stopSnapshot;
+    const turnOf = connection?.turnOf;
+    const turnOrigin = connection?.turnOrigin;
+    const cancelAgent = connection?.cancelAgent;
+    const signal = session.signal;
+    const binding: Binding = {
+      chatId: message.chatId, ownerOpenId: request.ownerOpenId, agentId: request.agentId, boundAt: request.boundAt,
+    };
+    const stillCurrent = () => {
+      if (!live || !accepting || generation !== token || signal.aborted) return false;
+      const fresh = store.get().bindings.find(row => row.chatId === binding.chatId);
+      return fresh !== undefined && fresh.agentId === binding.agentId &&
+        fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
+    };
+    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
+      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
+      return;
+    }
+    const agent: StopAgent = {
+      stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
+      turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
+      ...(turnOrigin ? {
+        turnOrigin: (id, after, requestId, active) => turnOrigin.call(connection, id, after, requestId, active),
+      } : {}),
+      cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
+    };
+    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && jobBindingCurrent(job));
+    void executeStop({ binding, jobs, agent, clock, signal, stillCurrent })
+      .then(result => {
+        if (!stillCurrent()) return;
+        whenLive(token, active =>
+          active.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent));
+      })
+      .catch(() => {
+        if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
+      });
   }
   let notices: ReturnType<typeof createNotices> | undefined;
   function whenLive(token: number, action: (active: NonNullable<typeof notices>) => void) {
@@ -627,7 +1039,7 @@ export function createRuntime(deps: Dependencies) {
       if (core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
       if (event.kind === "bot_removed") {
-        Object.assign(draft, core.removeBinding(draft, event.chatId).state);
+        removeBinding(draft, event.chatId);
         cancelOpId = f6.onBotRemoved(draft, appId, event.chatId, clock.now());
       } else {
         hint = !draft.bindings.some(binding => binding.chatId === event.chatId)
@@ -637,6 +1049,13 @@ export function createRuntime(deps: Dependencies) {
     if (cancelOpId && generation === token) f6.cancelOperation(cancelOpId);
     if (hint) whenLive(token, active => active.hint(event.chatId, "hint:" + key));
   }
+  function removeBinding(draft: PluginState, chatId: string): boolean {
+    const result = core.removeBinding(draft, chatId);
+    Object.assign(draft, result.state);
+    if (result.removed && followScoped(chatId, draft)) rememberFollowBinding(draft, result.removed);
+    return result.removed !== null;
+  }
+
   function requireLoaded() {
     if (!loaded || stopping || state === "stopped") throw new UserFacingError("STOPPED");
   }
@@ -701,9 +1120,7 @@ export function createRuntime(deps: Dependencies) {
       requireLoaded();
       let removed = false;
       await store.update(draft => {
-        const result = core.removeBinding(draft, chatId);
-        Object.assign(draft, result.state);
-        removed = result.removed !== null;
+        removed = removeBinding(draft, chatId);
       });
       return { removed };
     },
@@ -711,7 +1128,12 @@ export function createRuntime(deps: Dependencies) {
   async function connect(signal: AbortSignal): Promise<Port> {
     if (deps.connect) return deps.connect(signal);
     const conn = await connectLocalDaemon(deps.home, { signal });
-    return { ...createAgentPort(conn, { clock }), connected: conn.connected, close: conn.close };
+    return {
+      ...createAgentPort(conn, { clock }),
+      connected: conn.connected,
+      uploadFile: conn.uploadFile,
+      close: conn.close,
+    };
   }
   async function connectWithRetry(signal: AbortSignal): Promise<Port> {
     let delay = 5000;
@@ -741,6 +1163,24 @@ export function createRuntime(deps: Dependencies) {
       await store.load();
       if (generation !== token) return;
       loaded = true;
+      followDeclaration = await loadFollowDeclaration(deps.root, session.signal);
+      if (generation !== token) return;
+      if (followDeclaration.status === "invalid") {
+        logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
+      }
+      try {
+        await deps.mediaCapabilities?.load();
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
+      }
+      if (generation !== token) return;
+      let mediaRemaining = false;
+      try {
+        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now())).remaining > 0;
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+      }
+      if (generation !== token) return;
       const cred = await readAppSecret(deps.root);
       if (generation !== token) return;
       if (cred) await syncStatusApp(cred.appId, token);
@@ -748,7 +1188,26 @@ export function createRuntime(deps: Dependencies) {
       await f6.onSessionStart(token, store, cred?.appId ?? null);
       if (generation !== token) return;
       if (!cred) { state = "not_configured"; return; }
-      for (const job of core.resumable(store.get())) waitingAgents.add(job.agentId);
+      // G5: adopt legacy rows into the current binding generation so effects
+      // can always be fenced. Legacy approvals with no generation stay closed.
+      await store.update(draft => {
+        for (const job of draft.jobs) {
+          if (job.boundAt == null) {
+            const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
+            if (binding) job.boundAt = binding.boundAt;
+          }
+          if (job.appId == null) job.appId = cred.appId;
+          if (job.ownerOpenId == null) {
+            const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
+            if (binding) job.ownerOpenId = binding.ownerOpenId;
+          }
+        }
+        for (const approval of draft.approvals) {
+          if (approval.boundAt != null && approval.appId == null) approval.appId = cred.appId;
+        }
+      });
+      if (generation !== token) return;
+      for (const job of resumableJobs()) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
       const connection = await connectWithRetry(session.signal);
       if (generation !== token) { await connection.close(); return; }
@@ -808,7 +1267,11 @@ export function createRuntime(deps: Dependencies) {
       live = true;
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
       noticeManager.kick();
+      for (const item of earlyStops.splice(0)) {
+        if (item.token === generation && live) runStop(item.message, item.request, item.token);
+      }
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -817,6 +1280,11 @@ export function createRuntime(deps: Dependencies) {
       }
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
+      mediaCleanupUnsubscribe?.();
+      mediaCleanupUnsubscribe = onMediaSaved(deps.root, () => {
+        if (live && generation === token) scheduleMediaCleanup(token);
+      });
+      if (mediaRemaining && live && generation === token) scheduleMediaCleanup(token);
       const limiter = deps.approvals === true ? createRateLimiter(clock) : undefined;
       noteSender = createNoteSender(source, limiter);
       if (deps.statusCards !== false) {
@@ -846,15 +1314,32 @@ export function createRuntime(deps: Dependencies) {
         const rawGate = limiter.gate();
         approvalLane = createApprovalLane({
           store,
-          channel: source,
+          channel: {
+            sendCard: async (chatId, card, uuid) => {
+              const id = uuid.startsWith("ap:") ? uuid.slice(3) : null;
+              const allowed = () => {
+                const row = id === null ? undefined : store.get().approvals.find(entry => entry.id === id);
+                return live && generation === token && row?.state === "sending" && approvalBindingCurrent(row);
+              };
+              const result = await sendGuardedCard(chatId, card, uuid, allowed);
+              return result === "cancelled" ? { kind: "rejected", code: "STOPPED" } : result;
+            },
+            patchCard: (messageId, card) => source.patchCard(messageId, card),
+          },
           port: {
-            respondPermission: (agentId, requestId, reply, signal) =>
-              connection.respondPermission(agentId, requestId, reply, signal),
+            respondPermission: async (agentId, requestId, reply, signal) => {
+              const approval = store.get().approvals.find(entry =>
+                entry.agentId === agentId && entry.requestId === requestId);
+              if (!approval || !approvalBindingCurrent(approval)) return { kind: "gone" };
+              return connection.respondPermission(agentId, requestId, reply, signal);
+            },
           },
           clock,
           logic: {
             render: approval => core.renderApprovalCard(approval, texts()),
-            markSent: core.markApprovalSent,
+            markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED"
+              ? { ...approval, state: "dropped", nextAt: now }
+              : core.markApprovalSent(approval, result, now),
             markAnswering: core.markAnswering,
             applyRespond: core.applyRespond,
             reconcile: core.reconcileApprovals,
@@ -869,6 +1354,7 @@ export function createRuntime(deps: Dependencies) {
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
+      earlyStops.length = 0;
       code = error instanceof UserFacingError ? error.code : failure;
       if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
       else logDiagnostic(code);
@@ -887,8 +1373,10 @@ export function createRuntime(deps: Dependencies) {
       if (session.signal.aborted) store = new StateStore({ root: deps.root });
       session = new AbortController();
       loaded = false;
+      followDeclaration = { status: "disabled" };
       state = "starting";
       code = null;
+      earlyStops.length = 0;
       f6.onSessionReset();
       startup = startSession(++generation);
     }
@@ -905,6 +1393,10 @@ export function createRuntime(deps: Dependencies) {
       }
     }
     clearReadyDeadline();
+    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+    mediaCleanupTimer = undefined;
+    mediaCleanupUnsubscribe?.();
+    mediaCleanupUnsubscribe = undefined;
     groups?.stop();
     groups = undefined;
     const closed = channel?.stop();
@@ -915,6 +1407,7 @@ export function createRuntime(deps: Dependencies) {
     }
     live = false;
     accepting = false;
+    earlyStops.length = 0;
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;
@@ -930,6 +1423,7 @@ export function createRuntime(deps: Dependencies) {
     noteSender = undefined;
     progressMap.clear();
     progressInflight.clear();
+    follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
@@ -942,6 +1436,8 @@ export function createRuntime(deps: Dependencies) {
     await settle(store.close(), "store.close");
     workers.clear();
     retries.clear();
+    mediaAttempts.clear();
+    mediaFirstSend.clear();
     replyFailures.clear();
     waitingAgents.clear();
     channel = undefined;
@@ -953,6 +1449,72 @@ export function createRuntime(deps: Dependencies) {
   }
   const prefs = watchPreferences(deps.preferences);
   const texts = () => messages(prefs.locale());
+  const follow = createFollowController({
+    store: () => store,
+    clock,
+    texts,
+    declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
+    session: () => live && accepting && state === "running" && channelAppId ? {
+      appId: channelAppId,
+      generation,
+      check: () => live && accepting && state === "running" && channelAppId !== undefined ? null : "STOPPED",
+    } : null,
+    inspect: async agentId => {
+      const active = port;
+      if (!active || !live) return null;
+      return await active.snapshot(agentId, session.signal);
+    },
+    notify: (chatId, text, key) => {
+      const token = generation;
+      whenLive(token, active => active.notify(chatId, text, key));
+    },
+    notifyBlocked: (chatId, text, key) => {
+      const source = channel;
+      if (!live || !accepting || !source || channelAppId === undefined) return;
+      const binding = store.get().bindings.find(entry => entry.chatId === chatId);
+      if (!binding) return;
+      const app = channelAppId;
+      const allowed = () => {
+        if (!live || !accepting || channelAppId !== app) return false;
+        const now = store.get().bindings.find(entry => entry.chatId === chatId);
+        return now !== undefined && now.ownerOpenId === binding.ownerOpenId &&
+          now.agentId === binding.agentId && now.boundAt === binding.boundAt;
+      };
+      const card = core.renderReply(text)[0];
+      void source.sendF7Card(chatId, card, core.cardUuid(key, 0), allowed).catch(() => {
+        if (live && accepting) logDiagnostic("INTERNAL", { operation: "follow.blocked" });
+      });
+    },
+    deliver: async (record, text) => {
+      const source = channel;
+      if (!live || !accepting || !source || channelAppId !== record.appId) return "rejected";
+      if (!follow.isCurrentBinding(record)) return "rejected";
+      const card = core.renderReply(text)[0];
+      const uuid = core.cardUuid(record.key, 0);
+      const guard = () => live && accepting && channelAppId === record.appId && follow.isCurrentBinding(record);
+      try {
+        const wire = await source.sendF7Card(record.chatId, card, uuid, guard);
+        if (wire.kind === "cancelled_before_post") return "rejected";
+        if (!live || !accepting || channelAppId !== record.appId) return "unknown";
+        const result = wire.result;
+        if (result.kind === "sent") return "sent";
+        if (result.kind === "rejected") return "rejected";
+        if (result.kind === "rate_limited") return "rate_limited";
+        return "unknown";
+      } catch {
+        return "unknown";
+      }
+    },
+    isActive: () => !lifetime.signal.aborted && !session.signal.aborted && !stopping,
+  });
+  const noticeManager = createNoticeManager({
+    root: deps.root,
+    clock,
+    readSession: readNoticeSession,
+    consumers: [...(deps.eventConsumers ?? []), follow.consumer],
+    resolveSlot: slotId => follow.resolveBinding(slotId) ?? deps.slotResolver?.(slotId) ?? null,
+    ...(deps.noticePollMs === undefined ? {} : { pollMs: deps.noticePollMs }),
+  });
   let groups: ReturnType<typeof chatNames> | undefined;
   let bot: string | null = null;
   let credentialVersion = 0;
@@ -1046,10 +1608,11 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return {
-    status, pairing, credentials, f6: f6.api, readF7Session, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
+    status, pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
+    follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
       readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
-      agent: transferAgent, locale: prefs.locale,
+      agent: transferAgent, locale: prefs.locale, slots: { resolve: follow.resolveSlot },
     },
     gCards: {
       deliver: (event: GCardDataEvent): Promise<GCardEventOutcome> =>
@@ -1077,6 +1640,7 @@ interface Dependencies {
   slotResolver?: GSlotBindingResolver;
   cardBudget?: SharedCardBudget;
   noticePollMs?: number;
+  mediaCapabilities?: MediaCapabilitySource;
 }
 
 export type RuntimeStatus = {
