@@ -131,11 +131,11 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   // Per-request guard after earlier (e.g. test/proxy) interceptors and before
   // the adapter. Synchronous so unguarded legacy requests keep their schedule.
   const requestInterceptors = (http as unknown as {
-    interceptors: { request: {
+    interceptors?: { request?: {
       use(handler: (config: { data?: unknown }) => unknown, rejected?: unknown, options?: { synchronous?: boolean }): number;
     } };
-  }).interceptors.request;
-  requestInterceptors.use(config => {
+  }).interceptors?.request;
+  requestInterceptors?.use(config => {
     const data = isRecord(config.data) ? (config.data as Record<PropertyKey, unknown>) : null;
     const guard = data?.[F7_REQUEST_GUARD];
     if (typeof guard !== "function") return config;
