@@ -60,6 +60,8 @@ export const JobSchema = z
     after: z.object({ epoch: z.string().max(128), seq: z.number().int().min(0) }).strict().nullable(),
     reply: ReplySchema.nullable(),
     card: StatusCardSchema.nullable().default(null),
+    // G5: binding generation that created this job. Absent in older state files.
+    boundAt: isoTime.nullable().optional(),
   })
   .strict();
 
@@ -114,6 +116,8 @@ export const ApprovalSchema = z
     attempts: z.number().int().min(0).max(10),
     nextAt: isoTime,
     createdAt: isoTime,
+    // G5: binding generation that opened this approval. Absent in older state files.
+    boundAt: isoTime.nullable().optional(),
   })
   .strict();
 
@@ -193,6 +197,39 @@ function unique<T>(items: T[], key: (item: T) => string, path: string, ctx: z.Re
   }
 }
 
+const roleSlotId = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+
+// G5: the effective incumbent and already-consumed role-follow events.
+export const RoleFollowSlotSchema = z
+  .object({
+    slotId: roleSlotId,
+    agentId: id,
+    revision: z.number().int().positive(),
+    updatedAt: isoTime,
+  })
+  .strict();
+
+export const RoleFollowEventSchema = z
+  .object({
+    key: z.string().min(1).max(200),
+    slotId: roleSlotId,
+    revision: z.number().int().positive(),
+    newAgentId: id,
+    at: isoTime,
+  })
+  .strict();
+
+export const RoleFollowStateSchema = z
+  .object({
+    slots: z.array(RoleFollowSlotSchema).max(200).default([]),
+    events: z.array(RoleFollowEventSchema).max(1000).default([]),
+  })
+  .strict();
+
+export function emptyRoleFollowState(): RoleFollowState {
+  return { slots: [], events: [] };
+}
+
 const bindingLimit = 500;
 
 // Fields added after the first release use .default(...) so older v1 files still load.
@@ -210,6 +247,7 @@ export const PluginStateSchema = z
     verifiedFeishuIdentity: VerifiedFeishuIdentitySchema.nullable().default(null),
     feishuIdentityChallenge: FeishuIdentityChallengeSchema.nullable().default(null),
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
+    roleFollow: RoleFollowStateSchema.default({ slots: [], events: [] }),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -220,6 +258,8 @@ export const PluginStateSchema = z
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
     unique(state.approvals, a => a.id, "approvals", ctx);
     unique(state.groupCreations, operation => operation.id, "groupCreations", ctx);
+    unique(state.roleFollow.slots, slot => slot.slotId, "roleFollow", ctx);
+    unique(state.roleFollow.events, event => event.key, "roleFollow", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -251,11 +291,15 @@ export type VerifiedFeishuIdentity = z.infer<typeof VerifiedFeishuIdentitySchema
 export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSchema>;
 export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
+export type RoleFollowSlot = z.infer<typeof RoleFollowSlotSchema>;
+export type RoleFollowEvent = z.infer<typeof RoleFollowEventSchema>;
+export type RoleFollowState = z.infer<typeof RoleFollowStateSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
   return {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
+    roleFollow: emptyRoleFollowState(),
   };
 }

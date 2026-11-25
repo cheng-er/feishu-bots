@@ -26,6 +26,9 @@ import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
+import { createFollowController } from "./follow/controller.ts";
+import { loadFollowDeclaration } from "./follow/declaration.ts";
+import type { GCapabilitiesLoadResult } from "../shared/g-common.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -55,6 +58,7 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
+  let followDeclaration: GCapabilitiesLoadResult = { status: "disabled" };
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
   const random = deps.random ?? (() => randomBytes(16).toString("hex"));
   let state: RuntimeStatus["state"] = "stopped";
@@ -113,6 +117,14 @@ export function createRuntime(deps: Dependencies) {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
   }
 
+  // G5: a job may only start or continue new work while its binding generation
+  // is still current. Legacy jobs without boundAt keep the old behaviour.
+  function jobBindingCurrent(job: Job): boolean {
+    if (job.boundAt == null) return true;
+    const binding = store.get().bindings.find(entry => entry.chatId === job.chatId);
+    return binding !== undefined && binding.boundAt === job.boundAt;
+  }
+
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
     try {
       if (!live || generation !== token || !approvalLane) {
@@ -124,7 +136,15 @@ export function createRuntime(deps: Dependencies) {
         case "stale": return { toast: { type: "error", content: texts().approvalStale } };
         case "forbidden": return { toast: { type: "error", content: texts().approvalForbidden } };
         case "settled": return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
-        case "accept": return await approvalLane.accept(verdict.approval.id, verdict.choice.id);
+        case "accept": {
+          const binding = store.get().bindings.find(item => item.chatId === verdict.approval.chatId);
+          const generation = verdict.approval.boundAt;
+          if (!binding || binding.agentId !== verdict.approval.agentId ||
+              (generation != null && generation !== binding.boundAt)) {
+            return { toast: { type: "error", content: texts().approvalStale } };
+          }
+          return await approvalLane.accept(verdict.approval.id, verdict.choice.id);
+        }
       }
     } catch {
       return {};
@@ -204,6 +224,13 @@ export function createRuntime(deps: Dependencies) {
   async function step(job: Job, token: number): Promise<number> {
     const agent = port!;
     const signal = session.signal;
+    if (!store.get().jobs.some(entry => entry.id === job.id)) return 0;
+    if ((job.dispatch === "pending" || job.dispatch === "sending") && !jobBindingCurrent(job)) {
+      // A follow, unbind or rebind may remove the binding while this job waits.
+      // Drop it before any external effect instead of spinning on the same row.
+      await store.update(draft => { draft.jobs = draft.jobs.filter(entry => entry.id !== job.id); });
+      return 0;
+    }
     const update = async (next: Job) => {
       if (generation !== token) return;
       await store.update(draft => {
@@ -245,6 +272,9 @@ export function createRuntime(deps: Dependencies) {
         await update(core.markSending(job, await agent.tail(job.agentId, signal)));
         return 0;
       }
+      // The follow transaction removes unstarted jobs; this recheck covers a
+      // dispatch that observed the old generation before the swap committed.
+      if (generation !== token || !live || !jobBindingCurrent(job)) return 0;
       const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal);
       if (generation !== token) return 0;
       if (result === "uncertain") return retry(false);
@@ -337,6 +367,7 @@ export function createRuntime(deps: Dependencies) {
             draft.approvals.splice(evict, 1);
           }
           const approval = core.newApproval(current, request, texts(), clock.now(), random);
+          approval.boundAt = current.boundAt ?? null;
           draft.approvals.push(approval);
           created.push(approval.id);
         }
@@ -404,7 +435,9 @@ export function createRuntime(deps: Dependencies) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
         if (completed >= 0) draft.jobs.splice(completed, 1);
       }
-      draft.jobs.push(core.createJob(message, agent, now));
+      const job = core.createJob(message, agent, now);
+      job.boundAt = draft.bindings.find(entry => entry.chatId === message.chatId)?.boundAt ?? null;
+      draft.jobs.push(job);
     });
     if (agent && token === generation) {
       schedule(agent);
@@ -570,6 +603,11 @@ export function createRuntime(deps: Dependencies) {
       await store.load();
       if (generation !== token) return;
       loaded = true;
+      followDeclaration = await loadFollowDeclaration(deps.root, session.signal);
+      if (generation !== token) return;
+      if (followDeclaration.status === "invalid") {
+        logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
+      }
       const cred = await readAppSecret(deps.root);
       if (generation !== token) return;
       await f6.onSessionStart(token, store, cred?.appId ?? null);
@@ -692,6 +730,7 @@ export function createRuntime(deps: Dependencies) {
       if (session.signal.aborted) store = new StateStore({ root: deps.root });
       session = new AbortController();
       loaded = false;
+      followDeclaration = { status: "disabled" };
       state = "starting";
       code = null;
       f6.onSessionReset();
@@ -754,6 +793,30 @@ export function createRuntime(deps: Dependencies) {
   }
   const prefs = watchPreferences(deps.preferences);
   const texts = () => messages(prefs.locale());
+  const follow = createFollowController({
+    store,
+    clock,
+    texts,
+    declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
+    session: () => live && accepting && state === "running" && channelAppId ? { appId: channelAppId } : null,
+    inspect: async agentId => {
+      const active = port;
+      if (!active || !live) return null;
+      return await active.snapshot(agentId, session.signal);
+    },
+    notify: (chatId, text, key) => {
+      const token = generation;
+      whenLive(token, active => active.notify(chatId, text, key));
+    },
+    isActive: () => !lifetime.signal.aborted && !session.signal.aborted && !stopping,
+  });
+  function isBoundAgent(agentId: string): boolean {
+    try {
+      return loaded && store.get().bindings.some(entry => entry.agentId === agentId);
+    } catch {
+      return false;
+    }
+  }
   let groups: ReturnType<typeof chatNames> | undefined;
   let bot: string | null = null;
   let credentialVersion = 0;
@@ -837,7 +900,8 @@ export function createRuntime(deps: Dependencies) {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose };
+  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose,
+    follow: { ...follow, status: () => followDeclaration.status }, isBoundAgent };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
