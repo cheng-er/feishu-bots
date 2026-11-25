@@ -377,6 +377,15 @@ export function createRuntime(deps: Dependencies) {
 
   type StopPersistOutcome = "marked" | "alreadyReplied" | "unpersisted" | "gone";
 
+  async function clearSettledStopJournal(jobId: string, outcome: StopPersistOutcome) {
+    const target = store.get().jobs.find(row => row.id === jobId);
+    if (outcome === "gone" && target && target.stoppedAt === undefined && target.reply?.state !== "sent") {
+      logDiagnostic("INTERNAL", { operation: "stop.journalBindingChanged" });
+      return;
+    }
+    await clearPendingStop(deps.root, jobId).catch(() => logDiagnostic("INTERNAL", { operation: "stop.journalClear" }));
+  }
+
   async function persistStopped(job: Job, binding: Binding): Promise<StopPersistOutcome> {
     let outcome: StopPersistOutcome = "gone";
     try {
@@ -428,7 +437,7 @@ export function createRuntime(deps: Dependencies) {
           return;
         }
         stopPersistAttempts.delete(job.id);
-        await clearPendingStop(deps.root, job.id).catch(() => logDiagnostic("INTERNAL", { operation: "stop.journalClear" }));
+        await clearSettledStopJournal(job.id, outcome);
         if (outcome === "marked") finishStopped(job);
       });
     }, core.backoff(attempt));
@@ -492,6 +501,7 @@ export function createRuntime(deps: Dependencies) {
           stoppedAt: draft.jobs[index].stoppedAt,
           previewCollapsed: draft.jobs[index].previewCollapsed,
           previewCollapseState: draft.jobs[index].previewCollapseState,
+          previewCollapseFailures: draft.jobs[index].previewCollapseFailures,
           card: draft.jobs[index].card,
         };
       });
@@ -928,7 +938,7 @@ export function createRuntime(deps: Dependencies) {
           return;
         }
         stopPersistAttempts.delete(stopped.id);
-        await clearPendingStop(deps.root, stopped.id).catch(() => logDiagnostic("INTERNAL", { operation: "stop.journalClear" }));
+        await clearSettledStopJournal(stopped.id, outcome);
         if (outcome === "marked") finishStopped(stopped);
       },
     })
@@ -1120,7 +1130,7 @@ export function createRuntime(deps: Dependencies) {
         stopLatches.add(job.id);
         const outcome = await persistStopped(job, entry.binding);
         if (outcome === "unpersisted") retryStops.push({ job, binding: entry.binding });
-        else await clearPendingStop(deps.root, job.id);
+        else await clearSettledStopJournal(job.id, outcome);
       }
       if (generation !== token) return;
       loaded = true;

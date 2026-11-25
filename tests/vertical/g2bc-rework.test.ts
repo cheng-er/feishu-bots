@@ -145,6 +145,14 @@ async function setup(t: TestContext, options: {
     advanceFor: (condition: () => boolean | Promise<boolean>, label: string, stepMs = 1000) => until(condition, label, stepMs),
     get runtime() { return runtime; },
     async restart() { await runtime.stop(); runtime = await start(); },
+    async patchState(mutator: (state: PluginState) => void) {
+      await runtime.stop();
+      const editor = new StateStore({ root });
+      await editor.load();
+      await editor.update(mutator);
+      await editor.close();
+      runtime = await start();
+    },
   };
 }
 
@@ -170,6 +178,52 @@ test("V2 restart before marker retry never posts the stopped reply", async t => 
   assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
   fail = false;
   await f.advanceFor(async () => Boolean((await f.state()).jobs[0].stoppedAt), "recovered stop marker", 2000);
+});
+
+test("V2 a changed binding cannot discard a pending stop across two restarts", async t => {
+  const original = StateStore.prototype.update;
+  let fail = true;
+  StateStore.prototype.update = function (mutator) {
+    if (fail && /target\.stoppedAt\s*=/.test(mutator.toString())) return Promise.reject(new Error("disk full"));
+    return original.call(this, mutator);
+  };
+  t.after(() => { StateStore.prototype.update = original; });
+  const f = await setup(t, {
+    jobs: [job({ reply: pendingReply })],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  await f.message("m_stop_rebind", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "stop receipt");
+  fail = false;
+  await f.patchState(state => { state.bindings[0].ownerOpenId = "ou_new_owner"; });
+  await f.restart();
+  f.clock.advance(70_000);
+  await delay(200);
+  assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 0);
+});
+
+test("V3 concurrent job settlement preserves the collapse failure budget", async t => {
+  const f = await setup(t);
+  const original = StateStore.prototype.update;
+  let runtimeStore: StateStore | undefined;
+  StateStore.prototype.update = function (mutator) {
+    runtimeStore = this;
+    return original.call(this, mutator);
+  };
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  t.after(() => { release.resolve(); StateStore.prototype.update = original; });
+  let sending = false;
+  f.port.send = async () => { sending = true; entered.resolve(); await release.promise; return "accepted"; };
+  await f.message("m_budget", "work");
+  await f.advanceFor(() => sending, "host send entered", 1000);
+  await entered.promise;
+  assert.ok(runtimeStore);
+  await runtimeStore.update(draft => { draft.jobs.find(row => row.id === "m_budget")!.previewCollapseFailures = 2; });
+  release.resolve();
+  await f.waitFor(async () => (await f.state()).jobs.find(row => row.id === "m_budget")?.dispatch === "sent", "job settled");
+  assert.equal((await f.state()).jobs.find(row => row.id === "m_budget")?.previewCollapseFailures, 2);
 });
 
 test("R1 the final reply is blocked by the wire guard when the stop latch closed", async t => {
