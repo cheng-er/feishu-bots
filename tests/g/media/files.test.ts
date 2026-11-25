@@ -42,7 +42,7 @@ test("G1-04b outbound reads only ordinary files below the host cwd", async t => 
 
   for (const path of ["../secret.txt", "sub/../../secret.txt", "sub//data.bin", "C:/Windows/win.ini",
     "note.txt:stream", "CON", "dir/NUL.txt", "\\\\server\\share\\x"]) {
-    assert.deepEqual(await readOutboundFile(home, path, 10, 30), { kind: "rejected" }, path);
+    assert.equal((await readOutboundFile(home, path, 10, 30)).kind, "rejected", path);
   }
 });
 
@@ -54,12 +54,12 @@ test("G1-04c file and image limits accept exactly the ceiling and reject one byt
   await writeFile(join(home, "exact.png"), PNG);
   await writeFile(join(home, "over.png"), new Uint8Array([...PNG, 1]));
   assert.equal((await readOutboundFile(home, "exact.txt", 16, 16)).kind, "ok");
-  assert.deepEqual(await readOutboundFile(home, "over.txt", 16, 16), { kind: "rejected" });
-  assert.deepEqual(await readOutboundFile(home, "empty.txt", 16, 16), { kind: "rejected" });
+  assert.equal((await readOutboundFile(home, "over.txt", 16, 16)).kind, "rejected");
+  assert.equal((await readOutboundFile(home, "empty.txt", 16, 16)).kind, "rejected");
   assert.equal((await readOutboundFile(home, "exact.png", 16, 16)).kind, "ok");
-  assert.deepEqual(await readOutboundFile(home, "over.png", 16, 16), { kind: "rejected" });
+  assert.equal((await readOutboundFile(home, "over.png", 16, 16)).kind, "rejected");
   await writeFile(join(home, "wrong.png"), new Uint8Array(16).fill(65));
-  assert.deepEqual(await readOutboundFile(home, "wrong.png", 16, 16), { kind: "rejected" });
+  assert.equal((await readOutboundFile(home, "wrong.png", 16, 16)).kind, "rejected");
 });
 
 test("G1-04d a symlinked file or a junction escape is rejected", async t => {
@@ -75,7 +75,7 @@ test("G1-04d a symlinked file or a junction escape is rejected", async t => {
     t.diagnostic("file symlink unavailable: " + String(error));
   }
   if (linkAttempted) {
-    assert.deepEqual(await readOutboundFile(home, "link.txt", 10, 100), { kind: "rejected" });
+    assert.equal((await readOutboundFile(home, "link.txt", 10, 100)).kind, "rejected");
   }
   let junction = false;
   try {
@@ -85,7 +85,7 @@ test("G1-04d a symlinked file or a junction escape is rejected", async t => {
     t.diagnostic("junction unavailable: " + String(error));
   }
   if (junction) {
-    assert.deepEqual(await readOutboundFile(home, "escape/secret.txt", 10, 100), { kind: "rejected" });
+    assert.equal((await readOutboundFile(home, "escape/secret.txt", 10, 100)).kind, "rejected");
   }
 });
 
@@ -98,17 +98,14 @@ test("G1-04g2 the platform file ceiling is 30 MB in both directions", async t =>
   assert.equal(exact.kind === "ok" ? exact.size : 0, 30 * 1024 * 1024);
   await writeFile(join(home, "over.bin"), new Uint8Array([1]));
   await truncate(join(home, "over.bin"), 30 * 1024 * 1024 + 1);
-  assert.deepEqual(await readOutboundFile(home, "over.bin", 10 * 1024 * 1024, 30 * 1024 * 1024), { kind: "rejected" });
+  assert.equal((await readOutboundFile(home, "over.bin", 10 * 1024 * 1024, 30 * 1024 * 1024)).kind, "rejected");
 });
 
 test("G1-04h2 an opened object that differs from the probed one is rejected", async t => {
   const home = await workspace(t);
   await writeFile(join(home, "note.txt"), "hello");
   const io: FileIo = {
-    lstat: async (path) => {
-      if (path.endsWith("note.txt")) return stats(5, 1n);
-      return stats(0, 1n, false);
-    },
+    stat: async path => path.endsWith("note.txt") ? stats(5, 1n) : stats(0, 1n, false),
     realpath: async path => path,
     open: async () => ({
       stat: async () => stats(5, 2n),
@@ -116,5 +113,5 @@ test("G1-04h2 an opened object that differs from the probed one is rejected", as
       close: async () => {},
     }),
   };
-  assert.deepEqual(await readOutboundFile(home, "note.txt", 10, 30, io), { kind: "rejected" });
+  assert.equal((await readOutboundFile(home, "note.txt", 10, 30, io)).kind, "rejected");
 });

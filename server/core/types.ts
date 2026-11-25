@@ -28,9 +28,11 @@ export type MediaAttachment = {
   fileName: string | null;
 };
 
+export type MediaResourceStream = AsyncIterable<Uint8Array> & { destroy?(error?: Error): void };
+
 // G1: opening a Feishu message resource yields a bounded stream to read.
 export type MediaResourceOpen =
-  | { kind: "opened"; stream: AsyncIterable<Uint8Array>; contentType: string | null; declaredSize: number | null }
+  | { kind: "opened"; stream: MediaResourceStream; contentType: string | null; declaredSize: number | null }
   | { kind: "rate_limited"; retryAfterMs: number | null }
   | { kind: "rejected"; code: string }
   | { kind: "unknown" };
@@ -61,6 +63,11 @@ export type MediaUploadResult =
   | { kind: "rejected"; code: string }
   | { kind: "unknown" };
 
+export type GuardedMediaSend =
+  | { kind: "cancelled_before_post" }
+  | { kind: "not_dispatched"; result: SendResult }
+  | { kind: "dispatched"; result: SendResult };
+
 export interface MediaChannelPort extends MediaSourcePort {
   uploadMedia(
     input: { kind: "image" | "file"; fileName: string; bytes: Uint8Array },
@@ -73,6 +80,14 @@ export interface MediaChannelPort extends MediaSourcePort {
     uuid: string,
     signal?: AbortSignal,
   ): Promise<SendResult>;
+  sendMediaMessageGuarded?(
+    chatId: string,
+    kind: "image" | "file",
+    key: string,
+    uuid: string,
+    beforePost: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<GuardedMediaSend>;
 }
 
 export type SendResult =

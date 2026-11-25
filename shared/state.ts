@@ -105,8 +105,8 @@ export const JobSchema = z
     after: z.object({ epoch: z.string().max(128), seq: z.number().int().min(0) }).strict().nullable(),
     reply: ReplySchema.nullable(),
     card: StatusCardSchema.nullable().default(null),
-    // G1: null for text messages and for entries written before media support.
-    media: JobMediaSchema.nullable().default(null),
+    // G1: absent for text messages and for entries written before media support.
+    media: JobMediaSchema.nullable().optional(),
   })
   .strict();
 

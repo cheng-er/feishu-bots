@@ -29,16 +29,16 @@ test("G1-02i inbound download rejects a definite error, oversize and empty conte
   const files = new MediaFileStore({ root: base });
   const clock = new FakeClock();
   assert.deepEqual(await acquireInbound(media, "om_1", source(async () => ({ kind: "rejected", code: "FEISHU_234003" })), files, clock),
-    { kind: "rejected" });
+    { kind: "rejected", reason: "source_rejected" });
   assert.deepEqual(await acquireInbound(media, "om_2", source(async () => ({
     kind: "opened", stream: Readable.from([PNG]), contentType: "image/png", declaredSize: 10 * 1024 * 1024 + 1,
-  })), files, clock), { kind: "rejected" });
+  })), files, clock), { kind: "rejected", reason: "too_large" });
   assert.deepEqual(await acquireInbound(media, "om_3", source(async () => ({
     kind: "opened", stream: Readable.from([]), contentType: "image/png", declaredSize: 0,
-  })), files, clock), { kind: "rejected" });
+  })), files, clock), { kind: "rejected", reason: "empty" });
   assert.deepEqual(await acquireInbound(media, "om_4", source(async () => ({
     kind: "opened", stream: Readable.from([TEXT]), contentType: "application/octet-stream", declaredSize: 20,
-  })), files, clock), { kind: "rejected" });
+  })), files, clock), { kind: "rejected", reason: "invalid_type" });
 });
 
 test("G1-02j inbound download retries a timeout, a broken stream and a rate limit", async t => {
@@ -75,7 +75,7 @@ test("G1-05c a save failure and a wrong upload result are distinguished from a v
   const failingFiles = { save: async () => { throw new Error("disk full"); } } as unknown as MediaFileStore;
   assert.deepEqual(await acquireInbound(media, "om_8", source(async () => ({
     kind: "opened", stream: Readable.from([PNG]), contentType: "image/png", declaredSize: PNG.byteLength,
-  })), failingFiles, clock), { kind: "rejected" });
+  })), failingFiles, clock), { kind: "rejected", reason: "save_failed" });
 
   const saved = await acquireInbound(media, "om_9", source(async () => ({
     kind: "opened", stream: Readable.from([PNG]), contentType: "image/png", declaredSize: PNG.byteLength,
@@ -85,7 +85,7 @@ test("G1-05c a save failure and a wrong upload result are distinguished from a v
   const stored = { ...media, stage: "saved" as const, path: saved.path, savedAt: saved.savedAt, mimeType: saved.mimeType, fileName: saved.fileName };
 
   const failedHost: HostMediaPort = { uploadFile: async () => ({ kind: "failed", error: "host" }) };
-  assert.deepEqual(await uploadInbound(stored, "om_9", failedHost, files, clock), { kind: "retry" });
+  assert.deepEqual(await uploadInbound(stored, "om_9", failedHost, files, clock), { kind: "rejected" });
   const unknownHost: HostMediaPort = { uploadFile: async () => ({ kind: "unknown" }) };
   assert.deepEqual(await uploadInbound(stored, "om_9", unknownHost, files, clock), { kind: "retry" });
   const shortHost: HostMediaPort = { uploadFile: async () => ({

@@ -260,6 +260,7 @@ export class MediaPaseo extends FakePaseo {
   readonly uploads: { fileName: string; mimeType: string; size: number; bytes: Uint8Array; requestId?: string }[] = [];
   readonly uploadResults: (HostUploadResult | Error)[] = [];
   readonly mediaSends: { id: string; text: string; key: string; attachments: { type?: string; id: string; size: number }[] }[] = [];
+  readonly apiSends: { id: string; text: string; attachments: { type?: string; id: string; size: number }[] }[] = [];
   readonly agentCwds = new Map<string, string>();
   uploadGate?: Promise<void>;
 
@@ -268,12 +269,20 @@ export class MediaPaseo extends FakePaseo {
     this.cwd = cwd;
     const ref = this.api.agents.ref;
     (this.api.agents as { ref: (id: string) => unknown }).ref = (id: string) => {
-      const handle = ref(id) as { refresh: () => Promise<unknown> };
+      const handle = ref(id) as {
+        refresh: () => Promise<unknown>;
+        send: (text: string, options?: { attachments?: { type?: string; id: string; size: number }[] }) => Promise<void>;
+      };
       const refresh = handle.refresh;
       handle.refresh = async () => {
         const result = (await refresh()) as { agent: { cwd?: string } } | null;
         if (result) result.agent.cwd = this.agentCwds.get(id) ?? this.cwd;
         return result;
+      };
+      const sendMessage = handle.send.bind(handle);
+      handle.send = async (text, options) => {
+        this.apiSends.push({ id, text, attachments: options?.attachments ?? [] });
+        return sendMessage(text, options);
       };
       return handle;
     };
@@ -291,6 +300,12 @@ export class MediaPaseo extends FakePaseo {
 
   agentInfo = async (id: string): Promise<{ archived: boolean; cwd: string | null } | null> => {
     return { archived: this.archivedAgents.has(id) || this.archived, cwd: this.agentCwds.get(id) ?? this.cwd };
+  };
+
+  submitted = async (id: string, after: { seq: number }, key: string): Promise<"found" | "absent" | "unknown"> => {
+    const entries = (this.history.get(id) ?? []) as { seqStart: number; item: { type: string; messageId?: string; clientMessageId?: string } }[];
+    return entries.some(entry => entry.seqStart > after.seq && entry.item.type === "user_message" &&
+      (entry.item.messageId === key || entry.item.clientMessageId === key)) ? "found" : "absent";
   };
 
   uploadFile = async (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }): Promise<HostUploadResult> => {    this.uploads.push({ ...input, size: input.bytes.byteLength });
@@ -347,7 +362,7 @@ export async function listMediaFiles(root: string): Promise<{ path: string; size
 
 export async function tempHome(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), "feishu-g1-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const root = join(home, "plugin-data", "feishu-bots");
   return { home, root };
 }

@@ -1,18 +1,23 @@
 import { defineAgentTool, type AgentToolResult } from "@getpaseo/plugin/server";
-import { GSendFileInputSchema, G_TOOL_NAMES, type GOperationResult } from "../../shared/g-common.ts";
+import { GSendFileInputSchema, G_TOOL_NAMES } from "../../shared/g-common.ts";
 import type { Locale } from "../../shared/settings.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { messages } from "../i18n.ts";
 import { MediaRequestStore } from "../store/media-files.ts";
 import type { MediaCapabilitySource } from "./capabilities.ts";
-import { createMediaOutbound, type MediaSessionSnapshot } from "./outbound.ts";
+import { createMediaOutbound, type MediaSendResult, type MediaSessionSnapshot } from "./outbound.ts";
 
-function toolResult(result: GOperationResult, texts: ReturnType<typeof messages>): AgentToolResult {
+function toolResult(result: MediaSendResult, texts: ReturnType<typeof messages>): AgentToolResult {
   if (result.status === "confirmed") return { structuredContent: result, text: texts.mediaSent };
   if (result.status === "queued") return { structuredContent: result, text: texts.mediaQueued };
   if (result.status === "uncertain") return { structuredContent: result, text: texts.mediaUncertain, isError: true };
-  const text = (texts as Record<string, string>)[`err${result.code}`] ?? texts.mediaRejected;
-  return { structuredContent: result, text, isError: true };
+  const text = result.code === "G_INVALID_DATA" && "reason" in result
+    ? result.reason === "too_large" ? texts.mediaTooLarge
+      : result.reason === "unsafe_path" ? texts.mediaUnsafePath
+      : result.reason === "host_failed" ? texts.mediaRejected
+      : texts.mediaInvalidType
+    : (texts as Record<string, string>)[`err${result.code}`] ?? texts.mediaRejected;
+  return { structuredContent: { status: result.status, code: result.code, retryAfterMs: result.retryAfterMs }, text, isError: true };
 }
 
 // G1: one tool for approved foreground interactive agents. The plugin reloads

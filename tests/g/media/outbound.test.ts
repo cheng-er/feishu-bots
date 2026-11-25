@@ -114,7 +114,7 @@ test("G1-05b upload, send and authorization failures settle at their own stage",
   const other = await setup(t);
   other.uploadResult = { kind: "rejected", code: "FEISHU_99991672" };
   assert.deepEqual(await other.send({ requestId, relativePath: "note.txt" }),
-    { status: "rejected", code: "FEISHU_REJECTED", retryAfterMs: null });
+    { status: "rejected", code: "FEISHU_REJECTED", retryAfterMs: null, reason: "host_failed" });
   assert.equal(other.sends.length, 0);
 
   const third = await setup(t);
@@ -170,13 +170,15 @@ test("G1-08b unapproved sessions, bad paths, empty files and oversize images hav
     { status: "rejected", code: "STOPPED", retryAfterMs: null });
   assert.equal(f.uploads.length, 0);
 
-  for (const [index, path] of ["../keep.txt", "C:/keep.txt", "note.txt:stream", "CON"].entries()) {
+  for (const [index, path] of ["../keep.txt", "note.txt:stream", "CON"].entries()) {
     assert.deepEqual(await f.send({ requestId: "12345678-9abc-4def-8abc-" + String(100 + index).padStart(12, "0"), relativePath: path }),
-      { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null }, path);
+      { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null, reason: "unsafe_path" }, path);
   }
+  assert.deepEqual(await f.send({ requestId: "12345678-9abc-4def-8abc-000000000104", relativePath: "C:/keep.txt" }),
+    { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null });
   await writeFile(join(f.cwd, "empty.txt"), new Uint8Array(0));
   assert.deepEqual(await f.send({ requestId: "12345678-9abc-4def-8abc-000000000099", relativePath: "empty.txt" }),
-    { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null });
+    { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null, reason: "empty" });
   assert.equal(f.uploads.length, 0);
   assert.equal(f.sends.length, 0);
 
@@ -198,6 +200,6 @@ test("G1-04g image limits use the real 10 MB ceiling at the outbound boundary", 
   PNG.forEach((value, index) => { over[index] = value; });
   await writeFile(join(f.cwd, "over.png"), over);
   assert.deepEqual(await f.send({ requestId: "12345678-9abc-4def-8abc-000000000002", relativePath: "over.png" }),
-    { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null });
+    { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null, reason: "too_large" });
   assert.equal(f.uploads.length, 1);
 });

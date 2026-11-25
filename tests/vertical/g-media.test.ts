@@ -276,7 +276,7 @@ test("G1-03d an expired pending attachment settles with a resend prompt and is r
   await f.start();
   await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_expired:0"), "resend prompt sent");
   assert.equal(f.paseo.mediaSends.length, 0);
-  assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_expired:0")?.card), /Attachment rejected/);
+  assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_expired:0")?.card), /expired/i);
   assert.equal(await files.exists(saved.path), false);
   assert.equal((await f.state()).jobs[0].dispatch, "failed");
 });
@@ -398,4 +398,89 @@ test("G1-08g media stays off when the declaration omits receive_media", async t 
   assert.equal(f.lark.mediaRequests.length, 0);
   assert.equal(f.paseo.mediaSends.length, 0);
   assert.equal((await f.state()).jobs.length, 0);
+});
+
+test("G1-R1-20 an accepted host submit with a lost ACK is reconciled before any retry", async t => {
+  const f = await setup(t);
+  await f.start();
+  const original = f.paseo.send.bind(f.paseo);
+  let calls = 0;
+  let reconciled = 0;
+  f.paseo.submitted = async () => { reconciled++; return calls > 0 ? "found" : "absent"; };
+  f.paseo.send = async (...args) => {
+    calls++;
+    const result = await original(...args);
+    if (calls === 1) return "uncertain";
+    return result;
+  };
+  f.lark.resource("om_ack", imageKey, "image", { kind: "bytes", chunks: [PNG] });
+  await f.send("image", "om_ack", { image_key: imageKey });
+  await f.waitFor(() => f.paseo.received.size === 1, "host accepted the first submit");
+  await f.waitFor(async () => (await f.state()).jobs[0]?.dispatch === "sent", "job settled after reconciliation");
+  await delay(30);
+  assert.equal(calls, 1);
+  assert.equal(reconciled, 2);
+  assert.equal(f.paseo.uploads.length, 1);
+});
+
+test("G1-R1-21 a restored queued attachment rechecks the receive_media grant", async t => {
+  const f = await setup(t, { capabilities: null });
+  await f.seedJob({
+    id: "om_revoked", chatId: f.binding.chatId, agentId: f.binding.agentId, text: "", createdAt: boundAt,
+    dispatch: "pending", after: null, reply: null, card: null,
+    media: { kind: "image", fileKey: imageKey, fileName: null, appId, binding: f.binding, stage: "queued", path: null, savedAt: null, mimeType: null, upload: null },
+  });
+  f.lark.resource("om_revoked", imageKey, "image", { kind: "bytes", chunks: [PNG] });
+  await f.start();
+  await delay(80);
+  assert.equal(f.lark.mediaRequests.length, 0);
+  assert.equal(f.paseo.uploads.length, 0);
+  assert.equal(f.paseo.received.size, 0);
+});
+
+test("G1-R1-22 an uploaded but unsubmitted attachment past seven days is not submitted", async t => {
+  const f = await setup(t);
+  const files = new MediaFileStore({ root: f.root });
+  const savedAt = "2026-01-01T00:00:00.000Z";
+  const saved = await files.save({ binding: f.binding, jobId: "om_uploaded_expired", extension: "txt", bytes: TEXT, now: savedAt });
+  const old = new Date(Date.parse(savedAt) - DAY);
+  await utimes(join(f.root, saved.path), old, old);
+  await f.seedJob({
+    id: "om_uploaded_expired", chatId: f.binding.chatId, agentId: f.binding.agentId, text: "", createdAt: savedAt,
+    dispatch: "pending", after: null, reply: null, card: null,
+    media: {
+      kind: "file", fileKey: "file_key", fileName: "old.txt", appId, binding: f.binding, stage: "uploaded",
+      path: saved.path, savedAt, mimeType: "text/plain",
+      upload: { id: "uf_old", fileName: "old.txt", mimeType: "text/plain", size: TEXT.length, path: join(f.home, "fixture-ref") },
+    },
+  });
+  f.clock.advance(8 * DAY);
+  await f.start();
+  await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_uploaded_expired:0"), "expired submit settled");
+  assert.equal(f.paseo.received.size, 0);
+  assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_uploaded_expired:0")?.card), /expired/i);
+});
+
+test("G1-R1-23 a live plugin periodically sweeps expired media", async t => {
+  const f = await setup(t);
+  await f.start();
+  const files = new MediaFileStore({ root: f.root });
+  const saved = await files.save({ binding: f.binding, jobId: "om_live_retention", extension: "txt", bytes: TEXT, now: f.clock.now() });
+  await utimes(join(f.root, saved.path), new Date(f.clock.now()), new Date(f.clock.now()));
+  f.clock.advance(8 * DAY);
+  for (let index = 0; index < 40 && await files.exists(saved.path); index++) await delay(10);
+  assert.equal(await files.exists(saved.path), false);
+});
+
+test("G1-R1-15 an oversized inbound image gets a explicit size prompt and no upload", async t => {
+  const f = await setup(t);
+  await f.start();
+  const big = Buffer.alloc(10 * 1024 * 1024 + 1);
+  PNG.forEach((value, index) => { big[index] = value; });
+  f.lark.resource("om_big", imageKey, "image", { kind: "bytes", chunks: [big] });
+  await f.send("image", "om_big", { image_key: imageKey });
+  await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_big:0"), "oversize prompt sent");
+  assert.equal(f.paseo.uploads.length, 0);
+  assert.equal(f.paseo.mediaSends.length, 0);
+  assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_big:0")?.card), /too large/i);
 });

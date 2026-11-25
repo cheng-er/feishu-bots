@@ -889,6 +889,52 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
   }
 
+  /** Sends an image/file message with a final guard at the SDK wire boundary. */
+  async sendMediaMessageGuarded(
+    chatId: string,
+    kind: "image" | "file",
+    key: string,
+    uuid: string,
+    beforePost: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<{ kind: "cancelled_before_post" } | { kind: "not_dispatched"; result: SendResult } | { kind: "dispatched"; result: SendResult }> {
+    const channelSignal = this.#requests.signal;
+    if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+    const now = this.#deps.now ?? Date.now;
+    this.#f7Client ??= this.#deps.createClient(this.#cred, channelSignal, "f7Card");
+    const guarded = F7_GUARDED_CLIENT in this.#f7Client;
+    let wireDispatched = !guarded;
+    const guard = () => {
+      if (channelSignal.aborted || signal?.aborted || !beforePost()) return false;
+      wireDispatched = true;
+      return true;
+    };
+    const data = {
+      receive_id: chatId,
+      msg_type: kind,
+      content: JSON.stringify(kind === "image" ? { image_key: key } : { file_key: key }),
+      uuid,
+      [F7_REQUEST_GUARD]: guard,
+    };
+    try {
+      const { body, headers } = unwrapF7Response(
+        await this.#f7Client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data }),
+      );
+      return { kind: "dispatched", result: classify(body, false, now, undefined, headers) };
+    } catch (error) {
+      if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
+      if (!wireDispatched) {
+        if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+        if (isRecord(error) && F7_TOKEN_RESPONSE in error && isRecord(error[F7_TOKEN_RESPONSE])) {
+          const tokenEnv = error[F7_TOKEN_RESPONSE] as { body: unknown; headers: unknown };
+          return { kind: "not_dispatched", result: classify(tokenEnv.body, true, now, undefined, tokenEnv.headers) };
+        }
+        return { kind: "not_dispatched", result: classifyF7Failure(error, now) };
+      }
+      return { kind: "dispatched", result: classifyF7Failure(error, now) };
+    }
+  }
+
   async createCardEntity(card: object): Promise<EntityResult> {
     const now = this.#deps.now ?? Date.now;
     try {

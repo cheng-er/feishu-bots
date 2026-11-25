@@ -52,7 +52,7 @@ test("G1-03b cleanup removes files at the seven-day boundary and leaves fresh di
   assert.equal(await store.cleanup(now), 0);
 });
 
-test("G1-03c old job entries load with media null and new media entries round-trip", () => {
+test("G1-03c old job entries load without media and new media entries round-trip", () => {
   const legacy = {
     version: 1, seen: [], bindings: [],
     jobs: [{
@@ -61,7 +61,7 @@ test("G1-03c old job entries load with media null and new media entries round-tr
     }],
   };
   const parsed = PluginStateSchema.parse(legacy);
-  assert.equal(parsed.jobs[0].media, null);
+  assert.equal(parsed.jobs[0].media, undefined);
   const media = {
     kind: "image", fileKey: "img_key", fileName: null, appId: "cli_00000000000000a1", binding,
     stage: "saved", path: "media/abc/def.png", savedAt: now, mimeType: "image/png", upload: null,
@@ -90,11 +90,11 @@ test("G1-06c outbound request records replay the settled result after a restart 
   await first.close();
 
   const second = new MediaRequestStore({ root: base });
-  assert.deepEqual(await second.lookup(scope, "a".repeat(64)), { kind: "reuse", state: { status: "confirmed" } });
+  assert.deepEqual(await second.lookup(scope), { status: "confirmed" });
   assert.deepEqual(await second.begin(scope, "b".repeat(64)), { kind: "conflict" });
   await second.close();
   const persisted = JSON.parse(await readFile(join(base, "media", "outbound.json"), "utf8"));
-  assert.equal(persisted.version, 1);
+  assert.equal(persisted.version, 2);
   assert.equal(persisted.records.length, 1);
 });
 

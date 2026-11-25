@@ -9,8 +9,8 @@ import {
 } from "../../shared/g-common.ts";
 import type { Binding } from "../../shared/state.ts";
 import { logDiagnostic } from "../diag/log.ts";
-import type { MediaChannelPort } from "../core/types.ts";
-import type { MediaRequestStore } from "../store/media-files.ts";
+import type { GuardedMediaSend, MediaChannelPort } from "../core/types.ts";
+import type { MediaRequestStore, MediaStoredStage } from "../store/media-files.ts";
 import type { MediaApproval, MediaCapabilitySource } from "./capabilities.ts";
 import { readOutboundFile } from "./file-source.ts";
 import {
@@ -20,6 +20,7 @@ import {
   mediaKindForName,
   mimeTypeForName,
   safeUploadName,
+  validateRelativePath,
 } from "./model.ts";
 
 export type MediaSessionSnapshot =
@@ -37,8 +38,11 @@ export type MediaSessionSnapshot =
 
 export type MediaSendCall = { agentId: string; input: GSendFileInput; signal?: AbortSignal };
 
+export type MediaFailureReason = "too_large" | "invalid_type" | "unsafe_path" | "empty" | "host_failed";
+export type MediaSendResult = GOperationResult & { reason?: MediaFailureReason };
+
 export interface MediaOutbound {
-  send(call: MediaSendCall): Promise<GOperationResult>;
+  send(call: MediaSendCall): Promise<MediaSendResult>;
   authorized(agentId: string): boolean;
 }
 
@@ -49,21 +53,23 @@ export interface MediaOutboundDeps {
   now(): string;
 }
 
+type RejectionCode = Extract<GOperationResult, { status: "rejected" }>["code"];
+
+const sharedInFlight = new WeakMap<MediaRequestStore, Map<string, { fingerprint: string; promise: Promise<MediaSendResult> }>>();
+
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-type RejectionCode = Extract<GOperationResult, { status: "rejected" }>["code"];
-
-function rejected(code: RejectionCode, retryAfterMs: number | null = null): GOperationResult {
-  return { status: "rejected", code, retryAfterMs };
+function rejected(code: RejectionCode, retryAfterMs: number | null = null, reason?: MediaFailureReason): MediaSendResult {
+  return { status: "rejected", code, retryAfterMs, ...(reason ? { reason } : {}) };
 }
 
-function uncertain(): GOperationResult {
+function uncertain(): MediaSendResult {
   return { status: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null };
 }
 
-function confirmed(): GOperationResult {
+function confirmed(): MediaSendResult {
   return { status: "confirmed" };
 }
 
@@ -72,11 +78,34 @@ function sameBinding(first: Binding, second: Binding): boolean {
     first.boundAt === second.boundAt && first.ownerOpenId === second.ownerOpenId;
 }
 
+function terminalResult(state: MediaStoredStage): MediaSendResult | null {
+  switch (state.status) {
+    case "confirmed": return confirmed();
+    case "rejected":
+    case "uncertain":
+    case "queued": return state;
+    case "started":
+    case "uploaded":
+    case "sending": return null;
+  }
+}
+
+function persistable(result: MediaSendResult): GOperationResult {
+  if (result.status === "rejected") {
+    return { status: "rejected", code: result.code, retryAfterMs: result.retryAfterMs };
+  }
+  if (result.status === "uncertain") {
+    return { status: "uncertain", code: result.code, retryAfterMs: result.retryAfterMs };
+  }
+  if (result.status === "queued") return { status: "queued" };
+  return { status: "confirmed" };
+}
+
 // G1 outbound: one approved interactive agent sends one ordinary file below its
-// host-provided cwd to its current binding group. Every external step rechecks
-// the session, app and binding snapshot.
+// host-provided cwd to its current binding group. Same-key calls share one
+// in-flight result; persisted uploaded/sending stages prevent blind restarts.
 export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
-  function sessionFailure(session: MediaSessionSnapshot): GOperationResult | null {
+  function sessionFailure(session: MediaSessionSnapshot): MediaSendResult | null {
     switch (session.kind) {
       case "stopped": return rejected("STOPPED");
       case "not_configured": return rejected("NOT_CONFIGURED");
@@ -91,18 +120,206 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
     return deps.capabilities.approve(binding, session.appId, "send_file");
   }
 
-  async function settle(scope: GRequestScope, fingerprint: string, result: GOperationResult): Promise<GOperationResult> {
+  function invalidate(
+    call: MediaSendCall,
+    pinned: Extract<MediaSessionSnapshot, { kind: "ready" }>,
+    binding: Binding,
+    approval: MediaApproval,
+  ): RejectionCode | null {
+    if (call.signal?.aborted) return "STOPPED";
+    let current: MediaSessionSnapshot;
     try {
-      await deps.requests.settle(scope, fingerprint, result);
+      current = deps.readSession();
+    } catch {
+      return "STOPPED";
+    }
+    if (current.kind === "stopped") return "STOPPED";
+    if (current.kind === "not_configured") return "NOT_CONFIGURED";
+    if (current.kind === "unavailable") return "FEISHU_UNAVAILABLE";
+    if (current.appId !== pinned.appId || current.generation !== pinned.generation || current.source !== pinned.source) {
+      return "STOPPED";
+    }
+    const currentApproval = approvalFor(current, call.agentId);
+    if (!currentApproval || !sameBinding(currentApproval.binding, binding) ||
+        currentApproval.declarationBinding.bindingId !== approval.declarationBinding.bindingId) {
+      return "G_NOT_AUTHORIZED";
+    }
+    return null;
+  }
+
+  async function settle(scope: GRequestScope, fingerprint: string, result: MediaSendResult): Promise<MediaSendResult> {
+    try {
+      const stored = await deps.requests.settle(scope, fingerprint, persistable(result));
+      const terminal = terminalResult(stored);
+      if (terminal) {
+        if (terminal.status === "rejected" && result.status === "rejected" && terminal.code === result.code) {
+          return result;
+        }
+        if (terminal.status !== "rejected" && terminal.status === result.status) return result;
+        return terminal;
+      }
     } catch (error) {
       logDiagnostic(error instanceof Error && "code" in error && error.code === "STORE_CORRUPT" ? "STORE_CORRUPT" : "INTERNAL",
         { operation: "media.settle" });
-      return rejected("INTERNAL");
     }
     return result;
   }
 
-  async function send(call: MediaSendCall): Promise<GOperationResult> {
+  async function execute(
+    call: MediaSendCall,
+    input: GSendFileInput,
+    ready: Extract<MediaSessionSnapshot, { kind: "ready" }>,
+    binding: Binding,
+    approval: MediaApproval,
+    cwd: string,
+    scope: GRequestScope,
+    fingerprint: string,
+  ): Promise<MediaSendResult> {
+    let admission;
+    try {
+      admission = await deps.requests.admit(scope, fingerprint);
+    } catch {
+      return rejected("INTERNAL");
+    }
+    if (admission.kind === "busy") return rejected("G_BUSY");
+    if (admission.kind === "conflict") return rejected("G_REQUEST_CONFLICT");
+
+    let key: string | null = null;
+    if (admission.kind === "reuse") {
+      const terminal = terminalResult(admission.state);
+      if (terminal) return terminal;
+      if (admission.state.status === "sending") {
+        logDiagnostic("SEND_UNCERTAIN", { operation: "media.restart" });
+        return uncertain();
+      }
+      if (admission.state.status === "uploaded") key = admission.state.key;
+    }
+
+    let externalUpload = key !== null;
+    try {
+      if (key === null) {
+        const failure = invalidate(call, ready, binding, approval);
+        if (failure) return settle(scope, fingerprint, rejected(failure));
+        if (!validateRelativePath(input.relativePath).ok) {
+          return settle(scope, fingerprint, rejected("G_INVALID_DATA", null, "unsafe_path"));
+        }
+        const read = await readOutboundFile(cwd, input.relativePath, MEDIA_IMAGE_MAX_BYTES, MEDIA_FILE_MAX_BYTES);
+        if (read.kind === "rejected") {
+          const reason = read.reason === "too_large" ? "too_large"
+            : read.reason === "empty" ? "empty"
+            : read.reason === "invalid_type" ? "invalid_type"
+            : "unsafe_path";
+          return settle(scope, fingerprint, rejected("G_INVALID_DATA", null, reason));
+        }
+        const afterReadFailure = invalidate(call, ready, binding, approval);
+        if (afterReadFailure) return settle(scope, fingerprint, rejected(afterReadFailure));
+        const fileName = safeUploadName(read.fileName, fileExtension(read.fileName) || (read.mediaKind === "image" ? "png" : "bin"));
+        const mimeType = mimeTypeForName(read.fileName);
+        let upload;
+        try {
+          upload = await ready.source.uploadMedia({ kind: read.mediaKind, fileName, bytes: read.bytes }, call.signal);
+        } catch {
+          upload = { kind: "unknown" as const };
+        }
+        if (call.signal?.aborted) return settle(scope, fingerprint, rejected("STOPPED"));
+        if (upload.kind === "rejected") {
+          return settle(scope, fingerprint, rejected("FEISHU_REJECTED", null, "host_failed"));
+        }
+        if (upload.kind === "rate_limited") {
+          return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(upload.retryAfterMs)));
+        }
+        if (upload.kind === "unknown") return settle(scope, fingerprint, uncertain());
+        key = upload.key;
+        externalUpload = true;
+        let marked;
+        try {
+          marked = await deps.requests.markUploaded(scope, fingerprint, key);
+        } catch {
+          return rejected("INTERNAL");
+        }
+        const terminal = terminalResult(marked);
+        if (terminal) return terminal;
+      }
+
+      const uuid = "media:" + sha256(gRequestKey(scope)).slice(0, 40);
+      let sending;
+      try {
+        sending = await deps.requests.markSending(scope, fingerprint, key, uuid);
+      } catch {
+        return rejected("INTERNAL");
+      }
+      const beforeWire = terminalResult(sending.state);
+      if (beforeWire) return beforeWire;
+      if (!sending.claimed) {
+        logDiagnostic("SEND_UNCERTAIN", { operation: "media.claimed" });
+        return uncertain();
+      }
+
+      const guard = () => invalidate(call, ready, binding, approval) === null;
+      if (!guard()) {
+        const failure = invalidate(call, ready, binding, approval);
+        return settle(scope, fingerprint, rejected(failure ?? "STOPPED"));
+      }
+
+      let sent;
+      let wireAttempted = true;
+      if (typeof ready.source.sendMediaMessageGuarded === "function") {
+        let wire: GuardedMediaSend;
+        try {
+          wire = await ready.source.sendMediaMessageGuarded(
+            binding.chatId, mediaKindForName(input.relativePath), key, uuid, guard, call.signal,
+          );
+        } catch {
+          wire = { kind: "dispatched", result: { kind: "unknown" } };
+        }
+        if (wire.kind === "cancelled_before_post") {
+          wireAttempted = false;
+          return settle(scope, fingerprint, rejected("STOPPED"));
+        }
+        if (wire.kind === "not_dispatched") {
+          wireAttempted = false;
+          sent = wire.result;
+        } else {
+          sent = wire.result;
+        }
+      } else {
+        try {
+          sent = await ready.source.sendMediaMessage(
+            binding.chatId, mediaKindForName(input.relativePath), key, uuid, call.signal,
+          );
+        } catch {
+          sent = { kind: "unknown" as const };
+        }
+      }
+      if (!wireAttempted) {
+        if (sent.kind === "rate_limited") {
+          return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
+        }
+        if (sent.kind === "rejected") return settle(scope, fingerprint, rejected("FEISHU_REJECTED"));
+        return settle(scope, fingerprint, rejected("FEISHU_UNAVAILABLE"));
+      }
+      if (call.signal?.aborted) {
+        // The POST may already be in flight; report uncertainty instead of a
+        // definite rejection so the caller checks the group first.
+        return settle(scope, fingerprint, uncertain());
+      }
+      if (sent.kind === "sent" && typeof sent.messageId === "string" && sent.messageId.length > 0) {
+        return settle(scope, fingerprint, confirmed());
+      }
+      if (sent.kind === "rejected") return settle(scope, fingerprint, rejected("FEISHU_REJECTED"));
+      if (sent.kind === "rate_limited") {
+        return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
+      }
+      return settle(scope, fingerprint, uncertain());
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "media.outbound" });
+      return settle(scope, fingerprint, externalUpload ? uncertain() : rejected("INTERNAL"));
+    }
+  }
+
+  const inFlight = sharedInFlight;
+
+  async function send(call: MediaSendCall): Promise<MediaSendResult> {
     if (call.signal?.aborted) return rejected("STOPPED");
     const parsed = GSendFileInputSchema.safeParse(call.input);
     if (!parsed.success) return rejected("G_INVALID_DATA");
@@ -130,115 +347,47 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
     if (call.signal?.aborted) return rejected("STOPPED");
     if (!snapshot || snapshot.archived) return rejected("AGENT_GONE");
     if (!snapshot.cwd) return rejected("AGENT_GONE");
+    const afterSnapshot = invalidate(call, ready, binding, approval);
+    if (afterSnapshot) return rejected(afterSnapshot);
 
     const scope: GRequestScope = {
       appId: ready.appId, agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
       operation: "send_file", requestId: input.requestId,
     };
     const fingerprint = gInputFingerprint("send_file", input, sha256);
+    const key = gRequestKey(scope);
 
-    let admission;
+    let map = inFlight.get(deps.requests);
+    if (!map) {
+      map = new Map();
+      inFlight.set(deps.requests, map);
+    }
+    const existing = map.get(key);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) return rejected("G_REQUEST_CONFLICT");
+      return existing.promise;
+    }
+    const promise = execute(call, input, ready, binding, approval, snapshot.cwd, scope, fingerprint);
+    map.set(key, { fingerprint, promise });
     try {
-      admission = await deps.requests.begin(scope, fingerprint);
-    } catch {
-      return rejected("INTERNAL");
-    }
-    if (admission.kind === "busy") return rejected("G_BUSY");
-    if (admission.kind === "conflict") return rejected("G_REQUEST_CONFLICT");
-    if (admission.kind === "reuse" && admission.state.status !== "started") {
-      return admission.state;
-    }
-
-    const mediaKind = mediaKindForName(input.relativePath);
-    const read = await readOutboundFile(snapshot.cwd, input.relativePath, MEDIA_IMAGE_MAX_BYTES, MEDIA_FILE_MAX_BYTES);
-    if (read.kind === "rejected") {
-      return settle(scope, fingerprint, rejected("G_INVALID_DATA"));
-    }
-    if (read.bytes.byteLength === 0 || read.bytes.byteLength > (mediaKind === "image" ? MEDIA_IMAGE_MAX_BYTES : MEDIA_FILE_MAX_BYTES)) {
-      return settle(scope, fingerprint, rejected("G_INVALID_DATA"));
-    }
-    const fileName = safeUploadName(read.fileName, fileExtension(read.fileName) || (mediaKind === "image" ? "png" : "bin"));
-    const mimeType = mediaKind === "image" ? mimeTypeForName(fileName) : mimeTypeForName(read.fileName);
-
-    let externalStarted = false;
-    try {
-      let upload;
-      try {
-        upload = await ready.source.uploadMedia({ kind: mediaKind, fileName, bytes: read.bytes }, call.signal);
-      } catch {
-        upload = { kind: "unknown" as const };
-      }
-      if (call.signal?.aborted) {
-        return settle(scope, fingerprint, rejected("STOPPED"));
-      }
-      if (upload.kind === "rejected") {
-        return settle(scope, fingerprint, rejected("FEISHU_REJECTED"));
-      }
-      if (upload.kind === "rate_limited") {
-        return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(upload.retryAfterMs)));
-      }
-      if (upload.kind === "unknown") {
-        return settle(scope, fingerprint, uncertain());
-      }
-      externalStarted = true;
-
-      // The binding and session are rechecked with no await before the POST.
-      let current: MediaSessionSnapshot;
-      try {
-        current = deps.readSession();
-      } catch {
-        current = { kind: "stopped" };
-      }
-      if (current.kind !== "ready") {
-        return settle(scope, fingerprint, rejected("STOPPED"));
-      }
-      const currentApproval = approvalFor(current, call.agentId);
-      const bindingChanged = !currentApproval || !sameBinding(currentApproval.binding, binding) ||
-        currentApproval.declarationBinding.bindingId !== approval.declarationBinding.bindingId;
-      if (current.appId !== ready.appId || current.generation !== ready.generation || current.source !== ready.source) {
-        return settle(scope, fingerprint, rejected(bindingChanged ? "G_NOT_AUTHORIZED" : "STOPPED"));
-      }
-      if (bindingChanged) {
-        return settle(scope, fingerprint, rejected("G_NOT_AUTHORIZED"));
-      }
-
-      const uuid = "media:" + sha256(gRequestKey(scope)).slice(0, 40);
-      let sent;
-      try {
-        sent = await current.source.sendMediaMessage(binding.chatId, mediaKind, upload.key, uuid, call.signal);
-      } catch {
-        sent = { kind: "unknown" as const };
-      }
-      if (call.signal?.aborted) {
-        // The POST may already be in flight; report uncertainty instead of a
-        // definite rejection so the caller checks the group first.
-        return settle(scope, fingerprint, uncertain());
-      }
-      if (sent.kind === "sent" && typeof sent.messageId === "string" && sent.messageId.length > 0) {
-        return settle(scope, fingerprint, confirmed());
-      }
-      if (sent.kind === "rejected") {
-        return settle(scope, fingerprint, rejected("FEISHU_REJECTED"));
-      }
-      if (sent.kind === "rate_limited") {
-        return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
-      }
-      return settle(scope, fingerprint, uncertain());
-    } catch {
-      logDiagnostic("INTERNAL", { operation: "media.outbound" });
-      return settle(scope, fingerprint, externalStarted ? uncertain() : rejected("INTERNAL"));
+      return await promise;
+    } finally {
+      if (map.get(key)?.promise === promise) map.delete(key);
     }
   }
 
-  return { send, authorized(agentId: string) {
-    try {
-      const session = deps.readSession();
-      if (session.kind !== "ready") return false;
-      return approvalFor(session, agentId) !== null;
-    } catch {
-      return false;
-    }
-  } };
+  return {
+    send,
+    authorized(agentId: string) {
+      try {
+        const session = deps.readSession();
+        if (session.kind !== "ready") return false;
+        return approvalFor(session, agentId) !== null;
+      } catch {
+        return false;
+      }
+    },
+  };
 }
 
 function sanitizeRetry(value: number | null): number | null {

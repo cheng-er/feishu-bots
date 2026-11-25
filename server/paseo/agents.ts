@@ -109,6 +109,7 @@ export interface AgentPort {
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
   agentInfo(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; cwd: string | null } | null>;
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
+  submitted(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<"found" | "absent" | "unknown">;
   send(
     agentId: string,
     text: string,
@@ -207,10 +208,7 @@ export function createAgentPort(conn: {
     async receiptsSupported() { return conn.receiptsSupported(); },
     async snapshot(id, signal) {
       const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
-      return agent ? {
-        archived: !!agent.archivedAt,
-        busy: !!agent.activeTurn || agent.status === "running",
-      } : null;
+      return agent ? { archived: !!agent.archivedAt, busy: !!agent.activeTurn || agent.status === "running" } : null;
     },
     async agentInfo(id, signal) {
       const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
@@ -218,6 +216,34 @@ export function createAgentPort(conn: {
         archived: !!agent.archivedAt,
         cwd: typeof agent.cwd === "string" && agent.cwd.length > 0 ? agent.cwd : null,
       } : null;
+    },
+    async submitted(id, after, requestKey, signal) {
+      const agent = ref(id);
+      let cursor = after;
+      for (let pages = 0; pages < 20; pages++) {
+        let page;
+        try {
+          page = await within(
+            agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
+            timeout,
+            signal,
+          );
+        } catch {
+          return "unknown";
+        }
+        if (page.epoch !== after.epoch || page.gap || page.reset || page.staleCursor) return "unknown";
+        for (const entry of page.entries) {
+          if (entry.seqStart <= after.seq) continue;
+          const item = entry.item;
+          if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
+            return "found";
+          }
+        }
+        if (!page.hasNewer) return "absent";
+        if (!page.endCursor || page.endCursor.seq <= cursor.seq) return "unknown";
+        cursor = page.endCursor;
+      }
+      return "unknown";
     },
     async tail(id, signal) {
       const page = await within(ref(id).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1 }), timeout, signal);

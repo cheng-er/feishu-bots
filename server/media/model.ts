@@ -101,12 +101,20 @@ export function safeUploadName(name: string | null, extension: string): string {
   return `${safeStem}.${extension}`;
 }
 
-const reservedNames = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const reservedNames = /^(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])$/;
+const superscriptDigits: Record<string, string> = { "\u00b9": "1", "\u00b2": "2", "\u00b3": "3" };
+
+function deviceBaseName(segment: string): string {
+  const dot = segment.indexOf(".");
+  const stem = (dot >= 0 ? segment.slice(0, dot) : segment).replace(/[ .]+$/g, "").toUpperCase();
+  return stem.replace(/[\u00b9\u00b2\u00b3]/g, value => superscriptDigits[value] ?? value);
+}
 
 // G1: only relative paths with ordinary segments are accepted. ADS, device
-// paths and Windows aliases are refused before any filesystem call.
+// paths, Windows aliases and lone surrogates are refused before any filesystem call.
 export function validateRelativePath(path: string): { ok: true; normalized: string } | { ok: false } {
   if (typeof path !== "string" || path.length === 0) return { ok: false };
+  if (!path.isWellFormed()) return { ok: false };
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(path)) return { ok: false };
   if (/^[\\/]/.test(path) || /^[a-zA-Z]:/.test(path)) return { ok: false };
   if (path.startsWith("\\\\") || path.startsWith("//")) return { ok: false };
@@ -115,7 +123,7 @@ export function validateRelativePath(path: string): { ok: true; normalized: stri
     if (segment.length === 0 || segment === "." || segment === "..") return { ok: false };
     if (segment.includes(":")) return { ok: false };
     if (/[. ]$/.test(segment)) return { ok: false };
-    if (reservedNames.test(segment)) return { ok: false };
+    if (reservedNames.test(deviceBaseName(segment))) return { ok: false };
   }
   return { ok: true, normalized: segments.join("/") };
 }
