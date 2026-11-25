@@ -10,6 +10,8 @@ import type { StateStore } from "../store/state-store.ts";
 const MEMBER_RETRY_DELAYS_MS = [0, 1000, 2000] as const;
 const MEMBER_CHECK_DEADLINE_MS = 15_000;
 
+class SkipPersist {}
+
 export type GroupWorkerClock = TimerClock & { now(): string };
 
 export type GroupWorkerPort = Pick<AgentPort, "snapshot"> & { connected?(): boolean };
@@ -74,16 +76,18 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
     if (!isContextValid(ctx)) return;
     try {
       await ctx.store.update(draft => {
-        if (!isContextValid(ctx)) return;
+        if (!isContextValid(ctx)) throw new SkipPersist();
         const change = markGroupCreationForReview(
           draft,
           { operationId: ctx.operationId, revision: ctx.revision },
           code,
           deps.clock.now(),
         );
-        if (change.kind === "updated") Object.assign(draft, change.state);
+        if (change.kind !== "updated") throw new SkipPersist();
+        Object.assign(draft, change.state);
       });
     } catch (error) {
+      if (error instanceof SkipPersist) return;
       reportStoreFailure(ctx, error, "f6.markReview");
     }
   }
@@ -116,7 +120,7 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
       let nextOp: GroupCreation | null = null;
       try {
         await ctx.store.update(draft => {
-          if (!isContextValid(ctx)) return;
+          if (!isContextValid(ctx)) throw new SkipPersist();
           const now = deps.clock.now();
           const change = applyGroupCreateResult(
             draft,
@@ -151,12 +155,16 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
               const list = [...draft.groupCreations];
               list[index] = updated;
               draft.groupCreations = list;
+              return;
             }
           }
+          throw new SkipPersist();
         });
       } catch (error) {
-        reportStoreFailure(ctx, error, "f6.saveChat");
-        return;
+        if (!(error instanceof SkipPersist)) {
+          reportStoreFailure(ctx, error, "f6.saveChat");
+          return;
+        }
       }
 
       if (!nextOp) return;
@@ -168,99 +176,86 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
     if (op.state !== "checking_member" || op.chatId === null) return;
     if (!isContextValid(ctx)) return;
 
-    const deadlineAbort = new AbortController();
-    let deadlineTimer: unknown | undefined = deps.clock.setTimeout(() => {
-      deadlineTimer = undefined;
-      deadlineAbort.abort();
-    }, MEMBER_CHECK_DEADLINE_MS);
+    const baseSignal = AbortSignal.any([ctx.sessionSignal, ctx.workerAbort.signal]);
 
-    function clearDeadline() {
-      if (deadlineTimer !== undefined) {
-        deps.clock.clearTimeout(deadlineTimer);
-        deadlineTimer = undefined;
+    if (options?.checkAgentFirst) {
+      const availability = await checkAgentSnapshot(ctx, op.agentId, baseSignal);
+      if (availability === "aborted") return;
+      if (availability !== "ok") {
+        await markReview(ctx, availability === "gone" ? "AGENT_GONE" : "PASEO_UNAVAILABLE");
+        return;
       }
     }
 
-    ctx.sessionSignal.addEventListener("abort", clearDeadline, { once: true });
-    ctx.workerAbort.signal.addEventListener("abort", clearDeadline, { once: true });
-    const checkSignal = AbortSignal.any([ctx.sessionSignal, ctx.workerAbort.signal, deadlineAbort.signal]);
-
-    try {
-      if (options?.checkAgentFirst) {
-        const availability = await checkAgentSnapshot(ctx, op.agentId, checkSignal);
-        if (availability === "aborted") {
-          if (isContextValid(ctx) && deadlineAbort.signal.aborted) {
-            await markReview(ctx, "PASEO_UNAVAILABLE");
-          }
-          return;
-        }
-        if (availability !== "ok") {
-          await markReview(ctx, availability === "gone" ? "AGENT_GONE" : "PASEO_UNAVAILABLE");
-          return;
-        }
-      }
-
-      let lastResult: ChatHasMemberResult = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
-      for (let attempt = 0; attempt < MEMBER_RETRY_DELAYS_MS.length; attempt++) {
-        if (attempt > 0) {
-          try {
-            await wait(MEMBER_RETRY_DELAYS_MS[attempt], checkSignal, deps.clock);
-          } catch {
-            if (!isContextValid(ctx)) return;
-            lastResult = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
-            break;
-          }
-        }
-        if (!isContextValid(ctx)) return;
-        if (deadlineAbort.signal.aborted) {
+    let lastResult: ChatHasMemberResult = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+    for (let attempt = 0; attempt < MEMBER_RETRY_DELAYS_MS.length; attempt++) {
+      if (attempt > 0) {
+        try {
+          await wait(MEMBER_RETRY_DELAYS_MS[attempt], baseSignal, deps.clock);
+        } catch {
+          if (!isContextValid(ctx)) return;
           lastResult = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
           break;
         }
-        let result: ChatHasMemberResult;
-        try {
-          result = await ctx.channel.chatHasMember(op.chatId, op.openId, checkSignal);
-        } catch {
-          if (!isContextValid(ctx)) return;
-          result = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
-        }
-        if (!isContextValid(ctx)) return;
-        lastResult = result;
-        if (result.kind !== "absent") break;
       }
-
-      if (lastResult.kind === "present") {
-        const availability = await checkAgentSnapshot(ctx, op.agentId, checkSignal);
-        if (availability === "aborted") {
-          if (isContextValid(ctx) && deadlineAbort.signal.aborted) {
-            await markReview(ctx, "PASEO_UNAVAILABLE");
-          }
-          return;
-        }
-        if (availability !== "ok") {
-          await markReview(ctx, availability === "gone" ? "AGENT_GONE" : "PASEO_UNAVAILABLE");
-          return;
-        }
-      }
-
       if (!isContextValid(ctx)) return;
+
+      const roundAbort = new AbortController();
+      let roundTimer: unknown | undefined = deps.clock.setTimeout(() => {
+        roundTimer = undefined;
+        roundAbort.abort();
+      }, MEMBER_CHECK_DEADLINE_MS);
+      const clearRoundTimer = () => {
+        if (roundTimer !== undefined) {
+          deps.clock.clearTimeout(roundTimer);
+          roundTimer = undefined;
+        }
+      };
+      ctx.sessionSignal.addEventListener("abort", clearRoundTimer, { once: true });
+      ctx.workerAbort.signal.addEventListener("abort", clearRoundTimer, { once: true });
+      const roundSignal = AbortSignal.any([ctx.sessionSignal, ctx.workerAbort.signal, roundAbort.signal]);
+
+      let result: ChatHasMemberResult;
       try {
-        await ctx.store.update(draft => {
-          if (!isContextValid(ctx)) return;
-          const change = applyGroupMemberResult(
-            draft,
-            { operationId: ctx.operationId, revision: ctx.revision },
-            lastResult,
-            deps.clock.now(),
-          );
-          if (change.kind === "updated") Object.assign(draft, change.state);
-        });
-      } catch (error) {
-        reportStoreFailure(ctx, error, "f6.commitMember");
+        result = await ctx.channel.chatHasMember(op.chatId, op.openId, roundSignal);
+      } catch {
+        if (!isContextValid(ctx)) return;
+        result = { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+      } finally {
+        clearRoundTimer();
+        ctx.sessionSignal.removeEventListener("abort", clearRoundTimer);
+        ctx.workerAbort.signal.removeEventListener("abort", clearRoundTimer);
       }
-    } finally {
-      clearDeadline();
-      ctx.sessionSignal.removeEventListener("abort", clearDeadline);
-      ctx.workerAbort.signal.removeEventListener("abort", clearDeadline);
+      if (!isContextValid(ctx)) return;
+      lastResult = result;
+      if (result.kind !== "absent") break;
+    }
+
+    if (lastResult.kind === "present") {
+      const availability = await checkAgentSnapshot(ctx, op.agentId, baseSignal);
+      if (availability === "aborted") return;
+      if (availability !== "ok") {
+        await markReview(ctx, availability === "gone" ? "AGENT_GONE" : "PASEO_UNAVAILABLE");
+        return;
+      }
+    }
+
+    if (!isContextValid(ctx)) return;
+    try {
+      await ctx.store.update(draft => {
+        if (!isContextValid(ctx)) throw new SkipPersist();
+        const change = applyGroupMemberResult(
+          draft,
+          { operationId: ctx.operationId, revision: ctx.revision },
+          lastResult,
+          deps.clock.now(),
+        );
+        if (change.kind !== "updated") throw new SkipPersist();
+        Object.assign(draft, change.state);
+      });
+    } catch (error) {
+      if (error instanceof SkipPersist) return;
+      reportStoreFailure(ctx, error, "f6.commitMember");
     }
   }
 

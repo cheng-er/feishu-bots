@@ -113,6 +113,38 @@ export function createF6Controller(deps: F6ControllerDeps) {
     return session;
   }
 
+  function assertSessionFeishuReady(store: StateStore, appId: string) {
+    if (deps.isStopping() || !deps.isLive() || currentStore !== store || currentAppId !== appId || !liveSession) {
+      throw new UserFacingError("STOPPED");
+    }
+    const state = deps.runtimeState();
+    if (state !== "running") {
+      if (state === "starting" && deps.hasChannel()) throw new UserFacingError("FEISHU_UNAVAILABLE");
+      throw new UserFacingError(state === "not_configured" ? "NOT_CONFIGURED" : deps.runtimeCode() ?? "STOPPED");
+    }
+  }
+
+  function assertSessionActionReady(session: LiveSession) {
+    if (
+      deps.isStopping()
+      || !deps.isLive()
+      || deps.generation() !== session.generation
+      || currentStore !== session.store
+      || currentAppId !== session.appId
+      || liveSession !== session
+    ) {
+      throw new UserFacingError("STOPPED");
+    }
+    const state = deps.runtimeState();
+    if (state !== "running") {
+      if (state === "starting" && deps.hasChannel()) throw new UserFacingError("FEISHU_UNAVAILABLE");
+      throw new UserFacingError(state === "not_configured" ? "NOT_CONFIGURED" : deps.runtimeCode() ?? "STOPPED");
+    }
+    if (session.port.connected?.() === false) {
+      throw new UserFacingError("PASEO_UNAVAILABLE");
+    }
+  }
+
   function canRetryNow(): boolean {
     if (deps.isStopping() || storeError !== null || !deps.isLoaded() || !synced) return false;
     if (deps.runtimeState() !== "running" || !deps.isLive() || !liveSession || currentAppId === null) return false;
@@ -271,9 +303,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
       const { store, appId } = requireFeishuReady();
       const generated = generateIdentityCode(appId);
       const saved = await store.update(draft => {
-        if (deps.isStopping() || currentStore !== store || currentAppId !== appId) {
-          throw new UserFacingError("STOPPED");
-        }
+        assertSessionFeishuReady(store, appId);
         const now = deps.clock.now();
         const base = !hasF6Data(draft) ? syncIdentityApp(draft, appId) : draft;
         Object.assign(draft, issueIdentityChallenge(base, appId, { id: generated.id, codeHash: generated.codeHash }, now));
@@ -302,15 +332,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
       let savedState: PluginState;
       try {
         savedState = await session.store.update(draft => {
-          if (
-            deps.isStopping()
-            || !deps.isLive()
-            || deps.generation() !== session.generation
-            || currentStore !== session.store
-            || currentAppId !== session.appId
-          ) {
-            throw new UserFacingError("STOPPED");
-          }
+          assertSessionActionReady(session);
           const base = !hasF6Data(draft) ? syncIdentityApp(draft, session.appId) : draft;
           const change = startGroupCreation(base, {
             appId: session.appId,
@@ -373,15 +395,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
       let savedState: PluginState;
       try {
         savedState = await session.store.update(draft => {
-          if (
-            deps.isStopping()
-            || !deps.isLive()
-            || deps.generation() !== session.generation
-            || currentStore !== session.store
-            || currentAppId !== session.appId
-          ) {
-            throw new UserFacingError("STOPPED");
-          }
+          assertSessionActionReady(session);
           const change = retryGroupCreation(draft, input, deps.clock.now());
           if (change.kind === "rejected") throw new UserFacingError(change.code);
           if (change.kind === "existing") throw new ReadOnlyOutcome(change.operation);

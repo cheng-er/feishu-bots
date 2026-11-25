@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,6 +9,8 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { createRuntime } from "../../server/runtime.ts";
+import { createGroupWorker } from "../../server/f6/worker.ts";
+import type { GroupCreatePort } from "../../server/core/types.ts";
 import * as rpcRegister from "../../server/rpc/register.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
@@ -66,6 +69,7 @@ type SetupOptions = {
   autoReady?: boolean;
   deferStart?: boolean;
   seed?: (draft: PluginState, now: string) => void | Promise<void>;
+  onBeforeWsStart?: () => void | Promise<void>;
 };
 
 async function setup(t: TestContext, opts: SetupOptions = {}) {
@@ -75,7 +79,24 @@ async function setup(t: TestContext, opts: SetupOptions = {}) {
   const lark = new FakeLarkHttp();
   if (opts.autoReady !== undefined) lark.autoReady = opts.autoReady;
   const baseFeishu = await lark.install(t);
-  const feishu = { ...baseFeishu, now: () => Date.parse(clock.now()) };
+  const feishu = {
+    ...baseFeishu,
+    now: () => Date.parse(clock.now()),
+    ...(opts.onBeforeWsStart
+      ? {
+          createWSClient: (wsOpts: Parameters<typeof baseFeishu.createWSClient>[0]) => {
+            const client = baseFeishu.createWSClient(wsOpts);
+            return {
+              ...client,
+              start: async (startOpts: Parameters<typeof client.start>[0]) => {
+                await opts.onBeforeWsStart!();
+                return client.start(startOpts);
+              },
+            };
+          },
+        }
+      : {}),
+  };
   const settings = new FakeSettings("en");
 
   const appId = opts.appId === undefined ? APP_A : opts.appId;
@@ -466,7 +487,7 @@ test("F6d-04 retries absent member at +1s/+2s, handles 15s deadline, and keeps e
     assert.equal((await f.rpc("f6.get")).operations[0].retryMode, "check_member");
   });
 
-  await t.test("member check honors 15s total deadline on injected clock", async st => {
+  await t.test("member check honors 15s per-round deadline on injected clock", async st => {
     const f = await setup(st);
     await f.verifyIdentity();
     f.lark.createChatResults.push({ body: { code: 0, data: { chat_id: "oc_mem_deadline", external: false } } });
@@ -538,21 +559,33 @@ test("F6d-05 recovers remaining creating record on restart to needs_reconciliati
   assert.equal(read.operations[0].chatId, null);
 });
 
-test("F6d-06 uncertain POST enters review and manual same_request retry reuses original uuid and binds", async t => {
+test("F6d-06 uncertain transport timeout preserves UUID-keyed group and manual same_request replay binds it", async t => {
   const f = await setup(t);
   f.paseo.agentTitles.set("agent-6", "Replay Title");
   await f.verifyIdentity();
 
-  f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "creating in progress" } });
+  const chatsByUuid = new Map<string, string>();
+  let attempt = 0;
+  f.lark.createChat = async req => {
+    const uuid = String(req.params?.uuid ?? "");
+    attempt++;
+    if (attempt === 1) {
+      chatsByUuid.set(uuid, "oc_deduped_orig");
+      throw Object.assign(Error("socket timeout"), { code: "ETIMEDOUT" });
+    }
+    const existing = chatsByUuid.get(uuid);
+    assert.ok(existing, "same_request replay must carry the original uuid");
+    return { body: { code: 0, data: { chat_id: existing, external: false } } };
+  };
   const created = await f.rpc("f6.create", { agentId: "agent-6", previousOperationId: null });
   assert.equal(created.ok, true);
 
-  await f.until(async () => (await f.saved()).groupCreations[0]?.state === "needs_reconciliation", "232068 enters review");
+  await f.until(async () => (await f.saved()).groupCreations[0]?.state === "needs_reconciliation", "timeout enters review");
   const review = (await f.rpc("f6.get")).operations[0];
   assert.equal(review.code, "F6_CREATE_UNCERTAIN");
   assert.equal(review.retryMode, "same_request");
+  assert.equal(review.chatId, null);
 
-  f.lark.createChatResults.push({ body: { code: 0, data: { chat_id: "oc_deduped_orig", external: false } } });
   f.lark.memberResults.push({ body: { code: 0, data: { items: [{ member_id: OWNER_OPEN_ID }], has_more: false } } });
 
   const retried = await f.rpc("f6.retry", { operationId: review.id, revision: review.revision });
@@ -563,6 +596,7 @@ test("F6d-06 uncertain POST enters review and manual same_request retry reuses o
   assert.equal(f.lark.createdChats.length, 2);
   assert.equal(f.lark.createdChats[1].params.uuid, created.operation.id);
   assert.deepEqual(f.lark.createdChats[1].data, f.lark.createdChats[0].data);
+  assert.equal((await f.saved()).bindings[0]?.chatId, "oc_deduped_orig");
 
   // Stale revision on f6.retry returns latest operation without sending Feishu HTTP.
   const stale = await f.rpc("f6.retry", { operationId: review.id, revision: 1 });
@@ -697,31 +731,60 @@ test("F6d-09 deduplicates concurrent double-click f6.create RPCs into one operat
   assert.equal((await f.saved()).groupCreations.length, 1);
 });
 
-test("F6d-10 enforces single in-flight per app across two settings windows", async t => {
-  const f = await setup(t);
-  await f.verifyIdentity();
+test("F6d-10 enforces single in-flight per app across two concurrent agents and windows", async t => {
+  await t.test("concurrent f6.create for two different agents yields one active op and one F6_ACTIVE", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
 
-  const postGate = Promise.withResolvers<void>();
-  f.lark.createChat = async () => {
-    await postGate.promise;
-    return { body: { code: 0, data: { chat_id: "oc_win", external: false } } };
-  };
-  f.lark.memberResults.push({ body: { code: 0, data: { items: [{ member_id: OWNER_OPEN_ID }], has_more: false } } });
+    const postGate = Promise.withResolvers<void>();
+    f.lark.createChat = async () => {
+      await postGate.promise;
+      return { body: { code: 0, data: { chat_id: "oc_win_diff", external: false } } };
+    };
+    f.lark.memberResults.push({ body: { code: 0, data: { items: [{ member_id: OWNER_OPEN_ID }], has_more: false } } });
 
-  const [win1Same, win2Same] = await Promise.all([
-    f.rpc("f6.create", { agentId: "agent-10a", previousOperationId: null }),
-    f.rpc("f6.create", { agentId: "agent-10a", previousOperationId: null }),
-  ]);
-  assert.equal(win1Same.ok, true);
-  assert.equal(win2Same.ok, true);
-  assert.equal(win1Same.operation.id, win2Same.operation.id);
+    const [resX, resY] = await Promise.all([
+      f.rpc("f6.create", { agentId: "agent-10x", previousOperationId: null }),
+      f.rpc("f6.create", { agentId: "agent-10y", previousOperationId: null }),
+    ]);
+    const accepted = [resX, resY].filter(res => res.ok);
+    const rejected = [resX, resY].filter(res => !res.ok);
+    assert.equal(accepted.length, 1);
+    assert.equal(accepted[0].operation.state, "creating");
+    assert.deepEqual(rejected, [{ ok: false, code: "F6_ACTIVE" }]);
+    assert.equal((await f.saved()).groupCreations.length, 1);
 
-  const win2Other = await f.rpc("f6.create", { agentId: "agent-10b", previousOperationId: null });
-  assert.deepEqual(win2Other, { ok: false, code: "F6_ACTIVE" });
+    postGate.resolve();
+    await f.until(async () => (await f.saved()).groupCreations[0]?.state === "bound", "winner binds");
+    assert.equal(f.lark.createdChats.length, 1);
+  });
 
-  postGate.resolve();
-  await f.until(async () => (await f.saved()).groupCreations[0]?.state === "bound", "first window completes");
-  assert.equal(f.lark.createdChats.length, 1);
+  await t.test("concurrent same-agent create dedupes and blocks sequential other agent", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+
+    const postGate = Promise.withResolvers<void>();
+    f.lark.createChat = async () => {
+      await postGate.promise;
+      return { body: { code: 0, data: { chat_id: "oc_win", external: false } } };
+    };
+    f.lark.memberResults.push({ body: { code: 0, data: { items: [{ member_id: OWNER_OPEN_ID }], has_more: false } } });
+
+    const [win1Same, win2Same] = await Promise.all([
+      f.rpc("f6.create", { agentId: "agent-10a", previousOperationId: null }),
+      f.rpc("f6.create", { agentId: "agent-10a", previousOperationId: null }),
+    ]);
+    assert.equal(win1Same.ok, true);
+    assert.equal(win2Same.ok, true);
+    assert.equal(win1Same.operation.id, win2Same.operation.id);
+
+    const win2Other = await f.rpc("f6.create", { agentId: "agent-10b", previousOperationId: null });
+    assert.deepEqual(win2Other, { ok: false, code: "F6_ACTIVE" });
+
+    postGate.resolve();
+    await f.until(async () => (await f.saved()).groupCreations[0]?.state === "bound", "first window completes");
+    assert.equal(f.lark.createdChats.length, 1);
+  });
 });
 
 test("F6d-11 enforces mutual exclusion with F1 pairing and records F1-verified identity", async t => {
@@ -915,12 +978,14 @@ test("F6d-14 bot_removed moves known-chat in-flight op to review and fences late
   assert.equal(after.groupCreations[0].revision, revisionAfterRemove);
 });
 
-test("F6d-15 ignores late createChat response after credential switch without side effects", async t => {
+test("F6d-15 aborts request signal on switch and ignores late createChat response without side effects", async t => {
   const f = await setup(t);
   await f.verifyIdentity();
 
   const postGate = Promise.withResolvers<void>();
-  f.lark.createChat = async () => {
+  let postSignal: AbortSignal | undefined;
+  f.lark.createChat = async req => {
+    postSignal = req.signal;
     await postGate.promise;
     // Deliberately resolve even after abort to verify session/appId/store guards.
     return { body: { code: 0, data: { chat_id: "oc_late_app_a", external: false } } };
@@ -932,6 +997,8 @@ test("F6d-15 ignores late createChat response after credential switch without si
   const switched = await f.rpc("credentials.save", { appId: APP_B, appSecret: "secret-app-b" });
   assert.equal(switched.ok, true);
   await f.until(() => f.runtime.status().state === "running", "App B running");
+  assert.ok(postSignal, "createChat must receive request signal");
+  assert.equal(postSignal.aborted, true, "credential switch must abort in-flight request signal before response");
 
   postGate.resolve();
   await tick();
@@ -1303,4 +1370,767 @@ test("F6d-22 runtime.stop cancels hung POST, retry timers, and 15s member deadli
       assert.deepEqual(process.getActiveResourcesInfo().sort(), before);
     });
   }
+});
+
+test("F6d-23 stops old session before persisting new or cleared credentials (I1)", async t => {
+  await t.test("credentials.save rejects f6.create and f6.identity.start once App B is published during save", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+
+    const target = join(f.root, "secrets", "app.json");
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      await realRename(src, dst);
+      if (dst === target) {
+        parked.resolve();
+        await release.promise;
+      }
+    });
+    syncBuiltinESMExports();
+
+    const switching = f.rpc("credentials.save", { appId: APP_B, appSecret: "secret-b" });
+    let createRes: { ok: boolean; code?: string };
+    let identRes: { ok: boolean; code?: string };
+    let diskAppIdDuringSwitch = "";
+    try {
+      await parked.promise;
+      diskAppIdDuringSwitch = JSON.parse(await readFile(target, "utf8")).appId;
+      f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+      createRes = await f.rpc("f6.create", { agentId: "agent-23-save", previousOperationId: null });
+      if (createRes.ok) await f.until(() => f.lark.createdChats.length === 1, "App A POST while App B published");
+      identRes = await f.rpc("f6.identity.start");
+    } finally {
+      release.resolve();
+      try {
+        await switching;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    assert.equal(diskAppIdDuringSwitch, APP_B);
+    assert.deepEqual(
+      {
+        createOk: createRes!.ok,
+        createCode: createRes!.code ?? null,
+        identOk: identRes!.ok,
+        identCode: identRes!.code ?? null,
+        posts: f.lark.createdChats.length,
+      },
+      {
+        createOk: false,
+        createCode: "STOPPED",
+        identOk: false,
+        identCode: "STOPPED",
+        posts: 0,
+      },
+    );
+    await f.until(() => f.runtime.status().state === "running", "App B running");
+  });
+
+  await t.test("credentials.save rejects f6.retry once App B is published during save", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+    f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+    await f.rpc("f6.create", { agentId: "agent-23-retry", previousOperationId: null });
+    await f.until(async () => (await f.saved()).groupCreations[0]?.state === "needs_reconciliation", "in review");
+    const review = (await f.rpc("f6.get")).operations[0];
+    const postsBefore = f.lark.createdChats.length;
+
+    const target = join(f.root, "secrets", "app.json");
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      await realRename(src, dst);
+      if (dst === target) {
+        parked.resolve();
+        await release.promise;
+      }
+    });
+    syncBuiltinESMExports();
+
+    const switching = f.rpc("credentials.save", { appId: APP_B, appSecret: "secret-b" });
+    let retryRes: { ok: boolean; code?: string };
+    try {
+      await parked.promise;
+      f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+      retryRes = await f.rpc("f6.retry", { operationId: review.id, revision: review.revision });
+      if (retryRes.ok) await f.until(() => f.lark.createdChats.length > postsBefore, "retry POST during switch");
+    } finally {
+      release.resolve();
+      try {
+        await switching;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    assert.deepEqual(
+      { retryOk: retryRes!.ok, retryCode: retryRes!.code ?? null, newPosts: f.lark.createdChats.length - postsBefore },
+      { retryOk: false, retryCode: "STOPPED", newPosts: 0 },
+    );
+    await f.until(() => f.runtime.status().state === "running", "App B running");
+  });
+
+  await t.test("credentials.clear stops old session before deleting secrets/app.json", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+
+    const target = join(f.root, "secrets", "app.json");
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const realUnlink = fs.unlink.bind(fs);
+    const unlinkSpy = st.mock.method(fs, "unlink", async (path: string) => {
+      if (String(path) === target) {
+        parked.resolve();
+        await release.promise;
+      }
+      return realUnlink(path);
+    });
+    syncBuiltinESMExports();
+
+    const clearing = f.rpc("credentials.clear");
+    let createRes: { ok: boolean; code?: string };
+    let identRes: { ok: boolean; code?: string };
+    try {
+      await parked.promise;
+      createRes = await f.rpc("f6.create", { agentId: "agent-23-clear", previousOperationId: null });
+      identRes = await f.rpc("f6.identity.start");
+    } finally {
+      release.resolve();
+      try {
+        await clearing;
+      } finally {
+        unlinkSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    assert.deepEqual(createRes!, { ok: false, code: "STOPPED" });
+    assert.deepEqual(identRes!, { ok: false, code: "STOPPED" });
+    assert.equal(f.lark.createdChats.length, 0);
+    await f.until(() => f.runtime.status().state === "not_configured", "cleared");
+  });
+});
+
+test("F6d-24 re-checks connection readiness inside WriteChain admission transactions (I2)", async t => {
+  await t.test("queued f6.create rejected with FEISHU_UNAVAILABLE when socket drops during WriteChain", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let paused = false;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (!paused && dst === f.file) {
+        paused = true;
+        parked.resolve();
+        await release.promise;
+      }
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    const earlier = f.rpc("f6.identity.start");
+    let admission: Promise<{ ok: boolean; code?: string }>;
+    try {
+      await parked.promise;
+      f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+      admission = f.rpc("f6.create", { agentId: "agent-24a", previousOperationId: null });
+      await delay(25);
+      f.lark.sockets[0].onReconnecting?.();
+      assert.equal(f.runtime.status().state, "starting");
+    } finally {
+      release.resolve();
+      try {
+        await earlier;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    const res = await admission!;
+    if (res.ok) await f.until(() => f.lark.createdChats.length === 1, "POST after disconnect");
+    assert.deepEqual(
+      { ok: res.ok, code: res.code ?? null, posts: f.lark.createdChats.length },
+      { ok: false, code: "FEISHU_UNAVAILABLE", posts: 0 },
+    );
+    assert.equal((await f.saved()).groupCreations.length, 0);
+  });
+
+  await t.test("queued f6.retry rejected with FEISHU_UNAVAILABLE when socket drops during WriteChain", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+    f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+    await f.rpc("f6.create", { agentId: "agent-24b", previousOperationId: null });
+    await f.until(async () => (await f.saved()).groupCreations[0]?.state === "needs_reconciliation", "in review");
+    const review = (await f.rpc("f6.get")).operations[0];
+    const postsBefore = f.lark.createdChats.length;
+    const revBefore = review.revision;
+
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let paused = false;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (!paused && dst === f.file) {
+        paused = true;
+        parked.resolve();
+        await release.promise;
+      }
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    const earlier = f.rpc("f6.identity.start");
+    let admission: Promise<{ ok: boolean; code?: string }>;
+    try {
+      await parked.promise;
+      f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+      admission = f.rpc("f6.retry", { operationId: review.id, revision: review.revision });
+      await delay(25);
+      f.lark.sockets[0].onReconnecting?.();
+      assert.equal(f.runtime.status().state, "starting");
+    } finally {
+      release.resolve();
+      try {
+        await earlier;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    const res = await admission!;
+    if (res.ok) await f.until(() => f.lark.createdChats.length > postsBefore, "retry POST after disconnect");
+    assert.deepEqual(
+      { ok: res.ok, code: res.code ?? null, newPosts: f.lark.createdChats.length - postsBefore },
+      { ok: false, code: "FEISHU_UNAVAILABLE", newPosts: 0 },
+    );
+    const after = (await f.saved()).groupCreations[0];
+    assert.equal(after.state, "needs_reconciliation");
+    assert.equal(after.revision, revBefore);
+  });
+
+  await t.test("queued f6.identity.start rejected with FEISHU_UNAVAILABLE when socket drops during WriteChain", async st => {
+    const f = await setup(st);
+
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let paused = false;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (!paused && dst === f.file) {
+        paused = true;
+        parked.resolve();
+        await release.promise;
+      }
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    const first = f.rpc("f6.identity.start");
+    let second: Promise<{ ok: boolean; code?: string }>;
+    try {
+      await parked.promise;
+      second = f.rpc("f6.identity.start");
+      await delay(25);
+      f.lark.sockets[0].onReconnecting?.();
+      assert.equal(f.runtime.status().state, "starting");
+    } finally {
+      release.resolve();
+      try {
+        await first;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    const firstRes = await first;
+    const secondRes = await second!;
+    assert.equal(firstRes.ok, true);
+    assert.deepEqual(secondRes, { ok: false, code: "FEISHU_UNAVAILABLE" });
+    assert.equal((await f.saved()).feishuIdentityChallenge?.id, firstRes.challengeId);
+  });
+
+  await t.test("queued f6.create rejected with PASEO_UNAVAILABLE when Paseo disconnects during WriteChain", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let paused = false;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (!paused && dst === f.file) {
+        paused = true;
+        parked.resolve();
+        await release.promise;
+      }
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    const earlier = f.rpc("f6.identity.start");
+    let admission: Promise<{ ok: boolean; code?: string }>;
+    try {
+      await parked.promise;
+      f.lark.createChatResults.push({ status: 400, body: { code: 232068, msg: "unknown" } });
+      admission = f.rpc("f6.create", { agentId: "agent-24d", previousOperationId: null });
+      await delay(25);
+      f.paseo.online = false;
+    } finally {
+      release.resolve();
+      try {
+        await earlier;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    const res = await admission!;
+    if (res.ok) await f.until(() => f.lark.createdChats.length === 1, "POST after Paseo disconnect");
+    assert.deepEqual(
+      { ok: res.ok, code: res.code ?? null, posts: f.lark.createdChats.length },
+      { ok: false, code: "PASEO_UNAVAILABLE", posts: 0 },
+    );
+    assert.equal((await f.saved()).groupCreations.length, 0);
+  });
+});
+
+test("F6d-25 syncs non-empty F6 app mismatch before opening WS intake or publishing f6.get while leaving empty state untouched (I3)", async t => {
+  await t.test("empty F6 state does not write f6AppId on cold start", async st => {
+    const f = await setup(st, { appId: APP_A, deferStart: true, seed: () => {} });
+    const rawBefore = await readFile(f.file, "utf8");
+    await f.runtime.start();
+    await f.until(() => f.runtime.status().state === "running", "running");
+    assert.equal(await readFile(f.file, "utf8"), rawBefore);
+    assert.equal((await f.saved()).f6AppId, null);
+  });
+
+  await t.test("non-empty F6 data with mismatched f6AppId syncs before WS reception and before f6.get snapshot", async st => {
+    let wsStartCount = 0;
+    let diskBeforeWsStart: PluginState | null = null;
+    let lookupsBeforeWsStart = -1;
+    let getWhileSyncing: { ok: boolean; code?: string } | null = null;
+    const oldChallengeId = randomUUID();
+    const oldOpId = randomUUID();
+
+    const f = await setup(st, {
+      appId: APP_B,
+      deferStart: true,
+      seed(draft, now) {
+        draft.f6AppId = APP_A;
+        draft.verifiedFeishuIdentity = { appId: APP_A, openId: OWNER_OPEN_ID, verifiedAt: now };
+        draft.feishuIdentityChallenge = {
+          id: oldChallengeId,
+          appId: APP_A,
+          codeHash: "a".repeat(64),
+          createdAt: now,
+          expiresAt: new Date(Date.parse(now) + 600_000).toISOString(),
+        };
+        draft.groupCreations.push({
+          id: oldOpId,
+          uuid: oldOpId,
+          appId: APP_A,
+          agentId: "agent-25-old",
+          openId: OWNER_OPEN_ID,
+          name: "Old App Op",
+          chatId: "oc_old_app",
+          external: false,
+          state: "checking_member",
+          code: null,
+          createdAt: now,
+          updatedAt: now,
+          revision: 2,
+          createAttempts: 1,
+          retryNotBefore: null,
+        });
+      },
+      async onBeforeWsStart() {
+        wsStartCount++;
+        diskBeforeWsStart = PluginStateSchema.parse(JSON.parse(await readFile(f.file, "utf8")));
+        lookupsBeforeWsStart = f.lark.memberLookups.length;
+      },
+    });
+
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let paused = false;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (!paused && dst === f.file) {
+        paused = true;
+        parked.resolve();
+        await release.promise;
+      }
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    const starting = f.runtime.start();
+    try {
+      await parked.promise;
+      assert.equal(wsStartCount, 0, "WS must not start before startup F6 sync completes");
+      getWhileSyncing = await f.rpc("f6.get");
+    } finally {
+      release.resolve();
+      try {
+        await starting;
+      } finally {
+        renameSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    await f.until(() => f.runtime.status().state === "running", "running");
+    assert.deepEqual(getWhileSyncing, { ok: false, code: "STOPPED" });
+    assert.equal(wsStartCount, 1);
+    assert.ok(diskBeforeWsStart);
+    assert.equal(diskBeforeWsStart.f6AppId, APP_B);
+    assert.equal(diskBeforeWsStart.verifiedFeishuIdentity, null);
+    assert.equal(diskBeforeWsStart.feishuIdentityChallenge, null);
+    assert.equal(diskBeforeWsStart.groupCreations[0].state, "needs_reconciliation");
+    assert.equal(diskBeforeWsStart.groupCreations[0].code, "F6_APP_CHANGED");
+    assert.equal(lookupsBeforeWsStart, 0, "old app checking_member must not resume");
+
+    const read = await f.rpc("f6.get");
+    assert.equal(read.ok, true);
+    assert.equal(read.identity, null);
+    assert.equal(read.challenge, null);
+    assert.equal(read.operations[0].id, oldOpId);
+    assert.equal(read.operations[0].currentApp, false);
+    assert.equal(read.operations[0].state, "needs_reconciliation");
+    assert.equal(read.operations[0].code, "F6_APP_CHANGED");
+  });
+});
+
+test("F6d-26 gives each member-check round (including pagination) its own 15s deadline (I4)", async t => {
+  await t.test("round 1 taking 13s still grants round 2 a full 15s deadline", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+    f.lark.createChatResults.push({ body: { code: 0, data: { chat_id: "oc_per_round_15s", external: false } } });
+
+    const absentGate = Promise.withResolvers<void>();
+    const round2Started = Promise.withResolvers<AbortSignal>();
+    const round2Finish = Promise.withResolvers<void>();
+    let lookups = 0;
+    f.lark.chatMembers = req => {
+      lookups++;
+      if (lookups === 1) {
+        return absentGate.promise.then(() => ({ body: { code: 0, data: { items: [], has_more: false } } }));
+      }
+      round2Started.resolve(req.signal);
+      return new Promise((resolve, reject) => {
+        req.signal.addEventListener("abort", () => reject(Error("aborted")), { once: true });
+        void round2Finish.promise.then(() => resolve({ body: { code: 0, data: { items: [], has_more: false } } }));
+      });
+    };
+
+    try {
+      await f.rpc("f6.create", { agentId: "agent-26a", previousOperationId: null });
+      await f.until(() => lookups === 1, "round 1 started");
+
+      f.clock.advance(13_000);
+      absentGate.resolve();
+      await f.until(() => f.clock.hasTimerAt(Date.parse(f.clock.now()) + 1000), "backoff timer scheduled");
+
+      f.clock.advance(1000);
+      const secondSignal = await round2Started.promise;
+
+      f.clock.advance(1000);
+      assert.equal(secondSignal.aborted, false, "round 2 must not be aborted at t=15s");
+
+      f.clock.advance(13_999);
+      await tick();
+      assert.equal(secondSignal.aborted, false, "round 2 must remain alive through 14,999ms of round 2");
+      assert.equal((await f.saved()).groupCreations[0].state, "checking_member");
+
+      f.clock.advance(1);
+      assert.equal(secondSignal.aborted, true, "round 2 must abort after its full 15s deadline");
+      await f.until(async () => (await f.saved()).groupCreations[0]?.state === "needs_reconciliation", "round 2 deadline settles");
+      assert.equal((await f.saved()).groupCreations[0].code, "F6_MEMBER_UNCONFIRMED");
+    } finally {
+      absentGate.resolve();
+      round2Finish.resolve();
+    }
+  });
+
+  await t.test("round 2 succeeds and binds at t=20s after 13s round 1", async st => {
+    const f = await setup(st);
+    await f.verifyIdentity();
+    f.lark.createChatResults.push({ body: { code: 0, data: { chat_id: "oc_per_round_ok", external: false } } });
+
+    const absentGate = Promise.withResolvers<void>();
+    const round2Started = Promise.withResolvers<AbortSignal>();
+    const round2Present = Promise.withResolvers<void>();
+    let lookups = 0;
+    f.lark.chatMembers = async req => {
+      lookups++;
+      if (lookups === 1) {
+        await absentGate.promise;
+        return { body: { code: 0, data: { items: [], has_more: false } } };
+      }
+      round2Started.resolve(req.signal);
+      await round2Present.promise;
+      return { body: { code: 0, data: { items: [{ member_id: OWNER_OPEN_ID }], has_more: false } } };
+    };
+
+    try {
+      await f.rpc("f6.create", { agentId: "agent-26b", previousOperationId: null });
+      await f.until(() => lookups === 1, "round 1 started");
+
+      f.clock.advance(13_000);
+      absentGate.resolve();
+      await f.until(() => f.clock.hasTimerAt(Date.parse(f.clock.now()) + 1000), "backoff timer scheduled");
+
+      f.clock.advance(1000);
+      const secondSignal = await round2Started.promise;
+
+      f.clock.advance(6000);
+      assert.equal(secondSignal.aborted, false, "round 2 must remain alive at t=20s");
+      round2Present.resolve();
+
+      await f.until(async () => (await f.saved()).groupCreations[0]?.state === "bound", "round 2 binds at t=20s");
+      assert.equal((await f.saved()).bindings[0]?.chatId, "oc_per_round_ok");
+    } finally {
+      absentGate.resolve();
+      round2Present.resolve();
+    }
+  });
+});
+
+test("F6d-27 ignores worker completion with zero disk writes when revision advanced in valid state (I5)", async t => {
+  await t.test("creating result drops with zero disk write and zero member lookup when revision bumped", async st => {
+    const root = await mkdtemp(join(tmpdir(), "feishu-f6d-rev-a-"));
+    const clock = new FakeClock();
+    const store = new StateStore({ root });
+    const sessionController = new AbortController();
+    const storeErrors: string[] = [];
+    const worker = createGroupWorker({
+      clock,
+      isSessionCurrent: (_gen, s, appId) => s === store && appId === APP_A,
+      onStoreError: code => { storeErrors.push(code); },
+    });
+    st.after(async () => {
+      await worker.stop();
+      await store.close();
+      assert.equal(clock.pending, 0);
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const opId = randomUUID();
+    const stateFile = join(root, "state.json");
+    const initial = emptyState();
+    initial.f6AppId = APP_A;
+    initial.verifiedFeishuIdentity = { appId: APP_A, openId: OWNER_OPEN_ID, verifiedAt: clock.now() };
+    initial.groupCreations.push({
+      id: opId,
+      uuid: opId,
+      appId: APP_A,
+      agentId: "agent-27a",
+      openId: OWNER_OPEN_ID,
+      name: "Revision Guard A",
+      chatId: null,
+      external: null,
+      state: "creating",
+      code: null,
+      createdAt: clock.now(),
+      updatedAt: clock.now(),
+      revision: 1,
+      createAttempts: 1,
+      retryNotBefore: null,
+    });
+    await writeFile(stateFile, JSON.stringify(initial), "utf8");
+    await store.load();
+
+    const createStarted = Promise.withResolvers<void>();
+    const createGate = Promise.withResolvers<void>();
+    let memberCalls = 0;
+    const channel: GroupCreatePort = {
+      async createChat() {
+        createStarted.resolve();
+        await createGate.promise;
+        return { kind: "created", chatId: "oc_stale_rev", external: false };
+      },
+      async chatHasMember() {
+        memberCalls++;
+        return { kind: "present" };
+      },
+    };
+
+    const op = store.get().groupCreations[0];
+    worker.launch(
+      {
+        generation: 1,
+        store,
+        channel,
+        port: { snapshot: async () => ({ id: op.agentId, archived: false }) },
+        appId: APP_A,
+        sessionSignal: sessionController.signal,
+        operationId: op.id,
+        revision: 1,
+      },
+      op,
+    );
+    await createStarted.promise;
+
+    await store.update(draft => {
+      draft.groupCreations[0] = { ...draft.groupCreations[0], revision: 2 };
+    });
+    const rawBefore = await readFile(stateFile, "utf8");
+
+    const origUpdate = store.update.bind(store);
+    const workerUpdateDone = Promise.withResolvers<void>();
+    store.update = (mutator => {
+      const pending = origUpdate(mutator);
+      pending.finally(() => workerUpdateDone.resolve()).catch(() => {});
+      return pending;
+    }) as typeof store.update;
+
+    let renamesAfterBump = 0;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (dst === stateFile) renamesAfterBump++;
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    try {
+      createGate.resolve();
+      await workerUpdateDone.promise;
+      await tick();
+    } finally {
+      renameSpy.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(renamesAfterBump, 0, "stale revision must not trigger atomicWrite/rename");
+    assert.equal(await readFile(stateFile, "utf8"), rawBefore);
+    assert.equal(store.get().groupCreations[0].revision, 2);
+    assert.equal(store.get().groupCreations[0].state, "creating");
+    assert.equal(store.get().groupCreations[0].chatId, null);
+    assert.equal(memberCalls, 0);
+    assert.equal(store.get().bindings.length, 0);
+    assert.deepEqual(storeErrors, []);
+  });
+
+  await t.test("checking_member result drops with zero disk write and zero binding when revision bumped", async st => {
+    const root = await mkdtemp(join(tmpdir(), "feishu-f6d-rev-b-"));
+    const clock = new FakeClock();
+    const store = new StateStore({ root });
+    const sessionController = new AbortController();
+    const storeErrors: string[] = [];
+    const worker = createGroupWorker({
+      clock,
+      isSessionCurrent: (_gen, s, appId) => s === store && appId === APP_A,
+      onStoreError: code => { storeErrors.push(code); },
+    });
+    st.after(async () => {
+      await worker.stop();
+      await store.close();
+      assert.equal(clock.pending, 0);
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const opId = randomUUID();
+    const stateFile = join(root, "state.json");
+    const initial = emptyState();
+    initial.f6AppId = APP_A;
+    initial.verifiedFeishuIdentity = { appId: APP_A, openId: OWNER_OPEN_ID, verifiedAt: clock.now() };
+    initial.groupCreations.push({
+      id: opId,
+      uuid: opId,
+      appId: APP_A,
+      agentId: "agent-27b",
+      openId: OWNER_OPEN_ID,
+      name: "Revision Guard B",
+      chatId: "oc_rev_b",
+      external: false,
+      state: "checking_member",
+      code: null,
+      createdAt: clock.now(),
+      updatedAt: clock.now(),
+      revision: 2,
+      createAttempts: 1,
+      retryNotBefore: null,
+    });
+    await writeFile(stateFile, JSON.stringify(initial), "utf8");
+    await store.load();
+
+    const memberStarted = Promise.withResolvers<void>();
+    const memberGate = Promise.withResolvers<void>();
+    const channel: GroupCreatePort = {
+      async createChat() {
+        throw Error("unexpected createChat");
+      },
+      async chatHasMember() {
+        memberStarted.resolve();
+        await memberGate.promise;
+        return { kind: "present" };
+      },
+    };
+
+    const op = store.get().groupCreations[0];
+    worker.launch(
+      {
+        generation: 1,
+        store,
+        channel,
+        port: { snapshot: async () => ({ id: op.agentId, archived: false }) },
+        appId: APP_A,
+        sessionSignal: sessionController.signal,
+        operationId: op.id,
+        revision: 2,
+      },
+      op,
+    );
+    await memberStarted.promise;
+
+    await store.update(draft => {
+      draft.groupCreations[0] = { ...draft.groupCreations[0], revision: 3 };
+    });
+    const rawBefore = await readFile(stateFile, "utf8");
+
+    const origUpdate = store.update.bind(store);
+    const workerUpdateDone = Promise.withResolvers<void>();
+    store.update = (mutator => {
+      const pending = origUpdate(mutator);
+      pending.finally(() => workerUpdateDone.resolve()).catch(() => {});
+      return pending;
+    }) as typeof store.update;
+
+    let renamesAfterBump = 0;
+    const realRename = fs.rename.bind(fs);
+    const renameSpy = st.mock.method(fs, "rename", async (src: string, dst: string) => {
+      if (dst === stateFile) renamesAfterBump++;
+      return realRename(src, dst);
+    });
+    syncBuiltinESMExports();
+
+    try {
+      memberGate.resolve();
+      await workerUpdateDone.promise;
+      await tick();
+    } finally {
+      renameSpy.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(renamesAfterBump, 0, "stale revision must not trigger atomicWrite/rename");
+    assert.equal(await readFile(stateFile, "utf8"), rawBefore);
+    assert.equal(store.get().groupCreations[0].revision, 3);
+    assert.equal(store.get().groupCreations[0].state, "checking_member");
+    assert.equal(store.get().bindings.length, 0);
+    assert.deepEqual(storeErrors, []);
+  });
 });

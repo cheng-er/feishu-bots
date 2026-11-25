@@ -794,8 +794,8 @@ export function createRuntime(deps: Dependencies) {
     },
     save: (input: ProbeInput) => enqueue(async () => {
       const { cred, name } = await verify(input);
-      await writeAppSecret(deps.root, cred);
       await restart(async () => {
+        await writeAppSecret(deps.root, cred);
         await f6.onCredentialsChanged(deps.root, cred.appId);
         credentialVersion++;
         bot = name;

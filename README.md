@@ -16,7 +16,10 @@ Feishu Bots is a Paseo plugin that connects Feishu groups and direct chats to lo
 Limits and behavior:
 - Only one group creation can be in flight per Feishu application at a time, and at most 50 operation records are retained (up to 500 combined bindings and active reservations).
 - Group names default to the agent title (or `Paseo agent` when empty), truncated to 60 Unicode code points.
-- Uncertain outcomes (timeouts, disconnects, `232068`, unconfirmed membership, external groups, or interrupted `creating` requests across restarts) enter `needs_reconciliation` for manual review, same-UUID retry within the 10-hour deduplication window (with a 60-second safety margin), or local abandonment.
+- Uncertain outcomes enter `needs_reconciliation` for manual handling; `f6.get`'s `retryMode` field is authoritative for which action is allowed (and any `needs_reconciliation` record can always be abandoned locally without network calls):
+  - **Unknown `createChat` outcome** (timeouts, disconnects, `232068`, or interrupted `creating` requests across restarts; `chatId === null`, `retryMode: "same_request"`): manual retry replays the original `uuid` within the 10-hour deduplication window (with a 60-second safety margin) under the same App ID and verified recipient.
+  - **Known group with unconfirmed membership** (including member-lookup rate limits after cooldown; `chatId !== null`, `retryMode: "check_member"`): manual retry runs read-only membership verification (`im.v1.chatMembers.get`) only, up to 3 rounds at 0s/+1s/+2s where each complete paginated round has its own 15-second deadline, without re-sending group creation.
+  - **External group** (`external: true`, `retryMode: null`): cannot be retried to bind in v1 and can only be abandoned locally.
 - Unbinding removes only the local Paseo binding and leaves the remote Feishu group intact. Switching or clearing the App ID clears the verified identity and challenge and moves active operations to `needs_reconciliation`.
 
 ## Development
