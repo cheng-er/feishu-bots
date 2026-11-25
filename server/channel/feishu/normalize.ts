@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { MembershipEvent, Mention, NormalizedMessage } from "../../core/types.ts";
+import type { MediaAttachment, MembershipEvent, Mention, NormalizedMessage } from "../../core/types.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 
 const record = z.looseObject({});
@@ -50,7 +50,7 @@ const receive = z.object({
     chat_id: z.string().min(1),
     chat_type: z.enum(["group", "p2p"]),
     create_time: z.string(),
-    message_type: z.enum(["text", "post"]),
+    message_type: z.enum(["text", "post", "image", "file"]),
     content: z.string(),
     mentions: z.array(z.unknown()).nullish(),
   }),
@@ -105,6 +105,27 @@ function readText(type: "text" | "post", raw: string): string | null {
   return lines.join("\n");
 }
 
+const imageContent = z.object({ image_key: z.string().min(1).max(512) });
+const fileContent = z.object({
+  file_key: z.string().min(1).max(512),
+  file_name: z.string().min(1).max(255).nullish(),
+});
+
+function readMedia(type: "image" | "file", raw: string): MediaAttachment | null {
+  let content: unknown;
+  try {
+    content = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (type === "image") {
+    const image = imageContent.safeParse(content).data;
+    return image ? { kind: "image", fileKey: image.image_key, fileName: null } : null;
+  }
+  const file = fileContent.safeParse(content).data;
+  return file ? { kind: "file", fileKey: file.file_key, fileName: file.file_name ?? null } : null;
+}
+
 export function normalizeEvent(raw: unknown, botOpenId: string | null): NormalizedMessage | null {
   const envelope = record.safeParse(raw).data;
   if (!envelope) return reject("event_shape");
@@ -115,18 +136,23 @@ export function normalizeEvent(raw: unknown, botOpenId: string | null): Normaliz
   const parsed = receive.safeParse(payload);
   if (!parsed.success) {
     const message = record.safeParse(record.safeParse(payload).data?.message).data;
-    if (typeof message?.message_type === "string" && !["text", "post"].includes(message.message_type)) return ignore();
+    if (typeof message?.message_type === "string" && !["text", "post", "image", "file"].includes(message.message_type)) return ignore();
     if (parsed.error.issues.some(issue => issue.path[1] === "chat_type")) return reject("chat_type");
     return reject("event_shape");
   }
   const event = parsed.data;
   const { message, sender } = event;
-  const text = readText(message.message_type, message.content);
+  const kind = message.message_type === "image" || message.message_type === "file" ? message.message_type : null;
+  const media = kind ? readMedia(kind, message.content) : null;
+  // A resource message without its one expected key is not a usable event.
+  if (kind && !media) return ignore();
+  const text = kind ? "" : readText(message.message_type === "post" ? "post" : "text", message.content);
   if (text === null) return reject("message_content");
   return {
     messageId: message.message_id, chatId: message.chat_id, chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,
     senderType: sender.sender_type === "user" || sender.sender_type === "app" ? sender.sender_type : "unknown",
     text, mentions: (message.mentions ?? []).flatMap(normalizeMention), createdAt: message.create_time,
+    ...(media ? { media } : {}),
   };
 }

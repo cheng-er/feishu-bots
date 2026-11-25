@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 import { UserFacingError } from "../core/errors.ts";
-import type { PermissionReply } from "../core/types.ts";
+import type { HostUploadResult, PermissionReply } from "../core/types.ts";
 import { within } from "./deadline.ts";
 
 function localTarget(listen: string) {
@@ -46,6 +46,27 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
     return { api, connected: () => active.isConnected, receiptsSupported: () => active.getLastServerInfoMessage()?.features?.agentRequestReceipts === true,
       respondAndWait: (agentId: string, requestId: string, response: PermissionReply, timeoutMs: number) =>
         active.respondToPermissionAndWait(agentId, requestId, response, timeoutMs),
+      uploadFile: async (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }): Promise<HostUploadResult> => {
+        try {
+          const result = await active.uploadFile(input);
+          if (!result) return { kind: "unknown" };
+          if (typeof result.error === "string" && result.error.length > 0) return { kind: "failed", error: result.error };
+          const file = result.file;
+          if (!file || file.type !== "uploaded_file" ||
+              typeof file.id !== "string" || typeof file.fileName !== "string" ||
+              typeof file.mimeType !== "string" || !Number.isSafeInteger(file.size) ||
+              typeof file.path !== "string") {
+            return { kind: "unknown" };
+          }
+          return {
+            kind: "uploaded",
+            file: { id: file.id, fileName: file.fileName, mimeType: file.mimeType, size: file.size, path: file.path },
+          };
+        } catch {
+          return { kind: "unknown" };
+        }
+      },
+      cancelAgent: (agentId: string) => active.cancelAgent(agentId),
       async close() { try { await api.dispose(); } finally { await active.close(); } } };
   } catch {
     try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }

@@ -55,6 +55,51 @@ export const StatusCardSchema = z
   })
   .strict();
 
+// G1: a host-returned uploaded_file reference, frozen before the job is submitted.
+export const UploadedFileRefSchema = z
+  .object({
+    id: id,
+    fileName: z.string().min(1).refine(name => Array.from(name).length <= 255),
+    mimeType: z.string().min(1).max(128),
+    size: z.number().int().nonnegative(),
+    path: z.string().min(1).max(4096),
+  })
+  .strict();
+
+// G1: one inbound attachment attached to a job. The binding snapshot pins the
+// generation and app that accepted it; later steps recheck both before any I/O.
+export const JobMediaSchema = z
+  .object({
+    kind: z.enum(["image", "file"]),
+    fileKey: z.string().min(1).max(512),
+    fileName: z.string().min(1).refine(name => Array.from(name).length <= 255).nullable(),
+    appId: z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/),
+    binding: BindingSchema,
+    stage: z.enum(["queued", "saved", "uploaded"]),
+    path: z.string().min(1).max(1024).nullable(),
+    savedAt: isoTime.nullable(),
+    mimeType: z.string().min(1).max(128).nullable(),
+    upload: UploadedFileRefSchema.nullable(),
+  })
+  .strict()
+  .superRefine((media, ctx) => {
+    if (media.stage === "queued") {
+      if (media.path !== null || media.savedAt !== null || media.mimeType !== null || media.upload !== null) {
+        ctx.addIssue({ code: "custom", message: "queued media has no saved file or upload", path: ["stage"] });
+      }
+      return;
+    }
+    if (media.path === null || media.savedAt === null || media.mimeType === null) {
+      ctx.addIssue({ code: "custom", message: "saved media requires path, savedAt and mimeType", path: ["stage"] });
+    }
+    if (media.stage === "saved" && media.upload !== null) {
+      ctx.addIssue({ code: "custom", message: "saved media has no upload", path: ["upload"] });
+    }
+    if (media.stage === "uploaded" && media.upload === null) {
+      ctx.addIssue({ code: "custom", message: "uploaded media requires an upload reference", path: ["upload"] });
+    }
+  });
+
 export const JobSchema = z
   .object({
     id,
@@ -75,6 +120,8 @@ export const JobSchema = z
     // G5: old-generation started result kept for reconciliation; the cursor
     // and request id stay on the row and are never reused for delivery.
     legacyResult: z.enum(["accepted", "uncertain"]).optional(),
+    // G1: absent for text messages and for entries written before media support.
+    media: JobMediaSchema.nullable().optional(),
   })
   .strict();
 
@@ -161,6 +208,15 @@ export const GroupStatusBindingKeySchema = z
     boundAt: isoTime,
   })
   .strict();
+// G2: one persisted stop intent. The key is (appId, messageId).
+export const StopRequestRecordSchema = z
+  .object({
+    appId: AppIdSchema,
+    messageId: id,
+    createdAt: isoTime,
+  })
+  .strict();
+
 
 export const VerifiedFeishuIdentitySchema = z
   .object({
@@ -332,6 +388,7 @@ export const PluginStateSchema = z
     groupStatusAppCleared: z.boolean().optional(),
     groupStatusAppAnchor: AppIdSchema.optional(),
     groupStatusAuthorizationGeneration: z.int().nonnegative().optional(),
+    stopRequests: z.array(StopRequestRecordSchema).max(200).optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -351,6 +408,7 @@ export const PluginStateSchema = z
       "groupStatusReplies", ctx);
     unique(state.groupStatusRevoked ?? [],
       entry => JSON.stringify([entry.chatId, entry.agentId, entry.ownerOpenId, entry.boundAt]), "groupStatusRevoked", ctx);
+    unique(state.stopRequests ?? [], request => JSON.stringify([request.appId, request.messageId]), "stopRequests", ctx);
     const inFlight = state.groupCreations.filter(operation =>
       operation.state === "creating" || operation.state === "checking_member" || operation.state === "needs_reconciliation",
     );
@@ -372,6 +430,8 @@ export const PluginStateSchema = z
 export type Binding = z.infer<typeof StoredBindingSchema>;
 export type Reply = z.infer<typeof ReplySchema>;
 export type Job = z.infer<typeof JobSchema>;
+export type UploadedFileRef = z.infer<typeof UploadedFileRefSchema>;
+export type JobMedia = z.infer<typeof JobMediaSchema>;
 export type CardView = z.infer<typeof CardViewSchema>;
 export type StatusCard = z.infer<typeof StatusCardSchema>;
 export type Pairing = z.infer<typeof PairingSchema>;
@@ -390,6 +450,7 @@ export type RoleFollowState = z.infer<typeof RoleFollowStateSchema>;
 export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
 export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
 export type GroupStatusBindingKey = z.infer<typeof GroupStatusBindingKeySchema>;
+export type StopRequestRecord = z.infer<typeof StopRequestRecordSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {
@@ -399,5 +460,6 @@ export function emptyState(): PluginState {
     roleFollow: emptyRoleFollowState(),
     gTransferRequests: [],
     groupStatusReplies: [],
+    stopRequests: [],
   };
 }

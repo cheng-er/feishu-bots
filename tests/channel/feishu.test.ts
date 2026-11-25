@@ -67,7 +67,7 @@ test("C3-post-paragraphs-and-localized-post", () => {
 });
 
 test("C3-image-other-event-and-malformed-content", () => {
-  assert.equal(normalizeEvent(event("image", { image_key: "key" }), null), null);
+  assert.equal(normalizeEvent(event("image", {}), null), null);
   assert.equal(normalizeEvent({ ...event(), event_type: "other" }, null), null);
   const raw = event();
   raw.message.content = "{";

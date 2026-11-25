@@ -9,8 +9,11 @@ import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, CardAction, CardActionResponse, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import type { Approval, Job } from "../shared/state.ts";
+import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
+import type { Approval, Binding, Job } from "../shared/state.ts";
+import {
+  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, type StopAgent,
+} from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
 import { messages } from "./i18n.ts";
 import { logDiagnostic } from "./diag/log.ts";
@@ -40,8 +43,21 @@ import type { GEventConsumer, GSlotBindingResolver } from "../shared/g-events.ts
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
-type Port = AgentPort & { connected?(): boolean; close(): Promise<void> };
+import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
+import type { MediaCapabilitySource } from "./media/capabilities.ts";
+import type { MediaSessionSnapshot } from "./media/outbound.ts";
+import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
+type Port = AgentPort & {
+  connected?(): boolean;
+  close(): Promise<void>;
+  uploadFile?: (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }) =>
+    Promise<HostUploadResult>;
+};
 type Clock = TimerClock & { now(): string };
+type StopRequest = { agentId: string; ownerOpenId: string; boundAt: string };
+
+const MEDIA_MAX_ATTEMPTS = 5;
+const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
 const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
@@ -77,6 +93,7 @@ export function createRuntime(deps: Dependencies) {
   let accepting = false;
   const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
+  const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
@@ -98,6 +115,11 @@ export function createRuntime(deps: Dependencies) {
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
   const retries = new Map<string, number>();
+  const mediaAttempts = new Map<string, number>();
+  const mediaFirstSend = new Set<string>();
+  const mediaFiles = new MediaFileStore({ root: deps.root });
+  let mediaCleanupTimer: unknown;
+  let mediaCleanupUnsubscribe: (() => void) | undefined;
   let statusLane: ReturnType<typeof createStatusLane> | undefined;
   let previewReader: ReturnType<typeof createPreviewReader> | undefined;
   let approvalLane: ReturnType<typeof createApprovalLane> | undefined;
@@ -219,6 +241,67 @@ export function createRuntime(deps: Dependencies) {
     return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
   }
 
+  // G1: outbound media uses the same live session as F7, plus the host snapshot
+  // that supplies the caller's cwd.
+  function readMediaSession(): MediaSessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId || !port) {
+      return { kind: "unavailable" };
+    }
+    const active = port;
+    return {
+      kind: "ready",
+      appId: channelAppId,
+      generation,
+      source: channel,
+      bindings: store.get().bindings,
+      async snapshot(agentId, signal) {
+        if (typeof active.agentInfo === "function") return active.agentInfo(agentId, signal);
+        const snapshot = await active.snapshot(agentId, signal);
+        return snapshot ? { archived: snapshot.archived, cwd: null } : null;
+      },
+    };
+  }
+
+  function mediaStillCurrent(media: NonNullable<Job["media"]>): boolean {
+    if (channelAppId !== media.appId) return false;
+    return bindingStillMatches(media, store.get().bindings);
+  }
+
+  function mediaGrantActive(media: NonNullable<Job["media"]>): boolean {
+    try {
+      return deps.mediaCapabilities?.approve(media.binding, media.appId, "receive_media") != null;
+    } catch {
+      return false;
+    }
+  }
+
+  function mediaFailureText(reason: InboundRejectionReason | "expired" | "host_failed"): string {
+    switch (reason) {
+      case "too_large": return texts().mediaTooLarge;
+      case "invalid_type":
+      case "empty": return texts().mediaInvalidType;
+      case "save_failed": return texts().mediaSaveFailed;
+      case "expired": return texts().mediaExpired;
+      default: return texts().mediaRejected;
+    }
+  }
+
+  function scheduleMediaCleanup(token: number) {
+    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+    mediaCleanupTimer = clock.setTimeout(() => {
+      mediaCleanupTimer = undefined;
+      if (!live || generation !== token) return;
+      scheduleMediaCleanup(token);
+      void mediaFiles.cleanup(clock.now()).catch(() => {
+        if (live && generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+      });
+    }, MEDIA_CLEANUP_INTERVAL_MS);
+  }
+
   function hasActiveApprovals(agentId: string): boolean {
     return store.get().approvals.some(a => a.agentId === agentId && ACTIVE_APPROVAL_STATES.has(a.state));
   }
@@ -235,7 +318,7 @@ export function createRuntime(deps: Dependencies) {
   // and App are current. Chats outside a followed slot keep F1's move semantics;
   // followed chats are fenced by the persisted authorization generation.
   function jobBindingCurrent(job: Job): boolean {
-    if (!followTracked(job.chatId)) return job.appId === undefined || job.appId === channelAppId;
+    if (!followTracked(job.chatId)) return true;
     if (job.boundAt == null || channelAppId === undefined) return false;
     if (job.appId !== undefined && job.appId !== channelAppId) return false;
     const binding = store.get().bindings.find(entry => entry.chatId === job.chatId);
@@ -404,6 +487,19 @@ export function createRuntime(deps: Dependencies) {
       retries.set(job.id, count + 1);
       return poll ? Math.min(5000, 2000 * 2 ** count) : core.backoff(count);
     };
+    const failMedia = async (text: string) => {
+      retries.delete(job.id);
+      mediaAttempts.delete(job.id);
+      mediaFirstSend.delete(job.id);
+      await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error"));
+      return 0;
+    };
+    const retryMedia = async (exhaustedText: string, retryAfterMs?: number | null): Promise<number> => {
+      const count = (mediaAttempts.get(job.id) ?? 0) + 1;
+      mediaAttempts.set(job.id, count);
+      if (count > MEDIA_MAX_ATTEMPTS) return failMedia(exhaustedText);
+      return Math.max(core.backoff(count - 1), Math.min(60_000, Math.max(0, retryAfterMs ?? 0)));
+    };
     if (job.reply) {
       const now = clock.now();
       if (!core.dueReplies(store.get(), now).some(j => j.id === job.id)) return Date.parse(job.reply.nextAt) - Date.parse(now);
@@ -427,6 +523,41 @@ export function createRuntime(deps: Dependencies) {
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
+      if (job.media) {
+        const media = job.media;
+        if (!mediaStillCurrent(media) || !mediaGrantActive(media)) return failMedia(texts().mediaRejected);
+        if (mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
+        if (media.stage === "queued") {
+          if (!port?.uploadFile || !channel) return failMedia(texts().mediaRejected);
+          const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal);
+          if (generation !== token || !live) return 0;
+          if (acquired.kind === "cancelled") return 0;
+          if (acquired.kind === "rejected") return failMedia(mediaFailureText(acquired.reason));
+          if (acquired.kind === "retry") {
+            logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
+            return retryMedia(texts().errFEISHU_UNAVAILABLE, acquired.retryAfterMs);
+          }
+          await update({ ...job, media: {
+            ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
+            mimeType: acquired.mimeType, fileName: acquired.fileName,
+          } });
+          return 0;
+        }
+        if (media.stage === "saved") {
+          if (!port?.uploadFile) return failMedia(texts().mediaRejected);
+          const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal);
+          if (generation !== token || !live) return 0;
+          if (uploaded.kind === "cancelled") return 0;
+          if (uploaded.kind === "expired") return failMedia(texts().mediaExpired);
+          if (uploaded.kind === "rejected") return failMedia(texts().mediaRejected);
+          if (uploaded.kind === "retry") {
+            logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
+            return retryMedia(texts().errPASEO_UNAVAILABLE);
+          }
+          await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
+          return 0;
+        }
+      }
       const snapshot = await agent.snapshot(job.agentId, signal);
       if (generation !== token || !live) return 0;
       if (!jobBindingCurrent(job)) {
@@ -450,25 +581,66 @@ export function createRuntime(deps: Dependencies) {
           return 0;
         }
         await update(core.markSending(job, cursor));
+        if (job.media && generation === token && live && !signal.aborted) mediaFirstSend.add(job.id);
         return 0;
       }
-      // Persist the send intent immediately before the host call so a follow
-      // can distinguish an in-flight row from one that never started.
-      await store.update(draft => {
-        const row = draft.jobs.find(entry => entry.id === job.id);
-        if (row) row.sendStartedAt = clock.now();
-      });
-      if (generation !== token || !live || !jobBindingCurrent(job)) {
-        await terminalizeLegacyJob(job.id);
-        return 0;
+      const media = job.media;
+      if (media && (
+        !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
+      )) {
+        return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
       }
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal);
-      if (generation !== token) return 0;
-      if (!jobBindingCurrent(job)) {
-        await terminalizeLegacyJob(job.id, result === "uncertain" ? "SEND_UNCERTAIN" : "BINDING_CHANGED");
-        return 0;
+      const recoveringMedia = media != null && !mediaFirstSend.has(job.id);
+      let result: Awaited<ReturnType<AgentPort["send"]>>;
+      if (recoveringMedia) {
+        // A durable sending job without a first-send permit must reconcile.
+        result = "uncertain";
+      } else {
+        if (media) {
+          if (generation !== token || !live || signal.aborted) return 0;
+          // The durable sending state survives restart. Consume the current
+          // runtime's one-shot permit before calling the host.
+          mediaFirstSend.delete(job.id);
+        }
+        // Persist the send intent immediately before the host call so a follow
+        // can distinguish an in-flight row from one that never started.
+        await store.update(draft => {
+          const row = draft.jobs.find(entry => entry.id === job.id);
+          if (row) row.sendStartedAt = clock.now();
+        });
+        if (generation !== token || !live || !jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id);
+          return 0;
+        }
+        const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
+        result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
+        if (generation !== token) return 0;
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id, result === "uncertain" ? "SEND_UNCERTAIN" : "BINDING_CHANGED");
+          return 0;
+        }
       }
-      if (result === "uncertain") return retry(false);
+      if (result === "uncertain") {
+        if (!media) return retry(false);
+        let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;
+        try {
+          reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
+        } catch {
+          if (generation !== token || !live) return 0;
+          logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.reconcile" });
+          return failMedia(texts().mediaInboundUncertain);
+        }
+        if (generation !== token || !live) return 0;
+        if (reconciled !== "found") {
+          if (recoveringMedia && (
+            !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
+          )) {
+            return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+          }
+          // An empty or unreadable timeline cannot rule out a host submit.
+          return failMedia(texts().mediaInboundUncertain);
+        }
+      }
       retries.delete(job.id);
       await update(core.markSent(job));
       return 0;
@@ -610,8 +782,16 @@ export function createRuntime(deps: Dependencies) {
   }
   async function receive(m: NormalizedMessage, token: number, source: FeishuChannel, appId: string) {
     if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
-    if (core.isSeen(store.get().seen, m.messageId)) return;
     const message = { ...m, text: core.stripMentions(m.text, m.mentions, source.botOpenId()) };
+    const stopCommand = isStopCommand(message.text);
+    const currentState = store.get();
+    const boundOwner = stopCommand && currentState.bindings.some(row =>
+      row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+    if (stopCommand && boundOwner) {
+      if (hasStopRequest(currentState.stopRequests ?? [], appId, m.messageId, clock.now())) return;
+    } else if (core.isSeen(currentState.seen, m.messageId)) {
+      return;
+    }
     const candidate = core.pairCandidate(message.text);
     const candidateHash = candidate === null ? null : hashPairCode(candidate);
     const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
@@ -620,10 +800,15 @@ export function createRuntime(deps: Dependencies) {
     let hint = false;
     let statusRequest: GroupStatusRequest | null = null;
     let statusLimited = false;
+    let queuedMedia = false;
+    let stopRequest: StopRequest | null = null;
     await store.update(draft => {
-      if (core.isSeen(draft.seen, m.messageId)) return;
-      draft.seen = core.remember(draft.seen, m.messageId);
       const now = clock.now();
+      const bypassSeen = stopCommand && draft.bindings.some(row =>
+        row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
+      if (!bypassSeen && core.isSeen(draft.seen, m.messageId)) return;
+      if (stopCommand && hasStopRequest(draft.stopRequests ?? [], appId, m.messageId, now)) return;
+      draft.seen = core.remember(draft.seen, m.messageId);
       if (f6.handleInboundIdentity(draft, appId, m, now)) return;
       const result = core.attemptPairing(draft, {
         chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
@@ -644,9 +829,19 @@ export function createRuntime(deps: Dependencies) {
           && !core.suppressUnboundHint(draft, appId, message.chatId, now);
         return;
       }
-      const route = core.route(message, draft.bindings);
+      let route = core.route(message, draft.bindings);
+      if (route.kind === "ignore" && route.reason === "EMPTY" && message.media) {
+        route = core.route({ ...message, text: "media" }, draft.bindings);
+      }
       hint = wantsHint && route.kind === "ignore" && route.reason === "UNBOUND_CHAT"
         && !core.suppressUnboundHint(draft, appId, message.chatId, now);
+      if (route.kind === "dispatch" && stopCommand) {
+        if (isStopEventExpired(message.createdAt, now)) return;
+        const binding = draft.bindings.find(row => row.chatId === message.chatId)!;
+        draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, m.messageId, now);
+        stopRequest = { agentId: binding.agentId, ownerOpenId: binding.ownerOpenId, boundAt: binding.boundAt };
+        return;
+      }
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
@@ -678,24 +873,82 @@ export function createRuntime(deps: Dependencies) {
         return;
       }
       agent = route.agentId;
+      const binding = draft.bindings.find(entry => entry.chatId === message.chatId);
+      if (message.media) {
+        // G1: media stays disabled unless the operator declaration grants the
+        // current binding generation.
+        if (!binding || !deps.mediaCapabilities?.approve(binding, appId, "receive_media")) {
+          agent = undefined;
+          return;
+        }
+        queuedMedia = true;
+      }
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
         if (completed >= 0) draft.jobs.splice(completed, 1);
       }
       const job = core.createJob(message, agent, now);
-      const binding = draft.bindings.find(entry => entry.chatId === message.chatId);
       job.boundAt = binding?.boundAt ?? null;
-      job.appId = channelAppId;
+      job.appId = appId;
       job.ownerOpenId = binding?.ownerOpenId;
-      draft.jobs.push(job);
+      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
     });
+    if (stopRequest !== null) {
+      if (!live) {
+        if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
+        return;
+      }
+      if (generation === token) void runStop(message, stopRequest, token);
+      return;
+    }
     if (agent && token === generation) {
       schedule(agent);
       statusLane?.kick(m.messageId);
+      if (queuedMedia) {
+        whenLive(token, active => active.notify(message.chatId, texts().mediaQueued, "media:" + m.messageId));
+      }
     }
     if (statusRequest && token === generation) void groupStatus.run(statusRequest);
     if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
+  }
+  function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
+    const connection = port;
+    const stopSnapshot = connection?.stopSnapshot;
+    const turnOf = connection?.turnOf;
+    const turnOrigin = connection?.turnOrigin;
+    const cancelAgent = connection?.cancelAgent;
+    const signal = session.signal;
+    const binding: Binding = {
+      chatId: message.chatId, ownerOpenId: request.ownerOpenId, agentId: request.agentId, boundAt: request.boundAt,
+    };
+    const stillCurrent = () => {
+      if (!live || !accepting || generation !== token || signal.aborted) return false;
+      const fresh = store.get().bindings.find(row => row.chatId === binding.chatId);
+      return fresh !== undefined && fresh.agentId === binding.agentId &&
+        fresh.ownerOpenId === binding.ownerOpenId && fresh.boundAt === binding.boundAt;
+    };
+    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
+      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
+      return;
+    }
+    const agent: StopAgent = {
+      stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
+      turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
+      ...(turnOrigin ? {
+        turnOrigin: (id, after, requestId, active) => turnOrigin.call(connection, id, after, requestId, active),
+      } : {}),
+      cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
+    };
+    void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })
+      .then(result => {
+        if (!stillCurrent()) return;
+        whenLive(token, active =>
+          active.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent));
+      })
+      .catch(() => {
+        if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
+      });
   }
   let notices: ReturnType<typeof createNotices> | undefined;
   function whenLive(token: number, action: (active: NonNullable<typeof notices>) => void) {
@@ -826,7 +1079,12 @@ export function createRuntime(deps: Dependencies) {
   async function connect(signal: AbortSignal): Promise<Port> {
     if (deps.connect) return deps.connect(signal);
     const conn = await connectLocalDaemon(deps.home, { signal });
-    return { ...createAgentPort(conn, { clock }), connected: conn.connected, close: conn.close };
+    return {
+      ...createAgentPort(conn, { clock }),
+      connected: conn.connected,
+      uploadFile: conn.uploadFile,
+      close: conn.close,
+    };
   }
   async function connectWithRetry(signal: AbortSignal): Promise<Port> {
     let delay = 5000;
@@ -861,6 +1119,19 @@ export function createRuntime(deps: Dependencies) {
       if (followDeclaration.status === "invalid") {
         logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
       }
+      try {
+        await deps.mediaCapabilities?.load();
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
+      }
+      if (generation !== token) return;
+      let mediaRemaining = false;
+      try {
+        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now())).remaining > 0;
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+      }
+      if (generation !== token) return;
       const cred = await readAppSecret(deps.root);
       if (generation !== token) return;
       if (cred) await syncStatusApp(cred.appId, token);
@@ -935,6 +1206,9 @@ export function createRuntime(deps: Dependencies) {
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
       void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
       noticeManager.kick();
+      for (const item of earlyStops.splice(0)) {
+        if (item.token === generation && live) runStop(item.message, item.request, item.token);
+      }
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -943,6 +1217,11 @@ export function createRuntime(deps: Dependencies) {
       }
       for (const id of waitingAgents) schedule(id);
       waitingAgents.clear();
+      mediaCleanupUnsubscribe?.();
+      mediaCleanupUnsubscribe = onMediaSaved(deps.root, () => {
+        if (live && generation === token) scheduleMediaCleanup(token);
+      });
+      if (mediaRemaining && live && generation === token) scheduleMediaCleanup(token);
       const limiter = deps.approvals === true ? createRateLimiter(clock) : undefined;
       noteSender = createNoteSender(source, limiter);
       if (deps.statusCards !== false) {
@@ -1010,6 +1289,7 @@ export function createRuntime(deps: Dependencies) {
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
+      earlyStops.length = 0;
       code = error instanceof UserFacingError ? error.code : failure;
       if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
       else logDiagnostic(code);
@@ -1031,6 +1311,7 @@ export function createRuntime(deps: Dependencies) {
       followDeclaration = { status: "disabled" };
       state = "starting";
       code = null;
+      earlyStops.length = 0;
       f6.onSessionReset();
       startup = startSession(++generation);
     }
@@ -1047,6 +1328,10 @@ export function createRuntime(deps: Dependencies) {
       }
     }
     clearReadyDeadline();
+    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+    mediaCleanupTimer = undefined;
+    mediaCleanupUnsubscribe?.();
+    mediaCleanupUnsubscribe = undefined;
     groups?.stop();
     groups = undefined;
     const closed = channel?.stop();
@@ -1057,6 +1342,7 @@ export function createRuntime(deps: Dependencies) {
     }
     live = false;
     accepting = false;
+    earlyStops.length = 0;
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;
@@ -1083,6 +1369,8 @@ export function createRuntime(deps: Dependencies) {
     await settle(store.close(), "store.close");
     workers.clear();
     retries.clear();
+    mediaAttempts.clear();
+    mediaFirstSend.clear();
     replyFailures.clear();
     waitingAgents.clear();
     channel = undefined;
@@ -1253,7 +1541,7 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return {
-    status, pairing, credentials, f6: f6.api, readF7Session, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
+    status, pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
       readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
@@ -1278,6 +1566,7 @@ interface Dependencies {
   eventConsumers?: readonly GEventConsumer[];
   slotResolver?: GSlotBindingResolver;
   noticePollMs?: number;
+  mediaCapabilities?: MediaCapabilitySource;
 }
 
 export type RuntimeStatus = {

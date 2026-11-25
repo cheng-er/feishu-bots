@@ -9,11 +9,12 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
   const hints = new Map<string, number>();
   const inflight = new Set<Promise<void>>();
 
-  async function send(chatId: string, text: string, key: string) {
+  async function send(chatId: string, text: string, key: string, current?: () => boolean) {
     const card = core.renderReply(text)[0];
     const uuid = core.cardUuid(key, 0);
     for (let attempt = 0; attempt < 3 && live(); attempt++) {
-      const result = await source.sendCard(chatId, card, uuid);
+      if (current && !current()) return;
+      const result = await source.sendCard(chatId, card, uuid, current ? { beforePost: current } : undefined);
       if (!live() || result.kind === "sent") return;
       if (result.kind === "rejected") {
         logDiagnostic("FEISHU_REJECTED", { operation: "notice" });
@@ -28,8 +29,8 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
       await wait(limited ? Math.min(10_000, result.retryAfterMs ?? delay) : delay, session.signal, clock);
     }
   }
-  function notify(chatId: string, text: string, key: string) {
-    const task = send(chatId, text, key).catch(() => {
+  function notify(chatId: string, text: string, key: string, current?: () => boolean) {
+    const task = send(chatId, text, key, current).catch(() => {
       if (live()) logDiagnostic("INTERNAL", { operation: "notice" });
     });
     inflight.add(task);
