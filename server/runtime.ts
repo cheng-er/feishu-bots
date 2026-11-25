@@ -65,6 +65,9 @@ export function createRuntime(deps: Dependencies) {
   let loaded = false;
   let live = false;
   let accepting = false;
+  let statusAppFloor = 0;
+  let pendingStatusAppFloor: { appId: string; since: string } | undefined;
+  let statusAppCleared = false;
   const waitingAgents = new Set<string>();
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
@@ -123,12 +126,51 @@ export function createRuntime(deps: Dependencies) {
 
   function statusScopeValid(scope: GroupStatusScope): boolean {
     if (!live || !accepting || !loaded) return false;
+    const binding = store.get().bindings.find(row => row.chatId === scope.chatId) ?? null;
+    if (!binding) return false;
+    if (statusAppFloor > 0) {
+      const boundAt = Date.parse(binding.boundAt);
+      if (!Number.isFinite(boundAt) || boundAt < statusAppFloor) return false;
+    }
     return matchesGroupStatusScope(scope, {
       appId: channelAppId ?? null,
       generation,
       signal: session.signal,
-      binding: store.get().bindings.find(binding => binding.chatId === scope.chatId) ?? null,
+      binding,
     });
+  }
+
+  // Cold starts never write: a first run is floor-free, and only a known app change records a floor.
+  async function noteStatusApp(appId: string, token: number) {
+    const pending = pendingStatusAppFloor;
+    if (pending?.appId === appId) {
+      pendingStatusAppFloor = undefined;
+      await store.update(draft => {
+        draft.groupStatusApp = { appId, since: pending.since };
+      });
+      if (generation !== token) return;
+      const parsed = Date.parse(pending.since);
+      statusAppFloor = Number.isFinite(parsed) ? parsed : 0;
+      return;
+    }
+    const current = store.get().groupStatusApp;
+    if (current === undefined) {
+      statusAppFloor = 0;
+      return;
+    }
+    if (current.appId === appId) {
+      const since = current.since === null ? NaN : Date.parse(current.since);
+      statusAppFloor = Number.isFinite(since) ? since : 0;
+      return;
+    }
+    // The app changed while the plugin was stopped; the persisted record names the previous app.
+    const since = clock.now();
+    await store.update(draft => {
+      draft.groupStatusApp = { appId, since };
+    });
+    if (generation !== token) return;
+    const parsed = Date.parse(since);
+    statusAppFloor = Number.isFinite(parsed) ? parsed : 0;
   }
 
   function readF7Session(): F7SessionSnapshot {
@@ -630,6 +672,8 @@ export function createRuntime(deps: Dependencies) {
       loaded = true;
       const cred = await readAppSecret(deps.root);
       if (generation !== token) return;
+      if (cred) await noteStatusApp(cred.appId, token);
+      if (generation !== token) return;
       await f6.onSessionStart(token, store, cred?.appId ?? null);
       if (generation !== token) return;
       if (!cred) { state = "not_configured"; return; }
@@ -866,7 +910,12 @@ export function createRuntime(deps: Dependencies) {
       return { botName: name };
     },
     save: (input: ProbeInput) => enqueue(async () => {
+      const previous = channelAppId ?? (await readAppSecret(deps.root).catch(() => null))?.appId ?? null;
       const { cred, name } = await verify(input);
+      if ((previous !== null && previous !== cred.appId) || statusAppCleared) {
+        pendingStatusAppFloor = { appId: cred.appId, since: clock.now() };
+      }
+      statusAppCleared = false;
       await restart(async () => {
         await writeAppSecret(deps.root, cred);
         await f6.onCredentialsChanged(deps.root, cred.appId);
@@ -879,6 +928,7 @@ export function createRuntime(deps: Dependencies) {
       let removed = false;
       await restart(async () => {
         removed = await deleteAppSecret(deps.root);
+        if (removed) statusAppCleared = true;
         await f6.onCredentialsChanged(deps.root, null);
         credentialVersion++;
         bot = null;

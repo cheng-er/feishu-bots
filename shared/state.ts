@@ -126,6 +126,13 @@ export const GroupStatusReplySchema = z
     repliedAt: isoTime,
   })
   .strict();
+// G7: the app the current bindings were last authorized under. A changed app blocks older bindings.
+export const GroupStatusAppSchema = z
+  .object({
+    appId: AppIdSchema,
+    since: isoTime.nullable(),
+  })
+  .strict();
 const f6Time = z.iso.datetime();
 const uuidV4 = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
@@ -220,6 +227,7 @@ export const PluginStateSchema = z
     groupCreations: z.array(GroupCreationSchema).max(50).default([]),
     // Optional so older v1 files load unchanged; readers use `?? []`.
     groupStatusReplies: z.array(GroupStatusReplySchema).max(200).optional(),
+    groupStatusApp: GroupStatusAppSchema.optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
@@ -264,6 +272,7 @@ export type FeishuIdentityChallenge = z.infer<typeof FeishuIdentityChallengeSche
 export type GroupCreationState = z.infer<typeof GroupCreationStateSchema>;
 export type GroupCreation = z.infer<typeof GroupCreationSchema>;
 export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
+export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 
 export function emptyState(): PluginState {

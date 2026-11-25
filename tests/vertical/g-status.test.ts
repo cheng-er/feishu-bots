@@ -336,6 +336,34 @@ test("G7-R02 a summary started before an app switch is dropped", async t => {
   assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
 });
 
+test("G7-R02b a new status after an app switch is denied until the group is rebound", async t => {
+  const f = await fixture(t);
+  f.clock.advance(1000);
+  await f.runtime.credentials.save({ appId: "cli_0000000000000003", appSecret: "example" });
+  await f.until(() => f.runtime.status().state === "running", "app restart");
+  const warn = t.mock.method(console, "warn", () => {});
+  f.setMonotonic(1000);
+  await f.emit(statusEvent("r02b"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+  assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+
+  await f.runtime.stop();
+  await f.runtime.start();
+  await f.until(() => f.runtime.status().state === "running", "second start");
+  f.setMonotonic(30_000);
+  await f.emit(statusEvent("r02b-restart"));
+  await f.settle();
+  assert.equal(f.sent.length, 0);
+
+  f.clock.advance(1000);
+  const { pairCode } = await f.runtime.pairing.create("agent");
+  await f.emit(event("rebind-r02b", pairCode));
+  f.setMonotonic(60_000);
+  await f.emit(statusEvent("r02b-rebound"));
+  await f.until(() => f.sent.length === 1, "summary after rebind");
+});
+
 test("G7-R03 a summary for a removed binding is dropped", async t => {
   const f = await fixture(t);
   const gate = Promise.withResolvers<void>();
