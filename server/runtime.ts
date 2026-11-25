@@ -26,6 +26,8 @@ import { createRateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
+import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
+import type { GEventConsumer } from "../shared/g-events.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -97,8 +99,26 @@ export function createRuntime(deps: Dependencies) {
     isStopping: () => !!stopping,
     hasChannel: () => !!channel,
   });
+  const noticeManager = createNoticeManager({
+    root: deps.root,
+    clock,
+    readSession: readNoticeSession,
+    consumers: deps.eventConsumers ?? [],
+    ...(deps.noticePollMs === undefined ? {} : { pollMs: deps.noticePollMs }),
+  });
 
   function readF7Session(): F7SessionSnapshot {
+    if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
+      return { kind: "stopped" };
+    }
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (!live || !accepting || state !== "running" || !channel || !channelAppId) {
+      return { kind: "unavailable" };
+    }
+    return { kind: "ready", appId: channelAppId, generation, source: channel, bindings: store.get().bindings };
+  }
+
+  function readNoticeSession(): NoticeSessionSnapshot {
     if (lifetime.signal.aborted || session.signal.aborted || stopping || state === "stopped") {
       return { kind: "stopped" };
     }
@@ -615,6 +635,12 @@ export function createRuntime(deps: Dependencies) {
       live = true;
       state = ready ? "running" : "starting";
       f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      try {
+        await noticeManager.resume();
+      } catch {
+        if (generation === token) logDiagnostic("INTERNAL", { operation: "notices.resume" });
+      }
+      if (generation !== token) return;
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
           if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
@@ -723,6 +749,7 @@ export function createRuntime(deps: Dependencies) {
     const pendingF6 = f6.stop();
     const pendingNotices = notices?.stop();
     notices = undefined;
+    const pendingG6 = noticeManager.suspend();
     const pendingCards = statusLane?.stop();
     statusLane = undefined;
     const pendingPreview = previewReader?.stop();
@@ -734,7 +761,7 @@ export function createRuntime(deps: Dependencies) {
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
-    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, startup]), "inflight", 1000);
     generation++;
     session.abort();
     await settle(Promise.resolve(port?.close()), "port.close");
@@ -832,12 +859,13 @@ export function createRuntime(deps: Dependencies) {
   async function dispose() {
     lifetime.abort();
     await Promise.all([mutations.drain(), stop()]);
+    await noticeManager.close();
   }
   function stop() {
     if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
     return stopping;
   }
-  return { status, pairing, credentials, f6: f6.api, readF7Session, locale: prefs.locale, start, stop, dispose };
+  return { status, pairing, credentials, f6: f6.api, readF7Session, notices: noticeManager, locale: prefs.locale, start, stop, dispose };
 }
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
@@ -852,6 +880,8 @@ interface Dependencies {
   streaming?: boolean;
   approvals?: boolean;
   random?: () => string;
+  eventConsumers?: readonly GEventConsumer[];
+  noticePollMs?: number;
 }
 
 export type RuntimeStatus = {

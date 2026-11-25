@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { emptyNoticeData, G_NOTICE_MAX_PENDING, type GNoticeQueueItem } from "../../../shared/g-events.ts";
+import { enqueueNotice, pendingCount, pruneRequests } from "../../../server/notices/queue.ts";
+
+const scope = { appId: "cli_example", agentId: "agent-q", chatId: "chat-q", boundAt: "2026-01-01T00:00:00.000Z" };
+const now = "2026-01-01T00:00:00.000Z";
+const hex = (value: number) => value.toString(16).padStart(32, "0");
+
+function item(index: number, patch: Partial<GNoticeQueueItem> = {}): Omit<GNoticeQueueItem, "seq"> {
+  return {
+    id: hex(index + 1), ...scope, origin: "tool", originId: "request-" + index,
+    text: "Synthetic notice", status: "pending", attempts: 0, nextAt: now, createdAt: now, ...patch,
+  };
+}
+
+test("G6-04a a 201st pending notice evicts the oldest pending item for that binding only", () => {
+  const data = emptyNoticeData();
+  for (let index = 0; index < G_NOTICE_MAX_PENDING; index++) {
+    assert.equal(enqueueNotice(data, item(index)).ok, true);
+  }
+  const other = { ...scope, agentId: "agent-other", chatId: "chat-other" };
+  assert.equal(enqueueNotice(data, item(1000, other)).ok, true);
+  assert.equal(pendingCount(data, scope), G_NOTICE_MAX_PENDING);
+  assert.equal(pendingCount(data, other), 1);
+  const oldest = data.items.find(row => row.seq === 1)!;
+  const eviction = enqueueNotice(data, item(2000));
+  assert.equal(eviction.ok, true);
+  assert.equal(eviction.ok ? eviction.evicted?.id : null, oldest.id);
+  assert.equal(data.items.some(row => row.id === oldest.id), false);
+  assert.equal(data.items.some(row => row.originId === "request-2000"), true);
+  assert.equal(pendingCount(data, scope), G_NOTICE_MAX_PENDING);
+  assert.equal(pendingCount(data, other), 1);
+});
+
+test("G6-04b an in-flight notice is never evicted and a full all-sending queue rejects the new item", () => {
+  const data = emptyNoticeData();
+  for (let index = 0; index < G_NOTICE_MAX_PENDING - 1; index++) {
+    enqueueNotice(data, item(index));
+  }
+  enqueueNotice(data, item(5000, { status: "sending" }));
+  assert.equal(enqueueNotice(data, item(5001)).ok, true);
+  assert.equal(data.items.some(row => row.originId === "request-5000"), true);
+  assert.equal(data.items.length, G_NOTICE_MAX_PENDING);
+
+  const sendingOnly = emptyNoticeData();
+  for (let index = 0; index < G_NOTICE_MAX_PENDING; index++) {
+    enqueueNotice(sendingOnly, item(index, { status: "sending" }));
+  }
+  assert.deepEqual(enqueueNotice(sendingOnly, item(6000)), { ok: false, code: "G_BUSY" });
+  assert.equal(sendingOnly.items.length, G_NOTICE_MAX_PENDING);
+});
+
+test("G6-04c settled requests are pruned before the request table reports itself full", () => {
+  const data = emptyNoticeData();
+  const request = (index: number, result: "queued" | "confirmed") => ({
+    ...scope, requestId: "10000000-0000-4000-8000-" + String(index).padStart(12, "0"),
+    fingerprint: "a".repeat(64), result, code: null, retryAfterMs: null,
+  });
+  for (let index = 0; index < 500; index++) data.requests.push(request(index, "confirmed"));
+  assert.equal(pruneRequests(data), true);
+  assert.equal(data.requests.length, 499);
+  assert.equal(data.requests.some(row => row.requestId.endsWith("000000000000")), false);
+  data.requests.push(request(500, "queued"));
+  assert.equal(pruneRequests(data), true);
+  assert.equal(data.requests.length, 499);
+  assert.equal(data.requests.filter(row => row.result === "queued").length, 1);
+
+  const allQueued = emptyNoticeData();
+  for (let index = 0; index < 500; index++) allQueued.requests.push(request(1000 + index, "queued"));
+  assert.equal(pruneRequests(allQueued), false);
+  assert.equal(allQueued.requests.length, 500);
+});
