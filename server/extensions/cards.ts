@@ -920,18 +920,19 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       if (result.outcome === "sent" && result.messageId !== null) {
         await updateInstance(template.appId, binding, template.id, key, row => {
           row.messageId = result.messageId;
-          row.revision = Math.max(row.revision, version);
-          row.contentVersion = version;
-          row.views = cloneViews(effective.views);
-          row.hash = hashViews(template, template.instance.view, effective.views);
-          row.terminal = effective.terminal;
-          row.token = freshToken;
+          row.revision = Math.max(row.revision, result.revision);
+          row.contentVersion = result.revision;
+          row.views = cloneViews(result.views);
+          row.hash = hashViews(template, template.instance.view, result.views);
+          row.terminal = result.terminal;
+          row.token = result.token;
           row.patch = "ok";
           row.pending = null;
           row.pin = "none";
           row.updatedAt = nowIso();
         });
         if (rowManual(instance) !== instance.contentVersion) await ensurePinned(template, binding, guard);
+        await catchUp(template, binding, key, result.revision, guard);
       }
       return;
     }
