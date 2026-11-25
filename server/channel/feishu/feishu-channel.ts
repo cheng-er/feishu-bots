@@ -1,4 +1,18 @@
-import type { CardAction, CardActionResponse, CardkitResult, EntityResult, MembershipEvent, NormalizedMessage, SendResult } from "../../core/types.ts";
+import type {
+  CardAction,
+  CardActionResponse,
+  CardkitResult,
+  ChatHasMemberResult,
+  CreateChatInput,
+  CreateChatResult,
+  EntityResult,
+  GroupCreatePort,
+  GroupRequestError,
+  MembershipEvent,
+  NormalizedMessage,
+  SendResult,
+} from "../../core/types.ts";
+import type { ErrorCode } from "../../../shared/errors.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import { cardActionHandler } from "./card-action.ts";
@@ -28,7 +42,25 @@ interface WSClientLike {
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
   im: { v1: {
-    chat?: { get(options: { path: { chat_id: string } }): Promise<unknown> };
+    chat?: {
+      get?(options: { path: { chat_id: string } }): Promise<unknown>;
+      create?(options: {
+        params: { user_id_type: "open_id"; uuid: string };
+        data: {
+          name: string;
+          user_id_list: string[];
+          chat_mode: "group";
+          chat_type: "private";
+          group_message_type: "chat";
+        };
+      }): Promise<unknown>;
+    };
+    chatMembers?: {
+      get?(options: {
+        path: { chat_id: string };
+        params: { member_id_type: "open_id"; page_size: number; page_token?: string };
+      }): Promise<unknown>;
+    };
     message: {
       create(options: {
         params: { receive_id_type: "chat_id" };
@@ -68,7 +100,7 @@ interface ClientLike {
   } };
 }
 export interface FeishuDeps {
-  createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard"): ClientLike;
+  createClient(cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate"): ClientLike;
   createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
   createWSClient(cred: Credentials & { onError?(error: Error): void; onReady?(): void; onReconnecting?(): void; onReconnected?(): void }): WSClientLike;
   createDispatcher(): DispatcherLike;
@@ -82,15 +114,46 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
-  const transport = (signal?: AbortSignal): HttpInstance => {
-    const limits = { signal, timeout: timeoutMs };
+  const transport = (signal?: AbortSignal, groupCreate = false): HttpInstance => {
+    if (!groupCreate) {
+      const limits = { signal, timeout: timeoutMs };
+      return {
+        request: opts => http.request({ ...opts, ...limits }),
+        get: (url, opts) => http.get(url, { ...opts, ...limits }),
+        delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
+        head: (url, opts) => http.head(url, { ...opts, ...limits }),
+        options: (url, opts) => http.options(url, { ...opts, ...limits }),
+        post: (url, data, opts) => http.post(url, data, { ...opts, ...limits }),
+        put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
+        patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
+      };
+    }
+    const limits = { signal, timeout: timeoutMs, maxRedirects: 0 };
     return {
-      request: opts => http.request({ ...opts, ...limits }),
+      request: (async (opts: Parameters<HttpInstance["request"]>[0]) => {
+        const res = await http.request({ ...opts, ...limits, $return_headers: true });
+        const envelope = fields(res);
+        return { [GROUP_HTTP_ENVELOPE]: true, body: envelope.data, headers: envelope.headers };
+      }) as HttpInstance["request"],
       get: (url, opts) => http.get(url, { ...opts, ...limits }),
       delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
       head: (url, opts) => http.head(url, { ...opts, ...limits }),
       options: (url, opts) => http.options(url, { ...opts, ...limits }),
-      post: (url, data, opts) => http.post(url, data, { ...opts, ...limits }),
+      post: (async (url: string, data?: unknown, opts?: Parameters<HttpInstance["post"]>[2]) => {
+        const res = await http.post(url, data, { ...opts, ...limits, $return_headers: true });
+        const envelope = fields(res);
+        const body = envelope.data;
+        if (
+          typeof url === "string" &&
+          url.split("?")[0].endsWith("/auth/v3/tenant_access_token/internal") &&
+          !(isRecord(body) && typeof body.tenant_access_token === "string" && body.tenant_access_token.length > 0)
+        ) {
+          throw Object.assign(new Error("token_request_failed"), {
+            [GROUP_TOKEN_RESPONSE]: { body, headers: envelope.headers },
+          });
+        }
+        return body;
+      }) as HttpInstance["post"],
       put: (url, data, opts) => http.put(url, data, { ...opts, ...limits }),
       patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
     };
@@ -104,9 +167,9 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
   };
   const silent = { ...options, logger: { ...options.logger, error: () => {} } };
-  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard") => new lark.Client({
+  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate") => new lark.Client({
     ...cred, ...(purpose ? silent : options),
-    cache: new lark.DefaultCache(), httpInstance: transport(signal),
+    cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose === "groupCreate"),
   });
   return {
     createClient: makeClient,
@@ -219,12 +282,141 @@ async function closeSocket(socket: WSClientLike) {
   }
 }
 
-export class FeishuChannel {
+const GROUP_HTTP_ENVELOPE = Symbol("groupHttpEnvelope");
+const GROUP_TOKEN_RESPONSE = Symbol("groupTokenResponse");
+const GROUP_RATE_LIMIT_CODES = new Set([99991400, 232019]);
+const GROUP_TOKEN_AUTH_CODES = new Set([10003, 10014, 10015]);
+const GROUP_AUTH_CODES = new Set([99991661, 99991663, 99991664]);
+const GROUP_REJECTED_CODES = new Set([232001, 232004, 232021, 232025, 232034]);
+const GROUP_RECIPIENT_UNKNOWN_CODES = new Set([232022, 232030, 232043]);
+const MAX_CHAT_MEMBER_PAGES = 50;
+const MAX_CHAT_ID_LENGTH = 128;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapGroupResponse(raw: unknown): { body: unknown; headers: unknown } {
+  if (isRecord(raw) && GROUP_HTTP_ENVELOPE in raw) {
+    return { body: raw.body, headers: raw.headers };
+  }
+  return { body: raw, headers: undefined };
+}
+
+function groupBody(value: unknown) {
+  const { outer, response, body } = responseBody(value);
+  if (typeof response.data === "string" && response.data.trim().startsWith("{")) {
+    try {
+      return { outer, response, body: fields(JSON.parse(response.data)) };
+    } catch {
+      return { outer, response, body };
+    }
+  }
+  return { outer, response, body };
+}
+
+type GroupDiagOp = "feishu.createChat" | "feishu.chatHasMember";
+type ClassifiedGroupFailure = {
+  result: GroupRequestError;
+  diagCode: ErrorCode;
+  detail: Record<string, string | number | boolean>;
+};
+
+function classifyGroupFailure(
+  value: unknown,
+  now: () => number,
+  op: GroupDiagOp,
+  defaultUnknown: "F6_CREATE_UNCERTAIN" | "F6_MEMBER_UNCONFIRMED",
+  extraHeaders?: unknown,
+): ClassifiedGroupFailure {
+  const detail: Record<string, string | number | boolean> = { op };
+  try {
+    const tokenEnvelope =
+      isRecord(value) && GROUP_TOKEN_RESPONSE in value && isRecord(value[GROUP_TOKEN_RESPONSE])
+        ? (value[GROUP_TOKEN_RESPONSE] as { body: unknown; headers: unknown })
+        : null;
+    const { outer, response, body } = tokenEnvelope
+      ? { outer: {}, response: {}, body: fields(tokenEnvelope.body) }
+      : groupBody(value);
+    const status =
+      typeof response.status === "number"
+        ? response.status
+        : typeof outer.status === "number"
+        ? outer.status
+        : undefined;
+    if (status !== undefined) detail.status = status;
+    const tokenMatch =
+      !tokenEnvelope && value instanceof Error
+        ? /^failed to get tenant_access_token, code: (-?\d+),/.exec(value.message)
+        : null;
+    const code = tokenMatch ? Number(tokenMatch[1]) : body.code;
+    if (typeof code === "number" && Number.isFinite(code)) detail.feishuCode = code;
+    const headers = tokenEnvelope?.headers ?? response.headers ?? outer.headers ?? extraHeaders;
+    const configUrl = fields(outer.config).url;
+    const tokenRequest =
+      tokenEnvelope !== null ||
+      tokenMatch !== null ||
+      (typeof configUrl === "string" && configUrl.split("?")[0].endsWith("/auth/v3/tenant_access_token/internal"));
+
+    if (status !== undefined && (status >= 500 || (status >= 300 && status < 400) || status === 408)) {
+      return { result: { kind: "unknown", code: defaultUnknown }, diagCode: defaultUnknown, detail };
+    }
+    if (status === 429 || (typeof code === "number" && GROUP_RATE_LIMIT_CODES.has(code))) {
+      return {
+        result: { kind: "rate_limited", retryAfterMs: retryDelay(headers, now) },
+        diagCode: "FEISHU_RATE_LIMIT",
+        detail,
+      };
+    }
+    if (tokenRequest) {
+      if (
+        (typeof code === "number" && (GROUP_TOKEN_AUTH_CODES.has(code) || GROUP_AUTH_CODES.has(code))) ||
+        (status === 401 && code === undefined)
+      ) {
+        return {
+          result: { kind: "rejected", code: "FEISHU_AUTH" },
+          diagCode: "FEISHU_AUTH",
+          detail: { ...detail, reason: "token_error" },
+        };
+      }
+      return {
+        result: { kind: "unknown", code: defaultUnknown },
+        diagCode: defaultUnknown,
+        detail: { ...detail, reason: "token_error" },
+      };
+    }
+    if (code === 99991672) {
+      return { result: { kind: "rejected", code: "F6_FEISHU_SCOPE" }, diagCode: "F6_FEISHU_SCOPE", detail };
+    }
+    if ((typeof code === "number" && GROUP_AUTH_CODES.has(code)) || (status === 401 && code === undefined)) {
+      return { result: { kind: "rejected", code: "FEISHU_AUTH" }, diagCode: "FEISHU_AUTH", detail };
+    }
+    if (typeof code === "number" && GROUP_REJECTED_CODES.has(code)) {
+      return { result: { kind: "rejected", code: "FEISHU_REJECTED" }, diagCode: "FEISHU_REJECTED", detail };
+    }
+    if (code === 232023) {
+      return { result: { kind: "rejected", code: "F6_NAME_REJECTED" }, diagCode: "F6_NAME_REJECTED", detail };
+    }
+    if (typeof code === "number" && GROUP_RECIPIENT_UNKNOWN_CODES.has(code)) {
+      return {
+        result: { kind: "unknown", code: "F6_RECIPIENT_UNAVAILABLE" },
+        diagCode: "F6_RECIPIENT_UNAVAILABLE",
+        detail,
+      };
+    }
+    return { result: { kind: "unknown", code: defaultUnknown }, diagCode: defaultUnknown, detail };
+  } catch {
+    return { result: { kind: "unknown", code: defaultUnknown }, diagCode: defaultUnknown, detail };
+  }
+}
+
+export class FeishuChannel implements GroupCreatePort {
   readonly #cred: Credentials;
   readonly #deps: FeishuDeps;
   #client: ClientLike;
   #chatClient?: ClientLike;
   #statusClient?: ClientLike;
+  #groupClient?: ClientLike;
   #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
   #name: string | null = null;
   #requests = new AbortController();
@@ -243,11 +435,19 @@ export class FeishuChannel {
     return this.#statusClient;
   }
 
+  #group(signal?: AbortSignal): ClientLike {
+    if (signal) {
+      return this.#deps.createClient(this.#cred, AbortSignal.any([this.#requests.signal, signal]), "groupCreate");
+    }
+    this.#groupClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "groupCreate");
+    return this.#groupClient;
+  }
+
   botName() { return this.#name; }
 
   async chatName(chatId: string) {
     this.#chatClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "chatName");
-    const result = fields(await this.#chatClient.im.v1.chat?.get({ path: { chat_id: chatId } }));
+    const result = fields(await this.#chatClient.im.v1.chat?.get?.({ path: { chat_id: chatId } }));
     if (result.code !== 0) throw new UserFacingError("FEISHU_REJECTED");
     const name = fields(result.data).name;
     return typeof name === "string" && name.trim() ? name.slice(0, 200) : null;
@@ -369,6 +569,7 @@ export class FeishuChannel {
     this.#requests.abort();
     this.#chatClient = undefined;
     this.#statusClient = undefined;
+    this.#groupClient = undefined;
     this.#session = undefined;
     this.#openId = null;
     clearTimeout(session?.timer);
@@ -481,5 +682,142 @@ export class FeishuChannel {
     } catch (error) {
       return cardkitFailure(error, now);
     }
+  }
+
+  async createChat(input: CreateChatInput, signal?: AbortSignal): Promise<CreateChatResult> {
+    if (this.#requests.signal.aborted || signal?.aborted) {
+      logDiagnostic("F6_CREATE_UNCERTAIN", { op: "feishu.createChat", reason: "aborted" });
+      return { kind: "unknown", code: "F6_CREATE_UNCERTAIN" };
+    }
+    const now = this.#deps.now ?? Date.now;
+    const client = this.#group(signal);
+    const chatApi = client.im.v1.chat;
+    if (!chatApi?.create) {
+      logDiagnostic("F6_CREATE_UNCERTAIN", { op: "feishu.createChat", reason: "unsupported" });
+      return { kind: "unknown", code: "F6_CREATE_UNCERTAIN" };
+    }
+    try {
+      const { body: raw, headers } = unwrapGroupResponse(await chatApi.create({
+        params: { user_id_type: "open_id", uuid: input.uuid },
+        data: {
+          name: input.name,
+          user_id_list: [input.openId],
+          chat_mode: "group",
+          chat_type: "private",
+          group_message_type: "chat",
+        },
+      }));
+      if (isRecord(raw) && raw.code === 0) {
+        const data = isRecord(raw.data) ? raw.data : null;
+        const chatId = data?.chat_id;
+        if (
+          typeof chatId === "string" &&
+          chatId.length > 0 &&
+          chatId.length <= MAX_CHAT_ID_LENGTH &&
+          chatId.trim() === chatId
+        ) {
+          const external = typeof data?.external === "boolean" ? data.external : null;
+          return { kind: "created", chatId, external };
+        }
+        logDiagnostic("F6_CREATE_UNCERTAIN", { op: "feishu.createChat", reason: "missing_chat_id" });
+        return { kind: "unknown", code: "F6_CREATE_UNCERTAIN" };
+      }
+      const classified = classifyGroupFailure(raw, now, "feishu.createChat", "F6_CREATE_UNCERTAIN", headers);
+      logDiagnostic(classified.diagCode, classified.detail);
+      return classified.result;
+    } catch (error) {
+      const classified = classifyGroupFailure(error, now, "feishu.createChat", "F6_CREATE_UNCERTAIN");
+      logDiagnostic(classified.diagCode, classified.detail);
+      return classified.result;
+    }
+  }
+
+  async chatHasMember(chatId: string, openId: string, signal?: AbortSignal): Promise<ChatHasMemberResult> {
+    const effectiveSignal = signal ? AbortSignal.any([this.#requests.signal, signal]) : this.#requests.signal;
+    if (effectiveSignal.aborted) {
+      logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "aborted" });
+      return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+    }
+    const now = this.#deps.now ?? Date.now;
+    const client = signal
+      ? this.#deps.createClient(this.#cred, effectiveSignal, "groupCreate")
+      : this.#group();
+    const membersApi = client.im.v1.chatMembers;
+    if (!membersApi?.get) {
+      logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "unsupported" });
+      return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+    }
+
+    const seenTokens = new Set<string>();
+    let pageToken: string | undefined;
+    for (let page = 0; page < MAX_CHAT_MEMBER_PAGES; page++) {
+      if (effectiveSignal.aborted) {
+        logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "aborted" });
+        return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+      }
+      const params: { member_id_type: "open_id"; page_size: number; page_token?: string } = {
+        member_id_type: "open_id",
+        page_size: 100,
+      };
+      if (pageToken !== undefined) params.page_token = pageToken;
+
+      let raw: unknown;
+      let headers: unknown;
+      try {
+        ({ body: raw, headers } = unwrapGroupResponse(await membersApi.get({ path: { chat_id: chatId }, params })));
+      } catch (error) {
+        const classified = classifyGroupFailure(error, now, "feishu.chatHasMember", "F6_MEMBER_UNCONFIRMED");
+        logDiagnostic(classified.diagCode, classified.detail);
+        return classified.result;
+      }
+
+      if (!isRecord(raw) || raw.code !== 0) {
+        const classified = classifyGroupFailure(raw, now, "feishu.chatHasMember", "F6_MEMBER_UNCONFIRMED", headers);
+        logDiagnostic(classified.diagCode, classified.detail);
+        return classified.result;
+      }
+
+      const data = isRecord(raw.data) ? raw.data : null;
+      if (!data || !Array.isArray(data.items) || typeof data.has_more !== "boolean") {
+        logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "malformed_response" });
+        return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+      }
+
+      let found = false;
+      for (const item of data.items) {
+        if (
+          !isRecord(item) ||
+          typeof item.member_id !== "string" ||
+          item.member_id.length === 0 ||
+          (item.member_id_type !== undefined && item.member_id_type !== "open_id")
+        ) {
+          logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "malformed_response" });
+          return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+        }
+        if (item.member_id === openId) found = true;
+      }
+
+      let nextToken: string | undefined;
+      if (data.has_more) {
+        const token = data.page_token;
+        if (typeof token !== "string" || token.trim().length === 0) {
+          logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "missing_page_token" });
+          return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+        }
+        if (seenTokens.has(token)) {
+          logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "cursor_loop" });
+          return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
+        }
+        nextToken = token;
+      }
+      if (found) return { kind: "present" };
+      if (!data.has_more) return { kind: "absent" };
+
+      seenTokens.add(nextToken!);
+      pageToken = nextToken;
+    }
+
+    logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "page_limit" });
+    return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
   }
 }

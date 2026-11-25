@@ -30,7 +30,7 @@ export class FakeLark {
         if (this.botInfo instanceof Error) throw this.botInfo;
         return this.botInfo;
       },
-      im: { v1: {
+      im: { v1: { ...this.#groupImClient,
         message: {
           create: async ({ params, data }) => {
             if (params.receive_id_type !== "chat_id" || data.msg_type !== "interactive") {
@@ -90,6 +90,10 @@ export class FakeLark {
   readonly sockets: Parameters<FeishuDeps["createWSClient"]>[0][] = [];
   readonly cardkitCalls: CardkitCall[] = [];
   readonly cardkitResults: unknown[] = [];
+  readonly createdChats: GroupCreateCall[] = [];
+  readonly createChatResults: unknown[] = [];
+  readonly memberLookups: ChatMemberLookupCall[] = [];
+  readonly memberResults: unknown[] = [];
 
   get #cardkitClient(): Pick<Client, "cardkit"> {
     return { cardkit: { v1: {
@@ -113,6 +117,38 @@ export class FakeLark {
       : { code: 0, data: {} };
     if (result instanceof Error) throw result;
     return result;
+  }
+
+  get #groupImClient(): {
+    chat: {
+      create(options: { params: Record<string, unknown>; data: Record<string, unknown> }): Promise<unknown>;
+    };
+    chatMembers: {
+      get(options: { path: { chat_id: string }; params: Record<string, unknown> }): Promise<unknown>;
+    };
+  } {
+    return {
+      chat: {
+        create: async ({ params, data }) => {
+          this.createdChats.push({ params, data });
+          const result = this.createChatResults.length
+            ? this.createChatResults.shift()
+            : { code: 0, data: { chat_id: `oc_created_${this.createdChats.length}`, external: false } };
+          if (result instanceof Error) throw result;
+          return result;
+        },
+      },
+      chatMembers: {
+        get: async ({ path, params }) => {
+          this.memberLookups.push({ chatId: path.chat_id, params });
+          const result = this.memberResults.length
+            ? this.memberResults.shift()
+            : { code: 0, data: { items: [], has_more: false } };
+          if (result instanceof Error) throw result;
+          return result;
+        },
+      },
+    };
   }
 
   captureDelivery() {
@@ -179,3 +215,5 @@ export type CardkitCall = {
   elementId: string | null;
   body: any;
 };
+export type GroupCreateCall = { params: Record<string, unknown>; data: Record<string, unknown> };
+export type ChatMemberLookupCall = { chatId: string; params: Record<string, unknown> };
