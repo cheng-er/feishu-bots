@@ -1479,3 +1479,48 @@ test("F8a-13 I4 value-based redaction scrubs secrets and tokens from rejected ke
   assert.equal(snap2Json.includes("<redacted:secret>"), true);
   assert.equal(snap2Json.includes("<redacted:token>"), true);
 });
+
+test("F8a-14a retries an allocated port blocked by fetch", async t => {
+  setupNoProxy(t);
+  const originalListen = Server.prototype.listen;
+  let firstBindClosed = false;
+  const listen = t.mock.method(Server.prototype, "listen", function (port, host, onListening) {
+    assert.equal(port, 0);
+    if (listen.mock.callCount() === 0) {
+      // Simulate the assigned port while binding a real ephemeral socket.
+      const originalAddress = this.address;
+      t.mock.method(this, "address", function () {
+        return { ...originalAddress.call(this), port: 6000 };
+      }, { times: 1 });
+      this.once("close", () => { firstBindClosed = true; });
+    } else {
+      assert.ok(firstBindClosed);
+    }
+    return originalListen.call(this, port, host, onListening);
+  });
+
+  const server = await startFakeLark({ port: 0 });
+  t.after(() => server.close());
+  assert.notEqual(new URL(server.origin).port, "6000");
+  assert.ok(listen.mock.callCount() >= 2);
+
+  const { appId, appSecret } = DEFAULT_SYNTHETIC_CREDENTIALS;
+  const response = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).code, 0);
+});
+
+test("F8a-14b rejects an explicitly requested port blocked by fetch before binding", async t => {
+  const originalListen = Server.prototype.listen;
+  const listen = t.mock.method(Server.prototype, "listen", function (_port, host, onListening) {
+    // Keep the failure path independent of whether port 6000 is available.
+    return originalListen.call(this, 0, host, onListening);
+  });
+
+  await assertStartRejects({ port: 6000 }, /port 6000.*blocked by fetch/i);
+  assert.equal(listen.mock.callCount(), 0);
+});

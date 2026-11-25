@@ -18,6 +18,18 @@ import {
   MESSAGE_TYPE,
 } from "./lark-frame.mjs";
 
+// Fetch port blocking (https://fetch.spec.whatwg.org/#port-blocking), as used by
+// Node 24's Undici badPorts list. Port 0 requests an OS-assigned port here.
+const FETCH_BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532,
+  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723,
+  2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+  6679, 6697, 10080,
+]);
+const MAX_EPHEMERAL_PORT_ATTEMPTS = 20;
+
 function sha256Hex(input) {
   return createHash("sha256").update(input).digest("hex");
 }
@@ -294,6 +306,9 @@ export async function startFakeLark(options = {}) {
     throw new Error("FakeLark only listens on 127.0.0.1");
   }
   const requestedPort = options.port ?? 0;
+  if (FETCH_BLOCKED_PORTS.has(Number(requestedPort))) {
+    throw new Error(`FakeLark port ${requestedPort} is blocked by fetch`);
+  }
   const pinnedCredentials = options.credentials
     ? validateSyntheticCredentials(options.credentials.appId, options.credentials.appSecret)
     : null;
@@ -984,22 +999,37 @@ export async function startFakeLark(options = {}) {
     });
   });
 
-  await new Promise((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(requestedPort, "127.0.0.1", () => {
-      httpServer.removeListener("error", reject);
-      resolve();
-    });
-  });
-
-  const addr = httpServer.address();
-  if (!addr || typeof addr !== "object" || addr.address !== "127.0.0.1") {
-    for (const socket of [...activeSockets]) socket.destroy();
+  async function closeHttpServer() {
+    for (const socket of activeSockets) socket.destroy();
     activeSockets.clear();
     httpServer.closeAllConnections?.();
     await new Promise(resolve => httpServer.close(() => resolve()));
-    throw new Error(`FakeLark refused non-loopback bind address: ${typeof addr === "object" && addr ? addr.address : String(addr)}`);
   }
+
+  const maxAttempts = requestedPort === 0 ? MAX_EPHEMERAL_PORT_ATTEMPTS : 1;
+  let addr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await new Promise((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(requestedPort, "127.0.0.1", () => {
+        httpServer.removeListener("error", reject);
+        resolve();
+      });
+    });
+
+    addr = httpServer.address();
+    if (!addr || typeof addr !== "object" || addr.address !== "127.0.0.1") {
+      await closeHttpServer();
+      throw new Error(`FakeLark refused non-loopback bind address: ${typeof addr === "object" && addr ? addr.address : String(addr)}`);
+    }
+    if (!FETCH_BLOCKED_PORTS.has(addr.port)) break;
+
+    await closeHttpServer();
+    if (attempt === maxAttempts) {
+      throw new Error(`FakeLark could not bind a port allowed by fetch after ${maxAttempts} attempt(s)`);
+    }
+  }
+
   const boundAddress = addr.address;
   port = addr.port;
   const origin = `http://127.0.0.1:${port}`;
@@ -1234,12 +1264,7 @@ export async function startFakeLark(options = {}) {
     }
     activeWsClients.clear();
     await new Promise(resolve => wss.close(() => resolve()));
-    for (const socket of [...activeSockets]) {
-      socket.destroy();
-    }
-    activeSockets.clear();
-    httpServer.closeAllConnections?.();
-    await new Promise(resolve => httpServer.close(() => resolve()));
+    await closeHttpServer();
   }
 
   return {
