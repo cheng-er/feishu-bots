@@ -30,8 +30,10 @@ export function cardUuid(jobId: string, cardIndex: number): string {
 
 export function createJob(message: NormalizedMessage, agentId: string, now: string): Job {
   timestamp(now);
-  return { id: message.messageId, chatId: message.chatId, agentId, text: truncate(message.text, 12000),
-    createdAt: now, dispatch: "pending", after: null, reply: null, card: null };
+  const job = { id: message.messageId, chatId: message.chatId, agentId, text: truncate(message.text, 12000),
+    createdAt: now, dispatch: "pending" as const, after: null, reply: null, card: null };
+  // Text jobs keep their historical shape; the store schema fills media on write.
+  return (message.media ? { ...job, media: null } : job) as Job;
 }
 
 export function markSending(job: Job, after: NonNullable<Job["after"]>): Job {

@@ -1,6 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
 import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
+import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
 type Cursor = { epoch: string; seq: number };
@@ -106,8 +107,16 @@ export function isConnectionError(error: unknown): boolean {
 export interface AgentPort {
   receiptsSupported(): Promise<boolean>;
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
+  agentInfo(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; cwd: string | null } | null>;
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
-  send(agentId: string, text: string, requestKey: string, signal?: AbortSignal): Promise<"accepted" | "duplicate" | "uncertain">;
+  submitted(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<"found" | "absent" | "unknown">;
+  send(
+    agentId: string,
+    text: string,
+    requestKey: string,
+    signal?: AbortSignal,
+    attachments?: readonly UploadedFileRef[],
+  ): Promise<"accepted" | "duplicate" | "uncertain">;
   // G3: hands a prompt to another agent on this host. Omitting activeTurnBehavior is
   // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
   // beforeSend runs synchronously at the dispatch boundary; false means no request.
@@ -207,13 +216,54 @@ export function createAgentPort(conn: {
       const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
       return agent ? { archived: !!agent.archivedAt, busy: !!agent.activeTurn || agent.status === "running" } : null;
     },
+    async agentInfo(id, signal) {
+      const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;
+      return agent ? {
+        archived: !!agent.archivedAt,
+        cwd: typeof agent.cwd === "string" && agent.cwd.length > 0 ? agent.cwd : null,
+      } : null;
+    },
+    async submitted(id, after, requestKey, signal) {
+      const agent = ref(id);
+      let cursor = after;
+      for (let pages = 0; pages < 20; pages++) {
+        let page;
+        try {
+          page = await within(
+            agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
+            timeout,
+            signal,
+          );
+        } catch {
+          return "unknown";
+        }
+        if (page.epoch !== after.epoch || page.gap || page.reset || page.staleCursor) return "unknown";
+        for (const entry of page.entries) {
+          if (entry.seqStart <= after.seq) continue;
+          const item = entry.item;
+          if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
+            return "found";
+          }
+        }
+        if (!page.hasNewer) return "absent";
+        if (!page.endCursor || page.endCursor.seq <= cursor.seq) return "unknown";
+        cursor = page.endCursor;
+      }
+      return "unknown";
+    },
     async tail(id, signal) {
       const page = await within(ref(id).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1 }), timeout, signal);
       return { epoch: page.epoch, seq: page.window.maxSeq };
     },
-    async send(id, text, requestKey, signal) {
+    async send(id, text, requestKey, signal, attachments) {
       try {
-        await within(ref(id).send(text, { messageId: requestKey, activeTurnBehavior: "steer" }), timeout, signal);
+        await within(ref(id).send(text, {
+          messageId: requestKey,
+          activeTurnBehavior: "steer",
+          ...(attachments && attachments.length > 0
+            ? { attachments: attachments.map(file => ({ type: "uploaded_file" as const, ...file })) }
+            : {}),
+        }), timeout, signal);
         return "accepted";
       } catch (error) {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
