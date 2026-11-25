@@ -59,7 +59,16 @@ export class FakeG4Feishu {
             list: async () => {
               fake.pinOps.push("list");
               const ids = [...fake.chatPins(fake.currentChat)];
-              return { code: 0, data: { items: ids.map(message_id => ({ message_id })), has_more: false } };
+              return {
+                code: 0,
+                data: {
+                  items: ids.map(message_id => ({
+                    message_id, operator_id: "bot", operator_id_type: "open_id",
+                    create_time: "1767225600000",
+                  })),
+                  has_more: false,
+                },
+              };
             },
             create: async ({ data }: { data: { message_id: string } }) => {
               fake.pinOps.push("create");

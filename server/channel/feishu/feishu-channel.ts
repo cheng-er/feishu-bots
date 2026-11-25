@@ -816,6 +816,8 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     const api = this.#status().im.v1.pin;
     if (!api?.list) return { kind: "unknown" };
     const messageIds: string[] = [];
+    const items: { messageId: string; operatorId: string | null; operatorIdType: string | null;
+      createTime: string | null; own: boolean }[] = [];
     const seenTokens = new Set<string>();
     let pageToken: string | undefined;
     for (let page = 0; page < G_CARD_PIN_PAGE_LIMIT; page++) {
@@ -838,14 +840,26 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
         return { kind: "rejected", code: `FEISHU_${code}` };
       }
       const data = fields(body.data);
-      const items = data.items;
-      if (!Array.isArray(items) || typeof data.has_more !== "boolean") return { kind: "unknown" };
-      for (const item of items) {
-        const messageId = fields(item).message_id;
+      const pageItems = data.items;
+      if (!Array.isArray(pageItems) || typeof data.has_more !== "boolean") return { kind: "unknown" };
+      for (const item of pageItems) {
+        const row = fields(item);
+        const messageId = row.message_id;
         if (typeof messageId !== "string" || messageId.length === 0) return { kind: "unknown" };
+        const operatorId = typeof row.operator_id === "string" && row.operator_id.length > 0
+          ? row.operator_id
+          : null;
+        const operatorIdType = typeof row.operator_id_type === "string" && row.operator_id_type.length > 0
+          ? row.operator_id_type
+          : null;
+        const createTime = typeof row.create_time === "string" && row.create_time.length > 0
+          ? row.create_time
+          : null;
+        const own = this.#openId !== null && operatorId === this.#openId && operatorIdType === "open_id";
         messageIds.push(messageId);
+        items.push({ messageId, operatorId, operatorIdType, createTime, own });
       }
-      if (!data.has_more) return { kind: "ok", messageIds };
+      if (!data.has_more) return { kind: "ok", messageIds, items };
       const token = data.page_token;
       if (typeof token !== "string" || token.length === 0 || seenTokens.has(token)) return { kind: "unknown" };
       seenTokens.add(token);

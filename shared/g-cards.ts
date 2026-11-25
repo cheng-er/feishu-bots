@@ -9,6 +9,7 @@ export const G_CARD_INSTANCE_LIMIT = 200;
 export const G_CARD_DATA_LIMIT = 200;
 export const G_CARD_PIN_LIMIT = 200;
 export const G_CARD_SEND_LIMIT = 200;
+export const G_CARD_VERSION_LIMIT = 1000;
 export const G_CARD_ACTION_REPLAY_MS = 30_000;
 export const G_CARD_PIN_PAGE_LIMIT = 5;
 
@@ -16,11 +17,18 @@ const templateId = z.string().regex(/^[a-z][a-z0-9-]{0,23}[.][a-z][a-z0-9-]{0,23
 const alias = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
 const token = z.string().regex(/^[0-9a-f]{32}$/);
 const controlOrLineBreak = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const invisibleOnly = /^[\s\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]*$/u;
+
+export const G_CARD_EVENT_TYPE = "card-data";
+
+function visibleText(text: string): boolean {
+  return text.isWellFormed() && !invisibleOnly.test(text);
+}
 
 function cardText(maxCodePoints: number) {
   return z.string().refine(
-    text => text.trim().length > 0 && !controlOrLineBreak.test(text) && [...text].length <= maxCodePoints,
-    "Expected non-blank text within the character limit, without control characters or line breaks",
+    text => visibleText(text) && !controlOrLineBreak.test(text) && [...text].length <= maxCodePoints,
+    "Expected visible well-formed text within the character limit, without control characters or line breaks",
   );
 }
 
@@ -144,7 +152,7 @@ export const GCardEventPayloadSchema = z.object({
 // G6 validates producer, destination and dedupe; G4 validates payload, shape and expiry again.
 export const GCardDataEventSchema = z.object({
   eventId: cardText(128),
-  expiresAt: z.iso.datetime(),
+  expiresAt: z.iso.datetime({ offset: true }),
   payload: GCardEventPayloadSchema,
 }).strict();
 

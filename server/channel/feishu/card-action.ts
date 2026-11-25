@@ -46,6 +46,13 @@ function sanitizeResponse(raw: unknown): CardActionResponse {
   return out;
 }
 
+const deliveryIds = new WeakMap<object, string>();
+
+/** Stable host delivery identity; kept out of the plain object so legacy shapes stay identical. */
+export function cardDeliveryId(action: CardAction): string | null {
+  return deliveryIds.get(action) ?? null;
+}
+
 export function normalizeCardAction(raw: unknown): CardAction | null {
   if (!isObject(raw)) return null;
   const rawEvent = raw.event;
@@ -62,7 +69,11 @@ export function normalizeCardAction(raw: unknown): CardAction | null {
   const chatId = nonEmptyString(context?.open_chat_id ?? src.open_chat_id);
   const messageId = nonEmptyString(context?.open_message_id ?? src.open_message_id);
   if (!operatorOpenId || !chatId || !messageId) return null;
-  return { operatorOpenId, chatId, messageId, value: action.value };
+  const header = isObject(raw.header) ? raw.header : null;
+  const deliveryId = nonEmptyString(header?.event_id) ?? nonEmptyString(raw.event_id);
+  const normalized: CardAction = { operatorOpenId, chatId, messageId, value: action.value };
+  if (deliveryId !== null) deliveryIds.set(normalized, deliveryId);
+  return normalized;
 }
 
 export function cardActionHandler(

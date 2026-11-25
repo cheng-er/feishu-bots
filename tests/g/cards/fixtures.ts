@@ -192,9 +192,11 @@ export class FakeSender implements GCardSender {
   calls: string[] = [];
   pinned = new Set<string>();
   pinListOverride?: GCardPinList;
+  pinItems?: readonly { messageId: string; operatorId: string | null; operatorIdType: string | null; createTime: string | null; own: boolean }[];
   pinResult?: CardkitResult;
   unpinResult?: CardkitResult;
   unpinCalls: string[] = [];
+  reserveOutcome?: { kind: "rate_limited"; retryAfterMs: number | null } | { kind: "blocked"; code: string };
   private chatId = binding.chatId;
 
   resetCalls() {
@@ -218,7 +220,32 @@ export class FakeSender implements GCardSender {
 
   async listPins(): Promise<GCardPinList> {
     this.calls.push("list");
-    return this.pinListOverride ?? { kind: "ok", messageIds: [...this.pinned] };
+    if (this.pinListOverride) return this.pinListOverride;
+    const messageIds = [...this.pinned];
+    return {
+      kind: "ok",
+      messageIds,
+      items: messageIds.map(messageId => this.pinItems?.find(item => item.messageId === messageId) ?? {
+        messageId, operatorId: "bot", operatorIdType: "open_id",
+        createTime: "2026-01-01T00:00:00.000Z", own: true,
+      }),
+    };
+  }
+
+  reserve(): { kind: "ok"; release(): void } | { kind: "rate_limited"; retryAfterMs: number | null } | { kind: "blocked"; code: string } {
+    if (this.reserveOutcome) return this.reserveOutcome;
+    return { kind: "ok", release: () => {} };
+  }
+
+  session(): { kind: "ok"; ops: { listPins(chatId: string): Promise<GCardPinList>; pin(messageId: string): Promise<CardkitResult>; unpin(messageId: string): Promise<CardkitResult> } } {
+    return {
+      kind: "ok",
+      ops: {
+        listPins: () => this.listPins(),
+        pin: messageId => this.pin(messageId),
+        unpin: messageId => this.unpin(messageId),
+      },
+    };
   }
 
   async pin(messageId: string): Promise<CardkitResult> {
@@ -279,6 +306,7 @@ export function harness(options?: {
   const texts: GCardsTexts = {
     cardOpening: "Opening card…",
     cardOutdated: "This card is out of date.",
+    cardRateLimited: "Sending too often. Try again shortly.",
     pinUncertain: "Could not confirm the pin.",
     approvalForbidden: "Only the connected person can use this card.",
   };

@@ -6,6 +6,7 @@ import { logDiagnostic } from "../diag/log.ts";
 import { messages } from "../i18n.ts";
 import { EMPTY_CARD_REGISTRY, loadRegistry } from "./registry.ts";
 import { createF7SendController, type F7SessionSnapshot } from "./send.ts";
+import type { SharedCardBudget } from "../extensions/budget.ts";
 
 function toolResult(result: F7SendOutput, texts: ReturnType<typeof messages>): AgentToolResult {
   if (result.ok) return { structuredContent: result, text: texts.f7Sent };
@@ -13,7 +14,12 @@ function toolResult(result: F7SendOutput, texts: ReturnType<typeof messages>): A
   return { structuredContent: result, text, isError: true };
 }
 
-export function createF7AgentTool(root: string, readSession: () => F7SessionSnapshot, locale: () => Locale) {
+export function createF7AgentTool(
+  root: string,
+  readSession: () => F7SessionSnapshot,
+  locale: () => Locale,
+  budget?: SharedCardBudget,
+) {
   const unload = new AbortController();
   let registry = EMPTY_CARD_REGISTRY;
   const controller = createF7SendController({
@@ -21,6 +27,7 @@ export function createF7AgentTool(root: string, readSession: () => F7SessionSnap
     getRegistry: () => ({ version: registry.version, cards: [...registry.cards] }),
     readSession,
     renderCard: renderExtensionCard,
+    ...(budget ? { budget } : {}),
   });
 
   const tool = defineAgentTool({

@@ -12,6 +12,7 @@ import {
 import type { Binding } from "../../shared/state.ts";
 import type { F7ChannelPort, RenderExtensionCard, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
+import type { SharedCardBudget } from "../extensions/budget.ts";
 
 export const F7_GLOBAL_INTERVAL_MS = 10_000;
 export const F7_CHAT_INTERVAL_MS = 60_000;
@@ -43,6 +44,8 @@ export interface F7SendControllerDeps {
   getRegistry(): CardTemplateRegistryV1;
   readSession(): F7SessionSnapshot;
   renderCard: RenderExtensionCard;
+  // Optional shared App/chat admission with G4. Absent in isolated F7 tests.
+  budget?: SharedCardBudget;
 }
 
 export interface F7SendController {
@@ -281,23 +284,33 @@ function createControllerInternal(
         return replayCached(cached, now);
       }
 
-      if (inFlight !== null) {
+      const useBudget = deps.budget !== undefined;
+      let acquiredBudget = false;
+      if (!useBudget && inFlight !== null) {
         if (inFlight.keyHash === keyHash && inFlight.fingerprint !== fingerprint) return fail("F7_REQUEST_CONFLICT");
         return fail("F7_BUSY");
       }
 
       if (settled.size >= F7_MAX_RESULTS) return fail("F7_BUSY");
 
-      const chatLimitKey = JSON.stringify([pinnedAppId, bindingSnapshot.chatId]);
-      const globalWait = globalNextAt > now ? globalNextAt - now : 0;
-      const chatNextAt = chatLimits.get(chatLimitKey) ?? -Infinity;
-      const chatWait = chatNextAt > now ? chatNextAt - now : 0;
-      const waitMs = Math.max(globalWait, chatWait);
-      if (waitMs > 0) return fail("FEISHU_RATE_LIMIT", Math.ceil(waitMs));
+      if (useBudget) {
+        const admitted = deps.budget!.admit(pinnedAppId, bindingSnapshot.chatId, now,
+          { globalMs: globalIntervalMs, chatMs: chatIntervalMs });
+        if (admitted.kind === "busy") return fail("FEISHU_RATE_LIMIT", null);
+        if (admitted.kind === "rate_limited") return fail("FEISHU_RATE_LIMIT", admitted.retryAfterMs);
+        acquiredBudget = true;
+      } else {
+        const chatLimitKey = JSON.stringify([pinnedAppId, bindingSnapshot.chatId]);
+        const globalWait = globalNextAt > now ? globalNextAt - now : 0;
+        const chatNextAt = chatLimits.get(chatLimitKey) ?? -Infinity;
+        const chatWait = chatNextAt > now ? chatNextAt - now : 0;
+        const waitMs = Math.max(globalWait, chatWait);
+        if (waitMs > 0) return fail("FEISHU_RATE_LIMIT", Math.ceil(waitMs));
 
-      inFlight = { keyHash, fingerprint };
-      globalNextAt = now + globalIntervalMs;
-      chatLimits.set(chatLimitKey, now + chatIntervalMs);
+        inFlight = { keyHash, fingerprint };
+        globalNextAt = now + globalIntervalMs;
+        chatLimits.set(chatLimitKey, now + chatIntervalMs);
+      }
 
       function validateBeforePost(): F7FailureCode | null {
         if (stopped || call.signal?.aborted) return "STOPPED";
@@ -440,7 +453,11 @@ function createControllerInternal(
         });
         return fail("SEND_UNCERTAIN");
       } finally {
-        inFlight = null;
+        if (useBudget) {
+          if (acquiredBudget) deps.budget!.release(pinnedAppId);
+        } else {
+          inFlight = null;
+        }
       }
     } catch {
       return fail("INTERNAL");

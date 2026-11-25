@@ -248,6 +248,12 @@ export const GCardInstanceSchema = z
     manualUnpinVersion: z.number().int().min(0).nullable(),
     patch: z.enum(["ok", "rejected", "unconfirmed"]),
     notice: z.object({ reason: z.enum(["cardOutdated", "pinUncertain"]), version: z.number().int().min(0) }).strict().nullable(),
+    // Last attempted content that is not yet confirmed in the message.
+    pending: z.object({
+      revision: z.number().int().min(1),
+      terminal: z.boolean(),
+      views: z.array(GCardViewDataSchema).min(1).max(5),
+    }).strict().nullable().optional(),
     updatedAt: isoTime,
   })
   .strict();
@@ -279,10 +285,16 @@ export const GCardPinSchema = z
     boundAt: isoTime,
     messageId: id,
     at: isoTime,
+    // Provenance from the SDK pin list. Optional so records written before the
+    // rework still load; deletion requires matching evidence.
+    operatorId: id.nullable().optional(),
+    operatorIdType: z.string().max(32).nullable().optional(),
+    createTime: z.string().max(40).nullable().optional(),
+    state: z.enum(["pending", "confirmed", "unknown"]).optional(),
   })
   .strict();
 
-// G4: send intent recorded before the Feishu call so an explicit retry reuses the UUID.
+// G4: send intent recorded before the Feishu call so an explicit retry reuses the UUID and body.
 export const GCardSendSchema = z
   .object({
     appId: AppIdSchema,
@@ -295,6 +307,43 @@ export const GCardSendSchema = z
     revision: z.number().int().min(1),
     uuid: z.string().regex(/^g4:[0-9a-f]{40}$/),
     token: gToken,
+    // Frozen request evidence; optional for intents written before the rework.
+    fingerprint: sha256Hex.optional(),
+    card: z.string().max(12288).optional(),
+    views: z.array(GCardViewDataSchema).max(5).optional(),
+    terminal: z.boolean().optional(),
+    at: isoTime,
+  })
+  .strict();
+
+// G4: business-key version floor retained after data/instance eviction.
+export const GCardVersionSchema = z
+  .object({
+    appId: AppIdSchema,
+    templateId: gTemplateId,
+    instanceKey: gAlias,
+    agentId: id,
+    chatId: id,
+    boundAt: isoTime,
+    revision: z.number().int().min(0),
+    sentRevision: z.number().int().min(0),
+    updatedAt: isoTime,
+  })
+  .strict();
+
+// G4: one callback delivery and its settlement.
+export const GCardActionRecordSchema = z
+  .object({
+    appId: AppIdSchema,
+    deliveryId: z.string().min(1).max(128),
+    fingerprint: sha256Hex,
+    messageId: id,
+    actionId: gAlias,
+    version: z.number().int().min(0),
+    state: z.enum(["started", "sent", "rejected", "unknown"]),
+    outMessageId: id.nullable(),
+    ownerOpenId: id.optional(),
+    token: gToken.optional(),
     at: isoTime,
   })
   .strict();
@@ -329,6 +378,8 @@ export const PluginStateSchema = z
     gCardData: z.array(GCardDataSchema).max(200).optional(),
     gCardPins: z.array(GCardPinSchema).max(200).optional(),
     gCardSends: z.array(GCardSendSchema).max(200).optional(),
+    gCardVersions: z.array(GCardVersionSchema).max(1000).optional(),
+    gCardActions: z.array(GCardActionRecordSchema).max(200).optional(),
     // G3: transfer requests. Optional (not defaulted) so legacy states parse to their
     // existing shape; consumers treat an absent field as an empty list.
     gTransferRequests: z.array(GTransferRecordSchema).max(G_TRANSFER_RECORD_LIMIT).optional(),
@@ -358,6 +409,10 @@ export const PluginStateSchema = z
       "gCardData", ctx);
     unique(state.gCardPins ?? [], pin => pin.messageId, "gCardPins", ctx);
     unique(state.gCardSends ?? [], send => send.uuid, "gCardSends", ctx);
+    unique(state.gCardVersions ?? [],
+      version => JSON.stringify([version.appId, version.agentId, version.chatId, version.boundAt,
+        version.templateId, version.instanceKey]), "gCardVersions", ctx);
+    unique(state.gCardActions ?? [], action => JSON.stringify([action.appId, action.deliveryId]), "gCardActions", ctx);
     unique(state.groupStatusReplies ?? [], entry => JSON.stringify([entry.appId, entry.messageId]),
       "groupStatusReplies", ctx);
     unique(state.groupStatusRevoked ?? [],
@@ -398,6 +453,8 @@ export type GCardInstance = z.infer<typeof GCardInstanceSchema>;
 export type GCardData = z.infer<typeof GCardDataSchema>;
 export type GCardPin = z.infer<typeof GCardPinSchema>;
 export type GCardSend = z.infer<typeof GCardSendSchema>;
+export type GCardVersion = z.infer<typeof GCardVersionSchema>;
+export type GCardActionRecord = z.infer<typeof GCardActionRecordSchema>;
 export type GroupStatusReply = z.infer<typeof GroupStatusReplySchema>;
 export type GroupStatusApp = z.infer<typeof GroupStatusAppSchema>;
 export type GroupStatusBindingKey = z.infer<typeof GroupStatusBindingKeySchema>;
@@ -407,7 +464,7 @@ export function emptyState(): PluginState {
   return {
     version: 1, bindings: [], seen: [], jobs: [], pairings: [], pairLocks: [], approvals: [],
     f6AppId: null, verifiedFeishuIdentity: null, feishuIdentityChallenge: null, groupCreations: [],
-    gCardInstances: [], gCardData: [], gCardPins: [], gCardSends: [],
+    gCardInstances: [], gCardData: [], gCardPins: [], gCardSends: [], gCardVersions: [], gCardActions: [],
     gTransferRequests: [],
     groupStatusReplies: [],
   };

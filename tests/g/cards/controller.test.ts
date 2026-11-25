@@ -360,7 +360,9 @@ test("G4-07 keeps old pins when creation or confirmation fails and notices once"
   await command(second);
   assert.equal((second.store.state.gCardInstances ?? [])[0].pin, "unconfirmed");
   assert.deepEqual(second.sender.unpinCalls, []);
-  assert.deepEqual((second.store.state.gCardPins ?? []).map(pin => pin.messageId), ["om_old"]);
+  // The pending pin intent is kept for later ownership recovery (rework R10).
+  assert.deepEqual((second.store.state.gCardPins ?? []).map(pin => pin.messageId).sort(),
+    ["om_old", "om_sent_1"].sort());
 });
 
 test("G4-07 keeps both records when removing an old pin fails, and never rolls back the new pin", async () => {

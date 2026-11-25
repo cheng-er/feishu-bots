@@ -32,6 +32,17 @@ async function setup(t: TestContext) {
   const root = join(home, "plugin-data", "feishu-bots");
   await mkdir(join(root, "extensions"), { recursive: true });
   await writeFile(join(root, "extensions", "interactive-cards.v1.json"), JSON.stringify(declaration), "utf8");
+  await writeFile(join(root, "extensions", "capabilities.v1.json"), JSON.stringify({
+    version: 1,
+    appId,
+    bindings: [{
+      bindingId: "coding", agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
+    }],
+    roleSlots: [],
+    capabilities: [{ bindingId: "coding", capability: "interactive_cards" }],
+    routes: [],
+    producers: [],
+  }), "utf8");
   await writeAppSecret(root, { appId, appSecret: "fixture" });
   const seed = new StateStore({ root });
   await seed.load();

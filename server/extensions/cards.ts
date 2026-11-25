@@ -5,6 +5,7 @@ import {
   G_CARD_INSTANCE_LIMIT,
   G_CARD_PIN_LIMIT,
   G_CARD_SEND_LIMIT,
+  G_CARD_VERSION_LIMIT,
   GCardActionValueSchema,
   GCardDataEventSchema,
   findGCardView,
@@ -14,20 +15,24 @@ import {
   type GCardTemplateV1,
   type GCardViewData,
 } from "../../shared/g-cards.ts";
-import type { Binding, GCardData, GCardInstance, GCardPin, GCardSend, PluginState } from "../../shared/state.ts";
+import type {
+  Binding, GCardActionRecord, GCardData, GCardInstance, GCardPin, GCardSend, GCardVersion, PluginState,
+} from "../../shared/state.ts";
 import type { ErrorCode } from "../../shared/errors.ts";
+import type { GEventConsumption, GEventDelivery } from "../../shared/g-events.ts";
 import type { CardAction, CardActionResponse, CardkitResult } from "../core/types.ts";
+import { cardDeliveryId } from "../channel/feishu/card-action.ts";
 import { renderGCard, type GCardRenderTarget, type RenderGCard } from "../core/extension-view.ts";
 import type { F7SessionSnapshot } from "../f7/send.ts";
 import { WriteChain } from "../store/chain.ts";
 import type { GCardRegistrySnapshot } from "./registry.ts";
-import type { GCardSender } from "./send.ts";
-import type { GCardPinList } from "./port.ts";
-import type { GCardSendOutcome } from "./send.ts";
+import type { GCardPinList, GCardPinItem } from "./port.ts";
+import type { GCardSendOutcome, GCardSender } from "./send.ts";
 
 export type GCardsTexts = {
   cardOpening: string;
   cardOutdated: string;
+  cardRateLimited: string;
   pinUncertain: string;
   approvalForbidden: string;
 };
@@ -62,15 +67,24 @@ export interface GCardsController {
   matchCommand(input: { text: string; appId: string; binding: Binding }): GCardCommandMatch | null;
   openCommand(match: GCardCommandMatch, signal: AbortSignal): Promise<void>;
   deliver(event: GCardDataEvent, signal: AbortSignal): Promise<GCardEventOutcome>;
+  consume(delivery: GEventDelivery, signal: AbortSignal): Promise<GEventConsumption>;
   action(action: CardAction, appId: string | null): Promise<CardActionResponse | null>;
   stop(): Promise<void>;
   counts(): { instances: number; data: number; pins: number; sends: number };
 }
 
+type Effect = "settled" | "retry" | "uncertain";
 type SendOutcome = "sent" | "rejected" | "rate_limited" | "unknown" | "blocked";
+type EventResult = { outcome: GCardEventOutcome; effect: Effect };
+type Guard = () => ErrorCode | null;
 
 function sameBinding(a: Binding, b: Binding): boolean {
   return a.agentId === b.agentId && a.chatId === b.chatId && a.boundAt === b.boundAt && a.ownerOpenId === b.ownerOpenId;
+}
+
+function sameTriple(a: Pick<Binding, "agentId" | "chatId" | "boundAt">,
+  b: Pick<Binding, "agentId" | "chatId" | "boundAt">): boolean {
+  return a.agentId === b.agentId && a.chatId === b.chatId && a.boundAt === b.boundAt;
 }
 
 function findBinding(bindings: readonly Binding[], expected: Binding): Binding | undefined {
@@ -94,18 +108,20 @@ function identityKey(
   return JSON.stringify([appId, binding.agentId, binding.chatId, binding.boundAt, templateId, instanceKey]);
 }
 
+function hashJson(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+}
+
 // Callback versions and tokens are deliberately excluded; declaration labels and data decide content.
 function hashViews(template: GCardTemplateV1, viewKey: string, views: readonly GCardViewData[]): string {
-  return createHash("sha256")
-    .update(JSON.stringify([
-      template.id,
-      template.title,
-      template.views,
-      template.actions,
-      viewKey,
-      views.find(view => view.key === viewKey)?.sections ?? [],
-    ]), "utf8")
-    .digest("hex");
+  return hashJson([
+    template.id,
+    template.title,
+    template.views,
+    template.actions,
+    viewKey,
+    views.find(view => view.key === viewKey)?.sections ?? [],
+  ]);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -123,9 +139,21 @@ function findViewData(views: readonly GCardViewData[], key: string): GCardViewDa
   return views.find(view => view.key === key);
 }
 
+function deliveryIdOf(action: CardAction): string | null {
+  // Production supplies the WeakMap value from the wire header; unit callers may set it directly.
+  const value = cardDeliveryId(action) ?? (action as CardAction & { deliveryId?: unknown }).deliveryId;
+  return typeof value === "string" && value.length > 0 && value.length <= 128 ? value : null;
+}
+
+function actionFingerprint(templateId: string, instanceKey: string, view: string, version: number,
+  actionId: string, messageId: string): string {
+  return hashJson(["action", templateId, instanceKey, view, version, actionId, messageId]);
+}
+
 export function createGCardsController(deps: GCardsDeps): GCardsController {
   const chain = new WriteChain();
   const recentActions = new Map<string, number>();
+  const pendingDeliveries = new Set<string>();
   let stopped = false;
 
   function render(): RenderGCard {
@@ -143,10 +171,14 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       : createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 32);
   }
 
-  function newUuid(template: GCardTemplateV1, binding: Binding, instanceKey: string, revision: number): string {
+  function newUuid(parts: readonly unknown[]): string {
     return "g4:" + createHash("sha256")
-      .update(JSON.stringify([template.appId, binding.agentId, template.id, instanceKey, revision, deps.random()]), "utf8")
+      .update(JSON.stringify([...parts, deps.random()]), "utf8")
       .digest("hex").slice(0, 40);
+  }
+
+  function stableUuid(parts: readonly unknown[]): string {
+    return "g4:" + createHash("sha256").update(JSON.stringify(parts), "utf8").digest("hex").slice(0, 40);
   }
 
   function log(code: ErrorCode, detail?: Record<string, string | number | boolean>) {
@@ -198,40 +230,36 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     }
   }
 
-  function findInstance(
-    current: PluginState,
-    appId: string,
-    binding: Binding,
-    templateId: string,
-    instanceKey: string,
-  ): GCardInstance | undefined {
+  function findInstance(current: PluginState, appId: string, binding: Binding, templateId: string,
+    instanceKey: string): GCardInstance | undefined {
     const key = identityKey(appId, binding, templateId, instanceKey);
     return (current.gCardInstances ?? []).find(row =>
       identityKey(row.appId, tripleOf(row), row.templateId, row.instanceKey) === key);
   }
 
-  function findData(
-    current: PluginState,
-    appId: string,
-    binding: Binding,
-    templateId: string,
-    instanceKey: string,
-  ): GCardData | undefined {
+  function findData(current: PluginState, appId: string, binding: Binding, templateId: string,
+    instanceKey: string): GCardData | undefined {
     const key = identityKey(appId, binding, templateId, instanceKey);
     return (current.gCardData ?? []).find(row =>
       identityKey(row.appId, tripleOf(row), row.templateId, row.instanceKey) === key);
   }
 
-  function findSend(
-    current: PluginState,
-    appId: string,
-    binding: Binding,
-    templateId: string,
-    instanceKey: string,
-  ): GCardSend | undefined {
+  function findSend(current: PluginState, appId: string, binding: Binding, templateId: string,
+    instanceKey: string): GCardSend | undefined {
     const key = identityKey(appId, binding, templateId, instanceKey);
     return (current.gCardSends ?? []).find(row =>
       identityKey(row.appId, tripleOf(row), row.templateId, row.instanceKey) === key);
+  }
+
+  function findVersion(current: PluginState, appId: string, binding: Binding, templateId: string,
+    instanceKey: string): GCardVersion | undefined {
+    const key = identityKey(appId, binding, templateId, instanceKey);
+    return (current.gCardVersions ?? []).find(row =>
+      identityKey(row.appId, tripleOf(row), row.templateId, row.instanceKey) === key);
+  }
+
+  function findAction(current: PluginState, appId: string, deliveryId: string): GCardActionRecord | undefined {
+    return (current.gCardActions ?? []).find(row => row.appId === appId && row.deliveryId === deliveryId);
   }
 
   function ownPins(current: PluginState, template: GCardTemplateV1, binding: Binding): GCardPin[] {
@@ -240,46 +268,99 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       pin.agentId === binding.agentId && pin.chatId === binding.chatId && pin.boundAt === binding.boundAt);
   }
 
-  async function updateInstance(
-    appId: string,
-    binding: Binding,
-    templateId: string,
-    instanceKey: string,
-    mutate: (row: GCardInstance) => void,
-  ): Promise<void> {
-    const key = identityKey(appId, binding, templateId, instanceKey);
+  function templateFor(template: GCardTemplateV1): GCardTemplateV1 | undefined {
+    return deps.registry().cards.find(card => card.id === template.id);
+  }
+
+  function currentBinding(template: GCardTemplateV1, ownerOpenId: string): Binding | undefined {
+    const current = state();
+    if (!current) return undefined;
+    return findBinding(current.bindings, { ...template.binding, ownerOpenId });
+  }
+
+  function versionFloor(current: PluginState, template: GCardTemplateV1, binding: Binding, key: string): number {
+    const data = findData(current, template.appId, binding, template.id, key);
+    const instance = findInstance(current, template.appId, binding, template.id, key);
+    const version = findVersion(current, template.appId, binding, template.id, key);
+    return Math.max(data?.revision ?? 0, instance?.revision ?? 0, version?.revision ?? 0);
+  }
+
+  function operationGuard(signal: AbortSignal, template: GCardTemplateV1, binding: Binding,
+    expiresAt?: string, external?: Guard): ErrorCode | null {
+    if (stopped) return "STOPPED";
+    if (signal.aborted) return "STOPPED";
+    if (external) {
+      const failure = external();
+      if (failure) return failure;
+    }
+    const current = state();
+    if (!current) return "INTERNAL";
+    if (!findBinding(current.bindings, binding)) return "F7_CARD_UNAVAILABLE";
+    const latest = templateFor(template);
+    if (!latest || latest.appId !== template.appId || !sameTriple(latest.binding, template.binding)) {
+      return "F7_CARD_UNAVAILABLE";
+    }
+    if (expiresAt !== undefined && Date.parse(expiresAt) <= Date.parse(nowIso())) return "G_INVALID_DATA";
+    return null;
+  }
+
+  async function updateVersion(template: GCardTemplateV1, binding: Binding, key: string, revision: number,
+    sentRevision?: number): Promise<void> {
     await deps.store().update(draft => {
-      const row = (draft.gCardInstances ?? []).find(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === key);
-      if (row) mutate(row);
+      if (!draft.gCardVersions) draft.gCardVersions = [];
+      const id = identityKey(template.appId, binding, template.id, key);
+      const row = draft.gCardVersions.find(entry =>
+        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
+      if (row) {
+        row.revision = Math.max(row.revision, revision);
+        if (sentRevision !== undefined) row.sentRevision = Math.max(row.sentRevision, sentRevision);
+        row.updatedAt = nowIso();
+        return;
+      }
+      if (draft.gCardVersions.length >= G_CARD_VERSION_LIMIT) draft.gCardVersions.shift();
+      draft.gCardVersions.push({
+        appId: template.appId, templateId: template.id, instanceKey: key,
+        agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
+        revision, sentRevision: sentRevision ?? 0, updatedAt: nowIso(),
+      });
     });
   }
 
   async function upsertData(
     template: GCardTemplateV1,
     binding: Binding,
-    instanceKey: string,
+    key: string,
     event: { revision: number; terminal: boolean; views: GCardViewData[]; expiresAt: string },
-  ): Promise<boolean> {
-    const key = identityKey(template.appId, binding, template.id, instanceKey);
+  ): Promise<"accepted" | "ignored" | "invalid"> {
+    const current = state();
+    if (!current) return "invalid";
+    const existing = findData(current, template.appId, binding, template.id, key);
+    const instance = findInstance(current, template.appId, binding, template.id, key);
+    const version = findVersion(current, template.appId, binding, template.id, key);
+    const floor = Math.max(existing?.revision ?? 0, instance?.revision ?? 0, version?.revision ?? 0);
+    if (event.revision < floor) {
+      // Stale data may not lower the retained high-water mark.
+      await updateVersion(template, binding, key, floor);
+      return "ignored";
+    }
+    if (existing && event.revision === existing.revision) {
+      const same = existing.terminal === event.terminal &&
+        JSON.stringify(existing.views) === JSON.stringify(event.views);
+      if (!same) return "invalid";
+      // Identical replay: allow a known-unsent effect to retry.
+      return "accepted";
+    }
     let accepted = false;
     await deps.store().update(draft => {
       if (!draft.gCardData) draft.gCardData = [];
+      const id = identityKey(template.appId, binding, template.id, key);
       const index = draft.gCardData.findIndex(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === key);
-      if (index >= 0 && event.revision <= draft.gCardData[index].revision) return;
+        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
       const row: GCardData = {
-        appId: template.appId,
-        templateId: template.id,
-        instanceKey,
-        agentId: binding.agentId,
-        chatId: binding.chatId,
-        boundAt: binding.boundAt,
-        revision: event.revision,
-        terminal: event.terminal,
-        views: cloneViews(event.views),
-        expiresAt: event.expiresAt,
-        updatedAt: nowIso(),
+        appId: template.appId, templateId: template.id, instanceKey: key,
+        agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
+        revision: event.revision, terminal: event.terminal, views: cloneViews(event.views),
+        expiresAt: event.expiresAt, updatedAt: nowIso(),
       };
       if (index >= 0) draft.gCardData[index] = row;
       else {
@@ -294,22 +375,19 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       }
       accepted = true;
     });
-    return accepted;
+    if (accepted) await updateVersion(template, binding, key, event.revision);
+    return accepted ? "accepted" : "invalid";
   }
 
   async function recordSendIntent(
-    template: GCardTemplateV1,
-    binding: Binding,
-    instanceKey: string,
-    revision: number,
-    uuid: string,
-    token: string,
+    template: GCardTemplateV1, binding: Binding, key: string, revision: number, uuid: string, token: string,
+    fingerprint: string, card: object, views: readonly GCardViewData[], terminal: boolean,
   ): Promise<void> {
     await deps.store().update(draft => {
       if (!draft.gCardSends) draft.gCardSends = [];
-      const key = identityKey(template.appId, binding, template.id, instanceKey);
+      const id = identityKey(template.appId, binding, template.id, key);
       draft.gCardSends = draft.gCardSends.filter(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== key);
+        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== id);
       if (draft.gCardSends.length >= G_CARD_SEND_LIMIT) {
         let oldest = 0;
         for (let i = 1; i < draft.gCardSends.length; i++) {
@@ -318,134 +396,320 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         draft.gCardSends.splice(oldest, 1);
       }
       draft.gCardSends.push({
-        appId: template.appId,
-        templateId: template.id,
-        instanceKey,
-        agentId: binding.agentId,
-        chatId: binding.chatId,
-        boundAt: binding.boundAt,
-        ownerOpenId: binding.ownerOpenId,
-        revision,
-        uuid,
-        token,
-        at: nowIso(),
+        appId: template.appId, templateId: template.id, instanceKey: key,
+        agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
+        ownerOpenId: binding.ownerOpenId, revision, uuid, token, fingerprint,
+        card: JSON.stringify(card), views: cloneViews(views), terminal, at: nowIso(),
       });
     });
   }
 
-  async function clearSendIntent(template: GCardTemplateV1, binding: Binding, instanceKey: string): Promise<void> {
+  async function clearSendIntent(template: GCardTemplateV1, binding: Binding, key: string): Promise<void> {
     await deps.store().update(draft => {
-      const key = identityKey(template.appId, binding, template.id, instanceKey);
+      const id = identityKey(template.appId, binding, template.id, key);
       draft.gCardSends = (draft.gCardSends ?? []).filter(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== key);
+        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== id);
     });
   }
 
-  function renderView(
-    template: GCardTemplateV1,
-    viewKey: string,
-    views: readonly GCardViewData[],
-    target: GCardRenderTarget | null,
-  ): { ok: true; card: object } | { ok: false; code: "G_INVALID_DATA" } {
+  function renderView(template: GCardTemplateV1, viewKey: string, views: readonly GCardViewData[],
+    target: GCardRenderTarget | null): { ok: true; card: object } | { ok: false; code: "G_INVALID_DATA" } {
     const view = findGCardView(template, viewKey);
     const data = findViewData(views, viewKey);
     if (!view || !data) return { ok: false, code: "G_INVALID_DATA" };
     return render()(template, view, data.sections, target);
   }
 
-  async function notice(
-    template: GCardTemplateV1,
-    binding: Binding,
-    reason: "cardOutdated" | "pinUncertain",
-  ): Promise<void> {
+  async function notice(template: GCardTemplateV1, binding: Binding,
+    reason: "cardOutdated" | "pinUncertain"): Promise<void> {
     const card = {
       schema: "2.0",
       config: { update_multi: true },
       body: { elements: [{ tag: "div", text: { tag: "plain_text", content: deps.texts()[reason] } }] },
     };
     const outcome = await callSend({
-      appId: template.appId, binding, card, uuid: newUuid(template, binding, "notice", 0),
+      appId: template.appId, binding, card, uuid: newUuid(["notice", template.id, deps.random()]),
     });
     if (outcome.kind !== "sent") log("FEISHU_REJECTED", { operation: "g4.notice" });
   }
 
   function buildInstance(
-    template: GCardTemplateV1,
-    binding: Binding,
-    instanceKey: string,
+    template: GCardTemplateV1, binding: Binding, key: string,
     input: { messageId: string; revision: number; terminal: boolean; views: GCardViewData[]; hash: string; token: string },
   ): GCardInstance {
     return {
-      appId: template.appId,
-      templateId: template.id,
-      instanceKey,
-      agentId: binding.agentId,
-      chatId: binding.chatId,
-      boundAt: binding.boundAt,
-      ownerOpenId: binding.ownerOpenId,
-      messageId: input.messageId,
-      revision: input.revision,
-      contentVersion: input.revision,
-      view: template.instance.view,
-      views: cloneViews(input.views),
-      hash: input.hash,
-      terminal: input.terminal,
-      token: input.token,
-      lastAction: null,
-      pin: "none",
-      manualUnpinVersion: null,
-      patch: "ok",
-      notice: null,
-      updatedAt: nowIso(),
+      appId: template.appId, templateId: template.id, instanceKey: key,
+      agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt, ownerOpenId: binding.ownerOpenId,
+      messageId: input.messageId, revision: input.revision, contentVersion: input.revision,
+      view: template.instance.view, views: cloneViews(input.views), hash: input.hash,
+      terminal: input.terminal, token: input.token, lastAction: null, pin: "none",
+      manualUnpinVersion: null, patch: "ok", notice: null, pending: null, updatedAt: nowIso(),
     };
   }
 
-  async function pushInstance(row: GCardInstance): Promise<boolean> {
-    let inserted = false;
-    await deps.store().update(draft => {
-      if (!draft.gCardInstances) draft.gCardInstances = [];
-      const key = identityKey(row.appId, tripleOf(row), row.templateId, row.instanceKey);
-      if (draft.gCardInstances.some(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === key)) return;
-      if (draft.gCardInstances.length >= G_CARD_INSTANCE_LIMIT) {
-        let oldest = draft.gCardInstances.findIndex(entry => entry.terminal);
-        if (oldest < 0) oldest = 0;
-        for (let i = 1; i < draft.gCardInstances.length; i++) {
-          if (draft.gCardInstances[i].updatedAt < draft.gCardInstances[oldest].updatedAt) oldest = i;
+  // One atomic write: remove the intent and materialise/update the instance.
+  async function settleSendSuccess(
+    template: GCardTemplateV1, binding: Binding, key: string,
+    input: { messageId: string; revision: number; terminal: boolean; views: GCardViewData[]; hash: string; token: string },
+  ): Promise<boolean> {
+    let settled = false;
+    try {
+      await deps.store().update(draft => {
+        if (!draft.gCardInstances) draft.gCardInstances = [];
+        const id = identityKey(template.appId, binding, template.id, key);
+        draft.gCardSends = (draft.gCardSends ?? []).filter(entry =>
+          identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) !== id);
+        const index = draft.gCardInstances.findIndex(entry =>
+          identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
+        if (index >= 0) {
+          const row = draft.gCardInstances[index];
+          row.messageId = input.messageId;
+          row.revision = Math.max(row.revision, input.revision);
+          row.contentVersion = input.revision;
+          row.views = cloneViews(input.views);
+          row.hash = input.hash;
+          row.terminal = input.terminal;
+          row.token = input.token;
+          row.patch = "ok";
+          row.pending = null;
+          row.pin = "none";
+          row.updatedAt = nowIso();
+        } else {
+          if (draft.gCardInstances.length >= G_CARD_INSTANCE_LIMIT) {
+            let oldest = draft.gCardInstances.findIndex(entry => entry.terminal);
+            if (oldest < 0) oldest = 0;
+            for (let i = 1; i < draft.gCardInstances.length; i++) {
+              if (draft.gCardInstances[i].updatedAt < draft.gCardInstances[oldest].updatedAt) oldest = i;
+            }
+            draft.gCardInstances.splice(oldest, 1);
+          }
+          draft.gCardInstances.push(buildInstance(template, binding, key, input));
         }
-        draft.gCardInstances.splice(oldest, 1);
-      }
-      draft.gCardInstances.push(row);
-      inserted = true;
-    });
-    return inserted;
+        settled = true;
+      });
+    } catch {
+      log("INTERNAL", { operation: "g4.settle" });
+      settled = false;
+    }
+    if (settled) await updateVersion(template, binding, key, input.revision, input.revision);
+    return settled;
   }
 
-  async function markPinUncertain(
-    template: GCardTemplateV1,
-    binding: Binding,
-    instance: GCardInstance,
-  ): Promise<void> {
-    let notify = false;
-    await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-      row.pin = "unconfirmed";
-      if (row.notice?.reason !== "pinUncertain" || row.notice.version !== row.contentVersion) {
-        row.notice = { reason: "pinUncertain", version: row.contentVersion };
-        notify = true;
+  async function wireSend(
+    template: GCardTemplateV1, binding: Binding, key: string, revision: number, terminal: boolean,
+    views: readonly GCardViewData[], card: object, token: string, guard: Guard, reserved = false,
+  ): Promise<{ outcome: SendOutcome; messageId: string | null; revision: number; terminal: boolean;
+    views: GCardViewData[]; card: object; token: string }> {
+    const current = state();
+    const fallback = { outcome: "blocked" as SendOutcome, messageId: null, revision, terminal,
+      views: cloneViews(views), card, token };
+    if (!current) return fallback;
+    const fingerprint = hashJson([revision, card]);
+    let pending = findSend(current, template.appId, binding, template.id, key);
+
+    if (pending) {
+      // Only the frozen request may be retried. A changed body must wait for reconciliation.
+      if (pending.fingerprint !== undefined && pending.fingerprint !== fingerprint) {
+        if (typeof pending.card !== "string" || !pending.views || pending.terminal === undefined) {
+          log("G_REQUEST_CONFLICT", { operation: "g4.send" });
+          return { ...fallback, outcome: "unknown" };
+        }
+        let frozen: unknown;
+        try {
+          frozen = JSON.parse(pending.card);
+        } catch {
+          return { ...fallback, outcome: "unknown" };
+        }
+        // Send the frozen request instead of the new one.
+        return wireSendFrozen(template, binding, key, pending, frozen as object, guard, reserved,
+          views, terminal);
+      }
+    } else {
+      await recordSendIntent(template, binding, key, revision, newUuid(["send", template.id, key, revision]),
+        token, fingerprint, card, views, terminal);
+      const latest = state();
+      pending = latest ? findSend(latest, template.appId, binding, template.id, key) : undefined;
+    }
+    if (!pending) return { ...fallback, outcome: "unknown" };
+    return wireSendFrozen(template, binding, key, pending, card, guard, reserved, views, terminal);
+  }
+
+  async function wireSendFrozen(
+    template: GCardTemplateV1, binding: Binding, key: string, pending: GCardSend, card: object,
+    guard: Guard, reserved: boolean, fallbackViews: readonly GCardViewData[], fallbackTerminal: boolean,
+  ): Promise<{ outcome: SendOutcome; messageId: string | null; revision: number; terminal: boolean;
+    views: GCardViewData[]; card: object; token: string }> {
+    const frozenRevision = pending.revision;
+    const frozenViews = (pending.views ?? []).length > 0 ? cloneViews(pending.views!) : cloneViews(fallbackViews);
+    const frozenTerminal = pending.terminal ?? fallbackTerminal;
+    const failure = guard();
+    if (failure) return { outcome: "blocked", messageId: null, revision: frozenRevision,
+      terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    const result = await callSend({
+      appId: template.appId, binding, card, uuid: pending.uuid,
+      ...(reserved ? { reserved: true } : {}),
+    });
+    if (result.kind === "sent") {
+      const settled = await settleSendSuccess(template, binding, key, {
+        messageId: result.messageId, revision: frozenRevision, terminal: frozenTerminal,
+        views: frozenViews, hash: hashViews(template, template.instance.view, frozenViews), token: pending.token,
+      });
+      if (!settled) return { outcome: "unknown", messageId: null, revision: frozenRevision,
+        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+      return { outcome: "sent", messageId: result.messageId, revision: frozenRevision,
+        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    }
+    if (result.kind === "rejected") {
+      try {
+        await clearSendIntent(template, binding, key);
+      } catch {
+        log("INTERNAL", { operation: "g4.intent" });
+      }
+      log("FEISHU_REJECTED", { operation: "g4.send" });
+      return { outcome: "rejected", messageId: null, revision: frozenRevision,
+        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    }
+    if (result.kind === "rate_limited") {
+      try {
+        await clearSendIntent(template, binding, key);
+      } catch {
+        log("INTERNAL", { operation: "g4.intent" });
+      }
+      log("FEISHU_RATE_LIMIT", { operation: "g4.send" });
+      return { outcome: "rate_limited", messageId: null, revision: frozenRevision,
+        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    }
+    if (result.kind === "blocked") {
+      log(result.code, { operation: "g4.send" });
+      return { outcome: "blocked", messageId: null, revision: frozenRevision,
+        terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+    }
+    // Unknown: keep the frozen intent for an explicit retry.
+    return { outcome: "unknown", messageId: null, revision: frozenRevision,
+      terminal: frozenTerminal, views: frozenViews, card, token: pending.token };
+  }
+
+  function effectOf(outcome: SendOutcome): Effect {
+    if (outcome === "sent" || outcome === "rejected") return "settled";
+    if (outcome === "unknown") return "uncertain";
+    return "retry";
+  }
+
+  async function patchInstance(
+    template: GCardTemplateV1, binding: Binding, instance: GCardInstance, revision: number,
+    terminal: boolean, views: GCardViewData[], card: object, guard: Guard,
+  ): Promise<Effect> {
+    if (instance.messageId === null) return "retry";
+    if (revision < instance.contentVersion) return "settled";
+    const failure = guard();
+    if (failure) return "retry";
+    let outcome: Awaited<ReturnType<GCardSender["patch"]>>;
+    try {
+      outcome = await deps.sender.patch({
+        appId: template.appId, binding, messageId: instance.messageId, card,
+      });
+    } catch {
+      outcome = { kind: "unknown" };
+    }
+    if (outcome.kind === "sent") {
+      await deps.store().update(draft => {
+        const id = identityKey(template.appId, binding, template.id, instance.instanceKey);
+        const row = (draft.gCardInstances ?? []).find(entry =>
+          identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
+        if (!row) return;
+        row.revision = Math.max(row.revision, revision);
+        row.contentVersion = revision;
+        row.views = cloneViews(views);
+        row.hash = hashViews(template, template.instance.view, views);
+        row.terminal = terminal;
+        row.patch = "ok";
+        row.pending = null;
+        row.updatedAt = nowIso();
+      });
+      await updateVersion(template, binding, instance.instanceKey, revision, revision);
+      if (instance.instanceKey === template.instance.key) await ensurePinned(template, binding, guard);
+      return "settled";
+    }
+    if (outcome.kind === "rejected") {
+      let notify = false;
+      await deps.store().update(draft => {
+        const id = identityKey(template.appId, binding, template.id, instance.instanceKey);
+        const row = (draft.gCardInstances ?? []).find(entry =>
+          identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
+        if (!row) return;
+        row.revision = Math.max(row.revision, revision);
+        row.terminal = terminal;
+        row.patch = "rejected";
+        row.pending = { revision, terminal, views: cloneViews(views) };
+        row.updatedAt = nowIso();
+        if (row.notice?.reason !== "cardOutdated" || row.notice.version !== revision) {
+          row.notice = { reason: "cardOutdated", version: revision };
+          notify = true;
+        }
+      });
+      log("FEISHU_REJECTED", { operation: "g4.patch" });
+      if (notify) await notice(template, binding, "cardOutdated");
+      return "settled";
+    }
+    if (outcome.kind === "unknown") {
+      await deps.store().update(draft => {
+        const id = identityKey(template.appId, binding, template.id, instance.instanceKey);
+        const row = (draft.gCardInstances ?? []).find(entry =>
+          identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
+        if (!row) return;
+        row.revision = Math.max(row.revision, revision);
+        row.terminal = terminal;
+        row.patch = "unconfirmed";
+        row.pending = { revision, terminal, views: cloneViews(views) };
+        row.updatedAt = nowIso();
+      });
+      return "uncertain";
+    }
+    log("FEISHU_RATE_LIMIT", { operation: "g4.patch" });
+    return "retry";
+  }
+
+  function itemFor(list: GCardPinList, messageId: string): GCardPinItem | undefined {
+    return list.kind === "ok" ? (list.items ?? []).find(item => item.messageId === messageId) : undefined;
+  }
+
+  function sameEvidence(record: GCardPin, item: GCardPinItem): boolean {
+    if (!item.own) return false;
+    // Legacy records written before provenance existed can only rely on the bot's own marker.
+    if (record.operatorId === undefined || record.operatorId === null) return true;
+    return record.operatorId === item.operatorId &&
+      record.operatorIdType === item.operatorIdType &&
+      record.createTime === item.createTime;
+  }
+
+  async function confirmPinRecord(template: GCardTemplateV1, binding: Binding, messageId: string,
+    item: GCardPinItem): Promise<void> {
+    await deps.store().update(draft => {
+      if (!draft.gCardPins) draft.gCardPins = [];
+      const index = draft.gCardPins.findIndex(pin => pin.messageId === messageId);
+      const row = {
+        appId: template.appId, templateId: template.id, agentId: binding.agentId, chatId: binding.chatId,
+        boundAt: binding.boundAt, messageId, at: nowIso(),
+        operatorId: item.operatorId, operatorIdType: item.operatorIdType, createTime: item.createTime,
+        state: "confirmed" as const,
+      };
+      if (index >= 0) draft.gCardPins[index] = row;
+      else {
+        if (draft.gCardPins.length >= G_CARD_PIN_LIMIT) draft.gCardPins.shift();
+        draft.gCardPins.push(row);
       }
     });
-    if (notify) await notice(template, binding, "pinUncertain");
   }
 
   async function cleanOwnPins(
-    template: GCardTemplateV1,
-    binding: Binding,
-    currentMessageId: string,
-    pinned: Set<string>,
-    records: readonly GCardPin[],
+    template: GCardTemplateV1, binding: Binding, currentMessageId: string,
+    pinned: readonly GCardPinItem[], records: readonly GCardPin[],
   ): Promise<void> {
     for (const record of records) {
-      if (record.messageId === currentMessageId || !pinned.has(record.messageId)) continue;
+      if (record.messageId === currentMessageId) continue;
+      const item = pinned.find(entry => entry.messageId === record.messageId);
+      // Delete only with unchanged, provable ownership created by this bot.
+      if (!item || !sameEvidence(record, item)) continue;
       const result = await callUnpin(record.messageId);
       if (result.kind === "ok") {
         await deps.store().update(draft => {
@@ -457,30 +721,47 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     }
   }
 
-  async function ensurePinned(template: GCardTemplateV1, binding: Binding): Promise<void> {
+  async function ensurePinned(template: GCardTemplateV1, binding: Binding, guard: Guard): Promise<void> {
     if (!template.pin) return;
     const current = state();
     if (!current) return;
     const instance = findInstance(current, template.appId, binding, template.id, template.instance.key);
     if (!instance || instance.messageId === null || instance.view !== template.instance.view) return;
     if (instance.manualUnpinVersion === instance.contentVersion) return;
+    if (guard()) return;
 
-    const list = await callListPins(binding.chatId);
+    const handle = deps.sender.session({ appId: template.appId, binding });
+    if (handle.kind !== "ok") {
+      await markPinUncertain(template, binding, instance, guard);
+      return;
+    }
+    const list = await handle.ops.listPins(binding.chatId);
+    if (guard()) return;
     if (list.kind !== "ok") {
-      await markPinUncertain(template, binding, instance);
+      await markPinUncertain(template, binding, instance, guard);
       return;
     }
     const records = ownPins(current, template, binding);
-    if (list.messageIds.includes(instance.messageId)) {
-      if (instance.pin !== "pinned") {
-        await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-          row.pin = "pinned";
-        });
+    const currentItem = itemFor(list, instance.messageId);
+    const record = records.find(pin => pin.messageId === instance.messageId);
+
+    if (currentItem) {
+      if (!currentItem.own) {
+        if (record) {
+          await deps.store().update(draft => {
+            const row = (draft.gCardPins ?? []).find(pin => pin.messageId === record.messageId);
+            if (row) row.state = "unknown";
+          });
+        }
+        await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "unconfirmed"; });
+        return;
       }
-      await cleanOwnPins(template, binding, instance.messageId, new Set(list.messageIds), records);
+      await confirmPinRecord(template, binding, instance.messageId, currentItem);
+      await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
+      await cleanOwnPins(template, binding, instance.messageId, list.items, records);
       return;
     }
-    if (instance.pin === "pinned") {
+    if (instance.pin === "pinned" || record?.state === "confirmed") {
       // The user removed our confirmed pin manually. Do not re-pin the same content version.
       await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
         row.pin = "none";
@@ -488,240 +769,212 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       });
       return;
     }
+    if (record?.state === "pending" || record?.state === "unknown") {
+      await deps.store().update(draft => {
+        const row = (draft.gCardPins ?? []).find(pin => pin.messageId === record.messageId);
+        if (row) row.state = "unknown";
+      });
+    }
 
-    const created = await callPin(instance.messageId);
-    if (created.kind !== "ok") {
-      await markPinUncertain(template, binding, instance);
-      return;
-    }
-    const confirmed = await callListPins(binding.chatId);
-    if (confirmed.kind !== "ok" || !confirmed.messageIds.includes(instance.messageId)) {
-      // Keep every old pin record: cleanup only follows a confirmed new pin.
-      await markPinUncertain(template, binding, instance);
-      return;
-    }
-    const messageId = instance.messageId;
+    // Persist the pin intent before creating it so a later list can recover ownership.
     await deps.store().update(draft => {
-      const key = identityKey(template.appId, binding, template.id, instance.instanceKey);
-      const row = (draft.gCardInstances ?? []).find(entry =>
-        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === key);
-      if (row) {
-        row.pin = "pinned";
-        row.notice = null;
-      }
       if (!draft.gCardPins) draft.gCardPins = [];
-      if (!draft.gCardPins.some(pin => pin.messageId === messageId)) {
+      const index = draft.gCardPins.findIndex(pin => pin.messageId === instance.messageId);
+      const row = {
+        appId: template.appId, templateId: template.id, agentId: binding.agentId, chatId: binding.chatId,
+        boundAt: binding.boundAt, messageId: instance.messageId!, at: nowIso(),
+        operatorId: null, operatorIdType: null, createTime: null, state: "pending" as const,
+      };
+      if (index >= 0) draft.gCardPins[index] = row;
+      else {
         if (draft.gCardPins.length >= G_CARD_PIN_LIMIT) draft.gCardPins.shift();
-        draft.gCardPins.push({
-          appId: template.appId, templateId: template.id, agentId: binding.agentId, chatId: binding.chatId,
-          boundAt: binding.boundAt, messageId, at: nowIso(),
-        });
+        draft.gCardPins.push(row);
       }
     });
-    await cleanOwnPins(template, binding, messageId, new Set(confirmed.messageIds), records);
+    if (guard()) return;
+    const created = await handle.ops.pin(instance.messageId);
+    if (created.kind !== "ok") {
+      await deps.store().update(draft => {
+        draft.gCardPins = (draft.gCardPins ?? []).filter(pin => pin.messageId !== instance.messageId);
+      });
+      await markPinUncertain(template, binding, instance, guard);
+      return;
+    }
+    if (guard()) return;
+    const confirmed = await handle.ops.listPins(binding.chatId);
+    if (guard()) return;
+    const item = confirmed.kind === "ok" ? itemFor(confirmed, instance.messageId) : undefined;
+    if (!confirmed || confirmed.kind !== "ok" || !item || !item.own) {
+      await deps.store().update(draft => {
+        const row = (draft.gCardPins ?? []).find(pin => pin.messageId === instance.messageId);
+        if (row) row.state = "unknown";
+      });
+      await markPinUncertain(template, binding, instance, guard);
+      return;
+    }
+    await confirmPinRecord(template, binding, instance.messageId, item);
+    await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
+    await cleanOwnPins(template, binding, instance.messageId, confirmed.items, records);
   }
 
-  async function wireSend(
-    template: GCardTemplateV1,
-    binding: Binding,
-    instanceKey: string,
-    revision: number,
-    card: object,
-    proposedToken: string,
-  ): Promise<{ outcome: SendOutcome; messageId: string | null; token: string }> {
+  async function markPinUncertain(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
+    guard: Guard): Promise<void> {
+    if (guard()) return;
+    let notify = false;
+    await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
+      row.pin = "unconfirmed";
+      if (row.notice?.reason !== "pinUncertain" || row.notice.version !== row.contentVersion) {
+        row.notice = { reason: "pinUncertain", version: row.contentVersion };
+        notify = true;
+      }
+    });
+    if (notify) await notice(template, binding, "pinUncertain");
+  }
+
+  async function updateInstance(appId: string, binding: Binding, templateId: string, key: string,
+    mutate: (row: GCardInstance) => void): Promise<void> {
+    const id = identityKey(appId, binding, templateId, key);
+    await deps.store().update(draft => {
+      const row = (draft.gCardInstances ?? []).find(entry =>
+        identityKey(entry.appId, tripleOf(entry), entry.templateId, entry.instanceKey) === id);
+      if (row) mutate(row);
+    });
+  }
+
+  function latestData(template: GCardTemplateV1, binding: Binding, key: string,
+    instance?: GCardInstance): { revision: number; terminal: boolean; views: GCardViewData[]; expiresAt: string } | null {
     const current = state();
-    if (!current) return { outcome: "blocked", messageId: null, token: proposedToken };
-    const pending = findSend(current, template.appId, binding, template.id, instanceKey);
-    const uuid = pending?.uuid ?? newUuid(template, binding, instanceKey, revision);
-    const token = pending?.token ?? proposedToken;
-    if (!pending) await recordSendIntent(template, binding, instanceKey, revision, uuid, token);
-    const result = await callSend({ appId: template.appId, binding, card, uuid });
-    if (result.kind === "sent") {
-      await clearSendIntent(template, binding, instanceKey);
-      return { outcome: "sent", messageId: result.messageId, token };
+    if (!current) return null;
+    const data = findData(current, template.appId, binding, template.id, key);
+    if (data && (!instance || data.revision >= instance.revision)) return data;
+    if (instance) {
+      return {
+        revision: instance.revision, terminal: instance.terminal, views: cloneViews(instance.views),
+        expiresAt: "9999-12-31T23:59:59.999Z",
+      };
     }
-    if (result.kind === "rate_limited") {
-      await clearSendIntent(template, binding, instanceKey);
-      log("FEISHU_RATE_LIMIT", { operation: "g4.send" });
-      return { outcome: "rate_limited", messageId: null, token };
-    }
-    if (result.kind === "rejected") {
-      await clearSendIntent(template, binding, instanceKey);
-      log("FEISHU_REJECTED", { operation: "g4.send" });
-      return { outcome: "rejected", messageId: null, token };
-    }
-    if (result.kind === "blocked") {
-      log(result.code, { operation: "g4.send" });
-      return { outcome: "blocked", messageId: null, token };
-    }
-    // Unknown: keep the send intent so an explicit retry reuses the same UUID and token.
-    return { outcome: "unknown", messageId: null, token };
+    return data ?? null;
   }
 
-  async function createInstance(
-    template: GCardTemplateV1,
-    binding: Binding,
-    instanceKey: string,
-    revision: number,
-    terminal: boolean,
-    views: GCardViewData[],
-    card: object,
-    token: string,
-  ): Promise<SendOutcome> {
-    const { outcome, messageId, token: effectiveToken } =
-      await wireSend(template, binding, instanceKey, revision, card, token);
-    if (outcome === "sent" && messageId !== null) {
-      const inserted = await pushInstance(buildInstance(template, binding, instanceKey, {
-        messageId, revision, terminal, views, hash: hashViews(template, template.instance.view, views), token: effectiveToken,
-      }));
-      if (!inserted) return "blocked";
-      if (template.pin && instanceKey === template.instance.key) await ensurePinned(template, binding);
-    }
-    return outcome;
-  }
-
-  async function patchInstance(
-    template: GCardTemplateV1,
-    binding: Binding,
-    instance: GCardInstance,
-    revision: number,
-    terminal: boolean,
-    views: GCardViewData[],
-    card: object,
-  ): Promise<void> {
-    if (instance.messageId === null) return;
-    let outcome: Awaited<ReturnType<GCardSender["patch"]>>;
-    try {
-      outcome = await deps.sender.patch({
-        appId: template.appId, binding, messageId: instance.messageId, card,
-      });
-    } catch {
-      outcome = { kind: "unknown" };
-    }
-    if (outcome.kind === "sent") {
-      await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-        row.revision = revision;
-        row.contentVersion = revision;
-        row.views = cloneViews(views);
-        row.terminal = terminal;
-        row.hash = hashViews(template, template.instance.view, views);
-        row.patch = "ok";
-        row.updatedAt = nowIso();
-      });
-      if (instance.instanceKey === template.instance.key) await ensurePinned(template, binding);
-      return;
-    }
-    if (outcome.kind === "rejected") {
-      let notify = false;
-      await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-        row.revision = revision;
-        row.views = cloneViews(views);
-        row.terminal = terminal;
-        row.patch = "rejected";
-        row.updatedAt = nowIso();
-        if (row.notice?.reason !== "cardOutdated" || row.notice.version !== revision) {
-          row.notice = { reason: "cardOutdated", version: revision };
-          notify = true;
-        }
-      });
-      log("FEISHU_REJECTED", { operation: "g4.patch" });
-      if (notify) await notice(template, binding, "cardOutdated");
-      return;
-    }
-    if (outcome.kind === "unknown") {
-      await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-        row.revision = revision;
-        row.views = cloneViews(views);
-        row.terminal = terminal;
-        row.patch = "unconfirmed";
-        row.updatedAt = nowIso();
-      });
-      return;
-    }
-    log("FEISHU_RATE_LIMIT", { operation: "g4.patch" });
-  }
-
-  async function openInstance(
-    template: GCardTemplateV1,
-    binding: Binding,
-    data: GCardData,
-    signal: AbortSignal,
-  ): Promise<void> {
+  async function openInstance(template: GCardTemplateV1, binding: Binding, key: string,
+    signal: AbortSignal, external?: Guard): Promise<void> {
     const current = state();
     if (!current) return;
-    let instance = findInstance(current, template.appId, binding, template.id, data.instanceKey);
-    const version = data.revision;
+    let instance = findInstance(current, template.appId, binding, template.id, key);
+    const data = findData(current, template.appId, binding, template.id, key);
+    if (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso())) {
+      if (!instance) {
+        await notice(template, binding, "cardOutdated");
+        return;
+      }
+    }
+    const effective = latestData(template, binding, key, instance);
+    if (!effective) return;
+    const guard = (): ErrorCode | null => {
+      const failure = operationGuard(signal, template, binding, effective.expiresAt, external);
+      return failure;
+    };
+    const version = Math.max(effective.revision, instance?.revision ?? 0, instance?.contentVersion ?? 0);
     const token = instance?.token ?? newToken();
     const target: GCardRenderTarget = {
-      templateId: template.id, instanceKey: data.instanceKey, viewKey: template.instance.view, version, token,
+      templateId: template.id, instanceKey: key, viewKey: template.instance.view, version, token,
     };
-    const rendered = renderView(template, template.instance.view, data.views, target);
+    const rendered = renderView(template, template.instance.view, effective.views, target);
     if (!rendered.ok) {
       log("G_INVALID_DATA", { operation: "g4.render" });
       return;
     }
 
     if (!instance || instance.messageId === null) {
-      await createInstance(template, binding, data.instanceKey, version, data.terminal, data.views, rendered.card, token);
+      const result = await wireSend(template, binding, key, version, effective.terminal, effective.views,
+        rendered.card, token, guard);
+      if (result.outcome === "sent") {
+        await maybePinAfterCreate(template, binding, guard);
+        await catchUp(template, binding, key, result.revision, guard);
+      }
       return;
     }
 
     // A confirmed pin that disappeared without our action is a manual unpin.
     if (template.pin && instance.pin === "pinned") {
-      const list = await callListPins(binding.chatId);
-      if (list.kind === "ok" && !list.messageIds.includes(instance.messageId)) {
-        await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
+      const handle = deps.sender.session({ appId: template.appId, binding });
+      const list = handle.kind === "ok" ? await handle.ops.listPins(binding.chatId) : { kind: "unknown" as const };
+      if (list.kind === "ok" && !itemFor(list, instance.messageId)) {
+        await updateInstance(template.appId, binding, template.id, key, row => {
           row.pin = "none";
           row.manualUnpinVersion = row.contentVersion;
         });
         const refreshed = state();
         instance = refreshed
-          ? findInstance(refreshed, template.appId, binding, template.id, data.instanceKey) ?? instance
+          ? findInstance(refreshed, template.appId, binding, template.id, key) ?? instance
           : instance;
       }
     }
 
     if (instance.manualUnpinVersion === instance.contentVersion || instance.patch === "rejected") {
       const freshToken = newToken();
-      const fresh = renderView(template, template.instance.view, data.views, { ...target, token: freshToken });
+      const fresh = renderView(template, template.instance.view, effective.views, { ...target, token: freshToken });
       if (!fresh.ok) return;
-      const { outcome, messageId, token: effectiveToken } =
-        await wireSend(template, binding, data.instanceKey, version, fresh.card, freshToken);
-      if (outcome === "sent" && messageId !== null) {
-        await updateInstance(template.appId, binding, template.id, data.instanceKey, row => {
-          row.messageId = messageId;
-          row.revision = version;
+      const result = await wireSend(template, binding, key, version, effective.terminal, effective.views,
+        fresh.card, freshToken, guard);
+      if (result.outcome === "sent" && result.messageId !== null) {
+        await updateInstance(template.appId, binding, template.id, key, row => {
+          row.messageId = result.messageId;
+          row.revision = Math.max(row.revision, version);
           row.contentVersion = version;
-          row.views = cloneViews(data.views);
-          row.hash = hashViews(template, template.instance.view, data.views);
-          row.terminal = data.terminal;
-          row.token = effectiveToken;
+          row.views = cloneViews(effective.views);
+          row.hash = hashViews(template, template.instance.view, effective.views);
+          row.terminal = effective.terminal;
+          row.token = freshToken;
           row.patch = "ok";
+          row.pending = null;
           row.pin = "none";
           row.updatedAt = nowIso();
         });
-        if (template.pin && data.instanceKey === template.instance.key) {
-          const refreshed = state();
-          const row = refreshed && findInstance(refreshed, template.appId, binding, template.id, data.instanceKey);
-          if (row && row.manualUnpinVersion !== row.contentVersion) await ensurePinned(template, binding);
-        }
+        if (rowManual(instance) !== instance.contentVersion) await ensurePinned(template, binding, guard);
       }
       return;
     }
 
-    const hash = hashViews(template, template.instance.view, data.views);
-    if (instance.hash === hash && instance.patch === "ok") {
-      // Identical rendered content: advance the revision but skip the PATCH.
-      await updateInstance(template.appId, binding, template.id, data.instanceKey, row => {
-        row.revision = version;
-        row.views = cloneViews(data.views);
-        row.terminal = data.terminal;
+    const hash = hashViews(template, template.instance.view, effective.views);
+    if (instance.hash === hash && instance.patch === "ok" && version <= instance.revision) {
+      await updateInstance(template.appId, binding, template.id, key, row => {
+        row.revision = Math.max(row.revision, version);
+        row.views = cloneViews(effective.views);
+        row.terminal = effective.terminal;
         row.updatedAt = nowIso();
       });
       return;
     }
-    if (signal.aborted) return;
-    await patchInstance(template, binding, instance, version, data.terminal, data.views, rendered.card);
+    if (guard()) return;
+    await patchInstance(template, binding, instance, version, effective.terminal,
+      effective.views, rendered.card, guard);
+  }
+
+  function rowManual(instance: GCardInstance): number | null {
+    return instance.manualUnpinVersion;
+  }
+
+  async function maybePinAfterCreate(template: GCardTemplateV1, binding: Binding, guard: Guard): Promise<void> {
+    if (template.pin) await ensurePinned(template, binding, guard);
+  }
+
+  async function catchUp(template: GCardTemplateV1, binding: Binding, key: string, sentRevision: number,
+    guard: Guard): Promise<void> {
+    const current = state();
+    if (!current) return;
+    const data = findData(current, template.appId, binding, template.id, key);
+    const instance = findInstance(current, template.appId, binding, template.id, key);
+    if (!data || !instance || data.revision <= sentRevision || instance.messageId === null) return;
+    if (guard()) return;
+    const target: GCardRenderTarget = {
+      templateId: template.id, instanceKey: key, viewKey: template.instance.view,
+      version: data.revision, token: instance.token,
+    };
+    const rendered = renderView(template, template.instance.view, data.views, target);
+    if (!rendered.ok) return;
+    await patchInstance(template, binding, instance, data.revision, data.terminal, data.views,
+      rendered.card, guard);
   }
 
   async function openCommandInternal(match: GCardCommandMatch, signal: AbortSignal): Promise<void> {
@@ -730,29 +983,36 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     if (!template || template.appId !== match.appId) return;
     const current = state();
     if (!current) return;
-    const binding = findBinding(current.bindings, match.binding);
+    const binding = findBinding(current.bindings, { ...template.binding, ownerOpenId: match.binding.ownerOpenId });
     if (!binding) return;
     const view = findGCardView(template, match.view);
     if (!view) return;
     const data = findData(current, template.appId, binding, template.id, match.instanceKey);
-    if (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso())) {
+    const instance = findInstance(current, template.appId, binding, template.id, match.instanceKey);
+    if (!data && !instance) {
+      await notice(template, binding, "cardOutdated");
+      return;
+    }
+    if (!instance && (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso()))) {
       await notice(template, binding, "cardOutdated");
       return;
     }
     if (view.key !== template.instance.view) {
-      const rendered = renderView(template, view.key, data.views, null);
+      const source = data ?? instance;
+      if (!source) return;
+      const rendered = renderView(template, view.key, source.views, null);
       if (!rendered.ok) {
         await notice(template, binding, "cardOutdated");
         return;
       }
       const outcome = await callSend({
         appId: template.appId, binding, card: rendered.card,
-        uuid: newUuid(template, binding, match.instanceKey, data.revision),
+        uuid: newUuid(["detail", template.id, match.instanceKey, data?.revision ?? 0]),
       });
       if (outcome.kind !== "sent") log("FEISHU_REJECTED", { operation: "g4.detail" });
       return;
     }
-    await openInstance(template, binding, data, signal);
+    await openInstance(template, binding, match.instanceKey, signal);
   }
 
   function serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -764,9 +1024,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     if (trimmed.length === 0) return null;
     for (const template of deps.registry().cards) {
       if (template.appId !== input.appId) continue;
-      if (template.binding.agentId !== input.binding.agentId ||
-          template.binding.chatId !== input.binding.chatId ||
-          template.binding.boundAt !== input.binding.boundAt) continue;
+      if (!sameTriple(template.binding, input.binding)) continue;
       const command = template.commands.find(entry => entry.alias === trimmed);
       if (!command || !findGCardView(template, command.view)) continue;
       return {
@@ -777,77 +1035,121 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     return null;
   }
 
-  async function deliver(event: GCardDataEvent, signal: AbortSignal): Promise<GCardEventOutcome> {
-    if (stopped) return "unavailable";
+  async function handleEvent(event: GCardDataEvent, signal: AbortSignal, expected?: {
+    binding: Binding; guard?: Guard;
+  }): Promise<EventResult> {
+    if (stopped) return { outcome: "unavailable", effect: "retry" };
     const parsed = GCardDataEventSchema.safeParse(event);
-    if (!parsed.success) return "invalid";
-    if (Date.parse(parsed.data.expiresAt) <= Date.parse(nowIso())) return "expired";
+    if (!parsed.success) return { outcome: "invalid", effect: "settled" };
+    if (Date.parse(parsed.data.expiresAt) <= Date.parse(nowIso())) {
+      return { outcome: "expired", effect: "settled" };
+    }
     let session: F7SessionSnapshot;
     try {
       session = deps.readSession();
     } catch {
-      return "unavailable";
+      return { outcome: "unavailable", effect: "retry" };
     }
-    if (session.kind !== "ready") return "unavailable";
+    if (session.kind !== "ready") return { outcome: "unavailable", effect: "retry" };
     const template = deps.registry().cards.find(card => card.id === parsed.data.payload.templateId);
-    if (!template || template.appId !== session.appId) return "ignored";
-    const binding = session.bindings.find(entry =>
+    if (!template || template.appId !== session.appId) return { outcome: "ignored", effect: "settled" };
+    const binding = expected?.binding ?? session.bindings.find(entry =>
       entry.agentId === template.binding.agentId && entry.chatId === template.binding.chatId &&
       entry.boundAt === template.binding.boundAt);
-    if (!binding) return "ignored";
+    if (!binding || !sameTriple(binding, template.binding)) return { outcome: "ignored", effect: "settled" };
 
     const views: GCardViewData[] = [];
     for (const viewData of parsed.data.payload.views) {
       const view = findGCardView(template, viewData.key);
-      if (!view || !validateViewData(view, viewData).ok) return "invalid";
+      if (!view || !validateViewData(view, viewData).ok) return { outcome: "invalid", effect: "settled" };
       views.push({
         key: viewData.key,
         sections: viewData.sections.map(entry => ({ key: entry.key, items: [...entry.items] })),
       });
     }
-    if (!findViewData(views, template.instance.view)) return "invalid";
+    if (!findViewData(views, template.instance.view)) return { outcome: "invalid", effect: "settled" };
 
     return serialize(async () => {
-      if (stopped || signal.aborted) return "unavailable";
+      if (stopped || signal.aborted) return { outcome: "unavailable", effect: "retry" };
       const payload = parsed.data.payload;
-      const accepted = await upsertData(template, binding, payload.instanceKey, {
+      const dataStatus = await upsertData(template, binding, payload.instanceKey, {
         revision: payload.revision, terminal: payload.terminal, views, expiresAt: parsed.data.expiresAt,
       });
-      if (!accepted) return "ignored";
+      if (dataStatus === "invalid") return { outcome: "invalid", effect: "settled" };
+      if (dataStatus === "ignored") return { outcome: "ignored", effect: "settled" };
       const current = state();
-      if (!current) return "unavailable";
+      if (!current) return { outcome: "unavailable", effect: "retry" };
       const instance = findInstance(current, template.appId, binding, template.id, payload.instanceKey);
+      const version = findVersion(current, template.appId, binding, template.id, payload.instanceKey);
+      const guard: Guard = () => operationGuard(signal, template, binding, parsed.data.expiresAt, expected?.guard);
+      if (guard()) return { outcome: "unavailable", effect: "retry" };
+
       if (!instance) {
-        if (!template.eventCreated) return "accepted";
-        if (payload.terminal && payload.revision > 1) return "accepted";
+        if (!template.eventCreated) return { outcome: "accepted", effect: "settled" };
+        if (payload.terminal) return { outcome: "accepted", effect: "settled" };
+        if (version && version.sentRevision >= payload.revision) return { outcome: "ignored", effect: "settled" };
         const token = newToken();
         const rendered = renderView(template, template.instance.view, views, {
           templateId: template.id, instanceKey: payload.instanceKey, viewKey: template.instance.view,
           version: payload.revision, token,
         });
-        if (!rendered.ok) return "invalid";
-        await createInstance(template, binding, payload.instanceKey, payload.revision, payload.terminal,
-          views, rendered.card, token);
-        return "accepted";
+        if (!rendered.ok) return { outcome: "invalid", effect: "settled" };
+        const result = await wireSend(template, binding, payload.instanceKey, payload.revision,
+          payload.terminal, views, rendered.card, token, guard);
+        if (result.outcome === "sent") {
+          await maybePinAfterCreate(template, binding, guard);
+          await catchUp(template, binding, payload.instanceKey, result.revision, guard);
+        }
+        return { outcome: "accepted", effect: effectOf(result.outcome) };
       }
-      if (payload.revision <= instance.revision) return "accepted";
+      if (payload.revision <= instance.revision) return { outcome: "ignored", effect: "settled" };
       const rendered = renderView(template, template.instance.view, views, {
         templateId: template.id, instanceKey: payload.instanceKey, viewKey: template.instance.view,
         version: payload.revision, token: instance.token,
       });
-      if (!rendered.ok) return "invalid";
-      if (instance.hash === hashViews(template, template.instance.view, views) && instance.patch === "ok") {
+      if (!rendered.ok) return { outcome: "invalid", effect: "settled" };
+      if (instance.patch === "ok" && instance.hash === hashViews(template, template.instance.view, views)) {
         await updateInstance(template.appId, binding, template.id, payload.instanceKey, row => {
-          row.revision = payload.revision;
+          row.revision = Math.max(row.revision, payload.revision);
           row.views = cloneViews(views);
           row.terminal = payload.terminal;
           row.updatedAt = nowIso();
         });
-        return "accepted";
+        return { outcome: "accepted", effect: "settled" };
       }
-      await patchInstance(template, binding, instance, payload.revision, payload.terminal, views, rendered.card);
-      return "accepted";
+      const effect = await patchInstance(template, binding, instance, payload.revision, payload.terminal,
+        views, rendered.card, guard);
+      return { outcome: "accepted", effect };
     });
+  }
+
+  async function deliver(event: GCardDataEvent, signal: AbortSignal): Promise<GCardEventOutcome> {
+    return (await handleEvent(event, signal)).outcome;
+  }
+
+  async function consume(delivery: GEventDelivery, signal: AbortSignal): Promise<GEventConsumption> {
+    const payload = delivery.payload as { templateId?: unknown; instanceKey?: unknown; revision?: unknown;
+      terminal?: unknown; views?: unknown };
+    if (typeof payload?.templateId !== "string") return "settled";
+    const template = deps.registry().cards.find(card => card.id === payload.templateId);
+    if (!template || template.appId !== delivery.appId) return "settled";
+    if (!delivery.binding) return "settled";
+    if (!sameTriple(delivery.binding, template.binding)) return "settled";
+    const current = state();
+    const binding = current?.bindings.find(entry =>
+      sameTriple(entry, delivery.binding!) && entry.agentId === template.binding.agentId);
+    if (!binding) return "settled";
+    const event: GCardDataEvent = {
+      eventId: delivery.eventId,
+      expiresAt: delivery.expiresAt,
+      payload: delivery.payload as never,
+    };
+    const result = await handleEvent(event, signal, {
+      binding,
+      guard: () => delivery.session.check(),
+    });
+    if (result.outcome === "unavailable") return "retry";
+    return result.effect;
   }
 
   async function action(actionValue: CardAction, appId: string | null): Promise<CardActionResponse | null> {
@@ -870,8 +1172,15 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     if (!instance || instance.messageId !== actionValue.messageId) {
       return { toast: { type: "error", content: deps.texts().cardOutdated } };
     }
+    // R01: the current declaration's App/binding/generation must still match the instance and state.
+    if (!sameTriple(template.binding, instance) || template.appId !== instance.appId) {
+      return { toast: { type: "error", content: deps.texts().cardOutdated } };
+    }
     const binding = current.bindings.find(entry => sameBinding(entry, bindingOf(instance)));
     if (!binding) return { toast: { type: "error", content: deps.texts().cardOutdated } };
+    if (!sameTriple(template.binding, binding)) {
+      return { toast: { type: "error", content: deps.texts().cardOutdated } };
+    }
     if (binding.ownerOpenId !== actionValue.operatorOpenId) {
       return { toast: { type: "error", content: deps.texts().approvalForbidden } };
     }
@@ -883,48 +1192,151 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     if (!findViewData(instance.views, declared.view)) {
       return { toast: { type: "error", content: deps.texts().cardOutdated } };
     }
-    const replayKey = JSON.stringify([actionValue.messageId, value.a, value.v]);
-    const now = deps.nowMs();
-    const seenAt = recentActions.get(replayKey);
-    if (seenAt !== undefined && now - seenAt < G_CARD_ACTION_REPLAY_MS) {
+    // Callback rendering must use data that is still within its freshness window.
+    const data = findData(current, appId, binding, template.id, instance.instanceKey);
+    if (!data || Date.parse(data.expiresAt) <= Date.parse(nowIso())) {
       return { toast: { type: "error", content: deps.texts().cardOutdated } };
     }
-    if (instance.lastAction?.id === value.a &&
-        Date.parse(nowIso()) - Date.parse(instance.lastAction.at) < G_CARD_ACTION_REPLAY_MS) {
-      return { toast: { type: "error", content: deps.texts().cardOutdated } };
+
+    const deliveryId = deliveryIdOf(actionValue);
+    const fingerprint = actionFingerprint(template.id, instance.instanceKey, instance.view,
+      instance.contentVersion, value.a, actionValue.messageId);
+    if (deliveryId) {
+      const existing = findAction(current, appId, deliveryId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          return { toast: { type: "error", content: deps.texts().cardOutdated } };
+        }
+        if (existing.state === "sent" || existing.state === "started") {
+          return { toast: { type: "error", content: deps.texts().cardOutdated } };
+        }
+        return { toast: { type: "error", content: deps.texts().cardOutdated } };
+      }
+      if (pendingDeliveries.has(deliveryId)) {
+        return { toast: { type: "error", content: deps.texts().cardOutdated } };
+      }
+      pendingDeliveries.add(deliveryId);
+    } else {
+      const replayKey = JSON.stringify([actionValue.messageId, value.a, value.v]);
+      const now = deps.nowMs();
+      const seenAt = recentActions.get(replayKey);
+      if (seenAt !== undefined && now - seenAt < G_CARD_ACTION_REPLAY_MS) {
+        return { toast: { type: "error", content: deps.texts().cardOutdated } };
+      }
+      if (instance.lastAction?.id === value.a &&
+          Date.parse(nowIso()) - Date.parse(instance.lastAction.at) < G_CARD_ACTION_REPLAY_MS) {
+        return { toast: { type: "error", content: deps.texts().cardOutdated } };
+      }
+      recentActions.set(replayKey, now);
+      if (recentActions.size > 64) {
+        const oldest = recentActions.keys().next().value;
+        if (oldest !== undefined) recentActions.delete(oldest);
+      }
     }
-    recentActions.set(replayKey, now);
-    if (recentActions.size > 64) {
-      const oldest = recentActions.keys().next().value;
-      if (oldest !== undefined) recentActions.delete(oldest);
+
+    // Reserve the shared send budget before ACK so a rate-limited click never claims success.
+    const reservation = deps.sender.reserve({ appId: template.appId, binding });
+    if (reservation.kind !== "ok") {
+      if (deliveryId) pendingDeliveries.delete(deliveryId);
+      if (reservation.kind === "blocked") {
+        return { toast: { type: "error", content: deps.texts().cardOutdated } };
+      }
+      return { toast: { type: "error", content: deps.texts().cardRateLimited } };
+    }
+
+    if (deliveryId) {
+      try {
+        await deps.store().update(draft => {
+          if (!draft.gCardActions) draft.gCardActions = [];
+          if (draft.gCardActions.some(row => row.appId === appId && row.deliveryId === deliveryId)) return;
+          if (draft.gCardActions.length >= 200) draft.gCardActions.shift();
+          draft.gCardActions.push({
+            appId, deliveryId, fingerprint, messageId: actionValue.messageId, actionId: value.a,
+            version: instance.contentVersion, state: "started", outMessageId: null,
+            ownerOpenId: actionValue.operatorOpenId, token: value.x, at: nowIso(),
+          });
+        });
+      } catch {
+        reservation.release();
+        pendingDeliveries.delete(deliveryId);
+        return { toast: { type: "error", content: deps.texts().cardOutdated } };
+      }
     }
 
     void serialize(async () => {
       try {
-        await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-          row.lastAction = { id: value.a, at: nowIso() };
-        });
         const fresh = state();
         const row = fresh && findInstance(fresh, template.appId, binding, template.id, instance.instanceKey);
-        if (!row || row.messageId === null) return;
+        if (!row || row.messageId !== actionValue.messageId || row.contentVersion !== instance.contentVersion ||
+            row.token !== value.x || row.view !== value.r) {
+          await settleActionRecord(appId, deliveryId, "rejected", null);
+          reservation.release();
+          return;
+        }
+        const currentData = findData(fresh!, template.appId, binding, template.id, instance.instanceKey);
+        if (!currentData || Date.parse(currentData.expiresAt) <= Date.parse(nowIso())) {
+          await settleActionRecord(appId, deliveryId, "rejected", null);
+          reservation.release();
+          return;
+        }
+        if (!sameTriple(templateFor(template)?.binding ?? template.binding, row)) {
+          await settleActionRecord(appId, deliveryId, "rejected", null);
+          reservation.release();
+          return;
+        }
         const rendered = renderView(template, declared.view, row.views, null);
-        if (!rendered.ok) return;
+        if (!rendered.ok) {
+          await settleActionRecord(appId, deliveryId, "rejected", null);
+          reservation.release();
+          return;
+        }
+        const uuid = deliveryId
+          ? stableUuid(["detail", template.id, instance.instanceKey, actionValue.messageId, value.a,
+            instance.contentVersion, deliveryId])
+          : newUuid(["detail", template.id, instance.instanceKey, actionValue.messageId, value.a]);
         const outcome = await callSend({
-          appId: template.appId, binding, card: rendered.card,
-          uuid: newUuid(template, binding, instance.instanceKey, row.contentVersion),
+          appId: template.appId, binding, card: rendered.card, uuid, reserved: true,
         });
+        const stateName = outcome.kind === "sent" ? "sent" : outcome.kind === "unknown" ? "unknown" : "rejected";
+        await settleActionRecord(appId, deliveryId, stateName,
+          outcome.kind === "sent" ? outcome.messageId : null);
         if (outcome.kind !== "sent") log("FEISHU_REJECTED", { operation: "g4.detail" });
       } catch {
         log("INTERNAL", { operation: "g4.action" });
+      } finally {
+        if (deliveryId) pendingDeliveries.delete(deliveryId);
       }
     });
     return { toast: { type: "info", content: deps.texts().cardOpening } };
+  }
+
+  async function settleActionRecord(appId: string, deliveryId: string | null,
+    stateName: "sent" | "rejected" | "unknown", outMessageId: string | null): Promise<void> {
+    if (!deliveryId) return;
+    try {
+      await deps.store().update(draft => {
+        const row = (draft.gCardActions ?? []).find(entry => entry.appId === appId && entry.deliveryId === deliveryId);
+        if (!row) return;
+        row.state = stateName;
+        row.outMessageId = outMessageId;
+        row.at = nowIso();
+      });
+    } catch {
+      log("INTERNAL", { operation: "g4.actionRecord" });
+    }
+  }
+
+  function effectForOutcome(outcome: GCardEventOutcome): Effect {
+    if (outcome === "accepted" || outcome === "ignored") return "settled";
+    if (outcome === "unavailable") return "retry";
+    return "settled";
   }
 
   return {
     matchCommand: commandMatch,
     openCommand: (match, signal) => serialize(() => openCommandInternal(match, signal)),
     deliver,
+    consume,
     action,
     async stop() {
       stopped = true;

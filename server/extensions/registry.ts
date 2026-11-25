@@ -1,4 +1,9 @@
 import {
+  G_CAPABILITIES_MAX_BYTES,
+  parseGCapabilities,
+  type GCapabilitiesV1,
+} from "../../shared/g-common.ts";
+import {
   G_CARD_REGISTRY_FILE,
   G_CARD_REGISTRY_MAX_BYTES,
   GCardRegistryV1Schema,
@@ -17,6 +22,11 @@ export const EMPTY_G_CARD_REGISTRY: GCardRegistrySnapshot = Object.freeze({
   version: 1,
   cards: Object.freeze([]) as readonly Readonly<GCardTemplateV1>[],
 });
+
+export type GCardRegistryOptions = {
+  // Runtime wiring enables this: templates also need an interactive_cards grant.
+  capabilities?: boolean;
+};
 
 function freezeRegistry(registry: GCardRegistryV1): GCardRegistrySnapshot {
   for (const template of registry.cards) {
@@ -38,17 +48,64 @@ function freezeRegistry(registry: GCardRegistryV1): GCardRegistrySnapshot {
   return Object.freeze(registry);
 }
 
-/** Loads the independently versioned G4 card declaration; absent or invalid input disables the capability. */
+async function loadCapabilitiesOptional(root: string, signal?: AbortSignal): Promise<GCapabilitiesV1 | null> {
+  try {
+    const bytes = await readRegistryFile(root, "capabilities.v1.json", G_CAPABILITIES_MAX_BYTES, signal);
+    if (signal?.aborted) return null;
+    const raw = bytes === undefined
+      ? undefined
+      : new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const parsed = parseGCapabilities(raw);
+    return parsed.status === "loaded" ? parsed.declaration : null;
+  } catch {
+    return null;
+  }
+}
+
+function authorizedTemplates(
+  registry: GCardRegistryV1,
+  capabilities: GCapabilitiesV1,
+): GCardTemplateV1[] {
+  return registry.cards.filter(template => {
+    if (capabilities.appId !== template.appId) return false;
+    const declared = capabilities.bindings.find(binding =>
+      binding.agentId === template.binding.agentId &&
+      binding.chatId === template.binding.chatId &&
+      binding.boundAt === template.binding.boundAt);
+    if (!declared) return false;
+    return capabilities.capabilities.some(grant =>
+      grant.bindingId === declared.bindingId && grant.capability === "interactive_cards");
+  });
+}
+
+/** Loads the independently versioned G4 declaration; absent or invalid input disables the capability. */
 export async function loadGCardRegistry(
   root: string,
   signal?: AbortSignal,
+  options?: GCardRegistryOptions,
 ): Promise<GCardRegistrySnapshot> {
   if (signal?.aborted) return EMPTY_G_CARD_REGISTRY;
   try {
     const bytes = await readRegistryFile(root, G_CARD_REGISTRY_FILE, G_CARD_REGISTRY_MAX_BYTES, signal);
     if (signal?.aborted || !bytes) return EMPTY_G_CARD_REGISTRY;
-    const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    return freezeRegistry(GCardRegistryV1Schema.parse(parseRegistryJson(json)));
+    // A BOM is not part of a strict JSON declaration; fatal decoding plus JSON.parse rejects it.
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const registry = GCardRegistryV1Schema.parse(parseRegistryJson(json));
+    if (!options?.capabilities) return freezeRegistry(registry);
+
+    const capabilities = await loadCapabilitiesOptional(root, signal);
+    if (signal?.aborted) return EMPTY_G_CARD_REGISTRY;
+    if (!capabilities) {
+      logDiagnostic("G_NOT_AUTHORIZED", { operation: "loadGCardRegistry" });
+      return EMPTY_G_CARD_REGISTRY;
+    }
+    const allowed = authorizedTemplates(registry, capabilities);
+    for (const template of registry.cards) {
+      if (!allowed.includes(template)) {
+        logDiagnostic("G_NOT_AUTHORIZED", { operation: "loadGCardRegistry", template: template.id });
+      }
+    }
+    return freezeRegistry({ version: 1, cards: allowed });
   } catch {
     if (!signal?.aborted) logDiagnostic("G_CONFIG_INVALID", { operation: "loadGCardRegistry" });
     return EMPTY_G_CARD_REGISTRY;

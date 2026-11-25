@@ -1,7 +1,16 @@
 import type { CardkitResult, F7ChannelPort, SendResult } from "../core/types.ts";
 
+export type GCardPinItem = {
+  messageId: string;
+  operatorId: string | null;
+  operatorIdType: string | null;
+  createTime: string | null;
+  // True only when the current channel can prove this bot created the pin.
+  own: boolean;
+};
+
 export type GCardPinList =
-  | { kind: "ok"; messageIds: readonly string[] }
+  | { kind: "ok"; messageIds: readonly string[]; items: readonly GCardPinItem[] }
   | { kind: "rate_limited"; retryAfterMs: number | null }
   | { kind: "rejected"; code: string }
   | { kind: "unknown" };

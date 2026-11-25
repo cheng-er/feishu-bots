@@ -32,10 +32,11 @@ import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import { createExtensions } from "./extensions/index.ts";
 import type { GCardCommandMatch } from "./extensions/cards.ts";
+import type { SharedCardBudget } from "./extensions/budget.ts";
 import type { GCardDataEvent, GCardEventOutcome } from "../shared/g-cards.ts";
 import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
 import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
-import type { GEventConsumer, GSlotBindingResolver } from "../shared/g-events.ts";
+import type { GEventConsumption, GEventConsumer, GEventDelivery, GSlotBindingResolver } from "../shared/g-events.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -768,6 +769,7 @@ export function createRuntime(deps: Dependencies) {
         clock,
         nowMs: monotonic,
         random,
+        ...(deps.cardBudget ? { budget: deps.cardBudget } : {}),
         log: logDiagnostic,
       });
       extensions = cardExtensions;
@@ -1052,6 +1054,8 @@ export function createRuntime(deps: Dependencies) {
     gCards: {
       deliver: (event: GCardDataEvent): Promise<GCardEventOutcome> =>
         extensions ? extensions.deliver(event, session.signal) : Promise.resolve("unavailable"),
+      consume: (delivery: GEventDelivery): Promise<GEventConsumption> =>
+        extensions ? extensions.consume(delivery, session.signal) : Promise.resolve("retry"),
     },
   };
 }
@@ -1071,6 +1075,7 @@ interface Dependencies {
   random?: () => string;
   eventConsumers?: readonly GEventConsumer[];
   slotResolver?: GSlotBindingResolver;
+  cardBudget?: SharedCardBudget;
   noticePollMs?: number;
 }
 

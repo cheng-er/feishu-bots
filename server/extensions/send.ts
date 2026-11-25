@@ -2,6 +2,7 @@ import type { CardkitResult, SendResult } from "../core/types.ts";
 import type { Binding } from "../../shared/state.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { F7_CHAT_INTERVAL_MS, F7_GLOBAL_INTERVAL_MS, type F7SessionSnapshot } from "../f7/send.ts";
+import type { SharedCardBudget } from "./budget.ts";
 import {
   isGCardChannelPort,
   isGuardedGCardChannel,
@@ -30,7 +31,13 @@ export type GCardNewSend = {
   binding: Binding;
   card: object;
   uuid: string;
+  reserved?: boolean;
 };
+
+export type GCardReservation =
+  | { kind: "ok"; release(): void }
+  | { kind: "rate_limited"; retryAfterMs: number | null }
+  | { kind: "blocked"; code: GCardSendBlocked };
 
 export type GCardPatch = {
   appId: string;
@@ -39,14 +46,27 @@ export type GCardPatch = {
   card: object;
 };
 
+export type GCardSessionOps = {
+  listPins(chatId: string): Promise<GCardPinList>;
+  pin(messageId: string): Promise<CardkitResult>;
+  unpin(messageId: string): Promise<CardkitResult>;
+};
+
+export type GCardSessionHandle =
+  | { kind: "ok"; ops: GCardSessionOps }
+  | { kind: "blocked"; code: GCardSendBlocked };
+
 export interface GCardSenderDeps {
   nowMs(): number;
   readSession(): F7SessionSnapshot;
+  budget?: SharedCardBudget;
 }
 
 export interface GCardSender {
   send(input: GCardNewSend): Promise<GCardSendOutcome>;
   patch(input: GCardPatch): Promise<GCardPatchOutcome>;
+  reserve(input: { appId: string; binding: Binding }): GCardReservation;
+  session(input: { appId: string; binding: Binding }): GCardSessionHandle;
   listPins(chatId: string): Promise<GCardPinList>;
   pin(messageId: string): Promise<CardkitResult>;
   unpin(messageId: string): Promise<CardkitResult>;
@@ -69,21 +89,12 @@ function sameBinding(a: Binding, b: Binding): boolean {
 function findExactBinding(bindings: readonly Binding[], expected: Binding): Binding | null {
   let match: Binding | null = null;
   for (const binding of bindings) {
-    if (binding.agentId === expected.agentId && binding.chatId === expected.chatId &&
-        binding.boundAt === expected.boundAt && binding.ownerOpenId === expected.ownerOpenId) {
+    if (sameBinding(binding, expected)) {
       if (match !== null) return null;
       match = binding;
     }
   }
   return match;
-}
-
-function sanitizeInterval(value: number | undefined, fallback: number): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new Error("Invalid G4 interval");
-  }
-  return value;
 }
 
 function sanitizeRetryMs(value: number | null): number | null {
@@ -132,13 +143,69 @@ function createSenderInternal(
     return { ok: true, session, binding };
   }
 
+  function internalAdmission(appId: string, chatId: string, now: number):
+    { kind: "ok" } | { kind: "rate_limited"; retryAfterMs: number } | { kind: "busy" } {
+    if (inFlight) return { kind: "busy" };
+    prune(now);
+    const globalWait = globalNextAt > now ? globalNextAt - now : 0;
+    const chatNextAt = chatLimits.get(JSON.stringify([appId, chatId])) ?? -Infinity;
+    const chatWait = chatNextAt > now ? chatNextAt - now : 0;
+    const wait = Math.max(globalWait, chatWait);
+    if (wait > 0) return { kind: "rate_limited", retryAfterMs: Math.ceil(wait) };
+    globalNextAt = now + globalIntervalMs;
+    chatLimits.set(JSON.stringify([appId, chatId]), now + chatIntervalMs);
+    inFlight = true;
+    return { kind: "ok" };
+  }
+
+  function reserve(input: { appId: string; binding: Binding }): GCardReservation {
+    if (stopped) return { kind: "blocked", code: "STOPPED" };
+    const checked = readySession(input);
+    if (!checked.ok) return { kind: "blocked", code: checked.code };
+    let now: number;
+    try {
+      now = readMonotonicMs();
+    } catch {
+      return { kind: "blocked", code: "STOPPED" };
+    }
+    if (deps.budget) {
+      const admitted = deps.budget.admit(input.appId, checked.binding.chatId, now,
+        { globalMs: globalIntervalMs, chatMs: chatIntervalMs });
+      if (admitted.kind === "busy") return { kind: "rate_limited", retryAfterMs: null };
+      if (admitted.kind === "rate_limited") {
+        return { kind: "rate_limited", retryAfterMs: admitted.retryAfterMs };
+      }
+      let released = false;
+      return {
+        kind: "ok",
+        release() {
+          if (released) return;
+          released = true;
+          deps.budget!.release(input.appId);
+        },
+      };
+    }
+    const admitted = internalAdmission(input.appId, checked.binding.chatId, now);
+    if (admitted.kind === "busy") return { kind: "rate_limited", retryAfterMs: null };
+    if (admitted.kind === "rate_limited") return admitted;
+    let released = false;
+    return {
+      kind: "ok",
+      release() {
+        if (released) return;
+        released = true;
+        inFlight = false;
+      },
+    };
+  }
+
   async function send(input: GCardNewSend): Promise<GCardSendOutcome> {
     if (stopped) return { kind: "blocked", code: "STOPPED" };
     const checked = readySession(input);
     if (!checked.ok) return { kind: "blocked", code: checked.code };
-    if (inFlight) return { kind: "rate_limited", retryAfterMs: null };
     const session = checked.session;
     const binding = checked.binding;
+    const reserved = input.reserved === true;
 
     let now: number;
     try {
@@ -146,17 +213,22 @@ function createSenderInternal(
     } catch {
       return { kind: "unknown" };
     }
-    prune(now);
-    const chatKey = JSON.stringify([input.appId, binding.chatId]);
-    const globalWait = globalNextAt > now ? globalNextAt - now : 0;
-    const chatNextAt = chatLimits.get(chatKey) ?? -Infinity;
-    const chatWait = chatNextAt > now ? chatNextAt - now : 0;
-    const waitMs = Math.max(globalWait, chatWait);
-    if (waitMs > 0) return { kind: "rate_limited", retryAfterMs: Math.ceil(waitMs) };
-
-    globalNextAt = now + globalIntervalMs;
-    chatLimits.set(chatKey, now + chatIntervalMs);
-    inFlight = true;
+    if (!reserved) {
+      if (deps.budget) {
+        const admitted = deps.budget.admit(input.appId, binding.chatId, now,
+          { globalMs: globalIntervalMs, chatMs: chatIntervalMs });
+        if (admitted.kind === "busy") return { kind: "rate_limited", retryAfterMs: null };
+        if (admitted.kind === "rate_limited") {
+          return { kind: "rate_limited", retryAfterMs: admitted.retryAfterMs };
+        }
+      } else {
+        const admitted = internalAdmission(input.appId, binding.chatId, now);
+        if (admitted.kind === "busy") return { kind: "rate_limited", retryAfterMs: null };
+        if (admitted.kind === "rate_limited") {
+          return { kind: "rate_limited", retryAfterMs: admitted.retryAfterMs };
+        }
+      }
+    }
 
     const validates = (): GCardSendBlocked | null => {
       if (stopped) return "STOPPED";
@@ -172,6 +244,7 @@ function createSenderInternal(
       const currentBinding = findExactBinding(current.bindings, input.binding);
       return currentBinding && sameBinding(currentBinding, binding) ? null : "F7_CARD_UNAVAILABLE";
     };
+
     try {
       let isGroup = false;
       try {
@@ -230,7 +303,8 @@ function createSenderInternal(
     } catch {
       return { kind: "unknown" };
     } finally {
-      inFlight = false;
+      if (deps.budget) deps.budget.release(input.appId);
+      else inFlight = false;
     }
   }
 
@@ -247,17 +321,61 @@ function createSenderInternal(
     }
   }
 
+  function session(input: { appId: string; binding: Binding }): GCardSessionHandle {
+    if (stopped) return { kind: "blocked", code: "STOPPED" };
+    const checked = readySession(input);
+    if (!checked.ok) return { kind: "blocked", code: checked.code };
+    const pinned = checked.session;
+    const binding = checked.binding;
+    if (!isGCardChannelPort(pinned.source)) return { kind: "blocked", code: "F7_CARD_UNAVAILABLE" };
+    const source = pinned.source;
+    const check = (): GCardSendBlocked | null => {
+      if (stopped) return "STOPPED";
+      let current: F7SessionSnapshot;
+      try {
+        current = deps.readSession();
+      } catch {
+        return "STOPPED";
+      }
+      if (current.kind !== "ready") return blockedFromSession(current);
+      if (current.appId !== input.appId || current.generation !== pinned.generation ||
+          current.source !== pinned.source) return "STOPPED";
+      const currentBinding = findExactBinding(current.bindings, input.binding);
+      return currentBinding && sameBinding(currentBinding, binding) ? null : "F7_CARD_UNAVAILABLE";
+    };
+    return {
+      kind: "ok",
+      ops: {
+        async listPins(chatId) {
+          if (check()) return { kind: "unknown" };
+          const result = await source.listPins(chatId);
+          return check() ? { kind: "unknown" } : result;
+        },
+        async pin(messageId) {
+          if (check()) return { kind: "unknown" };
+          const result = await source.pinMessage(messageId);
+          return check() ? { kind: "unknown" } : result;
+        },
+        async unpin(messageId) {
+          if (check()) return { kind: "unknown" };
+          const result = await source.unpinMessage(messageId);
+          return check() ? { kind: "unknown" } : result;
+        },
+      },
+    };
+  }
+
   async function listPins(chatId: string): Promise<GCardPinList> {
     if (stopped) return { kind: "unknown" };
-    let session: F7SessionSnapshot;
+    let current: F7SessionSnapshot;
     try {
-      session = deps.readSession();
+      current = deps.readSession();
     } catch {
       return { kind: "unknown" };
     }
-    if (session.kind !== "ready" || !isGCardChannelPort(session.source)) return { kind: "unknown" };
+    if (current.kind !== "ready" || !isGCardChannelPort(current.source)) return { kind: "unknown" };
     try {
-      return await session.source.listPins(chatId);
+      return await current.source.listPins(chatId);
     } catch {
       return { kind: "unknown" };
     }
@@ -265,15 +383,15 @@ function createSenderInternal(
 
   async function pin(messageId: string): Promise<CardkitResult> {
     if (stopped) return { kind: "unknown" };
-    let session: F7SessionSnapshot;
+    let current: F7SessionSnapshot;
     try {
-      session = deps.readSession();
+      current = deps.readSession();
     } catch {
       return { kind: "unknown" };
     }
-    if (session.kind !== "ready" || !isGCardChannelPort(session.source)) return { kind: "unknown" };
+    if (current.kind !== "ready" || !isGCardChannelPort(current.source)) return { kind: "unknown" };
     try {
-      return await session.source.pinMessage(messageId);
+      return await current.source.pinMessage(messageId);
     } catch {
       return { kind: "unknown" };
     }
@@ -281,15 +399,15 @@ function createSenderInternal(
 
   async function unpin(messageId: string): Promise<CardkitResult> {
     if (stopped) return { kind: "unknown" };
-    let session: F7SessionSnapshot;
+    let current: F7SessionSnapshot;
     try {
-      session = deps.readSession();
+      current = deps.readSession();
     } catch {
       return { kind: "unknown" };
     }
-    if (session.kind !== "ready" || !isGCardChannelPort(session.source)) return { kind: "unknown" };
+    if (current.kind !== "ready" || !isGCardChannelPort(current.source)) return { kind: "unknown" };
     try {
-      return await session.source.unpinMessage(messageId);
+      return await current.source.unpinMessage(messageId);
     } catch {
       return { kind: "unknown" };
     }
@@ -300,7 +418,7 @@ function createSenderInternal(
   }
 
   return {
-    send, patch, listPins, pin, unpin, stop,
+    send, patch, reserve, session, listPins, pin, unpin, stop,
     counts: () => ({ chatLimits: chatLimits.size, inFlight }),
   };
 }
@@ -308,20 +426,4 @@ function createSenderInternal(
 /** Sends and updates G4 cards with the same fixed admission, group check and session guards as F7. */
 export function createGCardSender(deps: GCardSenderDeps): GCardSender {
   return createSenderInternal(deps, F7_GLOBAL_INTERVAL_MS, F7_CHAT_INTERVAL_MS);
-}
-
-/** Test-only constructor allowing shorter intervals while keeping the production guards. */
-export function createGCardSenderForTest(
-  deps: GCardSenderDeps,
-  intervals?: { globalIntervalMs?: number; chatIntervalMs?: number },
-): GCardSender {
-  return createSenderInternal(
-    deps,
-    sanitizeInterval(intervals?.globalIntervalMs, F7_GLOBAL_INTERVAL_MS),
-    sanitizeInterval(intervals?.chatIntervalMs, F7_CHAT_INTERVAL_MS),
-  );
-}
-
-export function logGCardSend(code: "F7_CARD_UNAVAILABLE" | "F7_GROUP_UNVERIFIED" | "FEISHU_RATE_LIMIT") {
-  logDiagnostic(code, { operation: "g4.send" });
 }

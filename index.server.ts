@@ -9,16 +9,28 @@ import { logDiagnostic } from "./server/diag/log.ts";
 import { createF7AgentTool } from "./server/f7/agent-tool.ts";
 import { createTransferTool } from "./server/transfer/tool.ts";
 import { createNoticeAgentTool } from "./server/notices/tool.ts";
+import { createSharedCardBudget } from "./server/extensions/budget.ts";
+import { createGCardsEventConsumer } from "./server/extensions/index.ts";
+import type { GEventConsumption, GEventDelivery } from "./shared/g-events.ts";
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
-  const runtime = createRuntime({ root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)), streaming: true, approvals: true });
+  const budget = createSharedCardBudget();
+  let runtime: ReturnType<typeof createRuntime>;
+  const cardConsumer = createGCardsEventConsumer(() => ({
+    consume: (_delivery: GEventDelivery, _signal: AbortSignal): Promise<GEventConsumption> =>
+      runtime.gCards.consume(_delivery),
+  }));
+  runtime = createRuntime({
+    root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)),
+    streaming: true, approvals: true, cardBudget: budget, eventConsumers: [cardConsumer],
+  });
   const unregisterAgents = registerAgents(server);
   const unregister = registerStatus(server, runtime.status);
   const unregisterPairing = registerPairing(server, runtime.pairing);
   const unregisterCredentials = registerCredentials(server, runtime.credentials);
   const unregisterF6 = registerF6(server, runtime.f6);
-  const f7 = createF7AgentTool(root, runtime.readF7Session, runtime.locale);
+  const f7 = createF7AgentTool(root, runtime.readF7Session, runtime.locale, budget);
   const transfer = createTransferTool({ root, ...runtime.transfer });
   const g6 = createNoticeAgentTool(runtime.notices, runtime.locale);
   let unregisterTools: (() => void) | undefined;
