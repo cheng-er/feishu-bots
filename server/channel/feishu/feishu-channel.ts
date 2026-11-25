@@ -16,6 +16,7 @@ import type { ErrorCode } from "../../../shared/errors.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import { cardActionHandler } from "./card-action.ts";
+import { readF8Origin, validateF8Credentials, validateF8SocketUrl } from "./f8-origin.ts";
 import { normalizeEvent, normalizeMembership } from "./normalize.ts";
 import type { LarkModule } from "./runtime-loader.ts";
 
@@ -109,6 +110,9 @@ export interface FeishuDeps {
 }
 
 export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDeps {
+  const f8Origin = readF8Origin();
+  const domain = f8Origin ? { domain: f8Origin } : {};
+  const f8Limits = f8Origin ? { maxRedirects: 0, proxy: false as const } : {};
   // Delegate through the SDK's own interceptors, including token requests
   // and its $return_headers response mode. Leave shared Axios defaults alone.
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
@@ -116,7 +120,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   const http = lark.defaultHttpInstance as HttpInstance;
   const transport = (signal?: AbortSignal, groupCreate = false): HttpInstance => {
     if (!groupCreate) {
-      const limits = { signal, timeout: timeoutMs };
+      const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
         request: opts => http.request({ ...opts, ...limits }),
         get: (url, opts) => http.get(url, { ...opts, ...limits }),
@@ -128,7 +132,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
         patch: (url, data, opts) => http.patch(url, data, { ...opts, ...limits }),
       };
     }
-    const limits = { signal, timeout: timeoutMs, maxRedirects: 0 };
+    const limits = { signal, timeout: timeoutMs, maxRedirects: 0, ...f8Limits };
     return {
       request: (async (opts: Parameters<HttpInstance["request"]>[0]) => {
         const res = await http.request({ ...opts, ...limits, $return_headers: true });
@@ -167,14 +171,34 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
     },
   };
   const silent = { ...options, logger: { ...options.logger, error: () => {} } };
-  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate") => new lark.Client({
-    ...cred, ...(purpose ? silent : options),
-    cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose === "groupCreate"),
-  });
+  const makeClient = (cred: Credentials, signal?: AbortSignal, purpose?: "chatName" | "statusCard" | "groupCreate") => {
+    if (f8Origin) validateF8Credentials(cred.appId, cred.appSecret);
+    return new lark.Client({
+      ...cred, ...(purpose ? silent : options), ...domain,
+      cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose === "groupCreate"),
+    });
+  };
+  const socketOptions = f8Origin ? {
+    ...domain,
+    // Use a fresh direct connection even if the host has enabled env proxies.
+    agent: false,
+    httpInstance: {
+      ...transport(),
+      request: async (opts: Parameters<HttpInstance["request"]>[0]) => {
+        const result = await http.request({ ...opts, ...f8Limits });
+        const response = fields(result);
+        if (response.code === 0) validateF8SocketUrl(fields(response.data).URL, f8Origin);
+        return result;
+      },
+    },
+  } : {};
   return {
     createClient: makeClient,
     createStatusClient: (cred, signal) => makeClient(cred, signal, "statusCard"),
-    createWSClient: cred => new lark.WSClient({ ...cred, ...options }),
+    createWSClient: cred => {
+      if (f8Origin) validateF8Credentials(cred.appId, cred.appSecret);
+      return new lark.WSClient({ ...cred, ...options, ...socketOptions });
+    },
     createDispatcher: () => new lark.EventDispatcher(options),
   };
 }
