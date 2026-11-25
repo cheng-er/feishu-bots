@@ -19,7 +19,7 @@ export function newInboundMedia(attachment: MediaAttachment, appId: string, bind
     fileKey: attachment.fileKey,
     fileName: attachment.fileName,
     appId,
-    binding: { ...binding },
+    binding: { chatId: binding.chatId, ownerOpenId: binding.ownerOpenId, agentId: binding.agentId, boundAt: binding.boundAt },
     stage: "queued",
     path: null,
     savedAt: null,
