@@ -138,7 +138,6 @@ export function createRuntime(deps: Dependencies) {
   }
 
   function approvalBindingCurrent(approval: Approval): boolean {
-    if (!followTracked(approval.chatId)) return approval.appId === undefined || approval.appId === channelAppId;
     if (approval.boundAt == null || channelAppId === undefined) return false;
     if (approval.appId !== undefined && approval.appId !== channelAppId) return false;
     const binding = store.get().bindings.find(entry => entry.chatId === approval.chatId);
