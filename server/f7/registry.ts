@@ -1,0 +1,112 @@
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { join, relative } from "node:path";
+import {
+  CardTemplateRegistryV1Schema,
+  F7_REGISTRY_MAX_BYTES,
+  type CardTemplateRegistryV1,
+  type CardTemplateV1,
+} from "../../shared/f7-cards.ts";
+import { logDiagnostic } from "../diag/log.ts";
+
+export type CardRegistrySnapshot = Readonly<{
+  version: 1;
+  cards: readonly Readonly<CardTemplateV1>[];
+}>;
+
+export const EMPTY_CARD_REGISTRY: CardRegistrySnapshot = Object.freeze({
+  version: 1,
+  cards: Object.freeze([]),
+});
+
+async function ifPresent<T>(operation: Promise<T>): Promise<T | undefined> {
+  try {
+    return await operation;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
+async function inspectPath(path: string, kind: "directory" | "file") {
+  const stat = await ifPresent(lstat(path, { bigint: true }));
+  if (!stat) return;
+  const expectedType = kind === "directory" ? stat.isDirectory() : stat.isFile();
+  if (!expectedType || stat.isSymbolicLink() || relative(path, await realpath(path)) !== "") {
+    throw new Error("Unexpected registry path");
+  }
+  return stat;
+}
+
+function sameFile(first: { dev: bigint; ino: bigint }, second: { dev: bigint; ino: bigint }) {
+  return first.dev === second.dev && first.ino === second.ino;
+}
+
+async function readRegistry(root: string, signal?: AbortSignal) {
+  const canonicalRoot = await ifPresent(realpath(root));
+  if (!canonicalRoot) return;
+  const directory = join(canonicalRoot, "extensions");
+  const directoryBefore = await inspectPath(directory, "directory");
+  if (!directoryBefore) return;
+  const path = join(directory, "cards.v1.json");
+  const fileBefore = await inspectPath(path, "file");
+  if (!fileBefore) return;
+  if (fileBefore.size > F7_REGISTRY_MAX_BYTES) throw new Error("Registry exceeds size limit");
+
+  signal?.throwIfAborted();
+  const flags = process.platform === "win32" ? constants.O_RDONLY :
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const handle = await open(path, flags);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.size > F7_REGISTRY_MAX_BYTES || !sameFile(opened, fileBefore)) {
+      throw new Error("Unexpected opened registry file");
+    }
+
+    // Recheck the named paths before reading through the opened handle.
+    const directoryNow = await inspectPath(directory, "directory");
+    const fileNow = await inspectPath(path, "file");
+    if (!directoryNow || !sameFile(directoryNow, directoryBefore) || !fileNow || !sameFile(fileNow, opened)) {
+      throw new Error("Registry path changed during open");
+    }
+
+    const buffer = Buffer.alloc(F7_REGISTRY_MAX_BYTES + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > F7_REGISTRY_MAX_BYTES) throw new Error("Registry exceeds size limit");
+    return buffer.subarray(0, offset);
+  } finally {
+    await handle.close();
+  }
+}
+
+function freezeRegistry(registry: CardTemplateRegistryV1): CardRegistrySnapshot {
+  for (const template of registry.cards) {
+    Object.freeze(template.binding);
+    for (const section of template.sections) Object.freeze(section);
+    Object.freeze(template.sections);
+    Object.freeze(template);
+  }
+  Object.freeze(registry.cards);
+  return Object.freeze(registry);
+}
+
+// Pass the root resolved by store/paths.ts and the contribution's unload signal.
+export async function loadRegistry(root: string, signal?: AbortSignal): Promise<CardRegistrySnapshot> {
+  if (signal?.aborted) return EMPTY_CARD_REGISTRY;
+  try {
+    const bytes = await readRegistry(root, signal);
+    if (signal?.aborted || !bytes) return EMPTY_CARD_REGISTRY;
+    const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    const registry = CardTemplateRegistryV1Schema.parse(JSON.parse(json));
+    return freezeRegistry(registry);
+  } catch {
+    if (!signal?.aborted) logDiagnostic("F7_CONFIG_INVALID", { operation: "loadRegistry" });
+    return EMPTY_CARD_REGISTRY;
+  }
+}
