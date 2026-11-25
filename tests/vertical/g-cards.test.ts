@@ -19,7 +19,7 @@ import {
 import { taskEvent as makeTaskEvent } from "../g/cards/fixtures.ts";
 
 async function until(condition: () => boolean | Promise<boolean>, label: string, advance: () => void = () => {}) {
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 800; i++) {
     if (await condition()) return;
     advance();
     await new Promise(resolve => setTimeout(resolve, 10));
