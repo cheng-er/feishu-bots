@@ -179,8 +179,9 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
   let active: Job | null = null;
   for (const job of state.jobs) {
     if (job.chatId !== chatId) continue;
-    if (job.dispatch === "pending" || job.dispatch === "sending") pending += 1;
-    if (job.reply?.state === "pending") sending += 1;
+    const stopped = job.stoppedAt !== undefined;
+    if (!stopped && (job.dispatch === "pending" || job.dispatch === "sending")) pending += 1;
+    if (!stopped && job.reply?.state === "pending") sending += 1;
     if (job.reply?.state === "sent") {
       delivered = true;
       const at = job.card?.shown?.endedAt ?? null;
@@ -192,7 +193,7 @@ export function readGroupStatusLocal(state: PluginState | null, chatId: string):
         missingTime = true;
       }
     }
-    if (job.dispatch === "sent" && job.reply === null && (active === null || newer(job.createdAt, active.createdAt))) {
+    if (!stopped && job.dispatch === "sent" && job.reply === null && (active === null || newer(job.createdAt, active.createdAt))) {
       active = job;
     }
   }

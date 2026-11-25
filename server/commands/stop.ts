@@ -86,10 +86,13 @@ export function isStopEventExpired(createdAt: string, now: string): boolean {
 }
 
 // A turn can be attributed only to jobs this binding generation recorded and actually started.
-export function stopCandidates(binding: Binding, jobs: readonly Job[]): Job[] {
+// Stopped jobs are terminal for activity selection; the busy-host path may still include them
+// to match an already active turn from an older binding generation.
+export function stopCandidates(binding: Binding, jobs: readonly Job[], includeStopped = false): Job[] {
   const boundAt = Date.parse(binding.boundAt);
   if (!Number.isFinite(boundAt)) return [];
   return jobs.filter(job => {
+    if (!includeStopped && job.stoppedAt !== undefined) return false;
     if (job.chatId !== binding.chatId || job.agentId !== binding.agentId) return false;
     if (job.dispatch !== "sending" && job.dispatch !== "sent") return false;
     // A queued final reply is still stoppable; sent or failed replies are settled.
@@ -106,11 +109,11 @@ export function decideStop(
   snapshot: StopSnapshot | null,
   turnIds: ReadonlyMap<string, string | null>,
 ): StopDecision {
-  const candidates = stopCandidates(binding, jobs);
+  const candidates = stopCandidates(binding, jobs, snapshot !== null && !snapshot.archived && snapshot.busy);
   if (!snapshot || snapshot.archived) return { kind: "result", result: "stopChanged" };
   if (!snapshot.busy) {
     // Only a job whose turn the host can still attribute counts as started and exited.
-    const started = candidates.some(job => turnIds.get(job.id) != null);
+    const started = candidates.some(job => job.stoppedAt === undefined && turnIds.get(job.id) != null);
     return { kind: "result", result: started ? "stopDone" : "stopIdle" };
   }
   if (!snapshot.activeTurnId) return { kind: "result", result: "stopChanged" };
@@ -175,9 +178,10 @@ export async function executeStop(input: {
 
   const turnIds = new Map<string, string | null>();
   let unknownOrigin = false;
+  const includeStopped = snapshot !== null && !snapshot.archived && snapshot.busy;
   if (snapshot && !snapshot.archived) {
     const turnOrigin = agent.turnOrigin;
-    for (const job of stopCandidates(binding, input.jobs)) {
+    for (const job of stopCandidates(binding, input.jobs, includeStopped)) {
       try {
         if (turnOrigin) {
           const origin = await turnOrigin(binding.agentId, job.after!, job.id, signal);

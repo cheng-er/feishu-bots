@@ -133,6 +133,7 @@ export interface FeishuDeps {
   createDispatcher(): DispatcherLike;
   reconnectDelaysMs?: number[];
   now?(): number;
+  supportsStopGuard?: boolean;
 }
 
 export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDeps {
@@ -151,23 +152,25 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
       return {
         request: opts => {
-          if (purpose !== "stopReceipt") return http.request({ ...opts, ...limits });
           const data = isRecord(opts.data) ? opts.data as Record<PropertyKey, unknown> : null;
           const guard = data?.[F7_REQUEST_GUARD];
-          if (!supportsStopGuard || !data || typeof guard !== "function") {
+          if (purpose === "stopReceipt" && (!supportsStopGuard || !data || typeof guard !== "function")) {
             return Promise.reject(Object.assign(new Error("stop_guard_missing"), { [STOP_REQUEST_GUARD_MISSING]: true }));
           }
-          delete data[F7_REQUEST_GUARD];
-          const defaults = axiosHttp.defaults.transformRequest ?? [];
-          // Axios runs these synchronously after all request interceptors, just before its adapter.
-          const transformRequest = [...(Array.isArray(defaults) ? defaults : [defaults]), (body: unknown) => {
-            if (signal?.aborted || !guard()) {
-              throw Object.assign(new Error("stop_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true });
-            }
-            return body;
-          }];
-          const guarded = { ...opts, ...limits, maxRedirects: 0, transformRequest };
-          return http.request(guarded);
+          if (supportsStopGuard && data && typeof guard === "function") {
+            delete data[F7_REQUEST_GUARD];
+            const defaults = axiosHttp.defaults.transformRequest ?? [];
+            // Axios runs these synchronously after all request interceptors, just before its adapter.
+            const transformRequest = [...(Array.isArray(defaults) ? defaults : [defaults]), (body: unknown) => {
+              if (signal?.aborted || !guard()) {
+                throw Object.assign(new Error("stop_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true });
+              }
+              return body;
+            }];
+            const guarded = { ...opts, ...limits, maxRedirects: 0, transformRequest };
+            return http.request(guarded);
+          }
+          return http.request({ ...opts, ...limits });
         },
         get: (url, opts) => http.get(url, { ...opts, ...limits }),
         delete: (url, opts) => http.delete(url, { ...opts, ...limits }),
@@ -265,7 +268,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
       cache: new lark.DefaultCache(), httpInstance: transport(signal, purpose),
     });
     if (purpose === "f7Card") Object.assign(client, { [F7_GUARDED_CLIENT]: true });
-    if (purpose === "stopReceipt" && supportsStopGuard) stopGuardedClients.add(client);
+    if ((purpose === undefined || purpose === "stopReceipt") && supportsStopGuard) stopGuardedClients.add(client);
     return client;
   };
   const socketOptions = f8Origin ? {
@@ -285,6 +288,7 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   return {
     createClient: makeClient,
     createStatusClient: (cred, signal) => makeClient(cred, signal, "statusCard"),
+    supportsStopGuard,
     createWSClient: cred => {
       if (f8Origin) validateF8Credentials(cred.appId, cred.appSecret);
       return new lark.WSClient({ ...cred, ...options, ...socketOptions });
@@ -747,14 +751,25 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     if (session?.socket) await closeSocket(session.socket);
   }
 
-  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean; beforePost?: () => boolean }): Promise<SendResult> {
-    const client = options?.beforePost
+  async sendCard(chatId: string, card: object, uuid: string,
+    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply" }): Promise<SendResult> {
+    const replyGuard = options?.guard === "reply";
+    const supportGuard = this.#deps.supportsStopGuard === true;
+    const guardClient = options?.beforePost !== undefined && !replyGuard
       ? (this.#stopClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "stopReceipt"))
-      : options?.silent ? this.#status() : this.#client;
-    if (options?.beforePost && !stopGuardedClients.has(client)) return stopReceiptUncertain();
+      : replyGuard ? this.#client : undefined;
+    // Legacy injected test channels do not expose the Axios guard. Real deps advertise it,
+    // and a real client is registered in stopGuardedClients; anything else fails closed.
+    const guardUnavailable = replyGuard && options?.beforePost !== undefined &&
+      (!supportGuard || guardClient === undefined || !stopGuardedClients.has(guardClient));
+    const guarded = options?.beforePost !== undefined && !guardUnavailable;
+    const client = guarded ? guardClient! : options?.silent ? this.#status() : this.#client;
+    if (guarded && !stopGuardedClients.has(client)) {
+      return replyGuard ? { kind: "rejected", code: "STOP_GUARD_MISSING" } : stopReceiptUncertain();
+    }
     const data = {
       receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
-      ...(options?.beforePost ? { [F7_REQUEST_GUARD]: options.beforePost } : {}),
+      ...(guarded ? { [F7_REQUEST_GUARD]: options!.beforePost! } : {}),
     };
     const now = this.#deps.now ?? Date.now;
     try {
@@ -762,7 +777,9 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       return classify(result, false, now);
     } catch (error) {
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
-      if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return stopReceiptUncertain();
+      if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) {
+        return replyGuard ? { kind: "rejected", code: "STOP_GUARD_MISSING" } : stopReceiptUncertain();
+      }
       return classify(error, true, now);
     }
   }

@@ -89,6 +89,11 @@ export function createRuntime(deps: Dependencies) {
   const statusRevocationWrites = new WriteChain();
   const waitingAgents = new Set<string>();
   const earlyStops: { message: NormalizedMessage; request: StopRequest; token: number }[] = [];
+  // G2bc: a confirmed stop closes this in-memory send latch before the marker is persisted.
+  const stopLatches = new Set<string>();
+  const stopPersistTimers = new Map<string, unknown>();
+  const stopPersistAttempts = new Map<string, number>();
+  const wakeRequested = new Set<string>();
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
@@ -356,12 +361,80 @@ export function createRuntime(deps: Dependencies) {
     }
   }
 
+  // G2bc: clear an old backoff timer and let the same agent pick up newer work now.
+  function wakeAgent(agentId: string) {
+    const timer = timers.get(agentId);
+    if (timer !== undefined) {
+      clock.clearTimeout(timer);
+      timers.delete(agentId);
+    }
+    if (!live) { waitingAgents.add(agentId); return; }
+    if (workers.has(agentId)) { wakeRequested.add(agentId); return; }
+    if (timers.has(agentId)) return;
+    schedule(agentId, 0);
+  }
+
+  type StopPersistOutcome = "marked" | "alreadyReplied" | "unpersisted" | "gone";
+
+  async function persistStopped(job: Job, binding: Binding): Promise<StopPersistOutcome> {
+    let outcome: StopPersistOutcome = "gone";
+    try {
+      await store.update(draft => {
+        const target = draft.jobs.find(row => row.id === job.id);
+        const fresh = draft.bindings.find(row => row.chatId === binding.chatId);
+        if (!target || target.chatId !== binding.chatId || target.agentId !== binding.agentId ||
+            !fresh || fresh.agentId !== binding.agentId || fresh.ownerOpenId !== binding.ownerOpenId ||
+            fresh.boundAt !== binding.boundAt) {
+          outcome = "gone";
+          return;
+        }
+        // First settlement wins: a delivered reply is never rewritten as stopped.
+        if (target.reply?.state === "sent") {
+          outcome = "alreadyReplied";
+          return;
+        }
+        if (target.stoppedAt === undefined) target.stoppedAt = clock.now();
+        outcome = "marked";
+      });
+    } catch {
+      outcome = "unpersisted";
+    }
+    return outcome;
+  }
+
+  function finishStopped(job: Job) {
+    progressMap.delete(job.id);
+    previewReader?.unwatch(job.id);
+    kickAgentCards(job.agentId, job.id);
+    wakeAgent(job.agentId);
+  }
+
+  function scheduleStopPersist(job: Job, binding: Binding, token: number) {
+    const attempt = stopPersistAttempts.get(job.id) ?? 0;
+    stopPersistAttempts.set(job.id, attempt + 1);
+    const previous = stopPersistTimers.get(job.id);
+    if (previous !== undefined) clock.clearTimeout(previous);
+    const timer = clock.setTimeout(() => {
+      stopPersistTimers.delete(job.id);
+      if (!live || generation !== token) return;
+      void persistStopped(job, binding).then(outcome => {
+        if (outcome === "unpersisted") {
+          scheduleStopPersist(job, binding, token);
+          return;
+        }
+        stopPersistAttempts.delete(job.id);
+        if (outcome === "marked") finishStopped(job);
+      });
+    }, core.backoff(attempt));
+    stopPersistTimers.set(job.id, timer);
+  }
+
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
     const currentCode = state === "running" && port?.connected
       ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
     return { state, code: currentCode, bindings: data?.bindings.length ?? 0,
-      pendingJobs: data ? core.resumable(data).filter(job => job.stoppedAt === undefined).length : 0 };
+      pendingJobs: data ? core.resumable(data).filter(job => job.stoppedAt === undefined && !stopLatches.has(job.id)).length : 0 };
   }
   function schedule(agent: string, ms = 0) {
     if (!live) { waitingAgents.add(agent); return; }
@@ -377,7 +450,8 @@ export function createRuntime(deps: Dependencies) {
     let delay = 0;
     try {
       while (live && generation === token) {
-        const job = core.resumable(store.get()).filter(j => j.agentId === agent && j.stoppedAt === undefined)
+        const job = core.resumable(store.get()).filter(j =>
+          j.agentId === agent && j.stoppedAt === undefined && !stopLatches.has(j.id))
           .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
         if (!job) break;
         delay = await step(job, token);
@@ -394,7 +468,9 @@ export function createRuntime(deps: Dependencies) {
     } finally {
       if (generation === token) {
         workers.delete(agent);
-        if (live && core.resumable(store.get()).some(j => j.agentId === agent && j.stoppedAt === undefined)) schedule(agent, delay);
+        const nextDelay = wakeRequested.delete(agent) ? 0 : delay;
+        if (live && core.resumable(store.get()).some(j =>
+          j.agentId === agent && j.stoppedAt === undefined && !stopLatches.has(j.id))) schedule(agent, nextDelay);
       }
     }
   }
@@ -409,6 +485,7 @@ export function createRuntime(deps: Dependencies) {
           ...next,
           stoppedAt: draft.jobs[index].stoppedAt,
           previewCollapsed: draft.jobs[index].previewCollapsed,
+          previewCollapseState: draft.jobs[index].previewCollapseState,
           card: draft.jobs[index].card,
         };
       });
@@ -443,8 +520,21 @@ export function createRuntime(deps: Dependencies) {
       if (!core.dueReplies(store.get(), now).some(j => j.id === job.id)) return Date.parse(job.reply.nextAt) - Date.parse(now);
       const cards = core.renderReply(job.reply.text);
       const i = job.reply.cardsSent;
-      if (store.get().jobs.find(j => j.id === job.id)?.stoppedAt !== undefined) return 0;
-      const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i));
+      const latched = () => stopLatches.has(job.id) ||
+        store.get().jobs.find(j => j.id === job.id)?.stoppedAt !== undefined;
+      if (latched()) return 0;
+      const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), {
+        beforePost: () => live && generation === token && !signal.aborted && !latched(),
+        guard: "reply",
+      });
+      if (result.kind === "rejected" && (result.code === "STOPPED" || result.code === "STOP_GUARD_MISSING")) {
+        if (result.code === "STOP_GUARD_MISSING" && !latched()) {
+          // Fail closed: a missing wire guard is terminal, not a retryable delivery failure.
+          await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
+        }
+        return 0;
+      }
+      if (latched()) return 0;
       await update(core.applyCardResult(job, i, cards.length, result, clock.now()));
       return 0;
     }
@@ -760,7 +850,11 @@ export function createRuntime(deps: Dependencies) {
       }
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
-        if (completed >= 0) draft.jobs.splice(completed, 1);
+        const stoppedDone = draft.jobs.findIndex(j =>
+          j.stoppedAt !== undefined && (j.card === null || j.card.closed));
+        const stopped = draft.jobs.findIndex(j => j.stoppedAt !== undefined);
+        const evict = completed >= 0 ? completed : stoppedDone >= 0 ? stoppedDone : stopped;
+        if (evict >= 0) draft.jobs.splice(evict, 1);
       }
       const job = core.createJob(message, agent!, now);
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
@@ -812,25 +906,32 @@ export function createRuntime(deps: Dependencies) {
       } : {}),
       cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
     };
+    let stopOutcome: StopPersistOutcome = "marked";
     void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent,
       onStopped: async stopped => {
-        let marked = false;
-        await store.update(draft => {
-          const target = draft.jobs.find(j => j.id === stopped.id);
-          if (!target || target.stoppedAt !== undefined) return;
-          target.stoppedAt = clock.now();
-          marked = true;
-        });
-        if (!marked || !stillCurrent()) return;
-        progressMap.delete(stopped.id);
-        previewReader?.unwatch(stopped.id);
-        statusLane?.kick(stopped.id);
+        // Close the in-memory latch synchronously before any persistence attempt.
+        stopLatches.add(stopped.id);
+        wakeAgent(stopped.agentId);
+        const outcome = await persistStopped(stopped, binding);
+        stopOutcome = outcome;
+        if (outcome === "unpersisted") {
+          scheduleStopPersist(stopped, binding, token);
+          if (stillCurrent()) kickAgentCards(stopped.agentId, stopped.id);
+          return;
+        }
+        stopPersistAttempts.delete(stopped.id);
+        if (outcome === "marked") finishStopped(stopped);
       },
     })
       .then(result => {
         if (!stillCurrent()) return;
+        const text = result === "stopDone"
+          ? stopOutcome === "alreadyReplied" ? texts().stopDoneReplied
+          : stopOutcome === "unpersisted" ? texts().stopDoneUnpersisted
+          : texts().stopDone
+          : texts()[result];
         whenLive(token, active =>
-          active.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent));
+          active.notify(message.chatId, text, "stop:" + message.messageId, stillCurrent));
       })
       .catch(() => {
         if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
@@ -1105,6 +1206,7 @@ export function createRuntime(deps: Dependencies) {
           ...(limiter ? { limiter } : {}),
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
+          isStopped: job => job.stoppedAt !== undefined || stopLatches.has(job.id),
         });
         for (const job of store.get().jobs) {
           if (!job.card?.closed || core.shouldCollapsePreview(job)) statusLane.kick(job.id);
@@ -1205,6 +1307,8 @@ export function createRuntime(deps: Dependencies) {
     progressInflight.clear();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
+    for (const timer of stopPersistTimers.values()) clock.clearTimeout(timer);
+    stopPersistTimers.clear();
     await settle(Promise.all([closed, unsubscribed]), "channel.stop");
     await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, startup]), "inflight", 1000);
     generation++;

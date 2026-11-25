@@ -262,6 +262,7 @@ export class FakeLarkHttp extends FakeLark {
     const real = createFeishuDeps(sdk, timeoutMs);
     return {
       ...this.deps,
+      supportsStopGuard: true,
       createClient: (...args: Parameters<typeof real.createClient>) => {
         const client = real.createClient(...args);
         this.clients.push(client);

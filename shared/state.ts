@@ -115,6 +115,8 @@ export const JobSchema = z
     stoppedAt: isoTime.optional(),
     // G2c: true after the status card's streamed preview was removed following a delivered normal reply.
     previewCollapsed: z.boolean().optional(),
+    // G2bc: bounded collapse recovery. attempting may have reached the wire; retry may be repeated; abandoned stops.
+    previewCollapseState: z.enum(["attempting", "retry", "abandoned"]).optional(),
     // G1: absent for text messages and for entries written before media support.
     media: JobMediaSchema.nullable().optional(),
   })
