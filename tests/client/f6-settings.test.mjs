@@ -2380,3 +2380,257 @@ test("F6e-25 mounted dashboard and bindings refresh f6 once per app switch", asy
 
   assert.deepEqual(counts, [1, 2, 2, 3, 4]);
 });
+
+test("F6e-26 late ok false error from previous app is discarded without setting error or refresh", async t => {
+  const colors = {
+    foreground: "#111",
+    foregroundMuted: "#666",
+    surface1: "#fff",
+    surface2: "#eee",
+    border: "#ccc",
+    accent: "#00f",
+    accentForeground: "#fff",
+    statusDanger: "#f00",
+    statusWarning: "#fa0",
+    statusSuccess: "#0a0",
+    surface0: "#fff",
+  };
+  let resolveCreate;
+  const surface = await createSurface({
+    rpcHandlers: {
+      "f6.create": () => new Promise(resolve => { resolveCreate = resolve; }),
+    },
+  });
+  t.after(() => surface.unmount());
+
+  const data = makeDashboardData({
+    credentials: {
+      value: { ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot 1" },
+      error: null,
+      refresh: async () => {},
+    },
+    f6: {
+      value: makeRead({ operations: [] }),
+      error: null,
+      readId: 1,
+      startedReadId: () => 1,
+      refresh: async after => { data._f6RefreshCalls.push(after); },
+    },
+  });
+
+  surface.render(surface.exports.Bindings, { data, colors, compact: false });
+  surface.findButton(en.f6CreateChat).props.onPress();
+  surface.rerender();
+
+  data.credentials = {
+    ...data.credentials,
+    value: { ok: true, configured: true, appId: "cli_appB", secretHint: "5678", botName: "Bot 2" },
+  };
+  surface.rerender();
+  await surface.flush();
+
+  data.f6 = {
+    ...data.f6,
+    readId: 2,
+    startedReadId: () => 2,
+    value: makeRead({ identity: { verifiedAt: nowIso }, operations: [] }),
+  };
+  surface.rerender();
+  await surface.flush();
+
+  const f6RefreshBefore = data._f6RefreshCalls.length;
+  const listRefreshBefore = data._listRefreshCalls.length;
+
+  resolveCreate({ ok: false, code: "F6_OPERATION_STALE" });
+  await surface.flush();
+
+  assert.ok(!surface.allTexts().includes(en.errF6_OPERATION_STALE));
+  assert.equal(data._f6RefreshCalls.length, f6RefreshBefore);
+  assert.equal(data._listRefreshCalls.length, listRefreshBefore);
+  assert.equal(surface.findButton(en.f6CreateChat).props.disabled, false);
+  assert.equal(surface.findButton(en.generate).props.disabled, false);
+});
+
+test("F6e-27 late thrown error from previous app is discarded without showing errPASEO_UNAVAILABLE", async t => {
+  const colors = {
+    foreground: "#111",
+    foregroundMuted: "#666",
+    surface1: "#fff",
+    surface2: "#eee",
+    border: "#ccc",
+    accent: "#00f",
+    accentForeground: "#fff",
+    statusDanger: "#f00",
+    statusWarning: "#fa0",
+    statusSuccess: "#0a0",
+    surface0: "#fff",
+  };
+  let rejectCreate;
+  const surface = await createSurface({
+    rpcHandlers: {
+      "f6.create": () => new Promise((_, reject) => { rejectCreate = reject; }),
+    },
+  });
+  t.after(() => surface.unmount());
+
+  const data = makeDashboardData({
+    credentials: {
+      value: { ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot 1" },
+      error: null,
+      refresh: async () => {},
+    },
+    f6: {
+      value: makeRead({ operations: [] }),
+      error: null,
+      readId: 1,
+      startedReadId: () => 1,
+      refresh: async () => {},
+    },
+  });
+
+  surface.render(surface.exports.Bindings, { data, colors, compact: false });
+  surface.findButton(en.f6CreateChat).props.onPress();
+  surface.rerender();
+
+  data.credentials = {
+    ...data.credentials,
+    value: { ok: true, configured: true, appId: "cli_appB", secretHint: "5678", botName: "Bot 2" },
+  };
+  surface.rerender();
+  await surface.flush();
+
+  data.f6 = {
+    ...data.f6,
+    readId: 2,
+    startedReadId: () => 2,
+    value: makeRead({ identity: { verifiedAt: nowIso }, operations: [] }),
+  };
+  surface.rerender();
+  await surface.flush();
+
+  rejectCreate(new Error("transport failed"));
+  await surface.flush();
+
+  assert.ok(!surface.allTexts().includes(en.errPASEO_UNAVAILABLE));
+  assert.equal(surface.findButton(en.f6CreateChat).props.disabled, false);
+  assert.equal(surface.findButton(en.generate).props.disabled, false);
+});
+
+test("F6e-28 actions stay disabled until initial credentials arrive then accept current app response", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const initSurface = await createSurface();
+  t.after(() => initSurface.unmount());
+
+  const pendingCredsView = initSurface.exports.buildGroupCreationView({
+    f6: makeRead({
+      identity: { verifiedAt: verifiedIso },
+      operations: [
+        makeOp({
+          state: "needs_reconciliation",
+          currentApp: true,
+          retryMode: "same_request",
+          code: "F6_CREATE_UNCERTAIN",
+        }),
+      ],
+    }),
+    bindings: [],
+    pairings: [],
+    selectedAgentId: "agent-a",
+    connected: true,
+    credentialsLoaded: false,
+    currentAppId: null,
+    localChallenge: null,
+    challengeExpired: false,
+    busy: false,
+    now: nowMs,
+  });
+  assert.equal(pendingCredsView.identity.generateButton.disabled, true);
+  assert.equal(pendingCredsView.create.disabled, true);
+  assert.equal(pendingCredsView.operations[0].retryAction?.disabled, true);
+  assert.equal(pendingCredsView.operations[0].abandonDisabled, true);
+  initSurface.unmount();
+
+  let resolveCredentials;
+  let f6Calls = 0;
+  let holdNextF6 = false;
+  let resolveNextF6;
+  const surface = await createSurface({
+    rpcHandlers: {
+      status: () => ({ ok: true, state: "running", code: null, bindings: 0, pendingJobs: 0 }),
+      "credentials.get": () => new Promise(resolve => { resolveCredentials = resolve; }),
+      "agents.list": () => ({ ok: true, agents: [{ agentId: "agent-a", title: "Alpha Agent", cwd: null }], truncated: false }),
+      "bindings.list": () => ({ ok: true, bindings: [], pairings: [] }),
+      "f6.get": () => {
+        f6Calls++;
+        if (holdNextF6) {
+          return new Promise(resolve => { resolveNextF6 = resolve; });
+        }
+        return { ok: true, ...makeRead({ identity: { verifiedAt: verifiedIso }, operations: [] }) };
+      },
+      "f6.create": () => ({
+        ok: true,
+        operation: makeOp({ agentId: "agent-a", state: "creating", currentApp: true }),
+      }),
+    },
+  });
+  t.after(() => surface.unmount());
+
+  const colors = {
+    foreground: "#111",
+    foregroundMuted: "#666",
+    surface1: "#fff",
+    surface2: "#eee",
+    border: "#ccc",
+    accent: "#00f",
+    accentForeground: "#fff",
+    statusDanger: "#f00",
+    statusWarning: "#fa0",
+    statusSuccess: "#0a0",
+    surface0: "#fff",
+  };
+  let dashboard;
+  function Host() {
+    dashboard = surface.exports.useDashboard();
+    return {
+      type: surface.exports.Bindings,
+      key: null,
+      props: { data: dashboard, colors, compact: false },
+    };
+  }
+  const findF1Section = () =>
+    surface.collectNodes().find(n => n.type === "View" && surface.findButton(en.generate, n));
+
+  surface.render(Host, {});
+  await surface.flush();
+
+  // Initial credentials.get is still pending -> all F6 actions disabled
+  assert.equal(surface.findButton(en.f6CreateChat).props.disabled, true);
+  assert.equal(surface.findButton(en.f6IdentityVerifyAgain).props.disabled, true);
+
+  resolveCredentials({ ok: true, configured: true, appId: "cli_appA", secretHint: "1234", botName: "Bot A" });
+  await surface.flush();
+
+  assert.equal(surface.findButton(en.f6CreateChat).props.disabled, false);
+  assert.equal(surface.findButton(en.f6IdentityVerifyAgain).props.disabled, false);
+  assert.equal(f6Calls, 1);
+
+  // Hold post-action f6.get pending, then click f6CreateChat -> must accept current app creating result
+  holdNextF6 = true;
+  surface.findButton(en.f6CreateChat).props.onPress();
+  await surface.flush();
+
+  assert.ok(surface.allTexts().includes(en.f6Creating));
+  assert.equal(surface.findButton(en.generate).props.disabled, true);
+  assert.ok(surface.allTexts(findF1Section()).includes(en.errF6_ACTIVE));
+
+  if (resolveNextF6) {
+    resolveNextF6({
+      ok: true,
+      ...makeRead({
+        identity: { verifiedAt: verifiedIso },
+        operations: [makeOp({ agentId: "agent-a", state: "creating", currentApp: true })],
+      }),
+    });
+    await surface.flush();
+  }
+});

@@ -40,6 +40,7 @@ export type F6ViewInput = {
   localPairingActive?: boolean;
   selectedAgentId: string;
   connected: boolean;
+  credentialsLoaded?: boolean;
   currentAppId: string | null;
   appSwitchPending?: boolean;
   localChallenge: LocalIdentityChallenge | null;
@@ -313,12 +314,17 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
     localPairingActive = false,
     selectedAgentId,
     connected,
+    credentialsLoaded = true,
+    currentAppId,
     appSwitchPending = false,
     localChallenge,
     challengeExpired,
     busy,
     now,
   } = input;
+
+  const credentialsPending = !credentialsLoaded;
+  const appMissing = credentialsPending || !currentAppId;
 
   const ops = f6?.operations ?? [];
   const verifiedAt = appSwitchPending ? null : (f6?.identity?.verifiedAt ?? null);
@@ -380,7 +386,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
       retryAction = {
         mode: op.retryMode,
         labelKey: op.retryMode === "check_member" ? "f6CheckAgain" : "f6RetrySame",
-        disabled: !connected || !verifiedAt || itemRetryNotBefore !== null || busy,
+        disabled: appMissing || !connected || !verifiedAt || itemRetryNotBefore !== null || busy,
       };
     }
     return {
@@ -392,7 +398,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
       retryNotBefore: itemRetryNotBefore,
       retryAction,
       canAbandon: op.state === "needs_reconciliation",
-      abandonDisabled: appSwitchPending || busy,
+      abandonDisabled: credentialsPending || appSwitchPending || busy,
     };
   });
 
@@ -446,6 +452,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
   const reasonCode = reasonCodes[0] ?? null;
 
   const createDisabled =
+    appMissing ||
     appSwitchPending ||
     !createVisible ||
     !f6 ||
@@ -488,7 +495,7 @@ export function buildGroupCreationView(input: F6ViewInput): GroupCreationView {
       verifiedAt,
       generateButton: {
         labelKey: identityStatus === "verified" ? "f6IdentityVerifyAgain" : "f6IdentityGenerate",
-        disabled: appSwitchPending || !connected || !f6 || busy,
+        disabled: appMissing || appSwitchPending || !connected || !f6 || busy,
       },
       challenge,
     },
@@ -630,6 +637,7 @@ export function GroupCreation({
     localPairingActive,
     selectedAgentId,
     connected,
+    credentialsLoaded,
     currentAppId,
     appSwitchPending,
     localChallenge: reconciled.next,
@@ -735,17 +743,21 @@ export function GroupCreation({
     );
   }
 
+  function captureActionContext() {
+    const startEpoch = appEpochRef.current;
+    const startAppId = latestAppIdRef.current;
+    return {
+      startAppId,
+      isCurrent: () => isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current),
+    };
+  }
+
   async function refreshOnStale<Result extends { ok: true } | { ok: false; code: ErrorCode }>(
-    startEpoch: number,
-    startAppId: string | null,
+    isCurrent: () => boolean,
     call: () => Promise<Result>,
   ): Promise<Result> {
     const result = await call();
-    if (
-      !result.ok &&
-      staleRefreshCodes.has(result.code) &&
-      isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)
-    ) {
+    if (!result.ok && staleRefreshCodes.has(result.code) && isCurrent()) {
       void data.f6?.refresh(true);
       void data.list.refresh(true);
     }
@@ -763,13 +775,13 @@ export function GroupCreation({
   }
 
   function handleStartIdentity() {
-    const startEpoch = appEpochRef.current;
-    const startAppId = latestAppIdRef.current;
+    if (!credentialsLoaded || !latestAppIdRef.current) return;
+    const { startAppId, isCurrent } = captureActionContext();
     void run(
       "identityStart",
-      () => refreshOnStale(startEpoch, startAppId, () => startIdentity({})),
+      () => refreshOnStale(isCurrent, () => startIdentity({})),
       result => {
-        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
+        if (!isCurrent()) return;
         const current = latestF6Ref.current;
         const baselineReadId = Math.max(current.readId ?? 0, current.startedReadId?.() ?? 0);
         setNow(Date.now());
@@ -783,49 +795,52 @@ export function GroupCreation({
           baselineRead: current.value,
         });
       },
+      isCurrent,
     );
   }
 
   function handleCreateChat() {
-    if (!selectedAgentId) return;
-    const startEpoch = appEpochRef.current;
-    const startAppId = latestAppIdRef.current;
+    if (!selectedAgentId || !credentialsLoaded || !latestAppIdRef.current) return;
+    const { isCurrent } = captureActionContext();
     const previousOperationId = view.create.previousOperationId;
     void run(
       "f6Create",
-      () => refreshOnStale(startEpoch, startAppId, () => createChat({ agentId: selectedAgentId, previousOperationId })),
+      () => refreshOnStale(isCurrent, () => createChat({ agentId: selectedAgentId, previousOperationId })),
       result => {
-        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
+        if (!isCurrent()) return;
         trackedOpsRef.current.add(result.operation.id);
         recordObserved(result.operation);
       },
+      isCurrent,
     );
   }
 
   function handleRetry(operation: F6OperationView) {
-    const startEpoch = appEpochRef.current;
-    const startAppId = latestAppIdRef.current;
+    if (!credentialsLoaded || !latestAppIdRef.current) return;
+    const { isCurrent } = captureActionContext();
     void run(
       "f6Retry",
-      () => refreshOnStale(startEpoch, startAppId, () => retryOp({ operationId: operation.id, revision: operation.revision })),
+      () => refreshOnStale(isCurrent, () => retryOp({ operationId: operation.id, revision: operation.revision })),
       result => {
-        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
+        if (!isCurrent()) return;
         trackedOpsRef.current.add(result.operation.id);
         recordObserved(result.operation);
       },
+      isCurrent,
     );
   }
 
   function handleAbandon(target: { operationId: string; revision: number }) {
-    const startEpoch = appEpochRef.current;
-    const startAppId = latestAppIdRef.current;
+    if (!credentialsLoaded) return;
+    const { isCurrent } = captureActionContext();
     void run(
       "f6Abandon",
-      () => refreshOnStale(startEpoch, startAppId, () => abandonOp(target)),
+      () => refreshOnStale(isCurrent, () => abandonOp(target)),
       result => {
-        if (!isCurrentAppAction(startEpoch, appEpochRef.current, startAppId, latestAppIdRef.current)) return;
+        if (!isCurrent()) return;
         recordObserved(result.operation);
       },
+      isCurrent,
     );
   }
 

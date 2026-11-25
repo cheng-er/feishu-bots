@@ -70,22 +70,27 @@ export function useDashboard() {
 }
 export type Dashboard = ReturnType<typeof useDashboard>;
 
-export function useAction({ refresh, connection, revision }: Dashboard) {
+export function useAction({ refresh, connection, credentials, revision }: Dashboard) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<ErrorCode | null>(null);
-  useEffect(() => setError(null), [connection.value?.state, revision]);
+  useEffect(() => setError(null), [connection.value?.state, credentials?.value?.appId, revision]);
   const locked = useRef(false);
   const live = useRef(true);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
-  async function run<Value extends { ok: true }>(name: string, call: () => Promise<Reply<Value>>, done: (result: Value) => void) {
+  async function run<Value extends { ok: true }>(
+    name: string,
+    call: () => Promise<Reply<Value>>,
+    done: (result: Value) => void,
+    accept?: () => boolean,
+  ) {
     if (locked.current) return;
     locked.current = true; setBusy(name); setError(null);
     try {
       const result = await call();
-      if (!live.current) return;
+      if (!live.current || (accept && !accept())) return;
       if (result.ok) { done(result); refresh(); }
       else setError(result.code);
-    } catch { if (live.current) setError("PASEO_UNAVAILABLE"); }
+    } catch { if (live.current && (!accept || accept())) setError("PASEO_UNAVAILABLE"); }
     finally { locked.current = false; if (live.current) setBusy(null); }
   }
   return { busy, error, run };
