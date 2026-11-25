@@ -16,7 +16,9 @@ import {
   type StopSnapshot,
 } from "../../server/commands/stop.ts";
 import { createAgentPort } from "../../server/paseo/agents.ts";
+import { messages } from "../../server/i18n.ts";
 import { PluginStateSchema, type Binding, type Job } from "../../shared/state.ts";
+import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 
 const boundAt = "2026-01-01T00:00:00.000Z";
@@ -183,6 +185,80 @@ test("G2-02 host before-pages distinguish the initiator from a later steer", asy
   assert.equal(await port.turnOf("agent-stop", { epoch: "e", seq: 1 }, "m_job"), null);
 });
 
+test("G2-02 incomplete before page must not prove origin", async () => {
+  const target = { turnId: "turn-ui", seqStart: 102, seqEnd: 102, item: { type: "user_message", text: "later steer", clientMessageId: "m_job" } };
+  const earlier = { turnId: "turn-ui", seqStart: 1, seqEnd: 1, item: { type: "user_message", text: "UI first", clientMessageId: "ui_first" } };
+  const foreign = { turnId: "turn-prior", seqStart: 101, seqEnd: 101, item: { type: "user_message", text: "foreign" } };
+  const api = { agents: { ref: () => ({
+    refresh: async () => ({ agent: { status: "running", archivedAt: null, activeTurn: { turnId: "turn-ui" } } }),
+    timeline: { refetch: async ({ direction, cursor }: { direction: string; cursor: { seq: number } }) => {
+      const common = { direction, epoch: "e", reset: false, staleCursor: false, gap: false, window: { minSeq: 1, maxSeq: 102, nextSeq: 103 }, hasNewer: false };
+      if (direction === "before") {
+        return { ...common, entries: [foreign], hasOlder: true, hasNewer: true,
+          startCursor: { epoch: "e", seq: 101 }, endCursor: { epoch: "e", seq: 101 } };
+      }
+      return { ...common, entries: cursor.seq === 0 ? [earlier, foreign, target] : [target], hasOlder: cursor.seq !== 0,
+        startCursor: { epoch: "e", seq: cursor.seq + 1 }, endCursor: { epoch: "e", seq: 102 } };
+    } },
+  }) } } as unknown as PaseoApi;
+  const cancels: string[] = [];
+  const port = createAgentPort({ api, receiptsSupported: () => true, cancelAgent: async id => { cancels.push(id); } }) as StopAgent;
+  const result = await executeStop({
+    binding, jobs: [activeJob({ after: { epoch: "e", seq: 101 } })], agent: port,
+    clock: new PollClock(), stillCurrent: () => true, timeouts: { verifyMs: 0 },
+  });
+  assert.equal(result, "stopUnverified");
+  assert.deepEqual(cancels, []);
+});
+
+test("G2-02 an empty before page without a cursor is not origin evidence", async () => {
+  const target = { turnId: "turn-ui", seqStart: 102, seqEnd: 102, item: { type: "user_message", text: "later steer", clientMessageId: "m_job" } };
+  const api = { agents: { ref: () => ({
+    refresh: async () => ({ agent: { status: "running", archivedAt: null, activeTurn: { turnId: "turn-ui" } } }),
+    timeline: { refetch: async ({ direction }: { direction: string }) => ({
+      direction, epoch: "e", gap: false, staleCursor: false, reset: false, window: { minSeq: 102, maxSeq: 102, nextSeq: 103 },
+      hasOlder: false, hasNewer: direction === "before", entries: direction === "before" ? [] : [target],
+      startCursor: direction === "before" ? null : { epoch: "e", seq: 102 },
+      endCursor: direction === "before" ? null : { epoch: "e", seq: 102 },
+    }) },
+  }) } } as unknown as PaseoApi;
+  const cancels: string[] = [];
+  const port = createAgentPort({ api, receiptsSupported: () => true, cancelAgent: async id => { cancels.push(id); } }) as StopAgent;
+  const result = await executeStop({
+    binding, jobs: [activeJob({ after: { epoch: "e", seq: 101 } })], agent: port,
+    clock: new PollClock(), stillCurrent: () => true, timeouts: { verifyMs: 0 },
+  });
+  assert.equal(result, "stopUnverified");
+  assert.deepEqual(cancels, []);
+});
+
+test("G2-02 a first-entry turn after prior history is attributable", async () => {
+  const target = { turnId: "turn-ours", seqStart: 2, seqEnd: 2, item: { type: "user_message", text: "job", clientMessageId: "m_job" } };
+  const prior = { turnId: "turn-prior", seqStart: 1, seqEnd: 1, item: { type: "user_message", text: "prior" } };
+  const api = { agents: { ref: () => ({
+    refresh: async () => ({ agent: { status: "running", archivedAt: null, activeTurn: { turnId: "turn-ours" } } }),
+    timeline: { refetch: async ({ direction }: { direction: string }) => ({
+      direction, epoch: "e", gap: false, staleCursor: false, reset: false, window: { minSeq: 1, maxSeq: 2, nextSeq: 3 },
+      hasOlder: direction === "before" ? false : true,
+      hasNewer: direction === "before" ? true : false,
+      entries: direction === "before" ? [prior] : direction === "after" ? [prior, target] : [target],
+      startCursor: { epoch: "e", seq: 1 }, endCursor: { epoch: "e", seq: direction === "before" ? 1 : 2 },
+    }) },
+  }) } } as unknown as PaseoApi;
+  const cancels: string[] = [];
+  const port = createAgentPort({ api, receiptsSupported: () => true, cancelAgent: async id => { cancels.push(id); } }) as StopAgent;
+  await executeStop({
+    binding, jobs: [activeJob({ after: { epoch: "e", seq: 1 } })], agent: port,
+    clock: new PollClock(), stillCurrent: () => true, timeouts: { verifyMs: 0 },
+  });
+  assert.deepEqual(cancels, ["agent-stop"]);
+});
+
+test("G2-02 unverified origin uses the required bilingual message", () => {
+  assert.equal(messages("zh-CN").stopUnverified, "无法确认这一轮是本群发起的，未停止");
+  assert.equal(messages("en").stopUnverified, "Could not confirm that this turn was started by this group; not stopped.");
+});
+
 test("G2-02 refreshes the active turn after attribution before cancelling", async () => {
   const { agent, calls } = fakeAgent(
     [
@@ -236,6 +312,20 @@ test("G2-01 stop records are app-scoped, capped at 200, and expire after 24h", (
   assert.equal(isStopEventExpired("0", later), false);
 });
 
+test("G2-01 stop windows are half-open at the 24 hour boundary", () => {
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const records = rememberStopRequest([], "cli_a", "m", createdAt);
+  const justBefore = new Date(Date.parse(createdAt) + STOP_REQUEST_TTL_MS - 1).toISOString();
+  const exact = new Date(Date.parse(createdAt) + STOP_REQUEST_TTL_MS).toISOString();
+  const justAfter = new Date(Date.parse(createdAt) + STOP_REQUEST_TTL_MS + 1).toISOString();
+  assert.equal(hasStopRequest(records, "cli_a", "m", justBefore), true);
+  assert.equal(hasStopRequest(records, "cli_a", "m", exact), false);
+  assert.equal(hasStopRequest(records, "cli_a", "m", justAfter), false);
+  assert.equal(isStopEventExpired(createdAt, justBefore), false);
+  assert.equal(isStopEventExpired(createdAt, exact), true);
+  assert.equal(isStopEventExpired(createdAt, justAfter), true);
+});
+
 test("G2-01 treats a job created exactly at the binding generation as current", () => {
   const atBoundary = activeJob({ id: "m_boundary", createdAt: boundAt });
   const justBefore = activeJob({ id: "m_just_before", createdAt: "2025-12-31T23:59:59.999Z" });
@@ -285,6 +375,15 @@ test("G2-03 idle with only an unconfirmed sending intent reports idle", async ()
   const { agent, calls } = fakeAgent([{ archived: false, busy: false, activeTurnId: null }], {});
   const result = await executeStop({
     binding, jobs: [activeJob({ dispatch: "sending" })], agent, clock: new PollClock(), stillCurrent: () => true,
+  });
+  assert.equal(result, "stopIdle");
+  assert.deepEqual(calls.cancels, []);
+});
+
+test("G2-03 idle with a sent job but no origin evidence reports idle", async () => {
+  const { agent, calls } = fakeAgent([{ archived: false, busy: false, activeTurnId: null }], {});
+  const result = await executeStop({
+    binding, jobs: [activeJob()], agent, clock: new PollClock(), stillCurrent: () => true,
   });
   assert.equal(result, "stopIdle");
   assert.deepEqual(calls.cancels, []);
@@ -462,6 +561,35 @@ test("G2-05 verification budget uses injected timers when the wall clock is froz
   assert.equal(result, "stopUncertain");
   assert.ok(polls <= 5, "polls=" + polls);
   assert.ok(clock.elapsed >= 500 && clock.elapsed <= 1000, "elapsed=" + clock.elapsed);
+});
+
+test("G2-05 verification budget leaves no pending poll timer", async () => {
+  const clock = new FakeClock();
+  const agent: StopAgent = {
+    async stopSnapshot() {
+      return { archived: false, busy: true, activeTurnId: "turn-1" };
+    },
+    async turnOf() {
+      return "turn-1";
+    },
+    async cancelAgent() {},
+  };
+  const pending = executeStop({
+    binding, jobs: [activeJob()], agent, clock, stillCurrent: () => true,
+    timeouts: { cancelMs: 1, verifyMs: 100, pollMs: 250 },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  clock.advance(100);
+  const raced = await Promise.race([
+    pending,
+    new Promise<string>(resolve => setTimeout(() => resolve("still-pending"), 20)),
+  ]);
+  if (raced === "still-pending") {
+    clock.advance(250);
+    await pending;
+  }
+  assert.equal(raced, "stopUncertain");
+  assert.equal(clock.pending, 0);
 });
 
 test("G2-05 treats non-Error throws as an unconfirmed stop", async () => {

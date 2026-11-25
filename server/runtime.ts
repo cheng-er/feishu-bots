@@ -448,6 +448,7 @@ export function createRuntime(deps: Dependencies) {
     const connection = port;
     const stopSnapshot = connection?.stopSnapshot;
     const turnOf = connection?.turnOf;
+    const turnOrigin = connection?.turnOrigin;
     const cancelAgent = connection?.cancelAgent;
     if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
       whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId));
@@ -466,6 +467,9 @@ export function createRuntime(deps: Dependencies) {
     const agent: StopAgent = {
       stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
       turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
+      ...(turnOrigin ? {
+        turnOrigin: (id, after, requestId, active) => turnOrigin.call(connection, id, after, requestId, active),
+      } : {}),
       cancelAgent: (id, active) => cancelAgent.call(connection, id, active),
     };
     void executeStop({ binding, jobs: store.get().jobs, agent, clock, signal, stillCurrent })

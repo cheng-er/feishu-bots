@@ -14,7 +14,7 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
     const uuid = core.cardUuid(key, 0);
     for (let attempt = 0; attempt < 3 && live(); attempt++) {
       if (current && !current()) return;
-      const result = await source.sendCard(chatId, card, uuid);
+      const result = await source.sendCard(chatId, card, uuid, current ? { beforePost: current } : undefined);
       if (!live() || result.kind === "sent") return;
       if (result.kind === "rejected") {
         logDiagnostic("FEISHU_REJECTED", { operation: "notice" });

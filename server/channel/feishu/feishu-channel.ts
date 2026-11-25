@@ -42,6 +42,7 @@ interface WSClientLike {
   close(options: { force: boolean }): void | Promise<void>;
 }
 const F7_REQUEST_GUARD = Symbol("f7RequestGuard");
+const guardedHttp = new WeakSet<object>();
 
 interface ClientLike {
   request(options: { method: "GET"; url: string }): Promise<unknown>;
@@ -128,6 +129,29 @@ export function createFeishuDeps(lark: LarkModule, timeoutMs = 15_000): FeishuDe
   type HttpInstance = NonNullable<ConstructorParameters<LarkModule["Client"]>[0]["httpInstance"]>;
   // Its response interceptor unwraps AxiosResponse before returning to Client.
   const http = lark.defaultHttpInstance as HttpInstance;
+  if (!guardedHttp.has(http)) {
+    guardedHttp.add(http);
+    // Runs at the request-interceptor stage, after SDK-enqueued interceptors but before
+    // the adapter, so the stop receipt is checked at the wire boundary.
+    const interceptors = (http as unknown as {
+      interceptors: { request: { use(
+        fn: (config: unknown) => unknown,
+        rejected?: unknown,
+        options?: { synchronous?: boolean },
+      ): unknown } };
+    }).interceptors;
+    interceptors.request.use(config => {
+      const record = isRecord(config) ? config : null;
+      const data = record && isRecord(record.data) ? record.data as Record<PropertyKey, unknown> : null;
+      const guard = data?.[F7_REQUEST_GUARD];
+      if (typeof guard !== "function") return config;
+      delete data![F7_REQUEST_GUARD];
+      if (!(guard as () => boolean)()) {
+        return Promise.reject(Object.assign(new Error("f7_pre_send_abort"), { [F7_PRE_SEND_ABORT]: true }));
+      }
+      return config;
+    }, undefined, { synchronous: true });
+  }
   const transport = (signal?: AbortSignal, purpose?: FeishuClientPurpose): HttpInstance => {
     if (purpose !== "groupCreate" && purpose !== "f7Card") {
       const limits = { signal, timeout: timeoutMs, ...f8Limits };
@@ -701,14 +725,18 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort {
     if (session?.socket) await closeSocket(session.socket);
   }
 
-  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean }): Promise<SendResult> {
-    const data = { receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid };
+  async sendCard(chatId: string, card: object, uuid: string, options?: { silent?: boolean; beforePost?: () => boolean }): Promise<SendResult> {
+    const data = {
+      receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
+      ...(options?.beforePost ? { [F7_REQUEST_GUARD]: options.beforePost } : {}),
+    };
     const now = this.#deps.now ?? Date.now;
     const client = options?.silent ? this.#status() : this.#client;
     try {
       const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
       return classify(result, false, now);
     } catch (error) {
+      if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
       return classify(error, true, now);
     }
   }

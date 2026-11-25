@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { loadLark } from "../../server/channel/feishu/runtime-loader.ts";
 import type { AgentPort } from "../../server/paseo/agents.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
@@ -504,6 +505,85 @@ test("G2-01 trailing JS whitespace at ingress is a stop; inner characters are no
   await delay(30);
   assert.equal(f.port.cancels.length, 3);
   assert.equal(f.stopNotices().length, 3);
+});
+
+test("G2-02 unverifiable origin replies with the unverified text", async t => {
+  const f = await setup(t, { jobs: [activeJob()], turns: {} });
+  f.port.stopSnapshot = async () => busy();
+  f.port.turnOrigin = async () => ({ kind: "unknown" });
+  await f.message("stop-unverified", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "unverified notice");
+  assert.equal(f.noticeText(f.stopNotices()[0]),
+    "Could not confirm that this turn was started by this group; not stopped.");
+  assert.deepEqual(f.port.cancels, []);
+});
+
+test("G2-01 stop replay is blocked across the half-open 24h window", async t => {
+  const ttl = 24 * 60 * 60 * 1000;
+  for (const [label, offset] of [["ttl-1", ttl - 1], ["ttl", ttl], ["ttl+1", ttl + 1]] as const) {
+    await t.test(label, async t => {
+      const f = await setup(t, {
+        jobs: [activeJob()],
+        snapshots: { [agentId]: [busy(), busy(), idle] },
+        turns: { m_active: "turn-1" },
+      });
+      const id = "stop-ttl";
+      const createdAt = String(Date.parse(f.clock.now()));
+      const send = () => f.lark.invoke(wireEvent({
+        sender: { sender_id: { open_id: ownerOpenId }, sender_type: "user" },
+        message: {
+          message_id: id, chat_id: chatId, chat_type: "group", message_type: "text",
+          create_time: createdAt, content: JSON.stringify({ text: "停止" }),
+        },
+      }));
+      await send();
+      await f.waitFor(() => f.stopNotices().length === 1, "first stop");
+      assert.deepEqual(f.port.cancels, [agentId]);
+      f.clock.advance(offset);
+      await f.restart();
+      f.port.snapshots.set(agentId, [busy(), busy(), idle]);
+      await send();
+      await delay(40);
+      assert.deepEqual(f.port.cancels, [agentId]);
+      assert.equal(f.stopNotices().length, 1);
+    });
+  }
+});
+
+test("G2-03 idle sent receipt without startup evidence is idle", async t => {
+  const f = await setup(t, { jobs: [activeJob()] });
+  f.port.stopSnapshot = async () => idle;
+  f.port.turnOf = async () => null;
+  await f.message("stop-idle-sent", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "idle notice");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "There is no active turn to stop.");
+  assert.deepEqual(f.port.cancels, []);
+});
+
+test("G2-05 a stop notice is blocked at the wire after unbind", async t => {
+  const f = await setup(t, {
+    jobs: [activeJob()],
+    snapshots: { [agentId]: [busy(), busy(), idle] },
+    turns: { m_active: "turn-1" },
+  });
+  const blocked = deferred<void>();
+  const acknowledged = deferred<void>();
+  const sdk = await loadLark();
+  const interceptor = sdk.defaultHttpInstance.interceptors.request.use(async config => {
+    if (config.url?.includes("/im/v1/messages") && config.method?.toUpperCase() === "POST") {
+      acknowledged.resolve();
+      await blocked.promise;
+    }
+    return config;
+  });
+  t.after(() => sdk.defaultHttpInstance.interceptors.request.eject(interceptor));
+  await f.message("stop-before-wire", "停止");
+  await acknowledged.promise;
+  assert.equal(f.stopNotices().length, 0);
+  await f.runtime.pairing.remove(chatId);
+  blocked.resolve();
+  await delay(50);
+  assert.equal(f.stopNotices().length, 0);
 });
 
 test("G2-05 a restart and replay neither cancel again nor send a second notice", async t => {

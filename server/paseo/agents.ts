@@ -7,6 +7,7 @@ type Cursor = { epoch: string; seq: number };
 type TimelineEntry = Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["refetch"]>>["entries"][number];
 type Outcome = { kind: "reply"; text: string } | { kind: "pending" }
   | { kind: "attention"; reason: "permission" | "error" | "unmatched" | "interrupted" };
+export type StopTurnOrigin = { kind: "ours"; turnId: string } | { kind: "other" } | { kind: "unknown" };
 
 const PROGRESS_MAX_PAGES = 20;
 const READ_TURN_MAX_PAGES = 5;
@@ -117,6 +118,7 @@ export interface AgentPort {
   // G2: stop needs a fresh active-turn id and the turn id of a recorded request.
   stopSnapshot?(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean; activeTurnId: string | null } | null>;
   turnOf?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null>;
+  turnOrigin?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<StopTurnOrigin>;
   cancelAgent?(agentId: string, signal?: AbortSignal): Promise<void>;
 }
 
@@ -202,13 +204,20 @@ export function createAgentPort(conn: {
     return { kind: "reply", text };
   }
   const cancelAgent = conn.cancelAgent;
+  function originOf(entry: TimelineEntry, requestKey: string, turnId: string): StopTurnOrigin {
+    const item = entry.item;
+    if (item.type !== "user_message") return { kind: "unknown" };
+    return item.messageId === requestKey || item.clientMessageId === requestKey
+      ? { kind: "ours", turnId }
+      : { kind: "other" };
+  }
   async function initiatorByForwardScan(
     agent: ReturnType<typeof ref>,
     epoch: string,
     turnId: string,
     requestKey: string,
     signal?: AbortSignal,
-  ): Promise<string | null> {
+  ): Promise<StopTurnOrigin> {
     let cursor: Cursor = { epoch, seq: 0 };
     for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
       const page = await within(
@@ -216,19 +225,16 @@ export function createAgentPort(conn: {
         timeout,
         signal,
       );
-      if (page.epoch !== epoch || page.gap || page.reset || page.staleCursor) return null;
+      if (page.epoch !== epoch || page.gap || page.reset || page.staleCursor) return { kind: "unknown" };
       for (const entry of page.entries) {
         if (entry.turnId !== turnId) continue;
-        const item = entry.item;
-        if (item.type === "user_message" &&
-            (item.messageId === requestKey || item.clientMessageId === requestKey)) return turnId;
-        return null;
+        return originOf(entry, requestKey, turnId);
       }
-      if (!page.hasNewer) return null;
-      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return null;
+      if (!page.hasNewer) return { kind: "unknown" };
+      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return { kind: "unknown" };
       cursor = page.endCursor;
     }
-    return null;
+    return { kind: "unknown" };
   }
   async function initiatorOf(
     agent: ReturnType<typeof ref>,
@@ -237,31 +243,46 @@ export function createAgentPort(conn: {
     requestKey: string,
     seqStart: number,
     signal?: AbortSignal,
-  ): Promise<string | null> {
-    const before = await within(
-      agent.timeline.refetch({
-        direction: "before", projection: "canonical", limit: 100, cursor: { epoch, seq: seqStart }, wholeTurns: true,
-      }),
-      timeout,
-      signal,
-    );
-    if (before.epoch !== epoch || before.gap || before.reset || before.staleCursor) return null;
-    const earlier = before.entries
-      .filter(entry => entry.turnId === turnId && entry.seqStart < seqStart)
-      .sort((a, b) => a.seqStart - b.seqStart);
-    if (earlier.length > 0) {
-      const first = earlier[0];
-      if (first.item.type === "user_message" &&
-          (first.item.messageId === requestKey || first.item.clientMessageId === requestKey)) return turnId;
-      return null;
+  ): Promise<StopTurnOrigin> {
+    // Page backwards until the first entry of this turn is visible in a complete page.
+    let cursor = seqStart;
+    let candidate: TimelineEntry | null = null;
+    for (let pages = 0; pages < 5; pages++) {
+      const before = await within(
+        agent.timeline.refetch({
+          direction: "before", projection: "canonical", limit: 100, cursor: { epoch, seq: cursor }, wholeTurns: true,
+        }),
+        timeout,
+        signal,
+      );
+      if (before.epoch !== epoch || before.gap || before.reset || before.staleCursor) return { kind: "unknown" };
+      // Older hosts keep item paging and ignore "before"; scan from the start instead of guessing.
+      if (before.hasOlder === undefined) return initiatorByForwardScan(agent, epoch, turnId, requestKey, signal);
+      const entries = [...before.entries].sort((a, b) => a.seqStart - b.seqStart);
+      const same = entries.filter(entry => entry.turnId === turnId && entry.seqStart < cursor);
+      if (same.length > 0) {
+        const earliest = same[0];
+        candidate = earliest;
+        if (entries.some(entry => entry.seqStart < earliest.seqStart && entry.turnId !== turnId)) {
+          return originOf(earliest, requestKey, turnId);
+        }
+      } else if (candidate !== null) {
+        return originOf(candidate, requestKey, turnId);
+      }
+      if (!before.hasOlder) {
+        if (entries.length === 0) {
+          // An empty page with newer entries is a retained-window boundary, not history start.
+          return before.hasNewer ? { kind: "unknown" } : { kind: "ours", turnId };
+        }
+        return candidate ? originOf(candidate, requestKey, turnId) : { kind: "ours", turnId };
+      }
+      const end = before.endCursor?.seq;
+      if (end === undefined || end >= cursor) return { kind: "unknown" };
+      cursor = end;
     }
-    // Older hosts keep item paging and ignore "before"; scan from the start instead of guessing.
-    const beforeSupported = before.hasOlder !== undefined &&
-      !before.entries.some(entry => entry.seqStart >= seqStart);
-    if (beforeSupported) return turnId;
-    return initiatorByForwardScan(agent, epoch, turnId, requestKey, signal);
+    return { kind: "unknown" };
   }
-  async function turnOf(id: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null> {
+  async function turnOrigin(id: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<StopTurnOrigin> {
     const agent = ref(id);
     let cursor = after;
     for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
@@ -270,20 +291,24 @@ export function createAgentPort(conn: {
         timeout,
         signal,
       );
-      if (page.epoch !== after.epoch || page.gap || page.reset || page.staleCursor) return null;
+      if (page.epoch !== after.epoch || page.gap || page.reset || page.staleCursor) return { kind: "unknown" };
       for (const entry of page.entries) {
         if (entry.seqStart <= after.seq) continue;
         const item = entry.item;
         if (item.type === "user_message" && (item.messageId === requestKey || item.clientMessageId === requestKey)) {
-          if (!entry.turnId) return null;
+          if (!entry.turnId) return { kind: "unknown" };
           return initiatorOf(agent, after.epoch, entry.turnId, requestKey, entry.seqStart, signal);
         }
       }
-      if (!page.hasNewer) return null;
-      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return null;
+      if (!page.hasNewer) return { kind: "unknown" };
+      if (!page.endCursor || page.endCursor.seq <= cursor.seq) return { kind: "unknown" };
       cursor = page.endCursor;
     }
-    return null;
+    return { kind: "unknown" };
+  }
+  async function turnOf(id: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null> {
+    const origin = await turnOrigin(id, after, requestKey, signal);
+    return origin.kind === "ours" ? origin.turnId : null;
   }
   return {
     async receiptsSupported() { return conn.receiptsSupported(); },
@@ -422,6 +447,7 @@ export function createAgentPort(conn: {
       } : null;
     },
     turnOf,
+    turnOrigin,
     ...(cancelAgent ? {
       async cancelAgent(id: string) {
         await cancelAgent(id);
