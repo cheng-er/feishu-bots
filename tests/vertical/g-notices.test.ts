@@ -62,7 +62,8 @@ async function until(condition: () => boolean | Promise<boolean>, label: string,
   assert.fail(label);
 }
 
-async function setup(t: TestContext, options: { consumers?: readonly GEventConsumer[]; send?: FakeLarkHttp["send"] } = {}) {
+async function setup(t: TestContext, options: { consumers?: readonly GEventConsumer[]; send?: FakeLarkHttp["send"];
+  slotResolver?: (slotId: string) => { bindingId: string | null; agentId: string; chatId: string; boundAt: string } | null } = {}) {
   const home = await mkdtemp(join(tmpdir(), "feishu-g6-vertical-"));
   const root = join(home, "plugin-data", "feishu-bots");
   const clock = new FakeClock();
@@ -92,7 +93,7 @@ async function setup(t: TestContext, options: { consumers?: readonly GEventConsu
   Reflect.set(globalThis, factoryKey, (deps: Parameters<typeof createRuntime>[0]) => {
     assert.equal(deps.root, root);
     runtime = createRuntime({ ...deps, connect: async () => paseo, feishu, clock, statusCards: false,
-      eventConsumers: options.consumers });
+      eventConsumers: options.consumers, slotResolver: options.slotResolver });
     return runtime;
   });
   const resolve = registerHooks({
@@ -221,7 +222,11 @@ test("G6-01a the notify tool is contributed only to a granted foreground session
 });
 
 test("G6-02a/G6-07a a synthetic coordinator event file from a non-Feishu producer is delivered once", async t => {
-  const f = await setup(t);
+  const f = await setup(t, {
+    slotResolver: slotId => slotId === "assistant"
+      ? { bindingId: null, agentId: assistant.agentId, chatId: assistant.chatId, boundAt }
+      : null,
+  });
   f.load();
   await f.runtime.start();
   await until(() => f.notices().approved(question.agentId), "capabilities loaded");
@@ -235,6 +240,12 @@ test("G6-02a/G6-07a a synthetic coordinator event file from a non-Feishu produce
   await f.notices().scan();
   await delay(20);
   assert.equal(f.sent().length, 1);
+  await f.eventFile("slot.json", event({
+    eventId: "reminder-slot", destinationAlias: "assistant-reminder", payload: { text: "Slot reminder" },
+  }));
+  await f.notices().scan();
+  await f.waitFor(() => f.sent().length === 2, "slot-resolved notice delivered");
+  assert.deepEqual(f.sent().map(card => card.chatId), [question.chatId, assistant.chatId]);
   assert.deepEqual(await readFile(join(f.root, "events", "reminder.json")).catch(() => null), null);
 });
 

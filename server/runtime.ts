@@ -27,7 +27,7 @@ import { createStatusLane } from "./cards/status-lane.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
-import type { GEventConsumer } from "../shared/g-events.ts";
+import type { GEventConsumer, GSlotBindingResolver } from "../shared/g-events.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
@@ -104,6 +104,7 @@ export function createRuntime(deps: Dependencies) {
     clock,
     readSession: readNoticeSession,
     consumers: deps.eventConsumers ?? [],
+    resolveSlot: deps.slotResolver,
     ...(deps.noticePollMs === undefined ? {} : { pollMs: deps.noticePollMs }),
   });
 
@@ -882,6 +883,7 @@ interface Dependencies {
   approvals?: boolean;
   random?: () => string;
   eventConsumers?: readonly GEventConsumer[];
+  slotResolver?: GSlotBindingResolver;
   noticePollMs?: number;
 }
 
