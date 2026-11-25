@@ -883,6 +883,13 @@ test("F8a-06b server rejects proxy-style and external-host requests locally with
   assert.equal(JSON.stringify(server.snapshot()).includes(synth.appSecret), false);
 });
 
+function assertLoopbackListenHosts(listenHosts) {
+  assert.ok(listenHosts.length >= 1, "Expected at least one listen call");
+  for (const host of listenHosts) {
+    assert.equal(host, "127.0.0.1");
+  }
+}
+
 test("F8a-07 I1 listen call and bound socket address strictly target 127.0.0.1", async t => {
   const listenCalls = [];
   const origListen = Server.prototype.listen;
@@ -908,8 +915,7 @@ test("F8a-07 I1 listen call and bound socket address strictly target 127.0.0.1",
   }
   t.after(() => server.close());
 
-  assert.equal(listenCalls.length, 1);
-  assert.equal(listenCalls[0], "127.0.0.1");
+  assertLoopbackListenHosts(listenCalls);
   assert.equal(server.boundAddress, "127.0.0.1");
 });
 
@@ -1483,10 +1489,11 @@ test("F8a-13 I4 value-based redaction scrubs secrets and tokens from rejected ke
 test("F8a-14a retries an allocated port blocked by fetch", async t => {
   setupNoProxy(t);
   const originalListen = Server.prototype.listen;
+  const listenHosts = [];
   let firstBindClosed = false;
-  const listen = t.mock.method(Server.prototype, "listen", function (port, host, onListening) {
+  t.mock.method(Server.prototype, "listen", function (port, host, onListening) {
     assert.equal(port, 0);
-    if (listen.mock.callCount() === 0) {
+    if (listenHosts.length === 0) {
       // Simulate the assigned port while binding a real ephemeral socket.
       const originalAddress = this.address;
       t.mock.method(this, "address", function () {
@@ -1496,13 +1503,16 @@ test("F8a-14a retries an allocated port blocked by fetch", async t => {
     } else {
       assert.ok(firstBindClosed);
     }
+    listenHosts.push(host);
     return originalListen.call(this, port, host, onListening);
   });
 
   const server = await startFakeLark({ port: 0 });
   t.after(() => server.close());
   assert.notEqual(new URL(server.origin).port, "6000");
-  assert.ok(listen.mock.callCount() >= 2);
+  assert.ok(listenHosts.length >= 2);
+  assertLoopbackListenHosts(listenHosts);
+  assert.equal(server.boundAddress, "127.0.0.1");
 
   const { appId, appSecret } = DEFAULT_SYNTHETIC_CREDENTIALS;
   const response = await fetch(`${server.origin}/open-apis/auth/v3/tenant_access_token/internal`, {
