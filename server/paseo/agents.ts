@@ -228,14 +228,14 @@ export function createAgentPort(conn: {
         await within(ref(id).send(text, { messageId: requestKey, sourceAgentId }), timeout, signal);
         return "accepted";
       } catch (error) {
-        if (error instanceof Error && error.message === "agent_request_key_conflict") return "duplicate";
-        // A local wrapper timeout/abort or a transport failure cannot prove acceptance.
-        if (error instanceof UserFacingError || isConnectionError(error) || !(error instanceof Error)) {
+        if (!(error instanceof Error) || error.constructor !== Error || isConnectionError(error)) {
           return "uncertain";
         }
-        // The locked client throws here only for an accepted=false response: the default
-        // text or the daemon's code-like error (for example agent_archived).
-        if (error.message === "sendAgentMessage rejected" || /^[a-z][a-z0-9_.:-]{2,63}$/.test(error.message)) {
+        if (error.message === "agent_request_key_conflict") return "duplicate";
+        // SDK 0.16.2 drops the response envelope and throws a plain Error.
+        // Match only known refusals and the SDK's accepted=false default.
+        // Other messages, including agent_request_outcome_unknown, stay uncertain.
+        if (["agent_archived", "sendAgentMessage rejected"].includes(error.message)) {
           onRefusal?.(error.message);
           return "rejected";
         }

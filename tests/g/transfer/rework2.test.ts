@@ -59,7 +59,9 @@ function adapter(hooks: {
   return { calls, port };
 }
 
-async function loadDaemonClient(): Promise<{ DaemonClient: { prototype: { sendAgentMessage: unknown } } }> {
+async function loadDaemonClient(): Promise<{
+  DaemonClient: { prototype: { sendAgentMessage: unknown; sendRequest: unknown } };
+}> {
   return import(new URL("../../../node_modules/@getpaseo/client/dist/daemon-client.js", import.meta.url).href);
 }
 
@@ -124,6 +126,64 @@ test("G3-R5f a definite refusal is not retried after a restart and keeps its rea
   assert.deepEqual(replay, first);
   assert.equal(remote.calls.send.length, 1);
   assert.equal((f.store.get().gTransferRequests ?? [])[0]?.refusal, "agent_archived");
+});
+
+test("G3-R5 T01 an explanatory refusal stays uncertain when the SDK drops its response", async () => {
+  const { DaemonClient } = await loadDaemonClient();
+  const reason = "Target agent is archived.";
+  const remote = adapter({ send: daemonRefusal(DaemonClient.prototype.sendAgentMessage, reason) });
+  const f = rig({ agent: remote.port });
+  const first = await f.execute();
+  const row = f.store.get().gTransferRequests![0];
+  assert.equal(first.result.status, "uncertain");
+  assert.equal(row.state.status, "uncertain");
+  assert.equal(row.refusal, undefined);
+  assert.deepEqual(await rig({ store: f.store, agent: remote.port }).execute(), first);
+  assert.equal(remote.calls.send.length, 1);
+});
+
+test("G3-R5 T02 a transport timeout with no response stays uncertain on replay", async () => {
+  const { DaemonClient } = await loadDaemonClient();
+  let attempts = 0;
+  const sdk = {
+    lastServerInfoMessage: { features: { agentMessageProvenance: true } },
+    createRequestId: () => "sdk-transport-probe",
+    owned: { prepareRequest: (message: unknown) => ({ message, finish: async () => {} }) },
+    waitForWithCancel: () => ({ promise: new Promise(() => {}), cancel: () => {} }),
+    sendSessionMessageOrThrow: async () => {
+      attempts++;
+      throw new Error("timeout");
+    },
+    sendRequest: DaemonClient.prototype.sendRequest,
+  };
+  const sendAgentMessage = DaemonClient.prototype.sendAgentMessage as (
+    this: typeof sdk, id: string, text: string, options: Record<string, unknown>,
+  ) => Promise<unknown>;
+  const remote = adapter({ send: (id, text, options) => sendAgentMessage.call(sdk, id, text, options) });
+  const f = rig({ agent: remote.port });
+  const first = await f.execute();
+  const row = f.store.get().gTransferRequests![0];
+  assert.equal(first.result.status, "uncertain");
+  assert.equal(row.state.status, "uncertain");
+  assert.equal(row.refusal, undefined);
+  assert.deepEqual(await rig({ store: f.store, agent: remote.port }).execute(), first);
+  assert.equal(attempts, 1);
+  assert.equal(remote.calls.send.length, 1);
+});
+
+test("G3-R5 T04 a host response with an unknown submission outcome stays uncertain on replay", async () => {
+  const { DaemonClient } = await loadDaemonClient();
+  const remote = adapter({
+    send: daemonRefusal(DaemonClient.prototype.sendAgentMessage, "agent_request_outcome_unknown"),
+  });
+  const f = rig({ agent: remote.port });
+  const first = await f.execute();
+  const row = f.store.get().gTransferRequests![0];
+  assert.equal(first.result.status, "uncertain");
+  assert.equal(row.state.status, "uncertain");
+  assert.equal(row.refusal, undefined);
+  assert.deepEqual(await rig({ store: f.store, agent: remote.port }).execute(), first);
+  assert.equal(remote.calls.send.length, 1);
 });
 
 test("G3-R9c a legacy confirmed row without target replays with a generic confirmation", async () => {
