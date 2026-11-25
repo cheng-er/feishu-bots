@@ -204,13 +204,6 @@ export function createAgentPort(conn: {
     return { kind: "reply", text };
   }
   const cancelAgent = conn.cancelAgent;
-  function originOf(entry: TimelineEntry, requestKey: string, turnId: string): StopTurnOrigin {
-    const item = entry.item;
-    if (item.type !== "user_message" || (!item.messageId && !item.clientMessageId)) return { kind: "unknown" };
-    return item.messageId === requestKey || item.clientMessageId === requestKey
-      ? { kind: "ours", turnId }
-      : { kind: "other" };
-  }
   async function initiatorByForwardScan(
     agent: ReturnType<typeof ref>,
     epoch: string,
@@ -221,11 +214,8 @@ export function createAgentPort(conn: {
     let cursor: Cursor = { epoch, seq: 0 };
     let unlinkedUser = false;
     for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
-      const page = await within(
-        agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
-        timeout,
-        signal,
-      );
+      const request = agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor });
+      const page = await within(request, timeout, signal);
       if (page.epoch !== epoch || page.gap || page.reset || page.staleCursor) return { kind: "unknown" };
       if (page.entries[0]?.seqStart > cursor.seq + 1) return { kind: "unknown" };
       for (const entry of page.entries) {
@@ -299,11 +289,8 @@ export function createAgentPort(conn: {
     const agent = ref(id);
     let cursor = after;
     for (let pages = 0; pages < TURN_LOOKUP_MAX_PAGES; pages++) {
-      const page = await within(
-        agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor }),
-        timeout,
-        signal,
-      );
+      const request = agent.timeline.refetch({ direction: "after", projection: "canonical", limit: 100, cursor });
+      const page = await within(request, timeout, signal);
       if (page.epoch !== after.epoch || page.gap || page.reset || page.staleCursor) return { kind: "unknown" };
       for (const entry of page.entries) {
         if (entry.seqStart <= after.seq) continue;
@@ -467,4 +454,12 @@ export function createAgentPort(conn: {
       },
     } : {}),
   };
+}
+
+function originOf(entry: TimelineEntry, requestKey: string, turnId: string): StopTurnOrigin {
+  const item = entry.item;
+  if (item.type !== "user_message" || (!item.messageId && !item.clientMessageId)) return { kind: "unknown" };
+  return item.messageId === requestKey || item.clientMessageId === requestKey
+    ? { kind: "ours", turnId }
+    : { kind: "other" };
 }
