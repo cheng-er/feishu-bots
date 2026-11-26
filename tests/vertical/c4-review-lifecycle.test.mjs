@@ -35,7 +35,7 @@ test('C4-返工1-RV-C4-01 corrupt management journal does not stop readable v1 m
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
   const managerId = 'cli_0000000000000e11', roleId = 'cli_0000000000000e12', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
-  await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
+  await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; s.bindings.push({chatId:'chat',agentId:'legacy-agent',ownerOpenId:'owner',boundAt:now}); }); await manager.close();
   const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
   await role.state.update(s => { s.f6AppId=roleId; s.verifiedFeishuIdentity={appId:roleId,openId:'owner',verifiedAt:now}; }); await role.close();
   await writeFile(join(root,'bots.v2.json'),JSON.stringify({version:2,legacy:{layout:'root'},apps:{[roleId]:{appId:roleId,name:'Role',description:'',origin:'import',enabled:true,managedBy:{appId:managerId,openId:'owner'},target:{agentId:'agent',cwd:root,ownerOpenId:'owner',boundAt:now}}}}));
@@ -61,6 +61,11 @@ test('C4-返工1-RV-C4-01 corrupt management journal does not stop readable v1 m
   assert.equal(await readFile(join(root,'management.v1.json'),'utf8'),'{');
   assert.equal(coordinator.managementAvailable(),false);
   await assert.rejects(coordinator.management());
+  const message=wireEvent({sender:{sender_id:{open_id:'owner'},sender_type:'user'},message:{message_id:'corrupt-journal-message',chat_id:'chat',chat_type:'group',message_type:'text',create_time:'1700000000000',content:JSON.stringify({text:'@_bot hello'}),mentions:[{key:'@_bot',id:{open_id:'bot'},mentioned_type:'bot'}]}});
+  message.header.app_id=managerId;await managerLark.invoke(message);
+  for(let i=0;i<300 && (!host.calls.length||!managerLark.sent.length);i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(host.calls[0]?.id,'legacy-agent');
+  assert.equal(managerLark.sent[0]?.chatId,'chat');
 
 });
 
