@@ -31,7 +31,7 @@ test("B6-16 runtime accepts new setup even if obsolete profiles fail", async t =
   } };
   const host = new FakePaseo(new FakeClock()); let coordinator;
   t.after(async () => { await coordinator?.dispose(); loader.deregister(); delete globalThis[Symbol.for("b6.runtime.catalog")]; await rm(root, { force: true, recursive: true }); });
-  coordinator = createBotCoordinator({ root, home: root, feishu: deps, connect: async () => host,
+  coordinator = createBotCoordinator({ root, home: root, feishu: deps, connect: async () => host, claimApplication: async () => async () => {},
     managementAvailable: () => coordinator.managementAvailable(),
     setupProfiles: async () => { throw new Error("obsolete profiles unavailable"); },
     setupRegisterApp: async options => { calls++; await options.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 60 }); throw new Error("fixture uncertain"); },
