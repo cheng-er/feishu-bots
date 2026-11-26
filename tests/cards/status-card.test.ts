@@ -139,6 +139,13 @@ test("F3-B01 normal round-trip from thinking to tool to writing to done", async 
 
 test("F3-B02 queued second job has no spinner then switches to thinking", async t => {
   const f = await setup(t);
+  const update = StateStore.prototype.update;
+  t.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0]) {
+    return update.call(this, draft => {
+      mutate(draft);
+      if (draft.jobs.some(job => job.id === "m2" && job.interruptOf === "m1")) throw Error("fixture intent write failed");
+    });
+  });
   f.paseo.finish = "timeout";
   f.paseo.responseItems = [];
   await f.emit("m1");
@@ -975,6 +982,10 @@ test("F3-B17 diagnostic throttling 5 minutes per operation without card content"
     const warn = st.mock.method(console, "warn", () => {});
     const f = await setup(st);
     f.paseo.finish = "timeout";
+    // Keep the host submission in flight while exercising only the card lane.
+    const send = Promise.withResolvers<void>();
+    f.paseo.sendGate = send.promise;
+    st.after(() => send.resolve());
     f.lark.send = req => {
       if (isStatusUuid(req.data.uuid)) return { body: { code: 42 } };
       return { body: { code: 0, data: { message_id: "r" } } };

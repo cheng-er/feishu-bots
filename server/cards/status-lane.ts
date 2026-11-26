@@ -23,7 +23,7 @@ export interface StatusLaneDeps {
   store: StateStore;
   channel: StatusChannel;
   clock: TimerClock & { now(): string };
-  texts: () => core.StatusCardTexts;
+  texts: () => core.StatusCardTexts & { cardSuperseded?: string };
   progressOf: (jobId: string) => AgentProgress | null;
   isActive: () => boolean;
   limiter?: RateLimiter;
@@ -113,8 +113,16 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const ahead = idx > 0;
     const progress = deps.progressOf(jobId);
     const now = deps.clock.now();
-    const view = core.desiredView(job, { ahead, progress, now });
+    // The existing completed layout also clears an interrupted streaming preview.
+    const view: CardView = job.supersededBy
+      ? { kind: "done", endedAt: job.supersededBy.at }
+      : core.desiredView(job, { ahead, progress, now });
     return { job, now, view };
+  }
+
+  function cardTexts(job: Job): core.StatusCardTexts {
+    const texts = deps.texts();
+    return job.supersededBy && texts.cardSuperseded ? { ...texts, cardDone: texts.cardSuperseded } : texts;
   }
 
   async function writeCard(jobId: string, card: StatusCard, collapsed = false): Promise<boolean> {
@@ -532,7 +540,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     const finalBadge = core.badgeFor(latest.view.kind);
     const options = {
-      texts: deps.texts(),
+      texts: cardTexts(latest.job),
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
       badgeKey: finalBadge ? badgeKey : null,

@@ -122,6 +122,10 @@ export const JobSchema = z
     legacyResult: z.enum(["accepted", "uncertain"]).optional(),
     // G2b: set when a stop command confirmed this job's turn stopped. Optional so older states load.
     stoppedAt: isoTime.optional(),
+    // H1: successor intent, predecessor terminal marker and positive host turn evidence.
+    interruptOf: id.optional(),
+    supersededBy: z.object({ id, at: isoTime }).strict().optional(),
+    turnEnded: z.enum(["completed", "canceled", "failed"]).optional(),
     // G2c: true after the status card's streamed preview was removed following a delivered normal reply.
     previewCollapsed: z.boolean().optional(),
     // G2bc: bounded collapse recovery. attempting may have reached the wire; retry may be repeated; abandoned stops.

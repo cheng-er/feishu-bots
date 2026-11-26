@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
-import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnItem, TurnRead } from "../core/types.ts";
+import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
 import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
@@ -118,7 +118,11 @@ export interface AgentPort {
     requestKey: string,
     signal?: AbortSignal,
     attachments?: readonly UploadedFileRef[],
+    behavior?: "interrupt",
   ): Promise<"accepted" | "duplicate" | "uncertain">;
+  observeTurn?(agentId: string, after: Cursor, requestKey: string, alreadySent: boolean,
+    onEnd: (outcome: TurnEnd) => void, signal: AbortSignal): Promise<(() => void) | undefined>;
+  completedReply?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<Outcome>;
   // G3: hands a prompt to another agent on this host. Omitting activeTurnBehavior is
   // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
   // beforeSend runs synchronously at the dispatch boundary; false means no request.
@@ -154,6 +158,7 @@ export function createAgentPort(conn: {
       maxPages?: number;
       onTurnEntry(item: TimelineEntry["item"]): void;
       onOtherTurnEntry?(entry: TimelineEntry): void;
+      onTurnId?(id: string): void;
     },
   ): Promise<boolean> {
     let cursor = after;
@@ -173,6 +178,7 @@ export function createAgentPort(conn: {
         if (item.type === "user_message" && (item.messageId === key || item.clientMessageId === key)) {
           if (turn || !entry.turnId) return false;
           turn = entry.turnId;
+          hooks.onTurnId?.(turn);
         }
         if (!turn) continue;
         if (entry.turnId !== turn) {
@@ -217,6 +223,69 @@ export function createAgentPort(conn: {
     if (!found) return null;
     if (!text.trim() && laterRequest) return { kind: "attention", reason: "interrupted" };
     return { kind: "reply", text };
+  }
+
+  async function readCompletedReply(id: string, after: Cursor, key: string, signal?: AbortSignal): Promise<Outcome> {
+    const agent = ref(id);
+    for (let attempt = 0; attempt <= 3; attempt++) {
+      if (attempt) await wait(2000, signal, opts?.clock);
+      const outcome = await scan(agent, after, key, signal);
+      if (outcome) return outcome;
+    }
+    return { kind: "attention", reason: "unmatched" };
+  }
+
+  async function observeTurn(id: string, after: Cursor, key: string, alreadySent: boolean,
+    onEnd: (outcome: TurnEnd) => void, signal: AbortSignal): Promise<(() => void) | undefined> {
+    const agent = ref(id);
+    if (typeof agent.timeline.subscribe !== "function") return;
+    let turnId: string | undefined;
+    let active = true;
+    const recentEnds = new Map<string, TurnEnd>();
+    function match(id: string) {
+      if (!active) return;
+      turnId = id;
+      const ended = recentEnds.get(id);
+      if (ended) onEnd(ended);
+    }
+    const release = agent.timeline.subscribe(({ event }) => {
+      if (event.type === "replacement" || event.type === "error") {
+        active = false;
+        return;
+      }
+      if (!active || !("turnId" in event) || !event.turnId) return;
+      if (event.type === "timeline" && event.item.type === "user_message" &&
+          (event.item.messageId === key || event.item.clientMessageId === key)) {
+        match(event.turnId);
+        return;
+      }
+      const ended = event.type === "turn_completed" ? "completed"
+        : event.type === "turn_canceled" ? "canceled"
+        : event.type === "turn_failed" ? "failed" : null;
+      if (!ended) return;
+      if (turnId === event.turnId) onEnd(ended);
+      else if (alreadySent && !turnId) {
+        recentEnds.set(event.turnId, ended);
+        if (recentEnds.size > 16) recentEnds.delete(recentEnds.keys().next().value!);
+      }
+    });
+    const stop = () => { active = false; release(); };
+    try {
+      await within(release.ready, timeout, signal);
+    } catch (error) {
+      stop();
+      throw error;
+    }
+    if (alreadySent && !turnId) {
+      // History links a restored request to its turn. Terminal events themselves are live.
+      let matched: string | undefined;
+      void walkTurn(agent, after, key, signal, {
+        maxPages: TURN_LOOKUP_MAX_PAGES,
+        onTurnId: id => { matched = id; },
+        onTurnEntry() {},
+      }).then(found => { if (found && matched && !turnId) match(matched); }, () => {});
+    }
+    return stop;
   }
   const cancelAgent = conn.cancelAgent;
   async function initiatorByForwardScan(
@@ -370,11 +439,11 @@ export function createAgentPort(conn: {
       const page = await within(ref(id).timeline.refetch({ direction: "tail", projection: "canonical", limit: 1 }), timeout, signal);
       return { epoch: page.epoch, seq: page.window.maxSeq };
     },
-    async send(id, text, requestKey, signal, attachments) {
+    async send(id, text, requestKey, signal, attachments, behavior) {
       try {
         await within(ref(id).send(text, {
           messageId: requestKey,
-          activeTurnBehavior: "steer",
+          activeTurnBehavior: behavior ?? "steer",
           ...(attachments && attachments.length > 0
             ? { attachments: attachments.map(file => ({ type: "uploaded_file" as const, ...file })) }
             : {}),
@@ -384,6 +453,8 @@ export function createAgentPort(conn: {
         return error instanceof Error && error.message === "agent_request_key_conflict" ? "duplicate" : "uncertain";
       }
     },
+    observeTurn,
+    completedReply: readCompletedReply,
     async transfer(id, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal) {
       // The guard and the SDK request stay in one synchronous block: no await between
       // the final session/binding/cancel check and the dispatch.
@@ -510,12 +581,7 @@ export function createAgentPort(conn: {
       const { status } = await within(agent.waitForFinish(timeoutMs), timeoutMs + timeout, signal);
       if (status === "timeout") return { kind: "pending" };
       if (status !== "idle") return { kind: "attention", reason: status };
-      for (let attempt = 0; attempt <= 3; attempt++) {
-        if (attempt) await wait(2000, signal, opts?.clock);
-        const outcome = await scan(agent, after, key, signal);
-        if (outcome) return outcome;
-      }
-      return { kind: "attention", reason: "unmatched" };
+      return readCompletedReply(id, after, key, signal);
     },
     async stopSnapshot(id, signal) {
       const agent = (await within(ref(id).refresh(), timeout, signal))?.agent;

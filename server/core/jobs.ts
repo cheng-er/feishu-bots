@@ -109,11 +109,28 @@ export function applyCardResult(job: Job, cardIndex: number, totalCards: number,
 
 export function dueReplies(state: PluginState, now: string): Job[] {
   const time = timestamp(now);
-  return state.jobs.filter(({ reply }) => reply?.state === "pending" && Date.parse(reply.nextAt) <= time);
+  return state.jobs.filter(({ reply, supersededBy }) =>
+    supersededBy === undefined && reply?.state === "pending" && Date.parse(reply.nextAt) <= time);
 }
 
 export function resumable(state: PluginState): Job[] {
-  return state.jobs.filter(job =>
+  return state.jobs.filter(job => job.supersededBy === undefined && (
     job.dispatch === "pending" || job.dispatch === "sending" ||
-    (job.dispatch === "sent" && job.reply === null) || job.reply?.state === "pending");
+    (job.dispatch === "sent" && job.reply === null) || job.reply?.state === "pending"));
+}
+
+export function canInterrupt(previous: Job, next: Job): boolean {
+  return previous.dispatch === "sent" && previous.reply === null && previous.turnEnded === undefined &&
+    next.dispatch === "pending" && previous.chatId === next.chatId && previous.agentId === next.agentId &&
+    previous.boundAt === next.boundAt && previous.appId === next.appId && previous.ownerOpenId === next.ownerOpenId;
+}
+
+export function settleInterrupt(previous: Job | undefined, next: Job, now: string): boolean {
+  delete next.interruptOf;
+  if (!previous || previous.supersededBy || previous.reply !== null ||
+      previous.stoppedAt !== undefined || previous.turnEnded === "completed") {
+    return false;
+  }
+  previous.supersededBy = { id: next.id, at: now };
+  return true;
 }
