@@ -88,3 +88,19 @@ test('C4-返工1-RV-C4-08 recheck owner after enable identity validation before 
   console.log({error,starts,enabled:f.catalog.get().apps.cli_0!.enabled});
   assert.deepEqual({starts,enabled:f.catalog.get().apps.cli_0!.enabled},{starts:0,enabled:false});
 });
+
+test('C4-返工1 owner reverified during enable cannot start the old request', async t=>{
+  const f=await fixture(t);
+  await f.catalog.update(d=>{d.apps.cli_0!.enabled=false;});
+  const original={...ctx,verifiedAt:'v1'};
+  const row=(await f.service.list(original)).rows[0]!;
+  const entered=Promise.withResolvers<void>(), gate=Promise.withResolvers<void>();
+  let generation='v1', starts=0;
+  f.runtime.authorize=async c=>'verifiedAt' in c && c.verifiedAt===generation;
+  f.runtime.validateEnable=async()=>{entered.resolve();await gate.promise;};
+  f.runtime.start=async()=>{starts++;};
+  const result=f.service.enable(original,'cli_0',row.generation);
+  await entered.promise;generation='v2';gate.resolve();
+  await assert.rejects(result,/Unauthorized/);
+  assert.equal(starts,0);assert.equal(f.catalog.get().apps.cli_0!.enabled,false);
+});
