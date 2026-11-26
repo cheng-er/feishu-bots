@@ -70,3 +70,11 @@ export function setupWizardCard({locale,formId,revision,step,snapshot,draft}:{ l
   }
   return {schema:"2.0",header:{title:plain(m.m3Title),template:"blue"},body:{elements:[{tag:"form",name:"new_bot_form",elements}]}};
 }
+
+export function setupWizardInvalidCard({locale,formId,revision}:{locale:Locale;formId:string;revision:number}) {
+  const m=messages(locale);
+  return {schema:"2.0",header:{title:plain(m.m3Failed),template:"red"},body:{elements:[
+    {tag:"markdown",content:m.b6Invalid},
+    {tag:"button",type:"primary",text:plain(m.b6Restart),behaviors:[{type:"callback",value:{action:"new_bot_submit",formId:id(formId),revision,direction:"restart"}}]},
+  ]}};
+}

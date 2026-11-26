@@ -1,0 +1,51 @@
+﻿import {test} from "node:test";
+import assert from "node:assert/strict";
+import {mkdtemp,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import * as manager from "../../server/bots/manager-menu.ts";
+import {BotOperationsStore} from "../../server/store/bot-operations.ts";
+
+const catalog=[{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Ask"},{id:"full-access",label:"Full"}],models:[{id:"m",label:"Model",isDefault:true,thinkingOptions:[{id:"high",label:"High"}],defaultThinkingOptionId:"high"}]}];
+
+test("B6-06 three steps update the same card and validate live before accepting",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"b6-wizard-"));const store=new BotOperationsStore({root});await store.load();
+  let source:any=catalog, calls=0;let sent:any[]=[];let started=0;let release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
+  const wizard=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,
+    identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),
+    catalog:async()=>{calls++; if(calls>1) await gate; return source;},send:async(_:string,card:any)=>{sent.push(card);return {messageId:`msg${sent.length}`,chatId:"private"};},
+    start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"});
+  try {
+    await wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});assert.equal(sent.length,1);
+    const act=(revision:number,formValue:any,direction="next")=>({operatorOpenId:"owner",chatId:"private",messageId:"msg1",value:{action:"new_bot_submit",formId:"id",revision,direction},formValue});
+    const two=await wizard.action(act(0,{role:"Bot",directoryKey:"w",provider:"codex"}));assert.equal(two.card.type,"raw");assert.match(JSON.stringify(two.card.data),/Model/);
+    const three=await wizard.action(act(1,{model:"m"}));assert.equal(three.card.type,"raw");assert.match(JSON.stringify(three.card.data),/High/);
+    assert.equal((await wizard.action(act(1,{model:"m"}))).toast.type,"error");
+    const response=await wizard.action(act(2,{thinkingOptionId:"high",modeId:"auto"}));assert.equal(response.toast.type,"info");
+    assert.equal(Object.keys(store.get().operations).length,0);assert.equal(started,0);
+    source=[];release();
+    for(let i=0;i<100&&sent.length<2;i++) await new Promise(r=>setTimeout(r,10));
+    assert.equal(sent.length,2);assert.match(JSON.stringify(sent[1]),/new_bot_submit/);assert.equal(started,0);assert.equal(Object.keys(store.get().operations).length,0);
+    assert.ok(calls>=2);
+  }finally{release();await wizard.stop?.();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
+test("B6-07 previous step, valid submission, durable selection and no duplicate registration",async()=>{
+  const root=await mkdtemp(join(tmpdir(),"b6-success-"));const store=new BotOperationsStore({root});await store.load();
+  let sent:any[]=[];let started=0;const wizard=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,
+    identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,
+    send:async(_:string,card:any)=>{sent.push(card);return {messageId:"msg",chatId:"private"};},start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"});
+  try{
+    await wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});
+    const act=(revision:number,formValue:any,direction="next")=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction},formValue});
+    assert.equal((await wizard.action(act(0,{role:"Bot",directoryKey:"w",provider:"codex"}))).card.type,"raw");
+    assert.equal((await wizard.action(act(1,{},"back"))).card.type,"raw");
+    assert.equal((await wizard.action(act(2,{role:"Bot",directoryKey:"w",provider:"codex"}))).card.type,"raw");
+    assert.equal((await wizard.action(act(3,{model:"m"}))).card.type,"raw");
+    assert.equal((await wizard.action(act(4,{thinkingOptionId:"high",modeId:"full-access"}))).toast.type,"info");
+    for(let i=0;i<100&&started===0;i++) await new Promise(r=>setTimeout(r,10));
+    assert.equal(started,1);const op=store.get().operations.id;
+    assert.equal(op.provider,"codex");assert.equal(op.model,"m");assert.equal(op.thinkingOptionId,"high");assert.equal(op.modeId,"full-access");
+    assert.equal((await wizard.action(act(4,{thinkingOptionId:"high",modeId:"full-access"}))).toast.type,"info");assert.equal(started,1);
+  } finally{await wizard.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});

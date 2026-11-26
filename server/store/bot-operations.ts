@@ -14,7 +14,8 @@ export const BotSetupOperationSchema = z.object({
     "verifying_owner", "creating_agent", "connecting", "sending_welcome", "updating_confirmation",
     "complete", "cancelled", "expired"]),
   name: z.string().min(1).max(200), description: z.string().max(4000),
-  profileId: id, profileFingerprint: z.string().min(1).max(512), directoryFingerprint: z.string().min(1).max(512).optional(), directoryKey: id.optional(), cwd: z.string().min(1).max(4096),
+  provider: id, model: z.string().min(1).max(256), thinkingOptionId: id.optional(), modeId: id.optional(),
+  directoryFingerprint: z.string().min(1).max(512).optional(), directoryKey: id.optional(), cwd: z.string().min(1).max(4096),
   expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(),
   confirmationClosedReason: z.enum(["cancelled", "expired"]).optional(), plannedAgentId: id.optional(),
   agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
@@ -41,6 +42,7 @@ export class BotOperationsStore {
     this.path = join(root, "bot-operations.v1.json");
     this.fence = new StateWriteFence(this.path);
   }
+  getRoot(): string { return this.root; }
   private async reload(): Promise<void> {
     await this.fence.beforeLoad();
     this.state = await readJsonStrict(this.path, BotOperationsSchema) ?? { version: 1, operations: {} };

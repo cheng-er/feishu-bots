@@ -1,12 +1,14 @@
-﻿import { randomUUID } from "node:crypto";
-import { createSetupSnapshot, type SetupSnapshot } from "../../shared/provision.ts";
+import { randomUUID } from "node:crypto";
+import { createWizardSnapshot, validateWizardSelection, type WizardSnapshot, type WizardSelection } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { messages } from "../i18n.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { BotOperationsStore } from "../store/bot-operations.ts";
-import { acceptProvision, prepareProvision } from "./provision.ts";
-import { setupFormCard } from "./setup-cards.ts";
+import { acceptProvision, prepareWizardProvision } from "./provision.ts";
+import { setupWizardCard, setupWizardInvalidCard } from "./setup-cards.ts";
+import { readWizardCatalog } from "../paseo/daemon.ts";
+import { dirname } from "node:path";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
 import { ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
 
@@ -18,93 +20,107 @@ export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, 
 type Ports = {
   appId: string; locale: Locale; store: BotOperationsStore;
   identity(): { appId: string; openId: string; verifiedAt: string } | null;
-  config(): Promise<{ profiles: unknown; directories: unknown }>;
+  config(): Promise<{ profiles?: unknown; directories: unknown }>;
+  catalog?(): Promise<unknown>;
   send(owner: string, card: object): Promise<{ messageId: string; chatId: string }>;
   start(operationId: string): Promise<unknown>;
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
   randomId?: () => string;
   now?: () => number;
 };
-type Form = { owner: string; verifiedAt: string; messageId: string; chatId: string; snapshot: SetupSnapshot; expiresAt: number; operationId: string };
+type Form = { owner:string; verifiedAt:string; messageId:string; chatId:string; snapshot:WizardSnapshot; expiresAt:number; operationId:string; step:1|2|3|4; revision:number; draft:Partial<WizardSelection>; pending:boolean };
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
   const forms = new Map<string, Form>();
-  const pending = new Map<string, Promise<CardActionResponse>>();
-  const randomId = ports.randomId ?? randomUUID;
-  const now = ports.now ?? Date.now;
-  const texts = messages(ports.locale);
-  const denied = (): CardActionResponse => ({ toast: { type: "error", content: texts.m3FailedBody } });
-  const accepted = (): CardActionResponse => ({ toast: { type: "info", content: texts.m3Submitted } });
-  const authorized = (owner: string, verifiedAt?: string) => { const identity = ports.identity(); return identity?.appId === ports.appId && identity.openId === owner && !!identity.verifiedAt && (verifiedAt === undefined || identity.verifiedAt === verifiedAt); };
-  async function menu(event: { eventKey: string; operatorOpenId: string }): Promise<void> {
-    if (event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return;
-    const verifiedAt = ports.identity()!.verifiedAt;
-    let snapshot: SetupSnapshot;
-    try {
-      const config = await ports.config();
-      snapshot = createSetupSnapshot(config.profiles, config.directories);
-      if (!snapshot.profiles.length || (!snapshot.directories.directories.length && !snapshot.directories.autoCreateRoot)) throw new Error("Setup options unavailable");
-    } catch {
-      logDiagnostic("INTERNAL", { operation: "bot.setupConfig" });
-      if (authorized(event.operatorOpenId, verifiedAt)) await ports.send(event.operatorOpenId, {
-        schema: "2.0", header: { title: { tag: "plain_text", content: texts.m3Failed }, template: "red" },
-        body: { elements: [{ tag: "markdown", content: texts.m3SetupUnavailable }] },
-      });
-      return;
-    }
-    const formId = randomId();
-    if (forms.has(formId)) throw new Error("Duplicate form identity");
-    if (!authorized(event.operatorOpenId, verifiedAt)) return;
-    const delivery = await ports.send(event.operatorOpenId, setupFormCard({ locale: ports.locale, formId, snapshot }));
-    if (!delivery.messageId || !delivery.chatId || !authorized(event.operatorOpenId, verifiedAt)) throw new Error("Form delivery unavailable");
-    forms.set(formId, { owner: event.operatorOpenId, verifiedAt, ...delivery, snapshot, expiresAt: now() + 30 * 60_000, operationId: randomId() });
+  const tasks = new Set<Promise<unknown>>();
+  const randomId = ports.randomId ?? randomUUID, now = ports.now ?? Date.now, texts = messages(ports.locale);
+  let stopped = false;
+  const catalog = ports.catalog ?? (() => readWizardCatalog(dirname(dirname(ports.store.getRoot()))));
+  const snapshot = async () => { const [options, config] = await Promise.all([catalog(),ports.config()]); return createWizardSnapshot(options,config.directories); };
+  const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
+  const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
+  const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
+  const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step as 1|2|3,snapshot:form.snapshot,draft:form.draft});
+  async function menu(event:{eventKey:string;operatorOpenId:string}):Promise<void> {
+    if(stopped||event.eventKey!=="new_bot"||!authorized(event.operatorOpenId)) return;
+    const verifiedAt=ports.identity()!.verifiedAt; let data:WizardSnapshot;
+    try { data=await snapshot(); if(!data.providers.length||(!data.directories.directories.length&&!data.directories.autoCreateRoot)) throw new Error("Setup options unavailable"); }
+    catch { logDiagnostic("INTERNAL",{operation:"bot.setupConfig"}); if(!stopped&&authorized(event.operatorOpenId,verifiedAt)) await ports.send(event.operatorOpenId,{schema:"2.0",header:{title:{tag:"plain_text",content:texts.m3Failed},template:"red"},body:{elements:[{tag:"markdown",content:texts.m3SetupUnavailable}]}});return; }
+    const formId=randomId();if(forms.has(formId)) throw new Error("Duplicate form identity");
+    const form:Form={owner:event.operatorOpenId,verifiedAt,messageId:"",chatId:"",snapshot:data,expiresAt:now()+30*60_000,operationId:randomId(),step:1,revision:0,draft:{},pending:false};
+    if(stopped||!authorized(form.owner,verifiedAt)) return;
+    const delivery=await ports.send(form.owner,card(formId,form));
+    if(!delivery.messageId||!delivery.chatId||stopped||!authorized(form.owner,verifiedAt)) throw new Error("Form delivery unavailable");
+    form.messageId=delivery.messageId;form.chatId=delivery.chatId;forms.set(formId,form);
   }
-  async function action(input: CardAction): Promise<CardActionResponse> {
-    if (!object(input.value) || !authorized(input.operatorOpenId)) return denied();
-    if (input.value.action === "new_bot_cancel" && typeof input.value.operationId === "string") {
-      const op = ports.store.get().operations[input.value.operationId];
-      if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId ||
-          !op.managerVerifiedAt || !authorized(input.operatorOpenId, op.managerVerifiedAt) || op.formChatId !== input.chatId || op.confirmationMessageId !== input.messageId) return denied();
-      try {
-        await ports.cancel({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: input.operatorOpenId, messageId: input.messageId });
-        return { toast: { type: "info", content: texts.m3ConfirmationClosed } };
-      } catch {
-        logDiagnostic("INTERNAL", { operation: "bot.cancelRegistration" });
-        return denied();
-      }
+  async function action(input:CardAction):Promise<CardActionResponse> {
+    if(stopped||!object(input.value)||!authorized(input.operatorOpenId)) return denied();
+    if(input.value.action==="new_bot_cancel"&&typeof input.value.operationId==="string") {
+      const op=ports.store.get().operations[input.value.operationId];
+      if(!op||op.managerAppId!==ports.appId||op.managerOwnerOpenId!==input.operatorOpenId||!op.managerVerifiedAt||!authorized(input.operatorOpenId,op.managerVerifiedAt)||op.formChatId!==input.chatId||op.confirmationMessageId!==input.messageId) return denied();
+      try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3ConfirmationClosed}}; }
+      catch {logDiagnostic("INTERNAL",{operation:"bot.cancelRegistration"});return denied();}
     }
-    if (input.value.action !== "new_bot_submit" || typeof input.value.formId !== "string") return denied();
-    const formId = input.value.formId;
-    const form = forms.get(formId);
-    const existing = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === input.operatorOpenId && op.formMessageId === input.messageId);
-    if (existing) return existing.managerVerifiedAt && authorized(input.operatorOpenId, existing.managerVerifiedAt) && existing.formChatId === input.chatId ? accepted() : denied();
-    if (!form || form.owner !== input.operatorOpenId || !authorized(input.operatorOpenId, form.verifiedAt) || form.messageId !== input.messageId || form.chatId !== input.chatId || form.expiresAt <= now()) return denied();
-    const previous = pending.get(formId);
-    if (previous) return previous;
-    const work = (async (): Promise<CardActionResponse> => {
+    if(input.value.action!=="new_bot_submit"||typeof input.value.formId!=="string") return denied();
+    const id=input.value.formId, form=forms.get(id);
+    const existing=Object.values(ports.store.get().operations).find(op=>op.managerAppId===ports.appId&&op.managerOwnerOpenId===input.operatorOpenId&&op.formMessageId===input.messageId);
+    if(existing) return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
+    if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId||form.expiresAt<=now()||input.value.revision!==form.revision) return denied();
+    if(form.pending) return checking();
+    const raw=object(input.formValue)?input.formValue:{};
+    const direction=input.value.direction;
+    if(direction==="restart") {form.step=1;form.draft={};form.revision++;return {card:{type:"raw",data:card(id,form)}};}
+    if(direction==="back"&&form.step>1&&form.step<4) {form.step=(form.step-1) as 1|2;form.revision++;return {card:{type:"raw",data:card(id,form)}};}
+    if(direction!=="next"||form.step===4) return denied();
+    const fail=():CardActionResponse=>{form.revision++;return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
+    if(form.step===1) {
+      if(typeof raw.role!=="string"||!raw.role.trim()||raw.role.trim().length>200||/[\u0000-\u001f\u007f]/.test(raw.role)||typeof raw.directoryKey!=="string"||typeof raw.provider!=="string") return fail();
+      const directory=form.snapshot.directories.directories.some(d=>d.key===raw.directoryKey)||(raw.directoryKey==="__auto__"&&!!form.snapshot.directories.autoCreateRoot);
+      const provider=form.snapshot.providers.find(p=>p.id===raw.provider);
+      if(!directory||!provider||!provider.models.length) return fail();
+      form.draft={role:raw.role.trim(),directoryKey:raw.directoryKey,provider:raw.provider};form.step=2;form.revision++;
+      return {card:{type:"raw",data:card(id,form)}};
+    }
+    if(form.step===2) {
+      const provider=form.snapshot.providers.find(p=>p.id===form.draft.provider);
+      if(typeof raw.model!=="string"||!provider?.models.some(m=>m.id===raw.model)) return fail();
+      form.draft={...form.draft,model:raw.model,thinkingOptionId:undefined,modeId:undefined};form.step=3;form.revision++;
+      return {card:{type:"raw",data:card(id,form)}};
+    }
+    const selection={...form.draft,...(typeof raw.thinkingOptionId==="string"?{thinkingOptionId:raw.thinkingOptionId}:{}),...(typeof raw.modeId==="string"?{modeId:raw.modeId}:{})};
+    if(!validateWizardSelection(selection,form.snapshot).ok) return fail();
+    form.pending=true;form.step=4;form.revision++;
+    const work=(async()=>{
       try {
-        const config = await ports.config();
-        const data = await prepareProvision(input.formValue, form.snapshot, config.profiles, config.directories, form.operationId);
-        if (!authorized(input.operatorOpenId, form.verifiedAt)) return denied();
-        const result = await acceptProvision(ports.store, { id: form.operationId, managerAppId: ports.appId,
-          managerOwnerOpenId: input.operatorOpenId, managerVerifiedAt: form.verifiedAt, formMessageId: input.messageId, formChatId: input.chatId, description: "", ...data });
-        if (result.kind === "busy") return denied();
-        if (!authorized(input.operatorOpenId, form.verifiedAt)) return denied();
-        if (result.kind === "accepted") void Promise.resolve().then(() => ports.start(result.operation.id))
-          .catch(() => logDiagnostic("INTERNAL", { operation: "bot.registration" }));
-        return accepted();
+        const latest=await snapshot();
+        if(stopped||!authorized(form.owner,form.verifiedAt)) return;
+        const valid=validateWizardSelection(selection,latest);
+        if(!valid.ok||JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
+          form.snapshot=latest;form.pending=false;
+          const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision}));
+          if(delivery.chatId===form.chatId&&authorized(form.owner,form.verifiedAt)) form.messageId=delivery.messageId;
+          return;
+        }
+        const data=await prepareWizardProvision(selection,latest,form.operationId);
+        if(stopped||!authorized(form.owner,form.verifiedAt)) return;
+        const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:"",...data});
+        if(result.kind==="busy") throw new Error("Operation busy");
+        if(result.kind==="accepted"&&!stopped&&authorized(form.owner,form.verifiedAt)) await ports.start(result.operation.id);
       } catch {
-        logDiagnostic("INTERNAL", { operation: "bot.setupAcceptance" });
-        return denied();
+        logDiagnostic("INTERNAL",{operation:"bot.setupAcceptance"});
+        form.pending=false;
+        if(!stopped&&authorized(form.owner,form.verifiedAt)) {
+          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})); if(delivery.chatId===form.chatId) form.messageId=delivery.messageId; }
+          catch {logDiagnostic("INTERNAL",{operation:"bot.setupFeedback"});}
+        }
       }
     })();
-    pending.set(formId, work);
-    try { return await work; } finally { pending.delete(formId); }
+    tasks.add(work);void work.then(()=>tasks.delete(work),()=>tasks.delete(work));
+    return checking();
   }
-  return { menu, action };
+  return {menu,action,async stop(){stopped=true;await Promise.allSettled([...tasks]);}};
 }
-
 type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
@@ -168,6 +184,6 @@ export async function createSetupService(ports: SetupServicePorts) {
   return {
     menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(manager.menu(event)),
     action: (action: CardAction) => stopped ? Promise.resolve({}) : track(manager.action(action)),
-    async stop() { stopped = true; clearInterval(timer); while (tasks.size) await Promise.allSettled([...tasks]); },
+    async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size) await Promise.allSettled([...tasks]); },
   };
 }
