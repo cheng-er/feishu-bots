@@ -123,6 +123,8 @@ export type TurnRead =
   | { kind: "items"; cursor: TurnCursor; items: TurnItem[]; more: boolean }
   | { kind: "reset" };
 
+export type TurnEnd = "completed" | "canceled" | "failed";
+
 // F4: result of a cardkit call that returns no id.
 export type CardkitResult =
   | { kind: "ok" }

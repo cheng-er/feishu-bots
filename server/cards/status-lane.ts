@@ -23,7 +23,7 @@ export interface StatusLaneDeps {
   store: StateStore;
   channel: StatusChannel;
   clock: TimerClock & { now(): string };
-  texts: () => core.StatusCardTexts;
+  texts: () => core.StatusCardTexts & { cardSuperseded?: string };
   progressOf: (jobId: string) => AgentProgress | null;
   isActive: () => boolean;
   limiter?: RateLimiter;
@@ -31,6 +31,7 @@ export interface StatusLaneDeps {
   streaming?: boolean;
   previewOf?: (jobId: string) => string | null;
   isStopped?: (job: Job) => boolean;
+  isStopInFlight?: (jobId: string) => boolean;
 }
 
 interface JobContext {
@@ -107,14 +108,25 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const job = snapshot.jobs.find(j => j.id === jobId);
     if (!job) return null;
     const forAgent = core.resumable(snapshot)
-      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined && !deps.isStopped?.(j))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined && !deps.isStopped?.(j));
     const idx = forAgent.findIndex(j => j.id === job.id);
     const ahead = idx > 0;
     const progress = deps.progressOf(jobId);
     const now = deps.clock.now();
-    const view = core.desiredView(job, { ahead, progress, now });
+    const cancellationPending = deps.isStopInFlight?.(job.id) ||
+      snapshot.jobs.some(row => row.interruptOf === job.id && row.legacyResult === undefined);
+    // The existing completed layout also clears an interrupted streaming preview.
+    const view: CardView = job.supersededBy
+      ? { kind: "done", endedAt: job.supersededBy.at }
+      : job.turnEnded === "canceled" && !cancellationPending && job.stoppedAt === undefined && !deps.isStopped?.(job)
+        ? { kind: "stopped", endedAt: job.card?.shown?.endedAt ?? now }
+        : core.desiredView(job, { ahead, progress, now });
     return { job, now, view };
+  }
+
+  function cardTexts(job: Job): core.StatusCardTexts {
+    const texts = deps.texts();
+    return job.supersededBy && texts.cardSuperseded ? { ...texts, cardDone: texts.cardSuperseded } : texts;
   }
 
   async function writeCard(jobId: string, card: StatusCard, collapsed = false): Promise<boolean> {
@@ -532,7 +544,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     const finalBadge = core.badgeFor(latest.view.kind);
     const options = {
-      texts: deps.texts(),
+      texts: cardTexts(latest.job),
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
       badgeKey: finalBadge ? badgeKey : null,

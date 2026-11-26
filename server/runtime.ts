@@ -9,9 +9,10 @@ import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts"
 import { connectLocalDaemon } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
+import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import type { Approval, Binding, Job, PluginState } from "../shared/state.ts";
+import { MAX_INTERRUPT_ATTEMPTS, type Approval, type Binding, type Job, type PluginState } from "../shared/state.ts";
 import {
   executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
   type StopAgent, type StopResult,
@@ -61,6 +62,10 @@ type Port = AgentPort & {
 };
 type Clock = TimerClock & { now(): string };
 type StopRequest = { agentId: string; ownerOpenId: string; boundAt: string };
+type TurnObserver = {
+  watch?: Awaited<ReturnType<NonNullable<AgentPort["observeTurn"]>>>;
+  retry?: unknown;
+};
 
 const MEDIA_MAX_ATTEMPTS = 5;
 const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -106,6 +111,7 @@ export function createRuntime(deps: Dependencies) {
   const maxStopCleanupAttempts = 4;
   const stopCleanups = new Map<string, { attempts: number; removing: boolean; timer?: unknown }>();
   const isStopped = (job: Job) => job.stoppedAt !== undefined || stopLatches.get(job.id) === "terminal";
+  const isTerminal = (job: Job) => withoutReply(job) || isStopped(job);
   const stopPersistTimers = new Map<string, unknown>();
   const stopPersistAttempts = new Map<string, number>();
   const wakeRequested = new Set<string>();
@@ -129,6 +135,9 @@ export function createRuntime(deps: Dependencies) {
   const progressInflight = new Set<string>();
   const timers = new Map<string, unknown>();
   const workers = new Map<string, Promise<void>>();
+  const replyPolls = new Map<string, AbortController>();
+  const turnObservers = new Map<string, TurnObserver>();
+  const queuedAfterIntentFailure = new Set<string>();
   const retries = new Map<string, number>();
   const mediaAttempts = new Map<string, number>();
   const mediaFirstSend = new Set<string>();
@@ -166,7 +175,7 @@ export function createRuntime(deps: Dependencies) {
       return snapshot === null ? null : { busy: snapshot.busy };
     },
     state: () => loaded ? store.get() : null,
-    isStopped,
+    isStopped: isTerminal,
     texts: () => texts(),
     timeZone: deps.timeZone,
     verify: scope => statusScopeValid(scope),
@@ -376,10 +385,87 @@ export function createRuntime(deps: Dependencies) {
       // Keep the frozen cursor, request id and pending reply record for
       // reconciliation; legacy rows are filtered out of the resumable queue.
     });
+    unwatchTurn(jobId);
   }
 
   function resumableJobs(data = store.get()): Job[] {
     return core.resumable(data).filter(job => job.legacyResult === undefined && !isStopped(job));
+  }
+
+  function unwatchTurn(jobId: string) {
+    const observer = turnObservers.get(jobId);
+    turnObservers.delete(jobId);
+    if (observer?.retry !== undefined) clock.clearTimeout(observer.retry);
+    observer?.watch?.release();
+  }
+
+  function settleSuccessor(draft: PluginState, next: Job): string | undefined {
+    if (!next.interruptOf) return;
+    const previousIndex = draft.jobs.findIndex(row => row.id === next.interruptOf);
+    const previous = draft.jobs[previousIndex];
+    const nextIndex = draft.jobs.findIndex(row => row.id === next.id);
+    const settled = settleInterrupt(previous && !isStopped(previous) ? previous : undefined, next, clock.now());
+    draft.jobs[nextIndex] = settled.next;
+    if (settled.previous && settled.previous !== previous) {
+      draft.jobs[previousIndex] = settled.previous;
+      return settled.previous.id;
+    }
+  }
+
+  function finishSuperseded(jobId: string) {
+    retries.delete(jobId);
+    replyFailures.delete(jobId);
+    progressMap.delete(jobId);
+    previewReader?.unwatch(jobId);
+    unwatchTurn(jobId);
+  }
+
+  async function watchTurn(job: Job, token: number) {
+    if (!job.after || job.turnEnded || turnObservers.has(job.id) || !port?.observeTurn) return;
+    const signal = session.signal;
+    const currentStore = store;
+    const observer: TurnObserver = {};
+    turnObservers.set(job.id, observer);
+    const active = () => live && generation === token && turnObservers.get(job.id) === observer;
+    const lost = () => {
+      if (!active() || observer.retry !== undefined) return;
+      observer.watch?.release();
+      observer.watch = undefined;
+      logDiagnostic("PASEO_UNAVAILABLE", { operation: "interrupt.observe" });
+      observer.retry = clock.setTimeout(() => {
+        if (!active()) return;
+        turnObservers.delete(job.id);
+        const current = currentStore.get().jobs.find(entry => entry.id === job.id);
+        if (current && !isTerminal(current) && (current.reply === null || current.reply.state === "pending")) {
+          void watchTurn(current, token);
+        }
+      }, core.backoff(0));
+    };
+    try {
+      const alreadySent = job.dispatch === "sent" || job.sendStartedAt !== undefined;
+      const watch = await port.observeTurn(job.agentId, job.after, job.id, alreadySent,
+        outcome => {
+          if (!active()) return;
+          void currentStore.update(draft => {
+            const current = draft.jobs.find(entry => entry.id === job.id);
+            // A cancellation also fences a pending formal reply, if already composed.
+            if (current && !isTerminal(current) && current.reply?.state !== "sent") current.turnEnded ??= outcome;
+          }).then(() => {
+            if (!live || generation !== token) return;
+            unwatchTurn(job.id);
+            if (outcome === "canceled") {
+              previewReader?.unwatch(job.id);
+              progressMap.delete(job.id);
+              kickAgentCards(job.agentId, job.id);
+            }
+            if (outcome !== "failed") wakeAgent(job.agentId);
+          }, () => logDiagnostic("INTERNAL", { operation: "interrupt.turnEnd" }));
+        }, signal, lost);
+      if (!active() || observer.retry !== undefined) { watch?.release(); return; }
+      observer.watch = watch;
+    } catch {
+      lost();
+    }
   }
 
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
@@ -507,11 +593,12 @@ export function createRuntime(deps: Dependencies) {
 
   async function persistStopped(job: Job, binding: Binding): Promise<StopPersistOutcome> {
     let outcome: StopPersistOutcome = "gone";
+    let replacedId: string | undefined;
     try {
       await store.update(draft => {
         const target = draft.jobs.find(row => row.id === job.id);
         const fresh = draft.bindings.find(row => row.chatId === binding.chatId);
-        if (!target || target.chatId !== binding.chatId || target.agentId !== binding.agentId ||
+        if (!target || target.supersededBy || target.chatId !== binding.chatId || target.agentId !== binding.agentId ||
             !matchesStopBinding(fresh, binding) || !jobBindingCurrent(target)) {
           outcome = "gone";
           return;
@@ -522,17 +609,22 @@ export function createRuntime(deps: Dependencies) {
           return;
         }
         if (target.stoppedAt === undefined) target.stoppedAt = clock.now();
+        // Stop attribution independently confirms the successor reached the host.
+        replacedId = settleSuccessor(draft, target);
         outcome = "marked";
       });
     } catch {
       outcome = "unpersisted";
+      replacedId = undefined;
     }
+    if (replacedId !== undefined) finishSuperseded(replacedId);
     return outcome;
   }
 
   function finishStopped(job: Job) {
     progressMap.delete(job.id);
     previewReader?.unwatch(job.id);
+    unwatchTurn(job.id);
     kickAgentCards(job.agentId, job.id);
     wakeAgent(job.agentId);
   }
@@ -611,14 +703,73 @@ export function createRuntime(deps: Dependencies) {
       workers.set(agent, work);
     }, ms));
   }
+
+  function interruptBindingCurrent(job: Job, data = store.get()): boolean {
+    const binding = data.bindings.find(row => row.chatId === job.chatId);
+    return binding !== undefined && job.appId === channelAppId && job.agentId === binding.agentId &&
+      job.ownerOpenId === binding.ownerOpenId && job.boundAt === binding.boundAt;
+  }
+
+  async function reserveInterrupt(previous: Job, next: Job, token: number): Promise<Job | undefined> {
+    if (!canInterrupt(previous, next) || queuedAfterIntentFailure.has(next.id) ||
+        stopPreparing.has(previous.id) || stopLatches.has(previous.id) ||
+        !interruptBindingCurrent(previous)) return;
+    const snapshot = await port!.snapshot(previous.agentId, session.signal);
+    if (!snapshot?.busy || snapshot.archived || !live || generation !== token) return;
+    try {
+      const saved = await store.update(draft => {
+        const head = draft.jobs.find(row => row.id === previous.id);
+        const incoming = draft.jobs.find(row => row.id === next.id);
+        if (live && generation === token && head && incoming &&
+            !isTerminal(head) && !isTerminal(incoming) && canInterrupt(head, incoming) &&
+            !stopPreparing.has(head.id) && !stopLatches.has(head.id) && interruptBindingCurrent(head, draft)) {
+          incoming.interruptOf = head.id;
+        }
+      });
+      return saved.jobs.find(row => row.id === next.id && row.interruptOf === previous.id);
+    } catch {
+      queuedAfterIntentFailure.add(next.id);
+      logDiagnostic("INTERNAL", { operation: "interrupt.intent" });
+    }
+  }
+
+  async function deferInterrupt(job: Job) {
+    // The successor has not reached the host. Let FIFO take over with a fresh cursor.
+    await store.update(draft => {
+      const index = draft.jobs.findIndex(entry => entry.id === job.id);
+      const row = draft.jobs[index];
+      if (!row || row.interruptOf !== job.interruptOf) return;
+      draft.jobs[index] = { ...clearInterrupt(row), sendStartedAt: undefined, dispatch: "pending", after: null };
+    });
+    mediaFirstSend.delete(job.id);
+    unwatchTurn(job.id);
+  }
+
+  function needsInterruptReconciliation(job: Job): boolean {
+    return job.dispatch === "sending" && job.interruptOf !== undefined && job.sendStartedAt !== undefined;
+  }
+
+  function plannedInterrupt(job: Job): boolean {
+    return job.interruptOf !== undefined && job.legacyResult === undefined &&
+      (needsInterruptReconciliation(job) || !isTerminal(job) && (job.dispatch === "pending" || job.dispatch === "sending"));
+  }
+
   async function run(agent: string, token: number) {
     let delay = 0;
     try {
       while (live && generation === token) {
-        const job = resumableJobs().filter(j => j.agentId === agent)
-          .sort((a,b) => a.createdAt.localeCompare(b.createdAt))[0];
-        if (!job) break;
+        const data = store.get();
+        // State order is durable ingress order. Wall time may move backwards.
+        const jobs = resumableJobs(data).filter(j => j.agentId === agent);
+        const [head, next] = jobs;
+        const planned = data.jobs.find(job => job.agentId === agent && plannedInterrupt(job));
+        const job = planned ?? (head && next && await reserveInterrupt(head, next, token)) ?? head;
+        if (!job || !live || generation !== token) break;
         if (stopLatches.get(job.id) === "inFlight") {
+          delay = core.backoff(0);
+          break;
+        }
+        if (isStopped(job) && !job.interruptOf) {
           delay = core.backoff(0);
           break;
         }
@@ -637,27 +788,35 @@ export function createRuntime(deps: Dependencies) {
       if (generation === token) {
         workers.delete(agent);
         const nextDelay = wakeRequested.delete(agent) ? 0 : delay;
-        if (live && resumableJobs().some(j => j.agentId === agent)) schedule(agent, nextDelay);
+        const data = store.get();
+        if (live && (data.jobs.some(j => j.agentId === agent && plannedInterrupt(j)) ||
+            resumableJobs(data).some(j => j.agentId === agent))) schedule(agent, nextDelay);
       }
     }
   }
   async function step(job: Job, token: number): Promise<number> {
     const agent = port!;
     const signal = session.signal;
-    if (!store.get().jobs.some(entry => entry.id === job.id)) return 0;
+    const starting = store.get().jobs.find(entry => entry.id === job.id);
+    if (!starting || (withoutReply(starting) && !needsInterruptReconciliation(starting))) return 0;
     if (!jobBindingCurrent(job)) {
       await terminalizeLegacyJob(job.id);
       return 0;
     }
     const update = async (next: Job) => {
+      if (next.dispatch === "sent" && next.interruptOf) {
+        await turnObservers.get(next.interruptOf)?.watch?.settleBufferedEnd();
+      }
       if (generation !== token) return;
+      let replacedId: string | undefined;
       await store.update(draft => {
         const index = draft.jobs.findIndex(j => j.id === job.id);
         if (index >= 0 && draft.jobs[index].legacyResult === undefined) {
           const current = draft.jobs[index];
-          draft.jobs[index] = {
+          const settled = draft.jobs[index] = {
             ...next,
             stoppedAt: current.stoppedAt,
+            turnEnded: current.turnEnded,
             previewCollapsed: current.previewCollapsed,
             previewCollapseState: current.previewCollapseState,
             previewCollapseFailures: current.previewCollapseFailures,
@@ -665,13 +824,17 @@ export function createRuntime(deps: Dependencies) {
             previewCollapseAt: current.previewCollapseAt,
             card: current.card,
           };
+          if (settled.dispatch === "sent") replacedId = settleSuccessor(draft, settled);
+          if (settled.dispatch === "failed") draft.jobs[index] = clearInterrupt(settled);
         }
       });
       if (generation === token) {
         if (next.reply !== null) {
           progressMap.delete(job.id);
           previewReader?.unwatch(job.id);
+          if (next.dispatch !== "sent" || next.reply.state !== "pending") unwatchTurn(job.id);
         }
+        if (replacedId !== undefined) finishSuperseded(replacedId);
         kickAgentCards(job.agentId, job.id);
       }
     };
@@ -680,7 +843,7 @@ export function createRuntime(deps: Dependencies) {
       retries.set(job.id, count + 1);
       return poll ? Math.min(5000, 2000 * 2 ** count) : core.backoff(count);
     };
-    const failMedia = async (text: string) => {
+    const failDispatch = async (text: string) => {
       retries.delete(job.id);
       mediaAttempts.delete(job.id);
       mediaFirstSend.delete(job.id);
@@ -690,7 +853,7 @@ export function createRuntime(deps: Dependencies) {
     const retryMedia = async (exhaustedText: string, retryAfterMs?: number | null): Promise<number> => {
       const count = (mediaAttempts.get(job.id) ?? 0) + 1;
       mediaAttempts.set(job.id, count);
-      if (count > MEDIA_MAX_ATTEMPTS) return failMedia(exhaustedText);
+      if (count > MEDIA_MAX_ATTEMPTS) return failDispatch(exhaustedText);
       return Math.max(core.backoff(count - 1), Math.min(60_000, Math.max(0, retryAfterMs ?? 0)));
     };
     if (job.reply) {
@@ -704,7 +867,7 @@ export function createRuntime(deps: Dependencies) {
       const i = job.reply.cardsSent;
       const latched = () => {
         const current = store.get().jobs.find(j => j.id === job.id);
-        return !current || current.stoppedAt !== undefined || stopLatches.has(current.id);
+        return !current || isTerminal(current) || stopLatches.has(current.id);
       };
       if (latched()) return 0;
       const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), {
@@ -727,24 +890,48 @@ export function createRuntime(deps: Dependencies) {
         }
       }
       const current = store.get().jobs.find(j => j.id === job.id);
-      if (!current || isStopped(current)) return 0;
+      if (!current || isTerminal(current)) return 0;
       const settled = core.applyCardResult(job, i, cards.length, result, clock.now());
       await update(settled);
       if (settled.reply?.state === "sent" && stopCleanups.has(job.id)) void releaseStopIntent(job.id, token);
       return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
+      queuedAfterIntentFailure.delete(job.id);
+      // A host receipt settles the send independently of the local attachment's lifetime.
+      if (needsInterruptReconciliation(job)) {
+        const submitted = await agent.submitted(job.agentId, job.after!, job.id, signal);
+        if (!live || generation !== token || signal.aborted) return 0;
+        if (!jobBindingCurrent(job)) {
+          await terminalizeLegacyJob(job.id, submitted === "found" ? "accepted" : "uncertain");
+          return 0;
+        }
+        if (submitted === "found") {
+          retries.delete(job.id);
+          await update(core.markSent(job));
+          return 0;
+        }
+        if (submitted === "unknown") return retry(false);
+        if (isTerminal(job)) {
+          await update(clearInterrupt(job));
+          return 0;
+        }
+        if ((job.interruptAttempts ?? 0) >= MAX_INTERRUPT_ATTEMPTS) {
+          logDiagnostic("PASEO_UNAVAILABLE", { operation: "interrupt.retryExhausted" });
+          return failDispatch(texts().interruptSubmitFailed);
+        }
+      }
       if (job.media) {
         const media = job.media;
-        if (!mediaStillCurrent(media) || !mediaGrantActive(media)) return failMedia(texts().mediaRejected);
-        if (mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
+        if (!mediaStillCurrent(media) || !mediaGrantActive(media)) return failDispatch(texts().mediaRejected);
+        if (mediaExpired(media, clock.now())) return failDispatch(texts().mediaExpired);
         if (media.stage === "queued") {
-          if (!port?.uploadFile || !channel) return failMedia(texts().mediaRejected);
+          if (!port?.uploadFile || !channel) return failDispatch(texts().mediaRejected);
           const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal,
             mediaBindingGuard(media, token, signal));
           if (generation !== token || !live) return 0;
           if (acquired.kind === "cancelled") return 0;
-          if (acquired.kind === "rejected") return failMedia(mediaFailureText(acquired.reason));
+          if (acquired.kind === "rejected") return failDispatch(mediaFailureText(acquired.reason));
           if (acquired.kind === "retry") {
             logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
             return retryMedia(texts().errFEISHU_UNAVAILABLE, acquired.retryAfterMs);
@@ -756,13 +943,13 @@ export function createRuntime(deps: Dependencies) {
           return 0;
         }
         if (media.stage === "saved") {
-          if (!port?.uploadFile) return failMedia(texts().mediaRejected);
+          if (!port?.uploadFile) return failDispatch(texts().mediaRejected);
           const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal,
             mediaBindingGuard(media, token, signal));
           if (generation !== token || !live) return 0;
           if (uploaded.kind === "cancelled") return 0;
-          if (uploaded.kind === "expired") return failMedia(texts().mediaExpired);
-          if (uploaded.kind === "rejected") return failMedia(texts().mediaRejected);
+          if (uploaded.kind === "expired") return failDispatch(texts().mediaExpired);
+          if (uploaded.kind === "rejected") return failDispatch(texts().mediaRejected);
           if (uploaded.kind === "retry") {
             logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
             return retryMedia(texts().errPASEO_UNAVAILABLE);
@@ -783,6 +970,14 @@ export function createRuntime(deps: Dependencies) {
         await update(core.queueReply(core.markDispatchFailed(job), texts().gone, clock.now(), "error"));
         return 0;
       }
+      if (job.interruptOf && !snapshot.busy) {
+        const previous = store.get().jobs.find(row => row.id === job.interruptOf);
+        if (previous && previous.turnEnded === undefined && !isTerminal(previous)) {
+          // The successor never reached the host, or the timeline confirmed it is absent.
+          await deferInterrupt(job);
+          return 0;
+        }
+      }
       if (job.dispatch === "pending") {
         if (!jobBindingCurrent(job)) {
           await terminalizeLegacyJob(job.id);
@@ -801,25 +996,42 @@ export function createRuntime(deps: Dependencies) {
       if (media && (
         !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
       )) {
-        return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+        return failDispatch(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
       }
-      const recoveringMedia = media != null && !mediaFirstSend.has(job.id);
+      const recoveringMedia = media != null && !job.interruptOf && !mediaFirstSend.has(job.id);
+      await watchTurn(job, token);
+      if (!live || generation !== token || signal.aborted) return 0;
+      const sending = store.get().jobs.find(row => row.id === job.id);
+      if (!sending || isTerminal(sending)) return 0;
+      if (job.interruptOf) {
+        const previous = store.get().jobs.find(row => row.id === job.interruptOf);
+        if (previous && !interruptBindingCurrent(previous)) {
+          await deferInterrupt(job);
+          return 0;
+        }
+      }
       let result: Awaited<ReturnType<AgentPort["send"]>>;
       if (recoveringMedia) {
         // A durable sending job without a first-send permit must reconcile.
         result = "uncertain";
       } else {
-        if (media) {
-          if (generation !== token || !live || signal.aborted) return 0;
-          // The durable sending state survives restart. Consume the current
-          // runtime's one-shot permit before calling the host.
-          mediaFirstSend.delete(job.id);
-        }
+        const predecessor = () => job.interruptOf ? store.get().jobs.find(row => row.id === job.interruptOf) : undefined;
+        const stopInProgress = (job: Job | undefined) => job !== undefined &&
+          (stopPreparing.has(job.id) || stopLatches.get(job.id) === "inFlight");
+        if (stopInProgress(predecessor())) return core.backoff(0);
         // Persist the send intent immediately before the host call so a follow
         // can distinguish an in-flight row from one that never started.
-        await store.update(draft => {
+        const prepared = await store.update(draft => {
           const row = draft.jobs.find(entry => entry.id === job.id);
-          if (row) row.sendStartedAt = clock.now();
+          if (!row) return;
+          if (row.interruptOf && row.interruptRequested === undefined) {
+            const previous = draft.jobs.find(entry => entry.id === row.interruptOf);
+            // The host binds the request key to the behavior as well as the prompt.
+            row.interruptRequested = previous !== undefined && !isTerminal(previous) &&
+              previous.reply === null && previous.turnEnded === undefined && interruptBindingCurrent(previous, draft);
+          }
+          if (row.interruptOf) row.interruptAttempts = (row.interruptAttempts ?? 0) + 1;
+          row.sendStartedAt = clock.now();
         });
         if (generation !== token || !live || signal.aborted) return 0;
         if (!jobBindingCurrent(job)) {
@@ -827,19 +1039,30 @@ export function createRuntime(deps: Dependencies) {
           return 0;
         }
         if (media && (!mediaBindingGuard(media, token, signal)() || mediaExpired(media, clock.now()))) {
-          return failMedia(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+          return failDispatch(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
         }
         const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
-        result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments);
+        const previous = predecessor();
+        if (stopInProgress(previous)) return core.backoff(0);
+        const interrupt = prepared.jobs.find(row => row.id === job.id)?.interruptRequested === true;
+        if (interrupt && previous && (!interruptBindingCurrent(previous) ||
+            (snapshot.busy && (isTerminal(previous) || previous.turnEnded !== undefined)))) {
+          return core.backoff(0);
+        }
+        // Legacy media uses a one-shot permit. Interrupted submits reconcile by request ID.
+        if (media) mediaFirstSend.delete(job.id);
+        result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments,
+          interrupt ? "interrupt" : undefined);
         if (generation !== token) return 0;
         if (!jobBindingCurrent(job)) {
           await terminalizeLegacyJob(job.id, result === "uncertain" ? "uncertain" : "accepted");
           return 0;
         }
       }
+      if (job.interruptOf && result !== "accepted") return retry(false);
       if (result === "uncertain") {
         if (!media) return retry(false);
-        if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
+        if (!mediaBindingGuard(media, token, signal)()) return failDispatch(texts().mediaRejected);
         let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;
         try {
           reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
@@ -850,18 +1073,18 @@ export function createRuntime(deps: Dependencies) {
             return 0;
           }
           logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.reconcile" });
-          return failMedia(texts().mediaInboundUncertain);
+          return failDispatch(texts().mediaInboundUncertain);
         }
         if (generation !== token || !live || signal.aborted) return 0;
         if (!jobBindingCurrent(job)) {
           await terminalizeLegacyJob(job.id, reconciled === "found" ? "accepted" : "uncertain");
           return 0;
         }
-        if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
+        if (!mediaBindingGuard(media, token, signal)()) return failDispatch(texts().mediaRejected);
         if (reconciled !== "found") {
-          if (recoveringMedia && mediaExpired(media, clock.now())) return failMedia(texts().mediaExpired);
+          if (recoveringMedia && mediaExpired(media, clock.now())) return failDispatch(texts().mediaExpired);
           // An empty or unreadable timeline cannot rule out a host submit.
-          return failMedia(texts().mediaInboundUncertain);
+          return failDispatch(texts().mediaInboundUncertain);
         }
       }
       retries.delete(job.id);
@@ -870,10 +1093,20 @@ export function createRuntime(deps: Dependencies) {
     }
     if (!job.after) throw new UserFacingError("STORE_CORRUPT");
     if (agent.connected?.() === false) return retry(false);
+    await watchTurn(job, token);
+    if (!live || generation !== token) return 0;
+    const observed = store.get().jobs.find(row => row.id === job.id);
+    if (!observed || isTerminal(observed)) return 0;
+    const poll = new AbortController();
+    replyPolls.set(job.agentId, poll);
+    const pollSignal = AbortSignal.any([signal, poll.signal]);
     let reply: Awaited<ReturnType<AgentPort["finalReply"]>>;
     try {
-      reply = await agent.finalReply(job.agentId, job.after, job.id, 1000, signal);
+      reply = observed.turnEnded === "completed" && agent.completedReply
+        ? await agent.completedReply(job.agentId, job.after, job.id, pollSignal)
+        : await agent.finalReply(job.agentId, job.after, job.id, 1000, pollSignal);
     } catch (error) {
+      if (poll.signal.aborted) return 0;
       if (!live || generation !== token) return 0;
       if (agent.connected?.() === false || isConnectionError(error)) {
         code = "PASEO_UNAVAILABLE";
@@ -897,8 +1130,10 @@ export function createRuntime(deps: Dependencies) {
       replyFailures.delete(job.id);
       retries.delete(job.id);
       return 0;
+    } finally {
+      replyPolls.delete(job.agentId);
     }
-    if (generation !== token) return 0;
+    if (generation !== token || poll.signal.aborted) return 0;
     if (!jobBindingCurrent(job)) {
       await terminalizeLegacyJob(job.id);
       return 0;
@@ -906,7 +1141,7 @@ export function createRuntime(deps: Dependencies) {
     code = null;
     replyFailures.delete(job.id);
     const current = store.get().jobs.find(j => j.id === job.id);
-    if (!current || isStopped(current)) return 0;
+    if (!current || isTerminal(current)) return 0;
     const lane = approvalLane;
     if (reply.kind === "pending") {
       if (lane && hasActiveApprovals(job.agentId)) {
@@ -1128,8 +1363,8 @@ export function createRuntime(deps: Dependencies) {
       if (draft.jobs.length === 200) {
         const completed = draft.jobs.findIndex(j => j.reply?.state === "sent" || j.reply?.state === "failed");
         const stoppedDone = draft.jobs.findIndex(j =>
-          isStopped(j) && (j.card === null || j.card.closed));
-        const stopped = draft.jobs.findIndex(isStopped);
+          isTerminal(j) && (j.card === null || j.card.closed));
+        const stopped = draft.jobs.findIndex(isTerminal);
         const evict = completed >= 0 ? completed : stoppedDone >= 0 ? stoppedDone : stopped;
         if (evict >= 0) {
           const [removed] = draft.jobs.splice(evict, 1);
@@ -1154,7 +1389,15 @@ export function createRuntime(deps: Dependencies) {
       void extensions?.openCommand(command, session.signal).catch(() => logDiagnostic("INTERNAL", { operation: "g4.command" }));
     }
     if (agent && token === generation) {
-      schedule(agent);
+      const jobs = resumableJobs().filter(job => job.agentId === agent);
+      const head = jobs[0];
+      const next = jobs.find(job => job.id === m.messageId);
+      if (head && next && canInterrupt(head, next) && !queuedAfterIntentFailure.has(next.id)) {
+        replyPolls.get(agent)?.abort();
+        wakeAgent(agent);
+      } else {
+        schedule(agent);
+      }
       statusLane?.kick(m.messageId);
       if (queuedMedia) {
         whenLive(token, active => active.notify(message.chatId, texts().mediaQueued, "media:" + m.messageId));
@@ -1200,7 +1443,7 @@ export function createRuntime(deps: Dependencies) {
     let intent: PendingStop | undefined;
     function checkTarget(job: Job): StopResult | null {
       const current = store.get().jobs.find(row => row.id === job.id);
-      if (!current || current.stoppedAt !== undefined || current.legacyResult !== undefined ||
+      if (!current || isTerminal(current) || current.legacyResult !== undefined ||
           current.reply?.state === "failed" || !jobBindingCurrent(current)) return "stopChanged";
       if (current.reply?.state !== "sent") return null;
       stopOutcome = "alreadyReplied";
@@ -1229,7 +1472,7 @@ export function createRuntime(deps: Dependencies) {
       intent = entry;
       return null;
     }
-    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isStopped(job) && jobBindingCurrent(job));
+    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job));
     void executeStop({ binding, jobs, agent, clock, signal, stillCurrent,
       prepareCancel: prepareIntent,
       checkCancel: checkTarget,
@@ -1491,7 +1734,9 @@ export function createRuntime(deps: Dependencies) {
         }
       });
       if (generation !== token) return;
-      for (const job of resumableJobs()) waitingAgents.add(job.agentId);
+      const jobs = store.get();
+      for (const job of resumableJobs(jobs)) waitingAgents.add(job.agentId);
+      for (const job of jobs.jobs.filter(plannedInterrupt)) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
       const connection = await connectWithRetry(session.signal);
       if (generation !== token) { await connection.close(); return; }
@@ -1591,6 +1836,7 @@ export function createRuntime(deps: Dependencies) {
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
           isStopped,
+          isStopInFlight: id => stopLatches.get(id) === "inFlight",
         });
         for (const job of store.get().jobs) {
           if (!job.card?.closed || core.shouldCollapsePreview(job)) statusLane.kick(job.id);
@@ -1712,6 +1958,8 @@ export function createRuntime(deps: Dependencies) {
     follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
     timers.clear();
+    for (const poll of replyPolls.values()) poll.abort();
+    for (const jobId of turnObservers.keys()) unwatchTurn(jobId);
     for (const timer of stopPersistTimers.values()) clock.clearTimeout(timer);
     stopPersistTimers.clear();
     for (const jobId of stopCleanups.keys()) forgetStopCleanup(jobId);
@@ -1727,6 +1975,7 @@ export function createRuntime(deps: Dependencies) {
     await settle(store.drain(), "store.drain", Math.max(0, deadline - performance.now() - 100));
     await settle(store.close(), "store.close");
     workers.clear();
+    queuedAfterIntentFailure.clear();
     retries.clear();
     mediaAttempts.clear();
     mediaFirstSend.clear();

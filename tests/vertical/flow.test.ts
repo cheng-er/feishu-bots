@@ -219,6 +219,13 @@ for (const field of ["archived","missing"] as const) {
 }
 test("D2-G1-ten-consecutive-reply-failures-release-agent", async t => {
   const f = await fixture(t);
+  const update = StateStore.prototype.update;
+  t.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0]) {
+    return update.call(this, draft => {
+      mutate(draft);
+      if (draft.jobs.some(job => job.id === "second" && job.interruptOf === "in")) throw Error("fixture intent write failed");
+    });
+  });
   f.paseo.finish = "timeout";
   f.paseo.waitErrors.push(Error("first isolated failure"));
   await f.emit(); await f.emit(event("second"));
