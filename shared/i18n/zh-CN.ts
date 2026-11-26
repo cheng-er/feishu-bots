@@ -239,4 +239,4 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
 export const stopCommand = "停止";
 
 // M4 管理
-export const managementZhCN = { title: "我的机器人", empty: "暂无机器人", online: "在线", disabled: "停用", error: "错误", repair: "待核对", disable: "停用", enable: "启用", delete: "删除本地记录", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "二次确认", disableImpact: "在途任务可能受到影响。", deleteImpact: "仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
+export const managementZhCN = { title: "我的机器人", empty: "暂无机器人", online: "在线", disabled: "停用", error: "错误", repair: "待核对", disable: "停用", enable: "启用", delete: "删除本地记录", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "二次确认", disableImpact: "在途任务可能受到影响。", deleteImpact: "仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。", tasksImpact: "还有 {{count}} 个任务在进行，停用会先停止这些任务", loading: "正在加载机器人…", unavailable: "操作不可用，请刷新后重试。", done: "操作已完成", doneRefresh: "操作已完成，请重新打开列表刷新。", enabled: "已启用", enabledRefresh: "已启用，请重新打开列表刷新。", confirmNewCard: "请在新卡片中确认" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
