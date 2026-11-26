@@ -3,6 +3,7 @@ import { WriteChain } from "../store/chain.ts";
 import type { StateStore } from "../store/state-store.ts";
 import type { NormalizedMessage } from "../core/types.ts";
 import { attemptProvisionIdentity, issueProvisionIdentity } from "../core/feishu-identity.ts";
+import { hashProvisionIdentity } from "../pairing/identity-code.ts";
 import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
 import { AUTO_DIRECTORY_KEY, createSetupSnapshot, validateSetupForm } from "../../shared/provision.ts";
@@ -73,7 +74,7 @@ export function createProvisionVerifier(ports: {
     issue: (id: string) => chain.run(async () => {
       const suffix = code();
       await ports.state.update(draft => {
-        const next = issueProvisionIdentity(draft, current(id), ports.identity(), suffix, now());
+        const next = issueProvisionIdentity(draft, current(id), ports.identity(), suffix, now(), hashProvisionIdentity);
         Object.assign(draft, next);
       });
       const op = current(id);
@@ -85,7 +86,7 @@ export function createProvisionVerifier(ports: {
     receive: (id: string, appId: string, message: Pick<NormalizedMessage, "text" | "chatType" | "senderType" | "senderOpenId">) => chain.run(async () => {
       let accepted = false;
       await ports.state.update(draft => {
-        const next = attemptProvisionIdentity(draft, current(id), ports.identity(), appId, message, now());
+        const next = attemptProvisionIdentity(draft, current(id), ports.identity(), appId, message, now(), hashProvisionIdentity);
         accepted = next !== draft && next.feishuIdentityChallenge === null && !!next.verifiedFeishuIdentity;
         if (accepted) Object.assign(draft, next);
       });

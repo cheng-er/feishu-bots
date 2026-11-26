@@ -2253,7 +2253,7 @@ export function createRuntime(deps: Dependencies) {
           !op.managerVerifiedAt || owner?.appId !== op.managerAppId || owner.openId !== op.managerOwnerOpenId ||
           owner.verifiedAt !== op.managerVerifiedAt || channelAppId !== op.managerAppId) throw new Error("Provision manager unavailable");
       await channel.sendPrivateCard(owner.openId, { schema: "2.0", body: { elements: [
-        { tag: "markdown", content: `请在新机器人私聊中发送以下验身内容：\n\n${text}` },
+        { tag: "markdown", content: `${texts().m3IdentityInstruction}\n\n${text}` },
       ] } }, randomUUID());
     },
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
