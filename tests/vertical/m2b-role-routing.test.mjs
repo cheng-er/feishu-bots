@@ -39,7 +39,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {} } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -50,9 +50,9 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   const resourceReads = apps.map(() => []);
   const outboundUploads = apps.map(() => []);
   const outboundPosts = apps.map(() => []);
-  const hosts = apps.map(() => ({
+  const hosts = apps.map((_, n) => ({
     sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false, uploads: [], unknownReceipt: false, interruptEnabled: false,
-    connected: () => true, async close() {},
+    connected: () => true, async close() { onClose(n); },
   }));
   const compat = new FakePaseo(new FakeClock());
   const compatSends = [];
@@ -137,7 +137,9 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         respondPermission: async (agent, requestId, reply) => { host.responds.push({ agent, requestId, reply }); host.permissionMode = false; return { kind: "resolved" }; },
         finalReply: async (_agent, _after, key, _timeout, signal) => {
           if (host.permissionMode) return { kind: "attention", reason: "permission" };
-          if (hold) await Promise.race([host.gate.promise, new Promise(resolve =>
+          host.finalWaiting = true;
+          if (hold && ignoreAbort) await host.gate.promise;
+          else if (hold) await Promise.race([host.gate.promise, new Promise(resolve =>
             signal.addEventListener("abort", resolve, { once: true }))]);
           if (signal.aborted) return { kind: "pending" };
           if (host.activeTurn === key) host.activeTurn = null;
@@ -698,4 +700,20 @@ test("M5a-24 interrupting a waiting turn retires the old approval", async t => {
   await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0] } });
   assert.equal(hosts[0].responds.length, 0);
   assert.equal(hosts[0].sends[1].behavior, "interrupt");
+});
+
+test("M5a-29 role shutdown gives in-flight work up to one second before closing the host", { timeout: 8000 }, async t => {
+  const closed = [];
+  const { coordinator, larks, hosts } = await fixture(t, { hold: true, ignoreAbort: true, onClose: n => closed.push(n) });
+  await larks[0].emit(event(0, "shutdown-in-flight", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].finalWaiting);
+  const start = performance.now();
+  const stop = coordinator.setEnabled(apps[0], false);
+  await delay(250);
+  assert.deepEqual([...closed], [], "host must remain open during the in-flight grace period");
+  await until(() => closed.includes(0), 1500);
+  assert.ok(performance.now() - start >= 900, "host closes after the grace period");
+  hosts[0].gate.resolve();
+  await stop;
+  assert.ok(performance.now() - start < 1800);
 });

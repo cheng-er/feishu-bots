@@ -2964,10 +2964,19 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
 
   async function close() {
+    const socketResult = Promise.allSettled([channel?.stop()]);
     const draining = queue?.drain();
     const stoppingMedia = mediaTool?.stop();
     mediaTool = undefined;
-    const results = await Promise.allSettled([channel?.stop(), host?.close(), draining, stoppingMedia]);
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([draining, stoppingMedia]),
+        new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1000); }),
+      ]);
+    } finally { clearTimeout(graceTimer); }
+    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia]);
+    const results = [...await socketResult, ...await workResults];
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
     channel = undefined;
@@ -2994,9 +3003,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   function stop() {
     if (stopWait) return stopWait;
     generation?.abort();
-    const socketClosed = channel?.stop();
+    // Initiate socket shutdown immediately, without letting a hung close delay
+    // cancellation of the other resources. close() observes and retries it.
+    void Promise.allSettled([channel?.stop()]);
     stopping = (async () => {
-      await Promise.allSettled([connecting, socketClosed]);
+      await Promise.allSettled([connecting]);
       await close();
       connecting = undefined;
       state = "stopped";
