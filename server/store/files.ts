@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
 import { open, readFile, rename, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ZodType } from "zod";
@@ -61,12 +62,16 @@ export class StateWriteFence {
   }
 }
 
-async function renameWithRetry(temporary: string, destination: string, fence?: StateWriteFence): Promise<void> {
+async function renameWithRetry(temporary: string, destination: string, fence?: StateWriteFence, beforePublish?: () => void): Promise<void> {
   const delays = [50, 100, 200];
   for (let attempt = 0; ; attempt++) {
+    beforePublish?.();
     fence?.beforeRename(temporary);
     try {
-      await rename(temporary, destination);
+      // Guarded writes commit in the same turn as authorization. An async
+      // rename could publish after the caller that authorized it is retired.
+      if (beforePublish) renameSync(temporary, destination);
+      else await rename(temporary, destination);
       return;
     } catch (error) {
       fence?.assertOpen();
@@ -79,7 +84,7 @@ async function renameWithRetry(temporary: string, destination: string, fence?: S
   }
 }
 
-export async function atomicWrite(destination: string, contents: string, fence?: StateWriteFence) {
+export async function atomicWrite(destination: string, contents: string, fence?: StateWriteFence, beforePublish?: () => void) {
   fence?.assertOpen();
   const temporary = destination + "." + randomUUID() + ".tmp";
   const handle = await open(temporary, "wx", 0o600);
@@ -90,7 +95,7 @@ export async function atomicWrite(destination: string, contents: string, fence?:
     } finally {
       await handle.close();
     }
-    await renameWithRetry(temporary, destination, fence);
+    await renameWithRetry(temporary, destination, fence, beforePublish);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;

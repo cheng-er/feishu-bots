@@ -52,18 +52,26 @@ export async function acceptProvision(store: BotOperationsStore, input: Provisio
 
 export async function bindProvisionOwner(operations: BotOperationsStore, state: StateStore, id: string, now: string, active: () => boolean = () => true, cancelled: () => boolean = () => false) {
   const stopped = new Error("Provision binding stopped");
-  try { await state.update(draft => {
-    if (cancelled()) throw stopped;
-    if (!active()) return;
-    const op = operations.get().operations[id];
-    if (!op || op.phase !== "verifying_owner" || !op.appId || !op.creatorOpenId || op.agentOwnerOpenId !== op.creatorOpenId || op.plannedAgentId) throw new Error("Provision owner requires reconciliation");
-    if (draft.f6AppId && draft.f6AppId !== op.appId) throw new Error("Provision app mismatch");
-    if (draft.verifiedFeishuIdentity) {
-      if (draft.verifiedFeishuIdentity.appId !== op.appId || draft.verifiedFeishuIdentity.openId !== op.creatorOpenId) throw new Error("Provision owner mismatch");
-      return;
-    }
-    draft.f6AppId = op.appId;
-    draft.verifiedFeishuIdentity = { appId: op.appId, openId: op.creatorOpenId, verifiedAt: now };
-    draft.feishuIdentityChallenge = null;
-  }); } catch (error) { if (error !== stopped) throw error; }
+  let binding = false;
+  try {
+    await state.update(draft => {
+      if (cancelled()) throw stopped;
+      if (!active()) return;
+      const op = operations.get().operations[id];
+      if (!op || op.phase !== "verifying_owner" || !op.appId || !op.creatorOpenId || op.agentOwnerOpenId !== op.creatorOpenId || op.plannedAgentId) throw new Error("Provision owner requires reconciliation");
+      if (draft.f6AppId && draft.f6AppId !== op.appId) throw new Error("Provision app mismatch");
+      if (draft.verifiedFeishuIdentity) {
+        if (draft.verifiedFeishuIdentity.appId !== op.appId || draft.verifiedFeishuIdentity.openId !== op.creatorOpenId) throw new Error("Provision owner mismatch");
+        return;
+      }
+      binding = true;
+      draft.f6AppId = op.appId;
+      draft.verifiedFeishuIdentity = { appId: op.appId, openId: op.creatorOpenId, verifiedAt: now };
+      draft.feishuIdentityChallenge = null;
+    }, () => {
+      if (cancelled() || (binding && !active())) throw stopped;
+    });
+  } catch (error) {
+    if (error !== stopped) throw error;
+  }
 }
