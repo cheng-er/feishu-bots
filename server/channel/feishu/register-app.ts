@@ -1,0 +1,165 @@
+import { AppIdSchema } from "../../../shared/state.ts";
+import type { Locale } from "../../../shared/settings.ts";
+import { setupConfirmationCard, setupResultCard } from "../../bots/setup-cards.ts";
+import { messages } from "../../i18n.ts";
+import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
+import type { Credentials } from "../../store/secret-store.ts";
+
+type Card = ReturnType<typeof setupConfirmationCard> | ReturnType<typeof setupResultCard> | object;
+type RegisterResult = { client_id: string; client_secret: string; user_info?: { open_id?: string } };
+export type RegisterApp = (options: { source: string; createOnly: true; appPreset: { name: string; desc: string };
+  onQRCodeReady: (info: { url: string; expireIn: number }) => Promise<void> }) => Promise<RegisterResult>;
+export interface RegistrationPorts {
+  store: BotOperationsStore;
+  registerApp: RegisterApp;
+  secrets: (appId: string) => { read(): Promise<Credentials | null>; write(value: Credentials): Promise<void> };
+  cards: { send(ownerOpenId: string, card: Card): Promise<string>; update(messageId: string, card: Card): Promise<void> };
+  locale: Locale;
+  now?: () => Date;
+}
+const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{ tag: "markdown", content:
+  messages(locale).m3ConfirmationClosed }] } });
+function applicationCreatedCard(locale: Locale) {
+  const card = setupResultCard({ locale, state: "created" });
+  card.header.title.content = messages(locale).m3ApplicationCreated;
+  card.body.elements[0].content = messages(locale).m3IdentityPending;
+  return card;
+}
+
+// A single instance is owned by the runtime. Durable phase is the cross-instance guard.
+export class ProvisionRegistration {
+  private readonly running = new Map<string, Promise<BotSetupOperation>>();
+  private readonly ports: RegistrationPorts;
+  constructor(ports: RegistrationPorts) { this.ports = ports; }
+  private get(id: string): BotSetupOperation {
+    const op = this.ports.store.get().operations[id];
+    if (!op) throw new Error("Unknown setup operation");
+    return op;
+  }
+  private async change(id: string, mutate: (op: BotSetupOperation) => void): Promise<BotSetupOperation> {
+    const state = await this.ports.store.update(draft => {
+      const op = draft.operations[id]; if (!op) throw new Error("Unknown setup operation"); mutate(op);
+    });
+    return state.operations[id];
+  }
+  start(id: string): Promise<BotSetupOperation> {
+    const pending = this.running.get(id); if (pending) return pending;
+    const work = this.execute(id).finally(() => this.running.delete(id));
+    this.running.set(id, work); return work;
+  }
+  private async execute(id: string): Promise<BotSetupOperation> {
+    const op = await this.change(id, current => {
+      if (current.phase !== "starting") throw new Error("Registration already started or requires reconciliation");
+      current.phase = "needs_reconciliation";
+      current.errorCode = "REGISTRATION_PENDING";
+    });
+    let result: RegisterResult;
+    let linkFailed = false;
+    const links: Promise<void>[] = [];
+    const onQRCodeReady = (info: { url: string; expireIn: number }) => {
+      const task = this.linkReady(id, info).catch(() => { linkFailed = true; });
+      links.push(task);
+      return task;
+    };
+    try {
+      result = await this.ports.registerApp({ source: "feishu-bots", createOnly: true,
+        appPreset: { name: op.name, desc: op.description }, onQRCodeReady });
+    } catch {
+      await this.change(id, current => { current.phase = "needs_reconciliation"; if (current.errorCode === "REGISTRATION_PENDING") current.errorCode = "REGISTRATION_UNKNOWN"; });
+      await Promise.all(links);
+      if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
+      return this.get(id);
+    }
+    const appId = AppIdSchema.parse(result.client_id);
+    if (typeof result.client_secret !== "string" || !result.client_secret) throw new Error("Registration returned invalid credentials");
+    const completedAt = (this.ports.now?.() ?? new Date()).getTime();
+    await this.change(id, current => {
+      if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
+        current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
+      }
+      current.appId = appId; current.phase = "saving_credentials";
+      if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
+    });
+    const vault = this.ports.secrets(appId);
+    const existing = await vault.read();
+    if (existing && (existing.appId !== appId || existing.appSecret !== result.client_secret)) {
+      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
+      return this.get(id);
+    }
+    try { if (!existing) await vault.write({ appId, appSecret: result.client_secret }); }
+    catch {
+      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; });
+      return this.get(id);
+    }
+    await this.change(id, current => {
+      if (current.confirmationClosedReason) {
+        current.phase = "needs_reconciliation";
+      } else { current.phase = "verifying_owner"; if (current.errorCode !== "CONFIRMATION_DELIVERY_UNKNOWN") delete current.errorCode; }
+    });
+    await Promise.all(links);
+    if (linkFailed) throw new Error("Confirmation processing failed; check operation state");
+    const latest = this.get(id);
+    if (latest.phase === "verifying_owner" && latest.confirmationMessageId) {
+      try { await this.ports.cards.update(latest.confirmationMessageId, applicationCreatedCard(this.ports.locale)); }
+      catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
+    }
+    if (latest.confirmationClosedReason && latest.confirmationMessageId) {
+      try { await this.ports.cards.update(latest.confirmationMessageId, withdrawnCard(this.ports.locale)); }
+      catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
+    }
+    return this.get(id);
+  }
+  private async linkReady(id: string, info: { url: string; expireIn: number }): Promise<void> {
+    const card = setupConfirmationCard({ locale: this.ports.locale, operationId: id, url: info.url, expiresInSeconds: info.expireIn });
+    const expiresAt = new Date((this.ports.now?.() ?? new Date()).getTime() + info.expireIn * 1000).toISOString();
+    const op = await this.change(id, current => {
+      if (current.phase !== "needs_reconciliation" || current.errorCode !== "REGISTRATION_PENDING") throw new Error("Confirmation is no longer available");
+      current.phase = "awaiting_confirmation"; current.expiresAt = expiresAt;
+    });
+    let messageId: string;
+    try { messageId = await this.ports.cards.send(op.managerOwnerOpenId, card); }
+    catch {
+      await this.change(id, current => {
+        if (current.phase === "awaiting_confirmation") current.phase = "needs_reconciliation";
+        current.errorCode = "CONFIRMATION_DELIVERY_UNKNOWN";
+      });
+      return;
+    }
+    const after = await this.change(id, current => { current.confirmationMessageId = messageId; });
+    if (after.phase !== "awaiting_confirmation" && after.phase !== "saving_credentials" && after.phase !== "verifying_owner") {
+      await this.ports.cards.update(messageId, withdrawnCard(this.ports.locale));
+    }
+  }
+  // Invoke only after the old runtime has stopped; never restart a pending SDK call.
+  async recover(id: string): Promise<BotSetupOperation> {
+    if (this.running.has(id)) throw new Error("Registration is still running");
+    const op = this.get(id);
+    if (op.phase === "awaiting_confirmation") {
+      return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; });
+    }
+    if ((op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "CREDENTIAL_SAVE_UNKNOWN")) && op.appId) {
+      return this.change(id, current => {
+        // A pre-existing secret for this app might differ from the lost SDK result.
+        // Its presence alone cannot prove this operation saved the right credential.
+        current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN";
+      });
+    }
+    return op;
+  }
+  async cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<BotSetupOperation> {
+    const op = await this.change(input.operationId, current => {
+      if (current.managerAppId !== input.managerAppId || current.managerOwnerOpenId !== input.ownerOpenId || current.confirmationMessageId !== input.messageId) throw new Error("Invalid cancellation source");
+      if (current.phase !== "awaiting_confirmation") throw new Error("Confirmation is no longer active");
+      current.phase = "needs_reconciliation"; current.errorCode = "CANCELLED_PENDING"; current.confirmationClosedReason = "cancelled";
+    });
+    await this.ports.cards.update(input.messageId, withdrawnCard(this.ports.locale)); return op;
+  }
+  async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
+    const op = await this.change(id, current => {
+      if (current.phase !== "awaiting_confirmation" || !current.expiresAt || now.getTime() < Date.parse(current.expiresAt)) throw new Error("Confirmation has not expired");
+      current.phase = "needs_reconciliation"; current.errorCode = "EXPIRED_PENDING"; current.confirmationClosedReason = "expired";
+    });
+    if (op.confirmationMessageId) await this.ports.cards.update(op.confirmationMessageId, withdrawnCard(this.ports.locale));
+    return op;
+  }
+}

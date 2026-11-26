@@ -1,0 +1,49 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as cards from "../../server/bots/setup-cards.ts";
+import { createSetupSnapshot } from "../../shared/provision.ts";
+
+const api = cards as Record<string, any>;
+const snapshot = createSetupSnapshot([{ id: "fast", name: "Fast", config: { model: "model" } }],
+  { version: 1, directories: [{ key: "work", name: "Work", path: "C:\\secret-path" }], autoCreateRoot: "C:\\root" });
+
+test("B1-05 form card uses JSON 2.0, required fields and server-issued form identity", () => {
+  assert.equal(typeof api.setupFormCard, "function");
+  const card = api.setupFormCard({ locale: "zh-CN", formId: "form-1", snapshot });
+  assert.equal(card.schema, "2.0");
+  const form = card.body.elements[0];
+  assert.equal(form.tag, "form");
+  assert.deepEqual(form.elements.slice(0, 3).map((e: any) => [e.name, e.required]), [["role", true], ["profile", true], ["cwd", true]]);
+  assert.deepEqual(form.elements[1].options.map((o: any) => o.value), ["fast"]);
+  assert.deepEqual(form.elements[2].options.map((o: any) => o.value), ["work", "__auto__"]);
+  assert.equal(form.elements[3].form_action_type, "submit");
+  assert.equal(form.elements[3].behaviors[0].type, "callback");
+  assert.deepEqual(form.elements[3].behaviors[0].value, { action: "new_bot_submit", formId: "form-1" });
+  assert.ok(!JSON.stringify(card).includes("secret-path"));
+  assert.ok(!JSON.stringify(card).includes("C:\\\\root"));
+  assert.notEqual(JSON.stringify(card), JSON.stringify(api.setupFormCard({ locale: "en", formId: "form-1", snapshot })));
+});
+
+test("B1-06 confirmation card opens only its HTTPS URL and supports cancellation", () => {
+  assert.equal(typeof api.setupConfirmationCard, "function");
+  const card = api.setupConfirmationCard({ locale: "en", operationId: "op-1", url: "https://example.test/confirm", expiresInSeconds: 60 });
+  const [body, open, cancel] = card.body.elements;
+  assert.equal(body.tag, "markdown");
+  assert.match(body.content, /Link validity \(seconds\): 60(?:\s|$)/);
+  const chinese = api.setupConfirmationCard({ locale: "zh-CN", operationId: "op-1", url: "https://example.test/confirm", expiresInSeconds: 3600 });
+  assert.match(chinese.body.elements[0].content, /链接有效期（秒）: 3600(?:\s|$)/);
+  assert.equal(open.behaviors[0].type, "open_url");
+  for (const k of ["default_url", "pc_url", "android_url", "ios_url"]) assert.equal(open.behaviors[0][k], "https://example.test/confirm");
+  assert.deepEqual(cancel.behaviors[0].value, { action: "new_bot_cancel", operationId: "op-1" });
+  assert.throws(() => api.setupConfirmationCard({ locale: "en", operationId: "op", url: "javascript:alert(1)", expiresInSeconds: 60 }));
+});
+
+test("B1-07 final cards have no active buttons or confirmation URL", () => {
+  assert.equal(typeof api.setupResultCard, "function");
+  for (const state of ["created", "failed"]) {
+    const card = api.setupResultCard({ locale: "zh-CN", state });
+    assert.equal(card.schema, "2.0");
+    assert.equal(JSON.stringify(card).includes('"behaviors"'), false);
+    assert.equal(JSON.stringify(card).includes('open_url'), false);
+  }
+});
