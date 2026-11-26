@@ -49,3 +49,24 @@ export function setupResultCard({ locale, state }: { locale: Locale; state: "cre
     { tag: "markdown", content: state === "created" ? m.m3CreatedBody : m.m3FailedBody },
   ] } };
 }
+
+const OPEN_MODE: Record<string, string> = { codex:"full-access", claude:"bypassPermissions", antigravity:"full-access", opencode:"build" };
+export function setupWizardCard({locale,formId,revision,step,snapshot,draft}:{ locale: Locale; formId:string; revision:number; step:1|2|3; snapshot:import("../../shared/provision.ts").WizardSnapshot; draft:Partial<import("../../shared/provision.ts").WizardSelection> }) {
+  const m=messages(locale); const provider=snapshot.providers.find(p=>p.id===draft.provider); const model=provider?.models.find(x=>x.id===draft.model);
+  const select=(name:string,label:string,items:{id:string;label:string}[],initial?:string) => ({tag:"select_static",name,required:true,placeholder:plain(label),options:items.map(o=>option(o.label,o.id)),...(initial && items.some(o=>o.id===initial)?{initial_option:initial}:{})});
+  const next=(label:string,direction:string,submit:boolean) => ({tag:"button",name:direction,type:direction==="next"?"primary":"default",...(submit?{form_action_type:"submit"}:{}),text:plain(label),behaviors:[{type:"callback",value:{action:"new_bot_submit",formId:id(formId),revision,direction}}]});
+  let elements: object[];
+  if(step===1) {
+    const directories=snapshot.directories.directories.map(d=>({id:d.key,label:d.name})); if(snapshot.directories.autoCreateRoot) directories.push({id:AUTO_DIRECTORY_KEY,label:m.m3Auto});
+    elements=[{tag:"input",name:"role",required:true,placeholder:plain(m.m3Role),...(draft.role?{default_value:draft.role}:{})},select("directoryKey",m.m3Directory,directories,draft.directoryKey),select("provider",m.b6Provider,snapshot.providers,draft.provider),next(m.b6Next,"next",true)];
+  } else if(step===2) {
+    if(!provider) throw new Error("Provider unavailable");
+    elements=[select("model",m.b6Model,provider.models,draft.model ?? provider.models.find(x=>x.isDefault)?.id),next(m.b6Back,"back",false),next(m.b6Next,"next",true)];
+  } else {
+    if(!provider || !model) throw new Error("Model unavailable");
+    elements=[]; if(model.thinkingOptions.length) elements.push(select("thinkingOptionId",m.b6Thinking,model.thinkingOptions,draft.thinkingOptionId ?? model.defaultThinkingOptionId ?? undefined));
+    if(provider.modes.length) elements.push(select("modeId",m.b6Mode,provider.modes,draft.modeId ?? OPEN_MODE[provider.id]));
+    elements.push(next(m.b6Back,"back",false),next(m.b6Create,"next",true));
+  }
+  return {schema:"2.0",header:{title:plain(m.m3Title),template:"blue"},body:{elements:[{tag:"form",name:"new_bot_form",elements}]}};
+}

@@ -1,4 +1,5 @@
 export const en = { title: "Feishu Bots", status: "Not connected",
+  b6Provider: "Provider", b6Model: "Model", b6Thinking: "Thinking effort", b6Mode: "Permission mode", b6Next: "Next", b6Back: "Back", b6Create: "Create",
   // M3 新建机器人
   m3Title: "Create a bot", m3Role: "Role name", m3Profile: "Model profile", m3Directory: "Working directory",
   m3Auto: "Create automatically", m3Submit: "Submit", m3ConfirmTitle: "Confirm creation",
