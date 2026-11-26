@@ -2676,7 +2676,7 @@ function createRoleQueue(
         intent = { jobId: job.id, binding, turnId };
         stopIntents.set(job.id, intent);
         try { await savePendingStop(sidecarRoot, intent); return null; }
-        catch { stopIntents.delete(job.id); intent = undefined; return "stopRecordFailed"; }
+        catch { stopIntents.delete(job.id); intent = undefined; kick(); return "stopRecordFailed"; }
       },
       checkCancel: job => allowed(job) && store.get().jobs.find(row => row.id === job.id)?.reply?.state !== "sent" ? null : "stopChanged",
       onStopped: async job => {
@@ -2684,19 +2684,31 @@ function createRoleQueue(
           intent = { jobId: job.id, binding };
           stopIntents.set(job.id, intent);
           try { await savePendingStop(sidecarRoot, intent); }
-          catch { stopIntents.delete(job.id); return "stopRecordFailed"; }
+          catch { stopIntents.delete(job.id); kick(); return "stopRecordFailed"; }
         }
         if (!await settleRoleStop(intent)) return "stopChanged";
       },
     }).then(async result => {
       if (intent && stopIntents.has(intent.jobId)) {
         if (cancelInvoked) recoverRoleStop(intent);
-        else { await clearPendingStop(sidecarRoot, intent.jobId); stopIntents.delete(intent.jobId); kick(); }
+        else await releaseRoleStop(intent);
       }
       if (stillCurrent()) notices.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent);
     }).catch(() => { if (intent) recoverRoleStop(intent); });
     stopWork.add(work);
     void work.finally(() => stopWork.delete(work));
+  }
+
+  async function releaseRoleStop(entry: PendingStop) {
+    while (!signal.aborted && stopIntents.has(entry.jobId)) {
+      try {
+        await clearPendingStop(sidecarRoot, entry.jobId);
+        stopIntents.delete(entry.jobId); kick(); return;
+      } catch {
+        if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop.journalClear" });
+        await wait(2000, signal).catch(() => {});
+      }
+    }
   }
 
   async function settleRoleStop(entry: PendingStop) {
@@ -2725,8 +2737,14 @@ function createRoleQueue(
       while (!signal.aborted && stopIntents.has(entry.jobId)) {
         const job = store.get().jobs.find(row => row.id === entry.jobId);
         if (!job || job.stoppedAt || job.reply?.state === "sent") {
-          await clearPendingStop(sidecarRoot, entry.jobId);
-          stopIntents.delete(entry.jobId); kick(); return;
+          try {
+            await clearPendingStop(sidecarRoot, entry.jobId);
+            stopIntents.delete(entry.jobId); kick(); return;
+          } catch {
+            if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop.journalClear" });
+            await wait(2000, signal).catch(() => {});
+            continue;
+          }
         }
         if (!stopEntryMatches(entry, job) || !allowed(job)) {
           logDiagnostic("INTERNAL", { operation: "role.stop.journalBindingChanged" });
