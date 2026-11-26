@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
-import { roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
+import { roleBindingGeneration, roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
 import type { ManagementService } from "./bots/management.ts";
 import { operationsForLegacy } from "./store/bot-catalog.ts";
 import { readBotDirsConfig } from "../shared/provision.ts";
@@ -2362,15 +2362,11 @@ function createRoleQueue(
     const identity = data.verifiedFeishuIdentity;
     return identity?.appId === appId && identity.openId === target.ownerOpenId;
   };
-  function bindingGeneration(data: PluginState, chatId: string) {
-    const group = data.roleSessions?.find(entry => entry.chatId === chatId);
-    if (!group) return target.boundAt;
-    return group.active ? hash([target.boundAt, group.generation]).slice(0, 32) : null;
-  }
+  const bindingGeneration = (data: PluginState, chatId: string) => roleBindingGeneration(data, target.boundAt, chatId);
   const ownsJob = (job: Job) => {
     if (signal.aborted || job.appId !== appId || job.agentId !== target.agentId || job.ownerOpenId !== target.ownerOpenId) return false;
     const data = store.get();
-    return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
+    return authorized(data) && job.boundAt != null && job.boundAt === bindingGeneration(data, job.chatId);
   };
   const allowed = (job: Job) => !paused && ownsJob(job);
   const ownsRunnableJob = (job: Job) => ownsJob(job) && !stopIntents.has(job.id) &&
@@ -2937,7 +2933,7 @@ function createRoleQueue(
     const changedApprovals: string[] = [];
     await store.update(draft => {
       const job = draft.jobs.find(row => row.id === entry.jobId);
-      if (!job || !stopEntryMatches(entry, job) || !allowed(job)) return;
+      if (!job || !stopEntryMatches(entry, job) || !ownsJob(job)) return;
       if (job.reply?.state !== "sent") job.stoppedAt ??= now();
       retireJobApprovals(draft, job, changedApprovals);
       settled = true;
@@ -2989,7 +2985,7 @@ function createRoleQueue(
         }
         try {
           const snapshot = entry.turnId && await agent.stopSnapshot?.(job.agentId, signal);
-          if (!allowed(job)) {
+          if (!ownsJob(job)) {
             if (entry.turnId && snapshot && turnHasStopped(snapshot, entry.turnId)) {
               await clearPendingStop(sidecarRoot, entry.jobId);
               stopIntents.delete(entry.jobId); kick(); return;
@@ -3039,6 +3035,7 @@ function createRoleQueue(
   if (!paused) approvalLane.resume();
   for (const entry of pending) recoverRoleStop(entry);
   return { receive, membership, cardAction, kick,
+    hasStopIntent: (jobId: string) => stopIntents.has(jobId),
     async pause() {
       if (!paused) {
         paused = true;
@@ -3104,6 +3101,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let fenced = false;
   let stateLoaded = false;
   let quiescing = false;
+  let managementStop: { controller: AbortController; work: Promise<void> } | undefined;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -3230,16 +3228,17 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   async function close() {
     const socketResult = Promise.allSettled([channel?.stop()]);
     const draining = queue?.drain();
+    const stoppingTasks = managementStop?.work.then(() => {}, () => {});
     const stoppingMedia = mediaTool?.stop();
     mediaTool = undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([draining, stoppingMedia]),
+        Promise.allSettled([draining, stoppingMedia, stoppingTasks]),
         new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1000); }),
       ]);
     } finally { clearTimeout(graceTimer); }
-    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia]);
+    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks]);
     const results = [...await socketResult, ...await workResults];
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
@@ -3272,6 +3271,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   function stop() {
     if (stopWait) return stopWait;
     generation?.abort();
+    managementStop?.controller.abort();
     // Initiate socket shutdown immediately, without letting a hung close delay
     // cancellation of the other resources. close() observes and retries it.
     void Promise.allSettled([channel?.stop()]);
@@ -3308,6 +3308,47 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     return stopWait;
   }
 
+  async function stopInFlight(tasks: string[], signal: AbortSignal) {
+    const pending = await loadPendingStops(storage.sidecarRoot);
+    signal.throwIfAborted();
+    if (tasks.some(id => queue?.hasStopIntent(id))) throw new Error("Role stop intent requires reconciliation");
+    for (const entry of pending) {
+      const job = storage.state.get().jobs.find(item => item.id === entry.jobId);
+      if (job?.stoppedAt) await clearPendingStop(storage.sidecarRoot, entry.jobId);
+      else if (!tasks.includes(entry.jobId)) throw new Error("Role stop intent requires reconciliation");
+    }
+    if (!tasks.length) return;
+    if (!role.target) throw new Error("Role stop unavailable");
+    const target = role.target;
+    const current = generation;
+    const activeSignal = current && !current.signal.aborted ? AbortSignal.any([signal, current.signal]) : signal;
+    const stillCurrent = () => {
+      if (activeSignal.aborted || generation !== current) return false;
+      const identity = storage.state.get().verifiedFeishuIdentity;
+      return identity?.appId === appId && identity.openId === target.ownerOpenId;
+    };
+    if (!stillCurrent()) throw new UserFacingError("STOPPED");
+    let recoveryHost: RoleHost | undefined;
+    try {
+      if (!current || current.signal.aborted) {
+        if (deps.connectRole) recoveryHost = await deps.connectRole(deps.home, { clientId, signal: activeSignal });
+        else {
+          const connection = await connectLocalDaemon(deps.home, { clientId, signal: activeSignal });
+          recoveryHost = { ...connection, agent: createAgentPort(connection) };
+        }
+      }
+      if (!stillCurrent()) throw new UserFacingError("STOPPED");
+      const agent = (recoveryHost ?? host)?.agent;
+      if (!agent?.stopSnapshot || !agent.turnOf || !agent.cancelAgent) throw new Error("Role stop unavailable");
+      await stopRoleTasks({ root: storage.sidecarRoot, appId, target, store: storage.state,
+        agent: { stopSnapshot: agent.stopSnapshot.bind(agent), turnOf: agent.turnOf.bind(agent), cancelAgent: agent.cancelAgent.bind(agent),
+          ...(agent.turnOrigin ? { turnOrigin: agent.turnOrigin.bind(agent) } : {}) },
+        tasks, pending, stillCurrent, signal: activeSignal });
+    } finally {
+      if (recoveryHost) await recoveryHost.close();
+    }
+  }
+
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     start, stop,
@@ -3329,40 +3370,19 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         return await work();
       } finally {
         quiescing = false;
-        if (!(await loadPendingStops(storage.root)).length) queue?.resume();
+        const activeQueue = queue;
+        if (activeQueue && !signalStopped()) {
+          const pending = await loadPendingStops(storage.sidecarRoot);
+          // Role journals already gate their own conversation generation.
+          if (!signalStopped() && pending.every(entry => activeQueue.hasStopIntent(entry.jobId))) activeQueue.resume();
+        }
       }
     },
-    async stopInFlight(tasks: string[]) {
-      const pending = await loadPendingStops(storage.root);
-      for (const entry of pending) {
-        const job = storage.state.get().jobs.find(item => item.id === entry.jobId);
-        if (job?.stoppedAt) await clearPendingStop(storage.root, entry.jobId);
-        else if (!tasks.includes(entry.jobId)) throw new Error("Role stop intent requires reconciliation");
-      }
-      if (!tasks.length) return;
-      if (!role.target) throw new Error("Role stop unavailable");
-      const current = generation?.signal.aborted ? undefined : generation;
-      const temporary = current ? undefined : new AbortController();
-      let recoveryHost: RoleHost | undefined;
-      try {
-        if (temporary) {
-          if (deps.connectRole) recoveryHost = await deps.connectRole(deps.home, { clientId, signal: temporary.signal });
-          else {
-            const connection = await connectLocalDaemon(deps.home, { clientId, signal: temporary.signal });
-            recoveryHost = { ...connection, agent: createAgentPort(connection) };
-          }
-        }
-        const agent = (recoveryHost ?? host)?.agent;
-        if (!agent?.stopSnapshot || !agent.turnOf || !agent.cancelAgent) throw new Error("Role stop unavailable");
-        const activeSignal = current?.signal ?? temporary!.signal;
-        await stopRoleTasks({ root: storage.root, appId, target: role.target, store: storage.state,
-          agent: { stopSnapshot: agent.stopSnapshot.bind(agent), turnOf: agent.turnOf.bind(agent), cancelAgent: agent.cancelAgent.bind(agent),
-            ...(agent.turnOrigin ? { turnOrigin: agent.turnOrigin.bind(agent) } : {}) },
-          tasks, stillCurrent: () => !activeSignal.aborted && (temporary !== undefined || generation === current), signal: activeSignal });
-      } finally {
-        if (recoveryHost) await recoveryHost.close();
-        temporary?.abort();
-      }
+    stopInFlight(tasks: string[]) {
+      const controller = new AbortController();
+      const work = stopInFlight(tasks, controller.signal);
+      managementStop = { controller, work };
+      return work.finally(() => { managementStop = undefined; });
     },
     async dispose() {
       await stop();

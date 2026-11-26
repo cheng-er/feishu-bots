@@ -142,6 +142,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         },
         turnOf: async (_agent, _cursor, key) => host.sends.some(send => send.key === key) ? key : null,
         cancelAgent: async () => {
+          host.onCancel?.();
           host.cancelStarted?.resolve();
           if (host.cancelGate) await host.cancelGate.promise;
           host.cancels++;
@@ -1133,4 +1134,74 @@ test('C4-15 停用隔离期新消息不被静默确认或入队', async t => {
   hosts[0].cancelGate.resolve(); await stopping;
   assert.equal((await delivery).acked,false);
   assert.equal((await persisted(0)).jobs.some(job=>job.id==='during'),false);
+});
+
+for (const boundary of ["publication", "prepared intent"]) {
+  test("集成ABC management stop shutdown fences " + boundary, { timeout: 7000 }, async t => {
+    const { coordinator, hosts, larks, root } = await fixture(t, { hold: true });
+    const journal = join(root, "apps", apps[0], "pending-stops");
+    await larks[0].emit(event(0, "managed-target", { type: "p2p", chatId: "private-t" }));
+    await until(() => hosts[0].sends.length === 1);
+    let gate;
+    if (boundary === "publication") {
+      gate = pauseTemporaryClose(t, path => dirname(path) === journal);
+    } else {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let reads = 0;
+      hosts[0].beforeStopSnapshot = async () => {
+        if (++reads !== 2) return;
+        entered.resolve();
+        await release.promise;
+      };
+      gate = { entered: entered.promise, resume: release.resolve };
+    }
+    const management = await coordinator.management();
+    const row = (await management.listLocal()).find(item => item.appId === apps[0]);
+    const disabling = management.disableLocal(apps[0], row.generation, row.inFlightGeneration);
+    const rejected = assert.rejects(disabling, /stopChanged|STOPPED/);
+    try {
+      await Promise.race([gate.entered, disabling]);
+      await coordinator.dispose();
+      assert.equal(hosts[0].cancels, 0);
+    } finally {
+      gate.resume();
+    }
+    await rejected;
+    assert.deepEqual(await readdir(journal), [], "retirement must leave no journal for an unissued cancellation");
+    assert.equal(hosts[0].cancels, 0);
+  });
+}
+
+test("集成ABC management stop cannot duplicate an issued role cancellation", { timeout: 7000 }, async t => {
+  const { coordinator, hosts, larks, persisted } = await fixture(t, { hold: true });
+  const host = hosts[0];
+  const privateChat = { type: "p2p", chatId: "private-t" };
+  host.cancelStarted = Promise.withResolvers();
+  host.cancelGate = Promise.withResolvers();
+  const overlap = Promise.withResolvers();
+  let calls = 0;
+  host.onCancel = () => { if (++calls === 2) overlap.resolve(); };
+  try {
+    await larks[0].emit(event(0, "shared-target", privateChat));
+    await until(() => host.sends.length === 1);
+    const raw = event(0, "role-stop", { ...privateChat, text: "\u505c\u6b62" });
+    raw.event.message.create_time = String(Date.now());
+    await larks[0].emit(raw);
+    await host.cancelStarted.promise;
+
+    const management = await coordinator.management();
+    const row = (await management.listLocal()).find(item => item.appId === apps[0]);
+    const disabling = management.disableLocal(apps[0], row.generation, row.inFlightGeneration);
+    const outcome = disabling.then(() => null, error => error);
+    await Promise.race([overlap.promise, outcome]);
+    host.cancelGate.resolve();
+    await outcome;
+    assert.equal(calls, 1, "management must not issue a second cancel for the same turn");
+    assert.match((await outcome)?.message ?? "", /requires reconciliation/);
+    await until(async () => (await persisted(0)).jobs[0].stoppedAt);
+    assert.equal(coordinator.status(apps[0]).connection, "ready");
+  } finally {
+    host.cancelGate.resolve();
+  }
 });

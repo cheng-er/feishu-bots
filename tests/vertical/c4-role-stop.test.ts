@@ -38,3 +38,25 @@ test('C4-12 已失效的群会话任务不能取消当前宿主回合', async t 
   await assert.rejects(stopRoleTasks({root,appId:'cli_123',target:{agentId:'agent',ownerOpenId:'owner',boundAt:'2026-01-01T00:00:00.000Z',cwd:'/tmp'},store,agent,tasks:['message'],stillCurrent:()=>true}), /changed/);
   assert.equal(called,false);
 });
+
+test('\u96c6\u6210ABC management stop rejects a null generation for an inactive group', async () => {
+  const state = {
+    jobs: [{ id: 'message', requestKey: 'key', appId: 'cli_123', agentId: 'agent', ownerOpenId: 'owner',
+      chatId: 'group', boundAt: null, createdAt: '2026-01-02T00:00:00.000Z',
+      dispatch: 'sent', after: { epoch: 'e', seq: 0 }, reply: null }],
+    approvals: [],
+    roleSessions: [{ chatId: 'group', generation: 'retired', active: false }],
+  };
+  let snapshots = 0;
+  const store = { get: () => structuredClone(state), update: async fn => { fn(state); return structuredClone(state); } };
+  const agent = {
+    stopSnapshot: async () => { snapshots++; return null; },
+    turnOf: async () => null,
+    cancelAgent: async () => {},
+  };
+  await assert.rejects(stopRoleTasks({
+    root: '', appId: 'cli_123', target: { agentId: 'agent', ownerOpenId: 'owner', boundAt: '2026-01-01T00:00:00.000Z', cwd: '/tmp' },
+    store, agent, tasks: ['message'], stillCurrent: () => true,
+  }), /In-flight task changed/);
+  assert.equal(snapshots, 0);
+});
