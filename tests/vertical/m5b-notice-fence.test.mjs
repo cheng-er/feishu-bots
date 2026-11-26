@@ -11,14 +11,34 @@ import { createRoleRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeLark } from "../fakes/fake-lark.ts";
 
+test("M5b-G6-10 compatibility notices retain their asynchronous Windows rename path", async t => {
+  const root=await mkdtemp(join(tmpdir(),"m5b-g6-legacy-")), file=join(root,"notices.json");
+  const appId="cli_0000000000000743",boundAt="2026-01-01T00:00:00.000Z";
+  const binding={agentId:"agent",chatId:"group",ownerOpenId:"owner",boundAt};
+  const declaration={version:1,appId,bindings:[{bindingId:"test",agentId:"agent",chatId:"group",boundAt}],roleSlots:[],capabilities:[{bindingId:"test",capability:"notify"}],routes:[],producers:[]};
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers(), rename=fsPromises.rename;
+  const source={sendCard:async()=>{entered.resolve();await gate.promise;return {kind:"sent",messageId:"test"};}};
+  let asyncRenames=0;
+  fsPromises.rename=async(from,to)=>{if(to===file)asyncRenames++;return rename(from,to);};syncBuiltinESMExports();
+  const manager=createNoticeManager({root,clock:{now:()=>new Date().toISOString(),setTimeout,clearTimeout},declaration:()=>declaration,
+    readSession:()=>({kind:"ready",appId,generation:1,source,bindings:[binding]})});
+  t.after(async()=>{gate.resolve();await manager.closeAndDrain();fsPromises.rename=rename;syncBuiltinESMExports();await rm(root,{recursive:true,force:true});});
+  await manager.resume();
+  const result=await manager.submitTool({agentId:"agent",background:false,input:{requestId:"10000000-0000-4000-8000-000000000011",text:"fixture"}});
+  assert.equal(result.status,"queued");
+  assert.ok(asyncRenames>0,"compatibility path uses asynchronous rename");
+  await entered.promise;
+});
+
 test("M5b-G6-07 revocation during queue publication prevents any notice record or send", async t => {
   const root=await mkdtemp(join(tmpdir(),"m5b-g6-revoke-")), file=join(root,"notices.json");
   const appId="cli_0000000000000742", boundAt="2026-01-01T00:00:00.000Z";
   const binding={agentId:"agent",chatId:"group",ownerOpenId:"owner",boundAt};
   const declaration={version:1,appId,bindings:[{bindingId:"test",agentId:"agent",chatId:"group",boundAt}],roleSlots:[],capabilities:[{bindingId:"test",capability:"notify"}],routes:[],producers:[]};
   let current=[binding], sends=0;
-  const manager=createNoticeManager({root,clock:{now:()=>new Date().toISOString(),setTimeout,clearTimeout},declaration:()=>declaration,
-    readSession:()=>({kind:"ready",appId,generation:1,source:{sendCard:async()=>{sends++;return {kind:"sent",messageId:"test"};}},bindings:current})});
+  const source={sendCard:async()=>{sends++;return {kind:"sent",messageId:"test"};}};
+  const manager=createNoticeManager({root,fenceWrites:true,clock:{now:()=>new Date().toISOString(),setTimeout,clearTimeout},declaration:()=>declaration,
+    readSession:()=>({kind:"ready",appId,generation:1,source,bindings:current})});
   await manager.resume();
   const entered=Promise.withResolvers(), gate=Promise.withResolvers(), open=fsPromises.open;
   fsPromises.open=async(path,...args)=>{const handle=await open(path,...args);if(String(path).startsWith(file+".")){
@@ -34,6 +54,12 @@ test("M5b-G6-07 revocation during queue publication prevents any notice record o
   assert.equal(manager.counts().items,0);
   assert.equal(sends,0);
   await assert.rejects(readFile(file,"utf8"),{code:"ENOENT"});
+  fsPromises.open=open;syncBuiltinESMExports();
+  current=[binding];
+  const accepted=await manager.submitTool({agentId:"agent",background:false,input:{requestId:"10000000-0000-4000-8000-000000000002",text:"fixture"}});
+  assert.equal(accepted.status,"queued");
+  for(let i=0;i<100 && sends===0;i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(sends,1);
 });
 
 test("M5b-G6-01 notice publication has no asynchronous rename across the stop fence", async t => {

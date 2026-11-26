@@ -371,6 +371,23 @@ test("M5b-G4-01 card events use the authorized application's declaration and cre
   });
 });
 
+test("M5b-G6-09 authorized background role notifies only through its own application", async t => {
+  const {coordinator,larks,root}=await fixture(t,{media:"both",g6:true,f6:true});
+  await until(()=>coordinator.noticeToolsFor("agent0").length===1);
+  assert.deepEqual(coordinator.noticeToolsFor("agent1"),[]);
+  const tool=coordinator.noticeToolsFor("agent0")[0];
+  const input={requestId:"10000000-0000-4000-8000-000000000004",text:"background fixture"};
+  const context=id=>({agent:{id,background:true},signal:new AbortController().signal});
+  const denied=await tool.execute(input,context("agent1"));
+  assert.equal(denied.structuredContent.code,"G_NOT_AUTHORIZED");
+  assert.deepEqual(larks.map(lark=>lark.sent.length),[0,0]);
+  const accepted=await tool.execute(input,context("agent0"));
+  assert.equal(accepted.structuredContent.status,"queued");
+  await until(()=>larks[0].sent.length===1);
+  assert.deepEqual(larks.map(lark=>lark.sent.map(message=>message.chatId)),[["group"],[]]);
+  await until(async()=>JSON.parse(await readFile(join(root,"apps",apps[0],"notices.json"),"utf8")).requests[0]?.result==="confirmed");
+});
+
 test("M5b-G6-04 authorized role notifies from its own app and other role is denied", async t => {
   const { coordinator, larks, clientApps } = await fixture(t, { media: "both", g6: true });
   await until(() => coordinator.noticeToolsFor("agent0").length === 1);

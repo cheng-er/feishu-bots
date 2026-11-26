@@ -409,11 +409,13 @@ export class NoticeStore {
   private readonly fence: StateWriteFence;
   private readonly root: string;
   private readonly path: string;
+  private readonly fencePublication: boolean;
   private data: GNoticeData | null = null;
 
-  constructor({ root }: { root: string }) {
+  constructor({ root, fencePublication = true }: { root: string; fencePublication?: boolean }) {
     this.root = root;
     this.path = join(root, "notices.json");
+    this.fencePublication = fencePublication;
     this.fence = new StateWriteFence(this.path);
   }
 
@@ -446,12 +448,12 @@ export class NoticeStore {
       mutator(draft);
       const next = GNoticeDataSchema.parse(draft);
       await ensureDir(this.root);
-      // Publish in the same synchronous turn as the final fence check. An
-      // asynchronous rename could otherwise complete after the role stops.
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => {
+      // Role writes publish in the same turn as the final authorization check;
+      // compatibility stores retain their original asynchronous rename path.
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, this.fencePublication || beforePublish ? () => {
         this.fence.assertOpen();
         beforePublish?.();
-      });
+      } : undefined);
       this.fence.assertOpen();
       this.data = next;
       return this.get();

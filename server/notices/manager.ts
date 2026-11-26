@@ -84,6 +84,10 @@ export interface NoticeManager {
 
 export interface NoticeManagerDeps {
   root: string;
+  /** Fixed role agents run in the background; legacy agents retain the foreground rule. */
+  allowBackground?: boolean;
+  /** Role stores retain their application lease until guarded writes settle. */
+  fenceWrites?: boolean;
   clock: { now(): string; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
   readSession(): NoticeSessionSnapshot;
   store?: NoticeStore;
@@ -1018,7 +1022,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     if (call.signal?.aborted) return STOPPED;
     const parsed = GNotifyInputSchema.safeParse(call.input);
     if (!parsed.success) return INVALID;
-    if (call.background) {
+    if (call.background && !deps.allowBackground) {
       logDiagnostic("G_NOT_AUTHORIZED", { operation: "notices.tool" });
       return UNAUTHORIZED;
     }
@@ -1099,7 +1103,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         });
         box.outcome = { status: "queued" };
         box.queued = true;
-      }, checkAuthorization);
+      }, deps.fenceWrites ? checkAuthorization : undefined);
     } catch (error) {
       if (error instanceof UserFacingError && error.code === "STOPPED") return STOPPED;
       if (error instanceof UserFacingError && error.code === "G_NOT_AUTHORIZED") return UNAUTHORIZED;
@@ -1116,7 +1120,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     const current = () => generation === resumeGeneration && !closed;
     await ensureDeclaration();
     if (!current()) return;
-    if (!store) store = new NoticeStore({ root: deps.root });
+    if (!store) store = new NoticeStore({ root: deps.root, fencePublication: deps.fenceWrites === true });
     try {
       await store.load();
     } catch {

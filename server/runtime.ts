@@ -3264,7 +3264,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         roleExtensions = extension;
         await extension.start(signal);
         checkCurrent();
-        const manager = createNoticeManager({ root: storage.sidecarRoot,
+        const manager = createNoticeManager({ root: storage.sidecarRoot, allowBackground: true, fenceWrites: true,
           clock: { ...systemClock, now: () => new Date().toISOString() }, readSession: readRoleF7Session,
           consumers: [createGCardsEventConsumer(() => extension)] });
         roleNotices = manager;

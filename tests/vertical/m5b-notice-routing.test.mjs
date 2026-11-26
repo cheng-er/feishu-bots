@@ -5,11 +5,11 @@ import { registerHooks } from "node:module";
 test("M5b-G6-05 hook selects a unique authorized application notice tool", async t => {
   const key = Symbol.for("m5b.notice.fixture");
   const legacyCard = {name:"legacy-card"}, legacyNotice = {name:"legacy-notice"};
-  const roleCard = {name:"role-card"}, roleNotice = {name:"role-notice"};
+  const roleCard = {name:"role-card"}, roleNotice = {name:"role-notice"}, otherCard = {name:"other-card"}, otherNotice = {name:"other-notice"};
   const fixture = { legacyCard, legacyNotice, roleCard, collision: false,
     bots: { legacy: { status() {}, pairing: {}, credentials: {}, f6: {}, locale: () => "en", transfer: {}, notices: {}, readF7Session() {}, readMediaSession() {} },
-      f7ToolsFor: id => id === "role" || (id === "legacy" && fixture.collision) ? [roleCard] : [],
-      mediaToolsFor: () => [], noticeToolsFor: id => id === "role" || (id === "legacy" && fixture.collision) ? [roleNotice] : [], start: async () => {}, dispose: async () => {} } };
+      f7ToolsFor: id => id === "other-role" ? [otherCard] : id === "role" || (id === "legacy" && fixture.collision) ? [roleCard] : [],
+      mediaToolsFor: () => [], noticeToolsFor: id => id === "other-role" ? [otherNotice] : id === "role" || (id === "legacy" && fixture.collision) ? [roleNotice] : [], start: async () => {}, dispose: async () => {} } };
   Reflect.set(globalThis, key, fixture);
   const modules = {
     "./server/bots/coordinator.ts": 'export const createBotCoordinator=()=>globalThis[Symbol.for("m5b.notice.fixture")].bots',
@@ -37,7 +37,10 @@ test("M5b-G6-05 hook selects a unique authorized application notice tool", async
   assert.deepEqual(await tools("legacy"), [legacyCard,legacyNotice]);
   assert.deepEqual(await tools("role"), [roleCard,roleNotice]);
   assert.deepEqual(await tools("unapproved"), []);
-  assert.deepEqual(await tools("role",true), []);
+  assert.deepEqual(await tools("role",true), [roleCard,roleNotice]);
+  assert.deepEqual(await tools("other-role",true), [otherCard,otherNotice]);
+  assert.deepEqual(await tools("unapproved",true), []);
+  assert.deepEqual(await tools("legacy",true), []);
   fixture.collision=true;
   assert.deepEqual(await tools("legacy"), []);
 });

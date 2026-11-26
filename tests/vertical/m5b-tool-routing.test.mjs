@@ -5,10 +5,10 @@ import { registerHooks } from "node:module";
 test("M5b-02a tool routing keeps each application's approved card tool separate", async t => {
   const key = Symbol.for("m5b.route.fixture");
   const legacyCard = {name:"legacy-card"}, legacyNotice = {name:"legacy-notice"};
-  const roleCard = {name:"role-card"};
+  const roleCard = {name:"role-card"}, otherCard = {name:"other-card"};
   const fixture = { legacyCard, legacyNotice, roleCard, collision: false,
     bots: { legacy: { status() {}, pairing: {}, credentials: {}, f6: {}, locale: () => "en", transfer: {}, notices: {}, readF7Session() {}, readMediaSession() {} },
-      f7ToolsFor: id => id === "role" || (id === "legacy" && fixture.collision) ? [roleCard] : [],
+      f7ToolsFor: id => id === "other-role" ? [otherCard] : id === "role" || (id === "legacy" && fixture.collision) ? [roleCard] : [],
       mediaToolsFor: () => [], noticeToolsFor: () => [], start: async () => {}, dispose: async () => {} } };
   Reflect.set(globalThis, key, fixture);
   const modules = {
@@ -37,7 +37,10 @@ test("M5b-02a tool routing keeps each application's approved card tool separate"
   assert.deepEqual(await tools("legacy"), [legacyCard,legacyNotice]);
   assert.deepEqual(await tools("role"), [roleCard]);
   assert.deepEqual(await tools("unapproved"), []);
-  assert.deepEqual(await tools("role",true), []);
+  assert.deepEqual(await tools("role",true), [roleCard]);
+  assert.deepEqual(await tools("other-role",true), [otherCard]);
+  assert.deepEqual(await tools("unapproved",true), []);
+  assert.deepEqual(await tools("legacy",true), []);
   fixture.collision=true;
   assert.deepEqual(await tools("legacy"), [legacyNotice]);
 });

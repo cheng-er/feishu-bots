@@ -55,16 +55,16 @@ export default function contribute(server: PluginServerContext) {
     unregisterTools = server.addHook("agent.open.before", async ({ request }, { signal }) => {
       if (signal.aborted || request.purpose !== "interactive") return;
       const tools = [...request.tools];
+      const cardTool = selectMediaTool({ purpose: request.purpose, background: request.background,
+        legacy: f7.approved(request.agentId) ? f7.tool : undefined, roles: bots.f7ToolsFor(request.agentId) });
+      if (cardTool) tools.push(cardTool);
       if (request.background === false) {
-        const cardTool = selectMediaTool({ purpose: request.purpose, background: false,
-          legacy: f7.approved(request.agentId) ? f7.tool : undefined, roles: bots.f7ToolsFor(request.agentId) });
-        if (cardTool) tools.push(cardTool);
         const transferTool = transfer.current(request.agentId);
         if (transferTool) tools.push(transferTool);
-        const noticeTool = selectMediaTool({ purpose: request.purpose, background: false,
-          legacy: g6.approved(request.agentId) ? g6.tool : undefined, roles: bots.noticeToolsFor(request.agentId) });
-        if (noticeTool) tools.push(noticeTool);
       }
+      const noticeTool = selectMediaTool({ purpose: request.purpose, background: request.background,
+        legacy: g6.approved(request.agentId) ? g6.tool : undefined, roles: bots.noticeToolsFor(request.agentId) });
+      if (noticeTool) tools.push(noticeTool);
       const approvedMedia = selectMediaTool({ purpose: request.purpose, background: request.background,
         legacy: media.approved(request.agentId) ? media.tool : undefined, roles: bots.mediaToolsFor(request.agentId) });
       if (approvedMedia) tools.push(approvedMedia);
