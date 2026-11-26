@@ -195,6 +195,14 @@ export async function createSetupService(ports: SetupServicePorts) {
     cancel: input => track(registration.cancel(input)),
   });
   for (const op of Object.values(ports.store.get().operations)) {
+    if (op.managerAppId === ports.appId && op.phase === "starting") {
+      await ports.store.update(state => {
+        const current = state.operations[op.id];
+        if (current?.managerAppId === ports.appId && current.phase === "starting") {
+          current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_INTERRUPTED";
+        }
+      });
+    }
     if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials")) await registration.recover(op.id);
   }
   const timer = setInterval(() => {

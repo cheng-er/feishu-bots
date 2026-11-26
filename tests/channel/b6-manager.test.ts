@@ -15,6 +15,14 @@ test("B6-15 unavailable setup describes providers rather than obsolete profiles 
  }}finally{await store.close();await rm(root,{recursive:true,force:true});}
 });
 
+test("B6-17 restart marks interrupted accepted setup for reconciliation without registration",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-accepted-"));const store=new BotOperationsStore({root});await store.load();let calls=0;
+ await store.update(s=>{s.operations.op={id:"op",managerAppId:"cli_manager",managerOwnerOpenId:"owner",managerVerifiedAt:"time",formMessageId:"msg",formChatId:"private",phase:"starting",name:"Bot",description:"",provider:"codex",model:"m",modeId:"auto",thinkingOptionId:"high",cwd:root};});
+ const service=await manager.createSetupService({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),update:async()=>{},secrets:()=>({} as any),registerApp:async()=>{calls++;throw Error("unexpected");}});
+ try{const op=store.get().operations.op;assert.equal(op?.phase,"needs_reconciliation");assert.equal(op?.modeId,"auto");assert.equal(op?.thinkingOptionId,"high");assert.equal(calls,0);}
+ finally{await service.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
 test("B6-11 form draft survives service restart and keeps selected provider",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-restart-"));const store=new BotOperationsStore({root});await store.load();
  const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
