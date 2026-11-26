@@ -184,3 +184,9 @@ test("C1-13 删除清理密钥后目录写入中断，重启恢复且不清理�
   await resumed.recover(); assert.ok(await readAppSecret(appDataRoot(f.root, "cli_0")));
   await resumed.close();
 });
+
+test("C1-15 停用条目存储待核对时仍显示待核对", async t => {
+  const f = await fixture(t); await f.catalog.update(d => { d.apps.cli_0!.enabled = false; });
+  f.runtime.status = async () => "repair";
+  assert.equal((await f.service.list(ctx)).rows[0]!.status, "repair");
+});

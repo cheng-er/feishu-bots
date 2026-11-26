@@ -235,9 +235,11 @@ export class ManagementService {
       offset = page.offset;
     }
     const roles = Object.values(catalog.apps).filter(role => role.managedBy.appId === context.managerAppId && role.managedBy.openId === context.ownerOpenId).sort((a, b) => a.appId.localeCompare(b.appId));
-    const rows = await Promise.all(roles.slice(offset, offset + 5).map(async role => ({ appId: role.appId, name: role.name,
-      status: role.enabled ? await this.options.runtime.status(role.appId) : "disabled" as const,
-      profile: await this.options.runtime.profileName(role.target?.profileId), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) })));
+    const rows = await Promise.all(roles.slice(offset, offset + 5).map(async role => {
+      const status = await this.options.runtime.status(role.appId);
+      return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
+        profile: await this.options.runtime.profileName(role.target?.profileId), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) };
+    }));
     return { rows, ...(offset > 0 ? { previousToken: this.page(context, version, Math.max(0, offset - 5)) } : {}),
       ...(offset + 5 < roles.length ? { nextToken: this.page(context, version, offset + 5) } : {}) };
   }

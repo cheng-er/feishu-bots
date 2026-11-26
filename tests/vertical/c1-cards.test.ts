@@ -30,3 +30,11 @@ test("C1-03 列表页按钮携带受控页令牌，确认卡绑定操作及来�
   const confirmation = JSON.stringify(managementConfirmCard({ action: "delete", token: "opaque-confirm", name: "Alpha", locale: "zh-CN" }));
   assert.match(confirmation, /二次确认/); assert.match(confirmation, /opaque-confirm/); assert.match(confirmation, /Alpha/);
 });
+
+test("C1-14 行内操作与文本长度受控，待核对优先显示", async t => {
+  const { managementListCard } = await import("../../server/bots/management-cards.ts");
+  const row = { appId: "cli_a", name: "x".repeat(5000), status: "repair", profile: "p", cwd: "/work", generation: "g" } as const;
+  const card = managementListCard([row]);
+  assert.equal(card.body.elements[0]!.tag, "column_set");
+  assert.ok(JSON.stringify(card).length < 3000);
+});
