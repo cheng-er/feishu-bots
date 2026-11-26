@@ -117,7 +117,7 @@ export function createManagerMenu(ports: Ports) {
     const work=(async()=>{
       try {
         const latest=await snapshot();
-        if(stopped||!authorized(form.owner,form.verifiedAt)) return;
+        if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) return;
         const valid=validateWizardSelection(selection,latest);
         if(!valid.ok||JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
           form.snapshot=latest;form.pending=false;
@@ -126,8 +126,10 @@ export function createManagerMenu(ports: Ports) {
           return;
         }
         const data=await prepareWizardProvision(selection,latest,form.operationId);
-        if(stopped||!authorized(form.owner,form.verifiedAt)) return;
-        const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:"",...data});
+        if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) return;
+        const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:"",...data},()=>{
+          if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) throw new Error("Form expired or authorization changed");
+        });
         if(result.kind==="busy") throw new Error("Operation busy");
         if(result.kind==="accepted"&&!stopped&&authorized(form.owner,form.verifiedAt)) await ports.start(result.operation.id);
       } catch {

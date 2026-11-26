@@ -24,10 +24,11 @@ export type Acceptance = { kind: "accepted" | "duplicate" | "busy"; operation: B
 
 // Call only after authenticating the form, its owner and its trusted snapshot.
 // The store serializes the lookup and insert as one durable transaction.
-export async function acceptProvision(store: BotOperationsStore, input: ProvisionInput): Promise<Acceptance> {
+export async function acceptProvision(store: BotOperationsStore, input: ProvisionInput, assertCurrent: () => void = () => {}): Promise<Acceptance> {
   const proposed = BotSetupOperationSchema.parse({ ...InputSchema.parse(input), phase: "starting" });
   let result: Acceptance | undefined;
   await store.update(draft => {
+    assertCurrent();
     const operations = Object.values(draft.operations);
     const same = operations.find(op => op.managerAppId === proposed.managerAppId && op.formMessageId === proposed.formMessageId);
     if (same) {
