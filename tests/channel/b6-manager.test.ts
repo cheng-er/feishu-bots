@@ -1,4 +1,4 @@
-﻿import {test} from "node:test";
+import {test} from "node:test";
 import assert from "node:assert/strict";
 import {mkdtemp,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
@@ -48,4 +48,11 @@ test("B6-07 previous step, valid submission, durable selection and no duplicate 
     assert.equal(op.provider,"codex");assert.equal(op.model,"m");assert.equal(op.thinkingOptionId,"high");assert.equal(op.modeId,"full-access");
     assert.equal((await wizard.action(act(4,{thinkingOptionId:"high",modeId:"full-access"}))).toast.type,"info");assert.equal(started,1);
   } finally{await wizard.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
+test("B6-08 stop aborts a stalled catalog read and ignores a late result",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-stop-"));const store=new BotOperationsStore({root});await store.load();let release!:()=>void,started!:()=>void;const gate=new Promise<void>(r=>{release=r;}),entered=new Promise<void>(r=>{started=r;});let sent=0;
+ const wizard=await (manager as Record<string,any>).createSetupService({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{started();await gate;return catalog;},send:async()=>{sent++;return {messageId:"msg",chatId:"private"};},update:async()=>{},secrets:()=>({}),registerApp:async()=>{throw Error("unexpected");}});
+ try {const opening=wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});await entered;await Promise.race([wizard.stop(),new Promise((_,reject)=>setTimeout(()=>reject(Error("stop blocked")),500))]);release();await opening;assert.equal(sent,0);}
+ finally{release();await store.close();await rm(root,{recursive:true,force:true});}
 });

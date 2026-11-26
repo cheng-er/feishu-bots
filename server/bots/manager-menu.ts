@@ -9,6 +9,7 @@ import { acceptProvision, prepareWizardProvision } from "./provision.ts";
 import { setupWizardCard, setupWizardInvalidCard } from "./setup-cards.ts";
 import { readWizardCatalog } from "../paseo/daemon.ts";
 import { dirname } from "node:path";
+import { within } from "../paseo/deadline.ts";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
 import { ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
 
@@ -34,10 +35,11 @@ const object = (x: unknown): x is Record<string, unknown> => typeof x === "objec
 export function createManagerMenu(ports: Ports) {
   const forms = new Map<string, Form>();
   const tasks = new Set<Promise<unknown>>();
+  const abort = new AbortController();
   const randomId = ports.randomId ?? randomUUID, now = ports.now ?? Date.now, texts = messages(ports.locale);
   let stopped = false;
-  const catalog = ports.catalog ?? (() => readWizardCatalog(dirname(dirname(ports.store.getRoot()))));
-  const snapshot = async () => { const [options, config] = await Promise.all([catalog(),ports.config()]); return createWizardSnapshot(options,config.directories); };
+  const catalog = ports.catalog ?? (() => readWizardCatalog(dirname(dirname(ports.store.getRoot())), { signal: abort.signal }));
+  const snapshot = async () => { const [options, config] = await within(Promise.all([catalog(),ports.config()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
   const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
   const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
@@ -119,7 +121,7 @@ export function createManagerMenu(ports: Ports) {
     tasks.add(work);void work.then(()=>tasks.delete(work),()=>tasks.delete(work));
     return checking();
   }
-  return {menu,action,async stop(){stopped=true;await Promise.allSettled([...tasks]);}};
+  return {menu,action,async stop(){stopped=true;abort.abort();await Promise.allSettled([...tasks]);}};
 }
 type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   registerApp: RegisterApp;

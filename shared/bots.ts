@@ -3,7 +3,7 @@ import { AppIdSchema } from "./state.ts";
 
 const id = z.string().min(1).max(128);
 export const RoleTargetSchema = z.object({
-  agentId: id, profileId: id.optional(), cwd: z.string().min(1),
+  agentId: id, cwd: z.string().min(1),
   ownerOpenId: id, boundAt: z.string().min(1).max(40),
 }).strict();
 export const RoleBotSchema = z.object({

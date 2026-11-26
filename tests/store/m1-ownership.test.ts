@@ -114,7 +114,7 @@ test("M1-22 planned agents reserve ownership and compete through the shared coor
   await Promise.all([catalog.load(), legacy.load(), operations.load()]); await catalog.update(addRoles);
   const owners = new AgentOwnership({catalog, legacy, operations} as never) as any;
   assert.equal(typeof owners.updateOperations, "function");
-  const op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", profileId: "p", profileFingerprint: "f", cwd: "D:/work", plannedAgentId: "agent" };
+  const op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", provider:"codex", model:"model", cwd: "D:/work", plannedAgentId: "agent" };
   const outcomes = await Promise.allSettled([
     owners.assignRole("cli_a", target("agent")),
     owners.updateOperations((draft: any) => { draft.operations.op = op; }),
@@ -130,7 +130,7 @@ test("M1-24 persisted reservation blocks another role and legacy binding after r
   const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root}); const operations = new BotOperationsStore({root});
   await Promise.all([catalog.load(), legacy.load(), operations.load()]); await catalog.update(addRoles);
   const owners = new AgentOwnership({catalog, legacy, operations});
-  await owners.updateOperations(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", profileId: "p", profileFingerprint: "f", cwd: "D:/work", appId: "cli_a", plannedAgentId: "agent" }; });
+  await owners.updateOperations(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", provider:"codex", model:"model", cwd: "D:/work", appId: "cli_a", plannedAgentId: "agent" }; });
   await owners.assignRole("cli_a", target("agent"));
   await Promise.all([catalog.close(), legacy.close(), operations.close()]);
   const c = new BotCatalogStore({root}); const s = new StateStore({root}); const o = new BotOperationsStore({root});

@@ -8,7 +8,7 @@ import { SecretStore } from "../../server/store/secret-store.ts";
 import { acceptProvision } from "../../server/bots/provision.ts";
 
 const api = await import("../../server/channel/feishu/register-app.ts").catch(() => ({})) as Record<string, any>;
-const input = { id:"op1", managerAppId:"cli_manager", managerOwnerOpenId:"owner", formMessageId:"form1", name:"Bot", description:"desc", profileId:"p", profileFingerprint:"fp", cwd:"/work" };
+const input = { id:"op1", managerAppId:"cli_manager", managerOwnerOpenId:"owner", formMessageId:"form1", name:"Bot", description:"desc", provider:"codex", model:"model", cwd:"/work" };
 const secret = "test-only-secret";
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "b2-flow-"));

@@ -8,7 +8,7 @@ import { BotCatalogStore, AgentOwnership } from "../../server/store/bot-catalog.
 import { StateStore } from "../../server/store/state-store.ts";
 import { planAutoDirectory } from "../../server/store/provision-directory.ts";
 import {
-  directoryFingerprint, mapProfile, profileFingerprint, provisionAgent,
+  directoryFingerprint, selectionAgentConfig, provisionAgent,
   type AgentReadback, type ProvisionAgentHost,
 } from "../../server/paseo/provision-agent.ts";
 
@@ -45,8 +45,7 @@ for (const { name, auto, reserved } of scenarios) {
         draft.operations.op1 = {
           id: verified.operationId, appId: verified.appId, managerAppId: "cli_manager",
           managerOwnerOpenId: "manager", formMessageId: "form", name: "Bot", description: "",
-          phase: reserved ? "creating_agent" : "verifying_owner", cwd, profileId: profile.id,
-          profileFingerprint: profileFingerprint(profile.config), directoryFingerprint: directoryFingerprint(directories),
+          phase: reserved ? "creating_agent" : "verifying_owner", cwd, ...profile.config, directoryFingerprint: directoryFingerprint(directories),
           ...reservation,
         };
       });
@@ -58,7 +57,7 @@ for (const { name, auto, reserved } of scenarios) {
       const reads: string[] = [];
       let creates = 0;
       let agent: AgentReadback | undefined = reserved ? {
-        id: "agent-1", cwd, config: mapProfile(profile.config), background: true, archived: false,
+        id: "agent-1", cwd, config: selectionAgentConfig(profile.config), background: true, archived: false,
         operationId: verified.operationId, appId: verified.appId, ownerOpenId: verified.ownerOpenId,
       } : undefined;
       const host: ProvisionAgentHost = {
@@ -73,7 +72,7 @@ for (const { name, auto, reserved } of scenarios) {
       };
       const ownership = new AgentOwnership({ operations, catalog, legacy });
       const outcome = await provisionAgent({
-        operations, ownership, host, verified, profile, directories, newId: () => "agent-1",
+        operations, ownership, host, verified, directories, newId: () => "agent-1",
       }).catch((error: unknown) => error);
 
       await operations.close();

@@ -31,59 +31,6 @@ export async function readBotDirsConfig(reader: BotDirsReader): Promise<BotDirsC
   return parseBotDirsConfig(await reader.readText(BOT_DIRS_FILENAME));
 }
 
-const profileSchema = z.object({
-  id: z.string().min(1).max(128), name: z.string().min(1).max(200), config: z.json(),
-}).strict();
-const snapshotSchema = z.object({ profiles: z.array(profileSchema), directories: BotDirsConfigSchema }).strict()
-  .superRefine(({ profiles }, ctx) => {
-    const ids = new Set<string>();
-    profiles.forEach((profile, index) => {
-      if (ids.has(profile.id)) ctx.addIssue({ code: "custom", message: "Duplicate profile ID", path: ["profiles", index, "id"] });
-      ids.add(profile.id);
-    });
-  });
-export type SetupSnapshot = z.infer<typeof snapshotSchema>;
-
-// Keep this server-side with the owner and message ID. It is not a client credential.
-export function createSetupSnapshot(profiles: unknown, directories: unknown): SetupSnapshot {
-  return snapshotSchema.parse({ profiles, directories });
-}
-
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
-export type SetupFormResult =
-  | { ok: false; reason: "stale" | "invalid" }
-  | { ok: true; value: { role: string; profileId: string; directory:
-      { kind: "preset"; key: string; path: string } | { kind: "auto"; root: string } } };
-
-export function validateSetupForm(form: unknown, saved: unknown, profiles: unknown, directories: unknown): SetupFormResult {
-  const previous = snapshotSchema.safeParse(saved);
-  const current = snapshotSchema.safeParse({ profiles, directories });
-  if (!previous.success || !current.success || canonical(previous.data) !== canonical(current.data)) {
-    return { ok: false, reason: "stale" };
-  }
-  const parsed = z.object({ role: z.string().trim().min(1).max(200).refine((v) => !/[\u0000-\u001f\u007f]/.test(v)),
-    profile: z.string().min(1), cwd: z.string().min(1) }).safeParse(form);
-  if (!parsed.success || !current.data.profiles.some((profile) => profile.id === parsed.data.profile)) {
-    return { ok: false, reason: "invalid" };
-  }
-  const { role, profile, cwd } = parsed.data;
-  if (cwd === AUTO_DIRECTORY_KEY && current.data.directories.autoCreateRoot) {
-    return { ok: true, value: { role, profileId: profile, directory: { kind: "auto", root: current.data.directories.autoCreateRoot } } };
-  }
-  const directory = current.data.directories.directories.find((entry) => entry.key === cwd);
-  return directory
-    ? { ok: true, value: { role, profileId: profile, directory: { kind: "preset", key: directory.key, path: directory.path } } }
-    : { ok: false, reason: "invalid" };
-}
-
 // B6: Snapshot only presentation and validation data returned by Paseo.
 const wizardOption = z.object({ id: z.string().min(1).max(256), label: z.string().min(1).max(200) }).passthrough();
 const wizardModel = wizardOption.extend({ isDefault: z.boolean().nullable().optional(), thinkingOptions: z.array(wizardOption).default([]), defaultThinkingOptionId: z.string().nullable().optional() }).passthrough();

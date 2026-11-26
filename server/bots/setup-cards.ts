@@ -1,4 +1,4 @@
-import { AUTO_DIRECTORY_KEY, type SetupSnapshot } from "../../shared/provision.ts";
+import { AUTO_DIRECTORY_KEY } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import { messages } from "../i18n.ts";
 
@@ -7,22 +7,6 @@ const option = (name: string, value: string) => ({ text: plain(name), value });
 function id(value: string): string {
   if (typeof value !== "string" || !value.trim() || value.length > 128) throw new Error("Invalid card identity");
   return value;
-}
-
-export function setupFormCard({ locale, formId, snapshot }: { locale: Locale; formId: string; snapshot: SetupSnapshot }) {
-  const m = messages(locale);
-  const directories = snapshot.directories.directories.map((entry) => option(entry.name, entry.key));
-  if (snapshot.directories.autoCreateRoot) directories.push(option(m.m3Auto, AUTO_DIRECTORY_KEY));
-  return { schema: "2.0", header: { title: plain(m.m3Title), template: "blue" }, body: { elements: [{
-    tag: "form", name: "new_bot_form", elements: [
-      { tag: "input", name: "role", required: true, placeholder: plain(m.m3Role) },
-      { tag: "select_static", name: "profile", required: true, placeholder: plain(m.m3Profile),
-        options: snapshot.profiles.map((profile) => option(profile.name, profile.id)) },
-      { tag: "select_static", name: "cwd", required: true, placeholder: plain(m.m3Directory), options: directories },
-      { tag: "button", name: "submit_btn", type: "primary", form_action_type: "submit", text: plain(m.m3Submit),
-        behaviors: [{ type: "callback", value: { action: "new_bot_submit", formId: id(formId) } }] },
-    ],
-  }] } };
 }
 
 export function setupConfirmationCard({ locale, operationId, url, expiresInSeconds }: {

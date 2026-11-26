@@ -8,7 +8,7 @@ import { SecretStore } from "../../server/store/secret-store.ts";
 import { acceptProvision } from "../../server/bots/provision.ts";
 import { ProvisionRegistration } from "../../server/channel/feishu/register-app.ts";
 
-const input = { id:"op1", managerAppId:"cli_manager", managerOwnerOpenId:"owner", formMessageId:"form1", name:"Bot", description:"desc", profileId:"p", profileFingerprint:"fp", cwd:"/work" };
+const input = { id:"op1", managerAppId:"cli_manager", managerOwnerOpenId:"owner", formMessageId:"form1", name:"Bot", description:"desc", provider:"codex", model:"model", cwd:"/work" };
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "b2-r1-"));
   const store = new BotOperationsStore({root}); await store.load(); await acceptProvision(store,input);
