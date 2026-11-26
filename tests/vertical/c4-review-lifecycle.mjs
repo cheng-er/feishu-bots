@@ -10,6 +10,26 @@ import { FakeLark, wireEvent, wireCardAction } from '../fakes/fake-lark.ts';
 import { FakeClock } from '../fakes/fake-clock.ts';
 import { FakePaseo } from '../fakes/fake-paseo.ts';
 
+test('C4-返工1 stopped startup does not query target after late receipt check', async t => {
+  const root=await mkdtemp(join(tmpdir(),'c4-receipts-'));
+  const appId='cli_0000000000000191', now='2026-01-01T00:00:00.000Z';
+  const storage=assembleStorage(root,appId);
+  await storage.secrets.write({appId,appSecret:'fixture'});
+  await storage.state.update(s=>{s.f6AppId=appId;s.verifiedFeishuIdentity={appId,openId:'owner',verifiedAt:now};});
+  await storage.close();
+  const live=assembleStorage(root,appId), lark=new FakeLark(), entered=Promise.withResolvers(), gate=Promise.withResolvers();
+  let snapshots=0;
+  const {createRoleRuntime}=await import('../../server/runtime.ts');
+  const runtime=createRoleRuntime({appId,name:'role',description:'',origin:'import',enabled:true,managedBy:{appId:'manager',openId:'owner'},target:{agentId:'agent',cwd:root,ownerOpenId:'owner',boundAt:now}},live,{
+    home:root,claimApplication:async()=>async()=>{},feishuForApp:async()=>lark.deps,
+    connectRole:async()=>({connected:()=>true,close:async()=>{},agent:{receiptsSupported:async()=>{entered.resolve();return gate.promise;},snapshot:async()=>{snapshots++;return {archived:false};}}})
+  });
+  t.after(async()=>{gate.resolve(true);await runtime.dispose();await rm(root,{recursive:true,force:true});});
+  const starting=runtime.start();await entered.promise;const stopping=runtime.stop();gate.resolve(true);
+  await Promise.all([starting,stopping]);
+  assert.equal(snapshots,0);assert.equal(lark.started,0);
+});
+
 
 test('C4-返工1-RV-C4-01 corrupt management journal does not stop readable v1 manager', async t => {
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));

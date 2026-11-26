@@ -2498,7 +2498,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     let failure: ErrorCode = "INTERNAL";
     try {
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      signal.throwIfAborted();
       if ((await loadPendingStops(storage.root)).length) throw new Error("Role stop requires reconciliation");
+      signal.throwIfAborted();
       const cfg = storage.state.get().verifiedFeishuIdentity;
       verified = !!role.target && cfg?.appId === appId && cfg.openId === role.target.ownerOpenId;
       const credentials = await storage.secrets.read();
@@ -2509,6 +2511,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       validateAppId(appId);
       failure = "FEISHU_UNAVAILABLE";
       const adapter = await (deps.feishuForApp?.(appId) ?? loadLark().then(lark => createFeishuDeps(lark)));
+      signal.throwIfAborted();
       try {
         await probe(credentials, adapter, systemClock, signal);
       } catch (error) {
@@ -2529,6 +2532,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       const target = verified ? role.target : null;
       if (target) {
         if (!host.agent || !await host.agent.receiptsSupported()) throw new UserFacingError("PASEO_UNAVAILABLE");
+        signal.throwIfAborted();
         const snapshot = await host.agent.snapshot(target.agentId, signal);
         if (!snapshot || snapshot.archived) throw new UserFacingError("AGENT_GONE");
       }
