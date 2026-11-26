@@ -112,13 +112,17 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
 }
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {
-  const { larks, hosts } = await fixture(t);
+  const { larks, hosts, persisted } = await fixture(t);
   for (const [id, options] of [
     ["none", {}], ["all", { mentions: [mention("all", "@_all")] }],
     ["bot", { senderType: "app", mentions: [mention(ids[0], "@_t")] }],
     ["other-owner", { sender: "other", mentions: [mention(ids[0], "@_t")] }],
   ]) {
     for (const i of [0, 1]) await larks[i].emit(event(i, id, options));
+  }
+  for (const i of [0, 1]) {
+    assert.deepEqual((await persisted(i)).jobs.map(job => job.id), [],
+      "unmentioned, all-mention, bot-sent and unauthorized messages never create jobs");
   }
   const self = mention(ids[0], "@_t");
   const both = [self, mention(ids[1], "@_t2")];
@@ -130,6 +134,11 @@ test("M2b-01 group mention requires this bot ID and its authorized user", async 
   assert.deepEqual(hosts.map(host => host.sends.length), [2, 1]);
   assert.ok(hosts[0].sends.every(send => !send.text.includes("@_t")));
   assert.deepEqual(larks.map(lark => lark.sent.map(reply => reply.chatId)), [["group", "group"], ["group"]]);
+  const replyUuids = larks.map(lark => lark.sent.map(reply => reply.uuid)
+    .filter(uuid => uuid === "single:0" || uuid === "double:0"));
+  assert.deepEqual(replyUuids, [["single:0", "double:0"], ["double:0"]]);
+  const jobs = await Promise.all([0, 1].map(async i => (await persisted(i)).jobs.map(({ id, ownerOpenId }) => [id, ownerOpenId])));
+  assert.deepEqual(jobs, [[["single", "owner0"], ["double", "owner0"]], [["double", "owner1"]]]);
 });
 
 test("M2b-02 unknown bot ID closes the group route but keeps private chat", async t => {
