@@ -247,6 +247,42 @@ export class ManagementService {
   private async authorize(context: ManagementContext) {
     if (!context.privateChat || !await this.options.runtime.authorize(context)) throw new Error("Unauthorized management request");
   }
+  async listLocal() {
+    let catalog = this.options.catalog.get();
+    if (Object.values(catalog.apps).some(role => !role.managementRevision)) {
+      catalog = await this.options.catalog.update(draft => {
+        for (const role of Object.values(draft.apps)) role.managementRevision ??= revision();
+      });
+    }
+    const roles = Object.values(catalog.apps).sort((a, b) => a.appId.localeCompare(b.appId));
+    if (roles.length > 500) throw new Error("Too many bots for status list");
+    return Promise.all(roles.map(async role => {
+      const status = await this.options.runtime.status(role.appId);
+      const tasks = (await this.options.runtime.inFlightTasks(role.appId)).sort();
+      return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
+        profile: await this.options.runtime.profileName(role.target?.profileId), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role),
+        inFlightCount: tasks.length, inFlightGeneration: fingerprint(tasks) };
+    }));
+  }
+  async disableLocal(appId: string, generation: string, inFlightGeneration: string) {
+    return this.chain.run(async () => {
+      this.assertIdle(appId);
+      await this.options.runtime.withQuiesced(appId, async () => {
+        const role = this.options.catalog.get().apps[appId];
+        if (!role || !role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
+        const tasks = (await this.options.runtime.inFlightTasks(appId)).sort();
+        if (fingerprint(tasks) !== inFlightGeneration) throw new Error("In-flight work changed; new confirmation required");
+        await this.options.runtime.stopInFlight(appId, tasks);
+        await this.options.runtime.stop(appId);
+        await this.options.catalog.update(draft => {
+          const current = draft.apps[appId];
+          if (!current || roleGeneration(current) !== generation) throw new Error("Stale application");
+          current.enabled = false;
+          current.managementRevision = revision();
+        });
+      });
+    });
+  }
   private page(context: ManagementContext, version: string, offset: number): string {
     const now = Date.now();
     for (const [key, value] of this.pages) if (value.expires <= now) this.pages.delete(key);

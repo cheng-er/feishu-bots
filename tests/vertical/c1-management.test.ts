@@ -341,3 +341,18 @@ test("C4-04 确认后出现新任务则旧确认永久失效，不断连", async
   await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirmation' }, op.token), /cancelled/);
   assert.equal(stopped, false); assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
 });
+
+test("C4-05 本机列表和停用同一目录并核对代次和任务快照", async t => {
+  const f = await fixture(t, 2); const calls: string[] = [];
+  f.runtime.inFlightTasks = async id => id === 'cli_0' ? ['j1', 'j2'] : [];
+  f.runtime.stopInFlight = async (id, jobs) => { calls.push(`tasks:${id}:${jobs.length}`); };
+  f.runtime.stop = async id => { calls.push(`stop:${id}`); };
+  const rows = await f.service.listLocal();
+  const row = rows.find(x => x.appId === 'cli_0')!;
+  assert.equal(row.inFlightCount, 2);
+  await assert.rejects(f.service.disableLocal('cli_0', 'stale', row.inFlightGeneration));
+  await f.service.disableLocal('cli_0', row.generation, row.inFlightGeneration);
+  assert.deepEqual(calls, ['tasks:cli_0:2', 'stop:cli_0']);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+  assert.equal(f.catalog.get().apps.cli_1!.enabled, true);
+});
