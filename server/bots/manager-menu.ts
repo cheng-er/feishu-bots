@@ -55,6 +55,7 @@ export function createManagerMenu(ports: Ports) {
     }
     const formId = randomId();
     if (forms.has(formId)) throw new Error("Duplicate form identity");
+    if (!authorized(event.operatorOpenId, verifiedAt)) return;
     const delivery = await ports.send(event.operatorOpenId, setupFormCard({ locale: ports.locale, formId, snapshot }));
     if (!delivery.messageId || !delivery.chatId || !authorized(event.operatorOpenId, verifiedAt)) throw new Error("Form delivery unavailable");
     forms.set(formId, { owner: event.operatorOpenId, verifiedAt, ...delivery, snapshot, expiresAt: now() + 30 * 60_000, operationId: randomId() });

@@ -134,6 +134,7 @@ export function createRuntime(deps: Dependencies) {
   let channel: FeishuChannel | undefined;
   let setupService: Awaited<ReturnType<typeof createSetupService>> | undefined;
   let setupAbort: AbortController | undefined;
+  let setupState: "disabled" | "ready" | "needs_reconciliation" = "disabled";
   const setupStorage = new Map<string, ReturnType<typeof assembleStorage>>();
   let channelAppId: string | undefined;
   let port: Port | undefined;
@@ -1795,20 +1796,30 @@ export function createRuntime(deps: Dependencies) {
       const operations = operationsForLegacy(store);
       if (operations && deps.managementAvailable?.()) {
         setupAbort = new AbortController();
-        const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), setupAbort.signal);
-        setupService = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
-          identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
-          config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
-            directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
-          send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
-          update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
-          registerApp,
-          secrets: appId => {
-            let app = setupStorage.get(appId);
-            if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
-            return app.secrets;
-          },
-        });
+        try {
+          const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), setupAbort.signal);
+          setupService = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
+            identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
+            config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
+              directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
+            send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
+            update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
+            registerApp,
+            secrets: appId => {
+              let app = setupStorage.get(appId);
+              if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
+              return app.secrets;
+            },
+          });
+          setupState = "ready";
+        } catch (error) {
+          setupAbort.abort();
+          setupAbort = undefined;
+          setupState = "needs_reconciliation";
+          const rawCode = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "";
+          const errorCode = /^[A-Z0-9_]{1,40}$/.test(rawCode) ? rawCode : "UNKNOWN";
+          logDiagnostic("INTERNAL", { operation: "bot.setupRecovery", errorCode });
+        }
       }
       let ready = false;
       function connectionChanged(next: ConnectionState) {
@@ -2002,6 +2013,7 @@ export function createRuntime(deps: Dependencies) {
     setupAbort?.abort();
     const setupStopping = setupService?.stop();
     setupService = undefined;
+    setupState = "disabled";
     const closed = channel?.stop();
     if (storage) void closed?.catch(() => {});
     const unsubscribed = prefs.stop();
@@ -2240,7 +2252,7 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return {
-    status, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    status, setupStatus: () => setupState, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
