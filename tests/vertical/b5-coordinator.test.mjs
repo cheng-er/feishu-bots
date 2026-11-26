@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -69,4 +69,28 @@ test("B5-08 pending operation never starts a catalog role that already has a dis
   await coordinator.start();
   assert.equal(coordinator.status(app)?.repair, "identity");
   assert.equal(fake.started, 0);
+});
+
+for (const fail of [false, true]) test(`B5-stop pending provisioning ${fail ? "rejects" : "succeeds"} after disposal starts`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "b5-stop-"));
+  const legacyStorage = assembleStorage(root), roleStorage = assembleStorage(root, app);
+  await legacyStorage.state.load();
+  await legacyStorage.state.update(s => { s.f6AppId = manager; s.verifiedFeishuIdentity = { appId: manager, openId: "manager", verifiedAt }; });
+  await roleStorage.secrets.write({ appId: app, appSecret: "fixture-secret" });
+  await legacyStorage.close(); await roleStorage.close();
+  const ops = new BotOperationsStore({ root }); await ops.load();
+  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", profileId: "p", profileFingerprint: "fp", cwd: root, appId: app, creatorOpenId: "creator" }; }); await ops.close();
+  let enteredResolve, releaseResolve;
+  const entered = new Promise(resolve => { enteredResolve = resolve; });
+  const gate = new Promise(resolve => { releaseResolve = resolve; });
+  const fake = new FakeLark(), sent = [];
+  const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }), takeProvisionStorage: () => undefined, sendProvisionChallenge: async (_op, text) => sent.push(text) };
+  const coordinator = createBotCoordinator({ root, home: root, feishuForApp: async () => { enteredResolve(); await gate; if (fail) throw new Error("late failure"); return fake.deps; }, connectRole: async () => ({ connected: () => true, close: async () => {} }), claimApplication: async () => async () => {} }, () => legacy);
+  t.after(async () => { releaseResolve(); await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
+  const start = coordinator.start();
+  await entered;
+  const stop = coordinator.dispose();
+  releaseResolve();
+  await Promise.all([start, stop]);
+  assert.equal(sent.length, 0, "stopped coordinator must not send after pending startup completes");
 });

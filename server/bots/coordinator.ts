@@ -131,10 +131,12 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (!role) {
           const appId = op.appId;
           await catalog.update(draft => {
+            if (disposed) return;
             if (Object.keys(draft.apps).some(id => id.toLowerCase() === appId.toLowerCase())) throw new Error("Provision app conflicts with catalog");
             draft.apps[appId] = { appId, name: op.name, description: op.description, origin: "register", enabled: true,
               managedBy: { appId: op.managerAppId, openId: op.managerOwnerOpenId }, target: null };
           });
+          if (disposed) return;
           role = catalog.get().apps[appId];
         }
         if (role.origin !== "register" || role.target || role.managedBy.appId !== op.managerAppId ||
@@ -150,8 +152,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           send: (_owner, text) => legacy.sendProvisionChallenge(op.id, text) }));
         if (!role.enabled) continue;
         await app.actions.run(() => app!.connection.start());
+        if (disposed) return;
         if (app.connection.status().connection !== "ready") continue;
         if (op.agentOwnerOpenId) await verifiers.get(op.appId)!.recover(op.id);
+        if (disposed) return;
         const saved = app.storage.state.get();
         if (saved.verifiedFeishuIdentity) {
           if (saved.verifiedFeishuIdentity.appId !== op.appId || saved.verifiedFeishuIdentity.openId !== op.agentOwnerOpenId) throw new Error("Provision owner requires reconciliation");
@@ -208,7 +212,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (provisioningTimer) clearInterval(provisioningTimer);
     return disposal ??= (async () => {
       await preparation?.catch(() => {});
+      const stoppingRoles = [...roles.values()].map(app => app.connection.stop());
       await provisioning.drain();
+      await Promise.all(stoppingRoles);
       await Promise.all([legacy.dispose(), ...[...roles.values()].map(async app => {
         await app.connection.stop();
         await app.actions.drain();
