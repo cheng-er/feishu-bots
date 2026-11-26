@@ -1,0 +1,75 @@
+﻿import { z } from "zod";
+import { AppIdSchema } from "../../shared/state.ts";
+import { WriteChain } from "./chain.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { ensureDir } from "./paths.ts";
+import { join } from "node:path";
+
+const id = z.string().min(1).max(128);
+const time = z.string().min(1).max(40);
+export const BotSetupOperationSchema = z.object({
+  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, formMessageId: id,
+  confirmationMessageId: id.optional(),
+  phase: z.enum(["starting", "awaiting_confirmation", "needs_reconciliation", "saving_credentials",
+    "verifying_owner", "creating_agent", "connecting", "sending_welcome", "updating_confirmation",
+    "complete", "cancelled", "expired"]),
+  name: z.string().min(1).max(200), description: z.string().max(4000),
+  profileId: id, profileFingerprint: z.string().min(1).max(512), cwd: z.string().min(1).max(4096),
+  expiresAt: time.optional(), appId: AppIdSchema.optional(), plannedAgentId: id.optional(),
+  welcomeUuid: id.optional(), welcomeMessageId: id.optional(), errorCode: z.string().min(1).max(128).optional(),
+}).strict();
+export const BotOperationsSchema = z.object({
+  version: z.literal(1), operations: z.record(id, BotSetupOperationSchema),
+}).strict().superRefine((state, ctx) => {
+  for (const [key, operation] of Object.entries(state.operations)) {
+    if (key !== operation.id) ctx.addIssue({ code: "custom", message: "Operation ID does not match key", path: ["operations", key] });
+  }
+});
+export type BotSetupOperation = z.infer<typeof BotSetupOperationSchema>;
+export type BotOperations = z.infer<typeof BotOperationsSchema>;
+
+export class BotOperationsStore {
+  private readonly root: string;
+  private readonly path: string;
+  private readonly chain = new WriteChain();
+  private readonly fence: StateWriteFence;
+  private state: BotOperations | null = null;
+  constructor({ root }: { root: string }) {
+    this.root = root;
+    this.path = join(root, "bot-operations.v1.json");
+    this.fence = new StateWriteFence(this.path);
+  }
+  private async reload(): Promise<void> {
+    await this.fence.beforeLoad();
+    this.state = await readJsonStrict(this.path, BotOperationsSchema) ?? { version: 1, operations: {} };
+  }
+  load(): Promise<void> {
+    return this.chain.run(async () => {
+      try { await this.reload(); } catch (error) { this.state = null; throw error; }
+    });
+  }
+  get(): BotOperations {
+    if (!this.state) throw new Error("Bot operations have not been loaded");
+    return structuredClone(this.state);
+  }
+  update(mutator: (draft: BotOperations) => void): Promise<BotOperations> {
+    return this.chain.run(async () => {
+      this.fence.assertOpen();
+      if (!this.state) await this.reload();
+      const draft = this.get();
+      const result: unknown = mutator(draft);
+      if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
+        void Promise.resolve(result).catch(() => {});
+        throw new Error("Bot operation mutators must be synchronous");
+      }
+      const next = BotOperationsSchema.parse(draft);
+      await ensureDir(this.root);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      this.fence.assertOpen();
+      this.state = next;
+      return this.get();
+    });
+  }
+  close(): Promise<void> { return this.fence.close(); }
+  drain(): Promise<void> { return this.chain.drain(); }
+}
