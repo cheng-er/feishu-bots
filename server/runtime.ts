@@ -49,6 +49,7 @@ import { createGroupStatus, groupStatusAuthorization, hasGroupStatusReply, isGro
   matchesGroupStatusScope, rememberGroupStatusReply, type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
+import { createF7AgentTool } from "./f7/agent-tool.ts";
 import { createFollowController } from "./follow/controller.ts";
 import { loadFollowDeclaration } from "./follow/declaration.ts";
 import { nextBindingGeneration, rememberFollowBinding } from "../shared/g-follow.ts";
@@ -3081,6 +3082,7 @@ export type RoleRuntimeDependencies = {
   mediaLocale?: () => Locale;
   statusCards?: boolean;
   cardLimiter?: RateLimiter;
+  cardBudget?: SharedCardBudget;
 };
 
 export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembleStorage>, deps: RoleRuntimeDependencies) {
@@ -3106,6 +3108,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
   let mediaTool: ReturnType<typeof createMediaAgentTool> | undefined;
+  let f7Tool: ReturnType<typeof createF7AgentTool> | undefined;
+
+  function readRoleF7Session(): F7SessionSnapshot {
+    const session = readRoleMediaSession();
+    if (session.kind !== "ready") return session;
+    if (!channel) return { kind: "unavailable" };
+    return { kind: "ready", appId: session.appId, generation: session.generation,
+      source: channel, bindings: session.bindings };
+  }
 
   function readRoleMediaSession(): MediaSessionSnapshot {
     if (signalStopped()) return { kind: "stopped" };
@@ -3186,6 +3197,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         const pending = await loadPendingStops(storage.sidecarRoot);
         checkCurrent();
         mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
+        f7Tool = createF7AgentTool(storage.sidecarRoot, readRoleF7Session, deps.mediaLocale ?? (() => "en"), deps.cardBudget);
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
           pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter);
       }
@@ -3231,6 +3243,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     const stoppingTasks = managementStop?.work.then(() => {}, () => {});
     const stoppingMedia = mediaTool?.stop();
     mediaTool = undefined;
+    f7Tool?.stop();
+    f7Tool = undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -3351,6 +3365,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
+    f7ToolFor: (agentId: string) => readRoleF7Session().kind === "ready" && f7Tool?.approved(agentId) ? f7Tool.tool : undefined,
     start, stop,
     async inFlightTasks() {
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }

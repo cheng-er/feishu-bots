@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -44,7 +44,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {} } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -92,6 +92,15 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         target: { agentId: "agent" + n, ownerOpenId: "owner" + n, boundAt: now, cwd: root } };
     }
     await store.close();
+    if (f7) {
+      const directory = join(root, "apps", appId, "extensions");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "cards.v1.json"), JSON.stringify({ version: 1, cards: [{
+        id: "shared.card", appId: f7 === "wrong-app" && n === 1 ? apps[0] : appId,
+        title: "Fixture", binding: { agentId: n === 1 ? "different-agent" : "agent0", chatId: "group", boundAt: now },
+        sections: [{ key: "summary", label: "Summary", maxItems: 1 }],
+      }] }));
+    }
   }
   await writeFile(join(root, "bots.v2.json"), JSON.stringify({ version: 2,
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
@@ -103,8 +112,13 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       return { ...deps, createClient: (credentials, ...args) => {
         clientApps[n].push(credentials.appId);
         const client = deps.createClient(credentials, ...args);
+        if (f7) client.im.v1.chat.get = async () => ({ code: 0, data: { chat_mode: "group" } });
         const originalCreate = client.im.v1.message.create;
         client.im.v1.message.create = async request => {
+          if (f7 && args[1] === "f7Card") {
+            await originalCreate(request);
+            return { code: 0, data: { message_id: "fixture-card" } };
+          }
           if (request.data.msg_type === "interactive") return originalCreate(request);
           const guards = Object.getOwnPropertySymbols(request.data).map(symbol => request.data[symbol]).filter(value => typeof value === "function");
           if (guards.some(guard => !guard())) throw new Error("guard rejected");
@@ -169,6 +183,28 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
   return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads, outboundUploads, outboundPosts };
 }
+
+test("M5b-02b role F7 uses its own app and refuses the other role", async t => {
+  const { coordinator, larks, clientApps } = await fixture(t, { media: "both", f7: true });
+  await until(() => coordinator.f7ToolsFor("agent0").length === 1);
+  assert.deepEqual(coordinator.f7ToolsFor("agent1"), []);
+  const tool = coordinator.f7ToolsFor("agent0")[0];
+  const input = { cardId: "shared.card", requestId: "10000000-0000-4000-8000-000000000001",
+    sections: [{ key: "summary", items: ["fixture"] }] };
+  const context = id => ({ agent: { id }, signal: new AbortController().signal });
+  const refused = await tool.execute(input, context("agent1"));
+  assert.equal(refused.structuredContent.ok, false);
+  assert.deepEqual(larks.map(lark => lark.sent.length), [0, 0]);
+  const sent = await tool.execute(input, context("agent0"));
+  assert.deepEqual(sent.structuredContent, { ok: true });
+  assert.deepEqual(larks.map(lark => lark.sent.map(message => message.chatId)), [["group"], []]);
+  assert.ok(clientApps[0].every(id => id === apps[0]));
+  assert.ok(clientApps[1].every(id => id === apps[1]));
+  await coordinator.dispose();
+  const late = await tool.execute({ ...input, requestId: "10000000-0000-4000-8000-000000000002" }, context("agent0"));
+  assert.equal(late.structuredContent.ok, false);
+  assert.deepEqual(larks.map(lark => lark.sent.length), [1, 0]);
+});
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {
   const { larks, hosts, persisted } = await fixture(t, { hold: true });

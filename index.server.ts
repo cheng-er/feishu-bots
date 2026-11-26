@@ -56,7 +56,9 @@ export default function contribute(server: PluginServerContext) {
       if (signal.aborted || request.purpose !== "interactive") return;
       const tools = [...request.tools];
       if (request.background === false) {
-        if (f7.approved(request.agentId)) tools.push(f7.tool);
+        const cardTool = selectMediaTool({ purpose: request.purpose, background: false,
+          legacy: f7.approved(request.agentId) ? f7.tool : undefined, roles: bots.f7ToolsFor(request.agentId) });
+        if (cardTool) tools.push(cardTool);
         const transferTool = transfer.current(request.agentId);
         if (transferTool) tools.push(transferTool);
         if (g6.approved(request.agentId)) tools.push(g6.tool);
