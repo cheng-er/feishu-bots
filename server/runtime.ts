@@ -2247,7 +2247,8 @@ function createRoleQueue(
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
   const working = (job: Job) => allowed(job) && !stopIntents.has(job.id) &&
-    store.get().jobs.some(row => row.id === job.id && !row.stoppedAt && !row.supersededBy);
+    store.get().jobs.some(row => row.id === job.id && row.appId === job.appId && row.requestKey === job.requestKey &&
+      row.boundAt === job.boundAt && row.ownerOpenId === job.ownerOpenId && !row.stoppedAt && !row.supersededBy);
   const clock = { ...systemClock, now };
   const texts = () => messages(locale());
   const notices = createNotices(source, clock, () => !signal.aborted, texts);
@@ -2322,7 +2323,8 @@ function createRoleQueue(
     channel: {
       sendCard: (chatId, card, uuid, options) => {
         const job = store.get().jobs.find(row => core.statusCardUuid(row.id) === uuid && row.chatId === chatId);
-        const valid = () => !!job && allowed(job);
+        const valid = () => !!job && allowed(job) && store.get().jobs.some(row => row.id === job.id &&
+          row.appId === job.appId && row.requestKey === job.requestKey && row.boundAt === job.boundAt && row.ownerOpenId === job.ownerOpenId);
         if (!valid()) return Promise.resolve({ kind: "rejected", code: "STOPPED" });
         return source.sendCard(chatId, card, uuid, { ...options, beforePost: valid });
       },
