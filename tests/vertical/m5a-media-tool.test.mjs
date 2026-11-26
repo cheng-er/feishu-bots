@@ -1,6 +1,6 @@
 ﻿import assert from "node:assert/strict";
 import test from "node:test";
-import * as plugin from "../../index.server.ts";
+import * as plugin from "../../server/media/select-tool.ts";
 
 test("M5a-21 background roles receive only their uniquely approved media tool", () => {
   assert.equal(typeof plugin.selectMediaTool, "function");

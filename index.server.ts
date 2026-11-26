@@ -11,17 +11,11 @@ import { createF7AgentTool } from "./server/f7/agent-tool.ts";
 import { createTransferTool } from "./server/transfer/tool.ts";
 import { createNoticeAgentTool } from "./server/notices/tool.ts";
 import { createMediaAgentTool } from "./server/media/agent-tool.ts";
+import { selectMediaTool } from "./server/media/select-tool.ts";
 import { createMediaCapabilities } from "./server/media/capabilities.ts";
 import { createSharedCardBudget } from "./server/extensions/budget.ts";
 import { createGCardsEventConsumer } from "./server/extensions/index.ts";
 import type { GEventConsumption, GEventDelivery } from "./shared/g-events.ts";
-
-export function selectMediaTool<T>(input: { purpose: string; background: boolean | undefined; legacy: T | undefined; roles: readonly T[] }): T | undefined {
-  if (input.purpose !== "interactive") return undefined;
-  if (input.legacy && input.roles.length) return undefined;
-  const candidates = input.background === false && input.legacy ? [input.legacy, ...input.roles] : input.roles;
-  return candidates.length === 1 ? candidates[0] : undefined;
-}
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
