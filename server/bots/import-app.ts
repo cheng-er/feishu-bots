@@ -35,8 +35,9 @@ type Journal = z.infer<typeof journalSchema>;
 export interface ImportAppOptions {
   root: string;
   catalog: BotCatalogStore;
+  /** The coordinator supplies the sole leased SecretStore for each application. */
   secretFor(appId: string): Pick<SecretStore, 'read' | 'write' | 'delete'>;
-  /** Shared with every writer of the compatibility App ID. */
+  /** Shared with every application identity and secret writer; caller holds the coordinator root lease. */
   withIdentityLock<T>(work: () => Promise<T>): Promise<T>;
   legacyAppId(): Promise<string | null>;
   probe(credentials: Credentials): Promise<string>;
@@ -53,8 +54,9 @@ export interface ImportHandoffRuntime {
   restoreExternal(appId: string): Promise<void>;
 }
 export interface ImportVerifier {
-  // Validates app, private sender, challenge and expiry, atomically consuming it;
-  // retry with the same operation and event must return the original result.
+  // Validates app, private sender, challenge and expiry; durably consumes the
+  // challenge and records verifiedFeishuIdentity in this app before returning.
+  // Retry with the same operation and event must return the original result.
   consume(input: { operationId: string; appId: string; event: Record<string, unknown> }): Promise<{ appId: string; ownerOpenId: string } | null>;
 }
 export interface ImportAgent {
@@ -252,7 +254,7 @@ export class ImportAppService {
   }
 
   withdraw(appId: string, runtime: { stopAndConfirm(appId: string): Promise<void> }): Promise<void> {
-    return this.run(async () => {
+    return this.run(() => this.options.withIdentityLock(async () => {
       let journal = this.current();
       const entry = journal.entries[appId];
       if (!entry) throw new Error('Unknown import');
@@ -268,14 +270,14 @@ export class ImportAppService {
       await runtime.stopAndConfirm(appId);
       await this.options.catalog.update(draft => {
         const role = draft.apps[appId];
-        if (role && JSON.stringify(role) !== JSON.stringify(entry.role)) throw new Error('Import changed; reconcile before withdrawal');
+        if (Object.keys(draft.apps).some(id => id !== appId && id.toLowerCase() === appId.toLowerCase()) || (role && JSON.stringify(role) !== JSON.stringify(entry.role))) throw new Error('Import changed; reconcile before withdrawal');
         delete draft.apps[appId];
       });
       await this.options.secretFor(appId).delete();
       journal = this.current();
       journal.entries[appId].phase = 'withdrawn';
       await this.save(journal);
-    });
+    }));
   }
   probeDraft(appId: string): Promise<string> {
     return this.run(async () => {

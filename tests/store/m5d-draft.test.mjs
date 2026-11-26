@@ -123,3 +123,32 @@ test('M5d-16 closing drains accepted work and rejects later mutations', async t 
   await late;
   assert.equal(catalog.get().apps.cli_late, undefined);
 });
+
+test('M5d-18 publication rechecks duplicate after probe when another writer wins', async t => {
+  const { service, catalog } = await fixture(t);
+  const update = catalog.update.bind(catalog);
+  let injected = false;
+  catalog.update = async fn => {
+    if (!injected) {
+      injected = true;
+      await update(draft => { draft.apps.cli_import = { appId: 'cli_import', name: 'other', description: '', origin: 'register', managedBy: input.managedBy, enabled: false, target: null }; });
+    }
+    return update(fn);
+  };
+  await assert.rejects(service.createDraft(input), /Duplicate/);
+  assert.equal(catalog.get().apps.cli_import.name, 'other');
+  assert.equal(Object.keys(catalog.get().apps).length, 1);
+});
+
+test('M5d-19 withdrawal refuses case alias acquired by another record', async t => {
+  const { service, catalog, secretFor } = await fixture(t);
+  await service.createDraft(input);
+  await assert.rejects(service.withdraw(creds.appId, { stopAndConfirm: async () => {
+    await catalog.update(draft => {
+      delete draft.apps.cli_Import;
+      draft.apps.cli_import = { appId: 'cli_import', name: 'other', description: '', origin: 'register', managedBy: input.managedBy, enabled: false, target: null };
+    });
+  } }), /changed|duplicate/i);
+  assert.equal(catalog.get().apps.cli_import.name, 'other');
+  assert.deepEqual(await secretFor(creds.appId).read(), creds);
+});

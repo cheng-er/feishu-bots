@@ -27,10 +27,10 @@ async function fixture(t) {
     restoreExternal: async () => { calls.push('external-restored'); },
     activate: async () => { calls.push('active'); },
   };
-  const verifier = { consume: async ({ event }) => event.valid ? { appId, ownerOpenId: 'new-app-owner' } : null };
+  const verifier = { consume: async ({ event }) => event.valid && event.private === true && !event.expired ? { appId, ownerOpenId: 'new-app-owner' } : null };
   const agent = { ensure: async ({ ownerOpenId }) => ({ agentId: 'agent-1', cwd: '/agent', ownerOpenId, boundAt: '2026-11-26T00:00:00Z' }) };
   const ownership = { assignRole: async (id, target, expected) => catalog.update(draft => { assert.deepEqual(draft.apps[id], expected); draft.apps[id].target = target; }) };
-  return { service, catalog, appId, calls, runtime, verifier, agent, ownership, root };
+  return { service, catalog, appId, calls, runtime, verifier, agent, ownership, root, secretFor };
 }
 
 test('M5d-09 handoff refuses unknown old connection and starts verification only after confirmed stop', async t => {
@@ -48,14 +48,16 @@ test('M5d-10 wrong app and expired challenges do not bind or activate; verified 
   const { service, appId, calls, runtime, verifier, agent, ownership, catalog } = await fixture(t);
   await service.beginHandoff(appId, runtime);
   const dependencies = { runtime, verifier, agent, ownership };
-  await assert.rejects(service.completeHandoff(appId, { appId: 'cli_wrong', valid: true }, dependencies));
-  await assert.rejects(service.completeHandoff(appId, { appId, valid: false }, dependencies));
+  await assert.rejects(service.completeHandoff(appId, { appId: 'cli_wrong', valid: true, private: true }, dependencies));
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, expired: true, private: true }, dependencies));
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, private: false }, dependencies));
   assert.equal(catalog.get().apps[appId].target, null);
   assert.ok(!calls.includes('active'));
-  await service.completeHandoff(appId, { appId, valid: true }, dependencies);
+  await service.completeHandoff(appId, { appId, valid: true, private: true }, dependencies);
   assert.equal(catalog.get().apps[appId].target.ownerOpenId, 'new-app-owner');
   assert.equal(catalog.get().apps[appId].target.agentId, 'agent-1');
   assert.equal(catalog.get().apps[appId].enabled, true);
+  await service.completeHandoff(appId, { appId, valid: true, private: true }, dependencies);
   assert.equal(calls.filter(x => x === 'active').length, 1);
 });
 
@@ -77,9 +79,9 @@ test('M5d-12 failed activation retries without recreating target and rollback re
   const wrappedAgent = { ensure: async arg => { agentCalls++; return agent.ensure(arg); } };
   const flaky = { ...runtime, activate: async () => { activateCalls++; if (activateCalls === 1) throw new Error('activation uncertain'); } };
   const deps = { runtime: flaky, verifier, agent: wrappedAgent, ownership };
-  await assert.rejects(service.completeHandoff(appId, { appId, valid: true }, deps), /activation uncertain/);
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, private: true }, deps), /activation uncertain/);
   assert.equal(catalog.get().apps[appId].target.agentId, 'agent-1');
-  await service.completeHandoff(appId, { appId, valid: true }, deps);
+  await service.completeHandoff(appId, { appId, valid: true, private: true }, deps);
   assert.equal(agentCalls, 1);
   assert.equal(activateCalls, 2);
   let restoreCalls = 0;
@@ -115,12 +117,25 @@ test('M5d-15 connection policy fails closed during draft, verification, uncertai
   await service.beginHandoff(appId, runtime);
   assert.equal(service.connectionPolicy(appId), 'verification-only');
   const deps = { runtime: { ...runtime, activate: async () => { throw new Error('uncertain'); } }, verifier, agent, ownership };
-  await assert.rejects(service.completeHandoff(appId, { appId, valid: true }, deps), /uncertain/);
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, private: true }, deps), /uncertain/);
   assert.equal(service.connectionPolicy(appId), 'blocked');
-  await service.completeHandoff(appId, { appId, valid: true }, { ...deps, runtime });
+  await service.completeHandoff(appId, { appId, valid: true, private: true }, { ...deps, runtime });
   assert.equal(service.connectionPolicy(appId), 'active');
   await assert.rejects(service.rollback(appId, { ...runtime, stopAndConfirm: async () => { throw new Error('uncertain'); } }), /uncertain/);
   assert.equal(service.connectionPolicy(appId), 'blocked');
   await service.rollback(appId, runtime);
   assert.equal(service.connectionPolicy(appId), 'blocked');
+});
+
+test('M5d-17 rollback ledger and blocked state survive reopening', async t => {
+  const { service, catalog, appId, runtime, root, secretFor } = await fixture(t);
+  await service.beginHandoff(appId, runtime);
+  await service.rollback(appId, runtime);
+  await service.close();
+  const reopened = new ImportAppService({ root, catalog, secretFor, withIdentityLock: async work => work(), legacyAppId: async () => null, probe: async () => 'bot' });
+  await reopened.load();
+  try {
+    assert.deepEqual(reopened.unconfirmed(appId), [{ eventId: 'event-1', observedAt: '2026-11-26T00:00:00Z' }]);
+    assert.equal(reopened.connectionPolicy(appId), 'blocked');
+  } finally { await reopened.close(); }
 });
