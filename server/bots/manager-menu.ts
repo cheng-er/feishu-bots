@@ -7,6 +7,13 @@ import { logDiagnostic } from "../diag/log.ts";
 import type { BotOperationsStore } from "../store/bot-operations.ts";
 import { acceptProvision, prepareProvision } from "./provision.ts";
 import { setupFormCard } from "./setup-cards.ts";
+import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
+import type { RegisterApp } from "../channel/feishu/register-app.ts";
+
+export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, signal: AbortSignal): RegisterApp {
+  return options => sdk.registerApp({ ...options, signal,
+    addons: { events: { items: { tenant: ["im.message.receive_v1"] } }, callbacks: { items: ["card.action.trigger"] } } });
+}
 
 type Ports = {
   appId: string; locale: Locale; store: BotOperationsStore;
