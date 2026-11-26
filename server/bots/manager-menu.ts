@@ -8,7 +8,7 @@ import type { BotOperationsStore } from "../store/bot-operations.ts";
 import { acceptProvision, prepareProvision } from "./provision.ts";
 import { setupFormCard } from "./setup-cards.ts";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
-import type { RegisterApp } from "../channel/feishu/register-app.ts";
+import { ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
 
 export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, signal: AbortSignal): RegisterApp {
   return options => sdk.registerApp({ ...options, signal,
@@ -90,4 +90,51 @@ export function createManagerMenu(ports: Ports) {
     try { return await work; } finally { pending.delete(formId); }
   }
   return { menu, action };
+}
+
+type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
+  registerApp: RegisterApp;
+  secrets: RegistrationPorts["secrets"];
+  update(messageId: string, card: object): Promise<void>;
+};
+
+export async function createSetupService(ports: SetupServicePorts) {
+  let stopped = false;
+  const tasks = new Set<Promise<unknown>>();
+  const track = <T>(promise: Promise<T>): Promise<T> => {
+    tasks.add(promise);
+    void promise.then(() => tasks.delete(promise), () => tasks.delete(promise));
+    return promise;
+  };
+  const registration = new ProvisionRegistration({ store: ports.store, locale: ports.locale,
+    registerApp: ports.registerApp, secrets: ports.secrets,
+    cards: { send: async (owner, card) => {
+      const operation = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && op.phase === "awaiting_confirmation");
+      if (!operation?.formChatId || stopped) throw new Error("Confirmation source unavailable");
+      const result = await ports.send(owner, card);
+      if (result.chatId !== operation.formChatId) throw new Error("Confirmation chat changed");
+      return result.messageId;
+    }, update: ports.update } });
+  const manager = createManagerMenu({ ...ports,
+    start: id => stopped ? Promise.reject(new Error("Setup stopped")) : track(registration.start(id)),
+    cancel: input => track(registration.cancel(input)),
+  });
+  for (const op of Object.values(ports.store.get().operations)) {
+    if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials")) await registration.recover(op.id);
+  }
+  const timer = setInterval(() => {
+    if (stopped) return;
+    for (const op of Object.values(ports.store.get().operations)) {
+      if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
+          !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
+        void track(registration.expire(op.id)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireRegistration" }));
+      }
+    }
+  }, 5000);
+  timer.unref();
+  return {
+    menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(manager.menu(event)),
+    action: (action: CardAction) => stopped ? Promise.resolve({}) : track(manager.action(action)),
+    async stop() { stopped = true; clearInterval(timer); while (tasks.size) await Promise.allSettled([...tasks]); },
+  };
 }
