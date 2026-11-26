@@ -2858,6 +2858,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let verified = false;
   let stopping: Promise<void> | undefined;
   let stopWait: Promise<void> | undefined;
+  let cleanupFailure: unknown;
+  let cleanupFailed = false;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2973,6 +2975,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
   function start(): Promise<void> {
     if (stopping) return stopping.then(start);
+    if (cleanupFailed) return Promise.reject(cleanupFailure);
     if (connecting && state !== "failed" && state !== "not_configured") return connecting;
     if (connecting) return stop().then(start);
     state = "connecting";
@@ -2992,7 +2995,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       connecting = undefined;
       state = "stopped";
       code = null;
-    })().finally(() => { stopping = undefined; stopWait = undefined; });
+    })().then(() => { cleanupFailed = false; cleanupFailure = undefined; }, error => {
+      cleanupFailed = true;
+      cleanupFailure = error;
+      throw error;
+    }).finally(() => { stopping = undefined; stopWait = undefined; });
     const cleanup = stopping;
     // Keep the application lease until every old operation has actually closed.
     // A timed-out stop can return to the host, but a restart waits for cleanup.
