@@ -20,7 +20,7 @@ export type MediaApproval = {
 };
 
 export interface MediaCapabilitySource {
-  load(): Promise<void>;
+  load(current?: () => boolean): Promise<void>;
   snapshot(): GCapabilitiesLoadResult;
   approve(binding: Binding, appId: string, capability: MediaCapability): MediaApproval | null;
 }
@@ -73,9 +73,10 @@ export function createMediaCapabilities(root: string): MediaCapabilitySource {
   let current: GCapabilitiesLoadResult = { status: "disabled" };
   let loaded = false;
   return {
-    async load() {
+    async load(isCurrent = () => true) {
       if (loaded) return;
       const raw = await readDeclaration(root);
+      if (loaded || !isCurrent()) return;
       if (raw === "invalid") {
         current = { status: "invalid", diagnostic: { operation: "load-capabilities", code: "G_CONFIG_INVALID" } };
         logDiagnostic("G_CONFIG_INVALID", { operation: "load-capabilities" });

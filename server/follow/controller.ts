@@ -24,6 +24,7 @@ import {
 import type { GCapabilitiesV1 } from "../../shared/g-common.ts";
 import { ROLE_FOLLOW_SUMMARY_MAX_ATTEMPTS } from "../../shared/state.ts";
 import type { Approval, Binding, Job, PluginState, RoleFollowSummary } from "../../shared/state.ts";
+import { UserFacingError } from "../core/errors.ts";
 import { authorizeBindingStatus } from "../pairing/status-authorization.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
@@ -265,17 +266,20 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }, Math.min(delay, 60_000));
   }
 
-  async function doFlush(force = false): Promise<Set<string>> {
+  async function doFlush(force: boolean, session: FollowSession): Promise<Set<string>> {
     const sent = new Set<string>();
     const activeStore = store();
     const now = deps.clock.now();
-    const session = deps.session();
-    if (!session || sessionFailure(session)) return sent;
+    const currentSession = () => !sessionFailure(session) && store() === activeStore;
+    const update = (mutate: Parameters<FollowStore["update"]>[0]) => activeStore.update(draft => {
+      if (!currentSession()) throw new UserFacingError("STOPPED");
+      mutate(draft);
+    });
     // A persisted "sending" means the POST may have been confirmed before the
     // process stopped. Reconcile it as uncertain and never resend the same UUID.
     const recovering = (roleFollowOf(activeStore.get()).summaries ?? []).filter(entry => entry.status === "sending");
     if (recovering.length > 0) {
-      await activeStore.update(draft => {
+      await update(draft => {
         const rf = roleFollowOf(draft);
         draft.roleFollow = {
           ...rf,
@@ -284,24 +288,26 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         };
       });
     }
+    if (!currentSession()) return sent;
     const due = (roleFollowOf(activeStore.get()).summaries ?? []).filter(entry =>
       entry.status === "pending" && (force || Date.parse(entry.nextAt) <= Date.parse(now)));
     for (const summary of due) {
-      if (sessionFailure(session)) break;
+      if (!currentSession()) return sent;
       const current = (roleFollowOf(activeStore.get()).summaries ?? []).find(entry => entry.key === summary.key);
       if (!current || current.status !== "pending") continue;
       const binding = bindingFor(activeStore.get(), current.chatId);
       if (current.appId !== session.appId || !binding || !authorizationMatches(current, binding)) {
-        await activeStore.update(draft => {
+        await update(draft => {
           const rf = roleFollowOf(draft);
           draft.roleFollow = { ...rf, summaries: (rf.summaries ?? []).filter(entry => entry.key !== current.key) };
         });
+        if (!currentSession()) return sent;
         logDiagnostic("G_NOT_AUTHORIZED", { operation: "follow.summary" });
         continue;
       }
       let claimed = false;
       let exhausted = false;
-      await activeStore.update(draft => {
+      await update(draft => {
         const rf = roleFollowOf(draft);
         const summaries = [...(rf.summaries ?? [])];
         const index = summaries.findIndex(entry => entry.key === current.key && entry.status === "pending");
@@ -313,14 +319,14 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
           : { ...row, status: "sending", attempts: row.attempts + 1, nextAt: now };
         draft.roleFollow = { ...rf, summaries };
       });
+      if (!currentSession()) return sent;
       if (exhausted) logDiagnostic("FEISHU_RATE_LIMIT", { operation: "follow.summary", reason: "attempt_limit" });
       if (!claimed) continue;
-      if (sessionFailure(session) || store() !== activeStore) break;
       const result = await deliver(current);
-      if (sessionFailure(session)) break;
+      if (!currentSession()) return sent;
       if (result === "sent") sent.add(current.key);
       let retryAt: string | undefined;
-      await activeStore.update(draft => {
+      await update(draft => {
         const rf = roleFollowOf(draft);
         const summaries = [...(rf.summaries ?? [])];
         const index = summaries.findIndex(entry => entry.key === current.key);
@@ -341,6 +347,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
         }
         draft.roleFollow = { ...rf, summaries };
       });
+      if (!currentSession()) return sent;
       if (exhausted) logDiagnostic("FEISHU_RATE_LIMIT", { operation: "follow.summary", reason: "attempt_limit" });
       if (retryAt) scheduleSummaryWake(retryAt);
     }
@@ -352,12 +359,21 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
   }
 
   function flush(force = false): Promise<Set<string>> {
-    if (!flushing) flushing = doFlush(force).finally(() => { flushing = undefined; });
-    return flushing;
+    const session = deps.session();
+    if (!session || sessionFailure(session)) return Promise.resolve(new Set());
+    if (flushing) return flushing;
+    const run = doFlush(force, session).catch(error => {
+      if (sessionFailure(session)) return new Set<string>();
+      throw error;
+    }).finally(() => {
+      if (flushing === run) flushing = undefined;
+    });
+    return flushing = run;
   }
 
   function stop() {
     clearSummaryTimer();
+    flushing = undefined;
   }
 
   function declaration(): GCapabilitiesV1 | null {

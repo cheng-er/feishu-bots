@@ -190,7 +190,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
     stopAbort = new AbortController();
   }
 
-  async function onSessionStart(token: number, store: StateStore, rawAppId: string | null): Promise<void> {
+  async function onSessionStart(token: number, store: StateStore, rawAppId: string | null, current: () => boolean): Promise<void> {
     const targetAppId = normalizeF6AppId(rawAppId);
     currentStore = store;
     currentAppId = targetAppId;
@@ -198,8 +198,8 @@ export function createF6Controller(deps: F6ControllerDeps) {
     synced = false;
     pendingResume = null;
 
-    const resumeOp = await recoverStoreOnStart(store, targetAppId, deps.clock.now());
-    if (deps.generation() !== token) return;
+    const resumeOp = await recoverStoreOnStart(store, targetAppId, deps.clock.now(), current);
+    if (!current()) return;
     synced = true;
     if (resumeOp) pendingResume = { generation: token, op: resumeOp };
   }

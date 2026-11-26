@@ -250,7 +250,7 @@ export class MediaFileStore {
     return (await this.cleanupDetailed(now)).removed;
   }
 
-  async cleanupDetailed(now: string): Promise<{ removed: number; remaining: number }> {
+  async cleanupDetailed(now: string, current = () => true): Promise<{ removed: number; remaining: number }> {
     const nowMs = Date.parse(now);
     if (!Number.isFinite(nowMs)) throw new Error("INVALID_TIME");
     let removed = 0;
@@ -265,6 +265,7 @@ export class MediaFileStore {
       throw error;
     }
     for (const directory of directories) {
+      if (!current()) break;
       let names: string[];
       try {
         names = await readdir(directory);
@@ -273,6 +274,7 @@ export class MediaFileStore {
       }
       let remaining = 0;
       for (const name of names) {
+        if (!current()) break;
         const path = join(directory, name);
         let entry;
         try {
@@ -289,20 +291,21 @@ export class MediaFileStore {
         const staleTemp = name.endsWith(".tmp") && age > TEMP_MAX_AGE_MS;
         const expired = age >= 7 * 24 * 60 * 60 * 1000;
         if (staleTemp || expired) {
+          if (!current()) break;
           try {
             await this.io.rm(path, { force: true });
             removed++;
           } catch {
             remaining++;
             remainingFiles++;
-            logDiagnostic("INTERNAL", { operation: "media.cleanup.file" });
+            if (current()) logDiagnostic("INTERNAL", { operation: "media.cleanup.file" });
           }
         } else {
           remaining++;
           remainingFiles++;
         }
       }
-      if (remaining === 0) await this.io.rm(directory, { recursive: false, force: true }).catch(() => {});
+      if (remaining === 0 && current()) await this.io.rm(directory, { recursive: false, force: true }).catch(() => {});
     }
     return { removed, remaining: remainingFiles };
   }

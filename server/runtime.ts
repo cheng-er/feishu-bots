@@ -211,11 +211,11 @@ export function createRuntime(deps: Dependencies) {
   }
 
   // Finish revoking before opening intake. A crash before marker removal safely repeats the revocation.
-  async function syncStatusApp(appId: string, token: number) {
-    const current = store;
+  async function syncStatusApp(appId: string, current: () => boolean) {
+    const activeStore = store;
     const pending = await hasPendingStatusRevocation(deps.root);
-    if (generation !== token) return;
-    const state = current.get();
+    if (!current()) return;
+    const state = activeStore.get();
     const anchor = state.groupStatusAppAnchor ?? null;
     const legacyClear = state.groupStatusAppCleared ?? false;
     const revoke = pending || legacyClear || (anchor !== null && anchor !== appId);
@@ -223,11 +223,14 @@ export function createRuntime(deps: Dependencies) {
     const hasHistory = state.bindings.length > 0 || anchor !== null || legacyClear ||
       (state.groupStatusApp ?? null) !== null || (state.groupStatusRevoked ?? []).length > 0;
     if (hasHistory && (revoke || legacy)) {
-      await current.update(draft => reconcileBindingStatus(draft, appId, revoke));
+      await activeStore.update(draft => {
+        if (!current()) throw new UserFacingError("STOPPED");
+        reconcileBindingStatus(draft, appId, revoke);
+      });
     }
     if (pending) {
       await statusRevocationWrites.run(async () => {
-        if (generation === token) await clearPendingStatusRevocation(deps.root);
+        if (current()) await clearPendingStatusRevocation(deps.root);
       });
     }
   }
@@ -1723,23 +1726,23 @@ export function createRuntime(deps: Dependencies) {
         logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
       }
       try {
-        await deps.mediaCapabilities?.load();
+        await deps.mediaCapabilities?.load(current);
       } catch {
         if (current()) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
       }
       if (!current()) return;
       let mediaRemaining = false;
       try {
-        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now())).remaining > 0;
+        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now(), current)).remaining > 0;
       } catch {
         if (current()) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
       }
       if (!current()) return;
       const cred = await readSecret();
       if (!current()) return;
-      if (cred) await syncStatusApp(cred.appId, token);
+      if (cred) await syncStatusApp(cred.appId, current);
       if (!current()) return;
-      await f6.onSessionStart(token, store, cred?.appId ?? null);
+      await f6.onSessionStart(token, store, cred?.appId ?? null, current);
       if (!current()) return;
       if (!cred) { state = "not_configured"; return; }
       if (deps.claimApplication) {
@@ -1751,7 +1754,7 @@ export function createRuntime(deps: Dependencies) {
       // G5: adopt legacy rows into the current binding generation so effects
       // can always be fenced. Legacy approvals with no generation stay closed.
       await store.update(draft => {
-        if (!current()) return;
+        if (!current()) throw new UserFacingError("STOPPED");
         for (const job of draft.jobs) {
           if (job.boundAt == null) {
             const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
@@ -2129,11 +2132,16 @@ export function createRuntime(deps: Dependencies) {
     clock,
     texts,
     declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
-    session: () => live && accepting && state === "running" && channelAppId ? {
-      appId: channelAppId,
-      generation,
-      check: () => live && accepting && state === "running" && channelAppId !== undefined ? null : "STOPPED",
-    } : null,
+    session: () => {
+      if (!live || !accepting || state !== "running" || !channelAppId) return null;
+      const appId = channelAppId;
+      const token = generation;
+      return {
+        appId, generation: token,
+        check: () => live && accepting && state === "running" && channelAppId === appId && generation === token
+          ? null : "STOPPED",
+      };
+    },
     inspect: async agentId => {
       const active = port;
       if (!active || !live) return null;
@@ -2162,15 +2170,17 @@ export function createRuntime(deps: Dependencies) {
     },
     deliver: async (record, text) => {
       const source = channel;
+      const token = generation;
       if (!live || !accepting || !source || channelAppId !== record.appId) return "rejected";
       if (!follow.isCurrentBinding(record)) return "rejected";
       const card = core.renderReply(text)[0];
       const uuid = core.cardUuid(record.key, 0);
-      const guard = () => live && accepting && channelAppId === record.appId && follow.isCurrentBinding(record);
+      const guard = () => live && accepting && generation === token && channelAppId === record.appId &&
+        follow.isCurrentBinding(record);
       try {
         const wire = await source.sendF7Card(record.chatId, card, uuid, guard);
         if (wire.kind === "cancelled_before_post") return "rejected";
-        if (!live || !accepting || channelAppId !== record.appId) return "unknown";
+        if (!live || !accepting || generation !== token || channelAppId !== record.appId) return "unknown";
         const result = wire.result;
         if (result.kind === "sent") return "sent";
         if (result.kind === "rejected") return "rejected";

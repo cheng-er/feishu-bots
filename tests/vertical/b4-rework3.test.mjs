@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { createBotCoordinator } from "../../server/bots/coordinator.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import { createMediaCapabilities } from "../../server/media/capabilities.ts";
+import { MediaFileStore } from "../../server/store/media-files.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { NoticeStore } from "../../server/store/event-inbox.ts";
+import { StateStore } from "../../server/store/state-store.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
@@ -29,7 +32,7 @@ async function configure(root, appId) {
   } finally { await data.close(); }
 }
 
-async function fixture(t, makeChannel, clock) {
+async function fixture(t, makeChannel, clock, mediaCapabilities) {
   const root = await mkdtemp(join(tmpdir(), "b4-review2-"));
   let coordinator;
   let prepareStorage;
@@ -42,7 +45,7 @@ async function fixture(t, makeChannel, clock) {
   await configure(root, appA);
   await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({ version: 1, directories: [{ key: "w", name: "Work", path: root }] }));
   coordinator = createBotCoordinator({
-    root, home: root, clock,
+    root, home: root, clock, mediaCapabilities: mediaCapabilities?.(root),
     channel: cred => { const c = makeChannel(cred); channels.push(c); return c; },
     connect: async () => new FakePaseo(new FakeClock()),
     claimApplication: async () => async () => {},
@@ -448,5 +451,237 @@ test("B4-RV-14 a recovery mutation queued before shutdown leaves the operation u
   } finally {
     gate.resolve();
     await starting;
+  }
+});
+
+test("B4-RV-15 a late notice load failure preserves the restarted notice store", async t => {
+  const fake = new FakeLark();
+  const { root, coordinator } = await fixture(t, cred => new FeishuChannel(cred, fake.deps));
+  const seed = new NoticeStore({ root });
+  await seed.update(d => { d.events.push({
+    key: "a".repeat(64), status: "settled", startedAt: verifiedAt, expiresAt: "2027-01-01T00:00:00.000Z",
+  }); });
+  await seed.close();
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const load = NoticeStore.prototype.load;
+  let first = true;
+  t.mock.method(NoticeStore.prototype, "load", async function () {
+    if (first) {
+      first = false;
+      entered.resolve();
+      await gate.promise;
+      throw new Error("retired notice load failed");
+    }
+    return load.call(this);
+  });
+  const oldStart = coordinator.start();
+  try {
+    await entered.promise;
+    await coordinator.legacy.stop();
+    await coordinator.legacy.start();
+    assert.equal(coordinator.legacy.status().state, "running");
+    assert.equal(coordinator.legacy.notices.counts().events, 1);
+    gate.resolve();
+    await oldStart;
+    assert.equal(coordinator.legacy.notices.counts().events, 1);
+  } finally {
+    gate.resolve();
+    await oldStart;
+  }
+});
+
+for (const [id, field] of [["16", "groupStatusAppAnchor"], ["17", "f6AppId"]]) {
+  test(`B4-RV-${id} retired startup cannot write queued ${field} recovery`, async t => {
+    const fake = new FakeLark();
+    const { root, coordinator } = await fixture(t, cred => new FeishuChannel(cred, fake.deps));
+    const seed = assembleStorage(root);
+    try {
+      await seed.state.update(d => {
+        d[field] = appB;
+        if (field === "f6AppId") d.verifiedFeishuIdentity.appId = appB;
+      });
+    } finally {
+      await seed.close();
+    }
+    const entered = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    const update = StateStore.prototype.update;
+    t.mock.method(StateStore.prototype, "update", async function (...args) {
+      entered.resolve();
+      await gate.promise;
+      return update.apply(this, args);
+    });
+    const starting = coordinator.start();
+    try {
+      await entered.promise;
+      await coordinator.legacy.stop();
+      gate.resolve();
+      await starting;
+      const state = JSON.parse(await fs.readFile(join(root, "state.json"), "utf8"));
+      assert.equal(state[field], appB);
+      assert.equal(fake.started, 0);
+    } finally {
+      gate.resolve();
+      await starting;
+    }
+  });
+}
+
+test("B4-RV-18 retired notice migration cannot write a queued journal update", async t => {
+  const fake = new FakeLark();
+  const { root, coordinator } = await fixture(t, cred => new FeishuChannel(cred, fake.deps));
+  const seed = new NoticeStore({ root });
+  const key = JSON.stringify(["producer", "destination", "event"]);
+  await seed.update(d => { d.events.push({
+    key, status: "settled", startedAt: verifiedAt, expiresAt: "2027-01-01T00:00:00.000Z",
+  }); });
+  await seed.close();
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const update = NoticeStore.prototype.update;
+  t.mock.method(NoticeStore.prototype, "update", async function (...args) {
+    entered.resolve();
+    await gate.promise;
+    return update.apply(this, args);
+  });
+  const starting = coordinator.start();
+  try {
+    await entered.promise;
+    await coordinator.legacy.stop();
+    gate.resolve();
+    await starting;
+    const journal = JSON.parse(await fs.readFile(join(root, "notices.json"), "utf8"));
+    assert.equal(journal.events[0].key, key);
+  } finally {
+    gate.resolve();
+    await starting;
+  }
+});
+
+test("B4-RV-19 a late media declaration cannot replace the loaded declaration", async t => {
+  const fake = new FakeLark();
+  let capabilities;
+  const { root, coordinator } = await fixture(t, cred => new FeishuChannel(cred, fake.deps), undefined,
+    dir => capabilities = createMediaCapabilities(dir));
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const lstat = fs.lstat;
+  const path = join(await fs.realpath(root), "extensions", "capabilities.v1.json");
+  let paused = false;
+  const mock = t.mock.method(fs, "lstat", async (file, options) => {
+    if (!paused && file === path && options?.bigint) {
+      paused = true;
+      entered.resolve();
+      await gate.promise;
+      throw Object.assign(new Error("File absent during old read"), { code: "ENOENT" });
+    }
+    return lstat(file, options);
+  });
+  syncBuiltinESMExports();
+  const starting = coordinator.start();
+  try {
+    await entered.promise;
+    await coordinator.legacy.stop();
+    await mkdir(join(root, "extensions"));
+    await writeFile(path, JSON.stringify({
+      version: 1, appId: appA, bindings: [], roleSlots: [], capabilities: [], routes: [], producers: [],
+    }));
+    await coordinator.legacy.start();
+    assert.equal(capabilities.snapshot().status, "loaded");
+    gate.resolve();
+    await starting;
+    assert.equal(capabilities.snapshot().status, "loaded");
+  } finally {
+    gate.resolve();
+    await starting;
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("B4-RV-20 retired startup cannot delete media after a delayed stat", async t => {
+  const fake = new FakeLark();
+  const { root, coordinator } = await fixture(t, cred => new FeishuChannel(cred, fake.deps), new FakeClock());
+  const directory = join(new MediaFileStore({ root }).mediaRoot, "binding");
+  const path = join(directory, "expired.txt");
+  await mkdir(directory, { recursive: true });
+  await writeFile(path, "fixture");
+  const expired = new Date("2025-12-01T00:00:00.000Z");
+  await fs.utimes(path, expired, expired);
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const lstat = fs.lstat;
+  const mock = t.mock.method(fs, "lstat", async (file, options) => {
+    const result = await lstat(file, options);
+    if (file === path && options?.bigint) {
+      entered.resolve();
+      await gate.promise;
+    }
+    return result;
+  });
+  syncBuiltinESMExports();
+  const starting = coordinator.start();
+  try {
+    await entered.promise;
+    await coordinator.legacy.stop();
+    gate.resolve();
+    await starting;
+    assert.equal(await fs.readFile(path, "utf8").catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    }), "fixture");
+  } finally {
+    gate.resolve();
+    await starting;
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("B4-RV-21 a late summary send cannot settle the restarted session's recovery", async t => {
+  const fake = new FakeLark();
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  let posts = 0;
+  class HeldSummaryChannel extends FeishuChannel {
+    async sendF7Card() {
+      posts++;
+      entered.resolve();
+      await gate.promise;
+      return { kind: "dispatched", result: { kind: "sent", messageId: "summary-card" } };
+    }
+  }
+  const { root, coordinator } = await fixture(t, cred => new HeldSummaryChannel(cred, fake.deps), new FakeClock());
+  const seed = assembleStorage(root);
+  try {
+    await seed.state.update(d => {
+      const binding = { chatId: "chat", ownerOpenId: "owner", agentId: "agent", boundAt: verifiedAt };
+      d.bindings.push(binding);
+      d.roleFollow.summaries.push({
+        ...binding, key: "summary", appId: appA, displayName: "Role", count: 1, attempts: 0,
+        nextAt: verifiedAt, createdAt: verifiedAt, status: "pending",
+      });
+    });
+  } finally {
+    await seed.close();
+  }
+  let oldFlush;
+  let newFlush;
+  try {
+    await coordinator.start();
+    await entered.promise;
+    oldFlush = coordinator.legacy.follow.flush();
+    await coordinator.legacy.stop();
+    await coordinator.legacy.start();
+    newFlush = coordinator.legacy.follow.flush();
+    gate.resolve();
+    await Promise.all([oldFlush, newFlush]);
+    const state = JSON.parse(await fs.readFile(join(root, "state.json"), "utf8"));
+    assert.equal(state.roleFollow.summaries[0]?.status, "uncertain");
+    assert.equal(posts, 1);
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([oldFlush, newFlush]);
   }
 });
