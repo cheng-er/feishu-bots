@@ -1,12 +1,64 @@
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { PluginStateSchema } from "../../shared/state.ts";
-import { BotCatalogSchema, type BotCatalog } from "../../shared/bots.ts";
+import { z } from "zod";
+import { AppIdSchema, PluginStateSchema } from "../../shared/state.ts";
+import { BotCatalogSchema, RoleBotSchema, type BotCatalog } from "../../shared/bots.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
-import { ensureDir } from "./paths.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, StoreCorruptError } from "./files.ts";
+import { appDataRoot, assembleStorage, ensureDir } from "./paths.ts";
+import { readAppSecret } from "./secret-store.ts";
+import { StateStore } from "./state-store.ts";
 
 export { appDataRoot } from "./paths.ts";
+
+const catalogEnvelope = z.object({
+  version: z.literal(2), legacy: z.object({ layout: z.literal("root") }).strict().nullable(),
+  apps: z.record(z.string(), z.unknown()),
+}).strict();
+
+// Read each role separately without rewriting any unrecognized or damaged entry.
+// Management remains read-only until the complete index can be safely edited.
+export async function loadStartup(root: string) {
+  const legacy = assembleStorage(root);
+  await legacy.state.load();
+  const ready: BotCatalog["apps"] = Object.create(null);
+  const repair: Record<string, string> = Object.create(null);
+  let raw: z.infer<typeof catalogEnvelope> | null;
+  try {
+    raw = await readJsonStrict(join(root, "bots.v2.json"), catalogEnvelope);
+  } catch (error) {
+    if (error instanceof StoreCorruptError) return { legacy, ready, repair, managementAvailable: false };
+    throw error;
+  }
+  if (!raw) {
+    const catalog = new BotCatalogStore({ root });
+    await catalog.load();
+    await catalog.close();
+    return { legacy, ready, repair, managementAvailable: true };
+  }
+  const counts = new Map<string, number>();
+  for (const key of Object.keys(raw.apps)) counts.set(key.toLowerCase(), (counts.get(key.toLowerCase()) ?? 0) + 1);
+  for (const [key, value] of Object.entries(raw.apps)) {
+    const parsed = RoleBotSchema.safeParse(value);
+    if (!AppIdSchema.safeParse(key).success || !parsed.success || parsed.data.appId !== key || counts.get(key.toLowerCase()) !== 1) {
+      repair[key] = "identity";
+      continue;
+    }
+    const roleRoot = appDataRoot(root, key);
+    const state = new StateStore({ root: roleRoot });
+    try {
+      await readAppSecret(roleRoot);
+      await state.load();
+      ready[key] = parsed.data;
+    } catch (error) {
+      if (!(error instanceof StoreCorruptError)) throw error;
+      repair[key] = "storage";
+    } finally {
+      await state.close();
+    }
+  }
+  return { legacy, ready, repair, managementAvailable: Object.keys(repair).length === 0 };
+}
 async function exists(path: string): Promise<boolean> {
   try { await access(path); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
