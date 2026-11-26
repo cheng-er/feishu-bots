@@ -1,8 +1,14 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
+import { operationsForLegacy } from "./store/bot-catalog.ts";
+import { readBotDirsConfig } from "../shared/provision.ts";
+import { assembleStorage } from "./store/paths.ts";
+import type { RegisterApp } from "./channel/feishu/register-app.ts";
 import { roleText } from "./core/route.ts";
 import type { BotCatalog } from "../shared/bots.ts";
 import { StateStore } from "./store/state-store.ts";
-import type { assembleStorage } from "./store/paths.ts";
 import { ACTIVE_APPROVAL_STATES } from "./store/bot-catalog.ts";
 import { clearPendingStop, loadPendingStops, savePendingStop, type PendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
@@ -59,6 +65,7 @@ import type { MediaCapabilitySource } from "./media/capabilities.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
+  setupProfiles?(): Promise<unknown>;
   connected?(): boolean;
   close(): Promise<void>;
   uploadFile?: (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }) =>
@@ -125,6 +132,9 @@ export function createRuntime(deps: Dependencies) {
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
+  let setupService: Awaited<ReturnType<typeof createSetupService>> | undefined;
+  let setupAbort: AbortController | undefined;
+  const setupStorage = new Map<string, ReturnType<typeof assembleStorage>>();
   let channelAppId: string | undefined;
   let port: Port | undefined;
   let generation = 0;
@@ -1661,6 +1671,7 @@ export function createRuntime(deps: Dependencies) {
     const conn = await connectLocalDaemon(deps.home, { signal, clientId: channelAppId ? 'feishu-bots:' + channelAppId : undefined });
     return {
       ...createAgentPort(conn, { clock }),
+      setupProfiles: async () => (await conn.api.config.get()).config.agentProfiles?.map(profile => ({ id: profile.id, name: profile.name, config: profile })) ?? [],
       connected: conn.connected,
       uploadFile: conn.uploadFile,
       close: conn.close,
@@ -1781,6 +1792,24 @@ export function createRuntime(deps: Dependencies) {
       groups = chatNames(source, clock);
       accepting = true;
       notices = createNotices(source, clock, () => live && token === generation, texts);
+      const operations = operationsForLegacy(store);
+      if (operations && deps.managementAvailable?.()) {
+        setupAbort = new AbortController();
+        const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), setupAbort.signal);
+        setupService = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
+          identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
+          config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
+            directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
+          send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
+          update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
+          registerApp,
+          secrets: appId => {
+            let app = setupStorage.get(appId);
+            if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
+            return app.secrets;
+          },
+        });
+      }
       let ready = false;
       function connectionChanged(next: ConnectionState) {
         if (!accepting || generation !== token) return;
@@ -1799,7 +1828,14 @@ export function createRuntime(deps: Dependencies) {
         m => receive(m, token, source, cred.appId),
         event => membership(event, token, cred.appId),
         connectionChanged,
-        ...(deps.approvals === true ? [(action: CardAction) => cardAction(action, token)] : []),
+        deps.approvals === true || setupService ? (action: CardAction) => {
+          const value = action.value;
+          if (setupService && value && typeof value === "object" && "action" in value &&
+              (value.action === "new_bot_submit" || value.action === "new_bot_cancel")) return setupService.action(action);
+          return cardAction(action, token);
+        } : undefined,
+        setupService ? cred.appId : undefined,
+        setupService ? event => setupService!.menu(event) : undefined,
       );
       if (generation !== token) return;
       bot = source.botName() ?? bot;
@@ -1962,6 +1998,9 @@ export function createRuntime(deps: Dependencies) {
     mediaCleanupUnsubscribe = undefined;
     groups?.stop();
     groups = undefined;
+    setupAbort?.abort();
+    const setupStopping = setupService?.stop();
+    setupService = undefined;
     const closed = channel?.stop();
     if (storage) void closed?.catch(() => {});
     const unsubscribed = prefs.stop();
@@ -2007,6 +2046,9 @@ export function createRuntime(deps: Dependencies) {
     stopPreparing.clear();
     session.abort();
     if (storage || releaseApp) {
+      await setupStopping;
+      await Promise.all([...setupStorage.values()].map(async app => { await app.drain(); await app.close(); }));
+      setupStorage.clear();
       await port?.close();
       await closed;
       await store.drain();
@@ -2513,6 +2555,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
 interface Dependencies {
+  managementAvailable?: () => boolean;
+  setupProfiles?: () => Promise<unknown>;
+  setupRegisterApp?: RegisterApp;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
   claimApplication?: (appId: string) => Promise<() => Promise<void>>;
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;

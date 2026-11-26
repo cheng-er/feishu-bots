@@ -1,4 +1,4 @@
-﻿import { test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,7 +26,7 @@ test("B4-08 menu to SDK sends confirmation and stores returned credentials once"
     const formId = sent[0].body.elements[0].elements[3].behaviors[0].value.formId;
     const action = { operatorOpenId: "owner", chatId: "private", messageId: "msg1", value: { action: "new_bot_submit", formId }, formValue: { role: "Bot", profile: "p", cwd: "work" } };
     assert.equal((await svc.action(action)).toast.type, "info");
-    for (let i = 0; i < 100 && sent.length < 2; i++) await delay(10);
+    for (let i = 0; i < 100 && store.get().operations.id?.confirmationMessageId !== "msg2"; i++) await delay(10);
     assert.equal(sent.length, 2); assert.equal(calls, 1); assert.equal(store.get().operations.id.confirmationMessageId, "msg2");
     finish({ client_id: "cli_created", client_secret: "fixture-secret" });
     for (let i = 0; i < 100 && store.get().operations.id.phase !== "verifying_owner"; i++) await delay(10);
