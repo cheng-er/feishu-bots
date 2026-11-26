@@ -1,14 +1,12 @@
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { AppIdSchema, PluginStateSchema } from "../../shared/state.ts";
+import { PluginStateSchema } from "../../shared/state.ts";
 import { BotCatalogSchema, type BotCatalog } from "../../shared/bots.ts";
 import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 
-export function appDataRoot(root: string, appId: string): string {
-  return join(root, "apps", AppIdSchema.parse(appId));
-}
+export { appDataRoot } from "./paths.ts";
 async function exists(path: string): Promise<boolean> {
   try { await access(path); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }

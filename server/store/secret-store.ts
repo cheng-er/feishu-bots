@@ -1,8 +1,9 @@
 import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { atomicWrite, readJsonStrict } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
+import { WriteChain } from "./chain.ts";
 
 const credentials = z.object({ appId: z.string().min(1), appSecret: z.string().min(1) }).strict();
 export type Credentials = z.infer<typeof credentials>;
@@ -31,4 +32,34 @@ export async function deleteAppSecret(root: string) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
+}
+
+// One instance per application, closed when its runtime is retired.
+export class SecretStore {
+  private readonly fence: StateWriteFence;
+  private readonly chain = new WriteChain();
+  private readonly root: string;
+  constructor(root: string) {
+    this.root = root;
+    this.fence = new StateWriteFence(join(root, "secrets", "app.json"));
+  }
+  read(): Promise<Credentials | null> {
+    return this.chain.run(async () => {
+      await this.fence.beforeLoad();
+      return readAppSecret(this.root);
+    });
+  }
+  write(value: Credentials): Promise<void> {
+    return this.chain.run(async () => {
+      this.fence.assertOpen();
+      const parsed = credentials.safeParse(value);
+      if (!parsed.success) throw new Error("Invalid app credentials");
+      const folder = join(this.root, "secrets");
+      await ensureDir(folder);
+      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed.data), this.fence);
+      this.fence.assertOpen();
+    });
+  }
+  close(): Promise<void> { return this.fence.close(); }
+  drain(): Promise<void> { return this.chain.drain(); }
 }
