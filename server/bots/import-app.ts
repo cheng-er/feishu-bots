@@ -11,7 +11,7 @@ export async function preflightImport(credentials: Credentials, existingAppIds: 
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { RoleBotSchema, type BotCatalog } from '../../shared/bots.ts';
+import { RoleBotSchema, RoleTargetSchema, type BotCatalog } from '../../shared/bots.ts';
 import type { BotCatalogStore } from '../store/bot-catalog.ts';
 import type { SecretStore } from '../store/secret-store.ts';
 import { atomicWrite, readJsonStrict, StateWriteFence } from '../store/files.ts';
@@ -20,9 +20,15 @@ import { WriteChain } from '../store/chain.ts';
 
 type Role = BotCatalog['apps'][string];
 type DraftInput = { credentials: Credentials; name: string; description: string; managedBy: Role['managedBy'] };
-const journalSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({ role: RoleBotSchema, phase: z.enum(['saving', 'draft', 'withdrawing', 'withdrawn']) }).strict()) }).strict().superRefine((journal, ctx) => {
+const eventSchema = z.object({ eventId: z.string().min(1).max(256), observedAt: z.string().min(1).max(40) }).strict();
+const journalSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({ role: RoleBotSchema, phase: z.enum(['saving', 'draft', 'verifying', 'verified', 'binding', 'activating', 'active', 'rolling_back', 'rolled_back', 'withdrawing', 'withdrawn']), ownerOpenId: z.string().min(1).max(128).optional(), target: RoleTargetSchema.optional(), unconfirmed: z.array(eventSchema).default([]) }).strict()) }).strict().superRefine((journal, ctx) => {
   for (const [id, entry] of Object.entries(journal.entries)) {
-    if (id !== entry.role.appId || entry.role.origin !== 'import') ctx.addIssue({ code: 'custom', message: 'Invalid import journal identity' });
+    if (id !== entry.role.appId || entry.role.origin !== 'import' || !entry.role.managementRevision) ctx.addIssue({ code: 'custom', message: 'Invalid import journal identity' });
+    if (['verified', 'binding', 'activating', 'active'].includes(entry.phase) && !entry.ownerOpenId) ctx.addIssue({ code: 'custom', message: 'Missing verified owner' });
+    if (['binding', 'activating', 'active'].includes(entry.phase) && (!entry.target || entry.target.ownerOpenId !== entry.ownerOpenId)) ctx.addIssue({ code: 'custom', message: 'Missing or mismatched target' });
+    if (['saving', 'draft', 'verifying', 'verified', 'binding'].includes(entry.phase) && (entry.role.enabled || entry.role.target)) ctx.addIssue({ code: 'custom', message: 'Invalid draft state' });
+    if (['activating', 'active'].includes(entry.phase) && (JSON.stringify(entry.role.target) !== JSON.stringify(entry.target) || entry.role.enabled !== (entry.phase === 'active'))) ctx.addIssue({ code: 'custom', message: 'Invalid activation state' });
+    if (['rolling_back', 'rolled_back', 'withdrawing', 'withdrawn'].includes(entry.phase) && entry.role.enabled) ctx.addIssue({ code: 'custom', message: 'Invalid stopped state' });
   }
 });
 type Journal = z.infer<typeof journalSchema>;
@@ -33,6 +39,29 @@ export interface ImportAppOptions {
   /** Must be read while the coordinator holds exclusive control of compatibility identity. */
   legacyAppId(): Promise<string | null>;
   probe(credentials: Credentials): Promise<string>;
+}
+
+/** Adapters must be idempotent for one operation ID. Connection methods must
+ * serialize with the coordinator and retain the application lease until close. */
+export interface ImportHandoffRuntime {
+  confirmExternalStopped(appId: string): Promise<void>;
+  startVerification(appId: string): Promise<void>;
+  activate(appId: string): Promise<void>;
+  stopAndConfirm(appId: string): Promise<void>;
+  collectUnconfirmed(appId: string): Promise<Array<{ eventId: string; observedAt: string }>>;
+  restoreExternal(appId: string): Promise<void>;
+}
+export interface ImportVerifier {
+  // Validates app, private sender, challenge and expiry, atomically consuming it;
+  // retry with the same operation and event must return the original result.
+  consume(input: { operationId: string; appId: string; event: Record<string, unknown> }): Promise<{ appId: string; ownerOpenId: string } | null>;
+}
+export interface ImportAgent {
+  // Must reconcile a lost response by operation ID before creating an agent.
+  ensure(input: { operationId: string; appId: string; ownerOpenId: string }): Promise<z.infer<typeof RoleTargetSchema>>;
+}
+export interface ImportOwnership {
+  assignRole(appId: string, target: Role['target'], expected: Role): Promise<BotCatalog>;
 }
 const active = new WeakMap<BotCatalogStore, ImportAppService>();
 export class ImportAppService {
@@ -86,7 +115,7 @@ export class ImportAppService {
       const stored = await secrets.read();
       if (stored && (!previous || stored.appId !== credentials.appId || stored.appSecret !== credentials.appSecret)) throw new Error('Existing credentials require reconciliation');
       if (!previous) {
-        journal.entries[credentials.appId] = { role, phase: 'saving' };
+        journal.entries[credentials.appId] = { role, phase: 'saving', unconfirmed: [] };
         await this.save(journal);
       }
       if (!stored) await secrets.write(credentials);
@@ -99,13 +128,115 @@ export class ImportAppService {
       await this.save(next);
     });
   }
+  beginHandoff(appId: string, runtime: Pick<ImportHandoffRuntime, 'confirmExternalStopped' | 'startVerification'>): Promise<void> {
+    return this.chain.run(async () => {
+      const journal = this.current();
+      const entry = journal.entries[appId];
+      if (!entry || !['draft', 'verifying'].includes(entry.phase)) throw new Error('Import is not a draft');
+      if (JSON.stringify(this.options.catalog.get().apps[appId]) !== JSON.stringify(entry.role) || entry.role.enabled) throw new Error('Import changed');
+      await runtime.confirmExternalStopped(appId);
+      if (entry.phase === 'draft') { entry.phase = 'verifying'; await this.save(journal); }
+      await runtime.startVerification(appId);
+    });
+  }
+
+  completeHandoff(appId: string, event: Record<string, unknown>, deps: { runtime: Pick<ImportHandoffRuntime, 'activate'>; verifier: ImportVerifier; agent: ImportAgent; ownership: ImportOwnership }): Promise<void> {
+    return this.chain.run(async () => {
+      let journal = this.current();
+      let entry = journal.entries[appId];
+      if (!entry || !['verifying', 'verified', 'binding', 'activating', 'active'].includes(entry.phase)) throw new Error('Import is not verifying');
+      if (event.appId !== appId) throw new Error('Wrong application');
+      const operationId = entry.role.managementRevision;
+      if (!operationId) throw new Error('Import requires reconciliation');
+      if (entry.phase === 'verifying') {
+        const verified = await deps.verifier.consume({ operationId, appId, event });
+        if (!verified || verified.appId !== appId || !verified.ownerOpenId) throw new Error('Owner verification failed');
+        entry.ownerOpenId = verified.ownerOpenId;
+        entry.phase = 'verified';
+        await this.save(journal);
+      }
+      if (entry.phase === 'verified') {
+        const target = RoleTargetSchema.parse(await deps.agent.ensure({ operationId, appId, ownerOpenId: entry.ownerOpenId! }));
+        if (target.ownerOpenId !== entry.ownerOpenId) throw new Error('Agent owner mismatch');
+        entry.target = target;
+        entry.phase = 'binding';
+        await this.save(journal);
+      }
+      if (entry.phase === 'binding') {
+        const expected = entry.role;
+        const desired = { ...expected, target: entry.target! };
+        const current = this.options.catalog.get().apps[appId];
+        if (JSON.stringify(current) === JSON.stringify(expected)) await deps.ownership.assignRole(appId, entry.target!, expected);
+        else if (JSON.stringify(current) !== JSON.stringify(desired)) throw new Error('Import changed; reconcile binding');
+        if (JSON.stringify(this.options.catalog.get().apps[appId]) !== JSON.stringify(desired)) throw new Error('Binding not confirmed');
+        entry.role = desired;
+        entry.phase = 'activating';
+        await this.save(journal);
+      }
+      if (entry.phase === 'activating') {
+        const expected = entry.role;
+        const enabled = { ...expected, enabled: true };
+        await this.options.catalog.update(draft => {
+          const current = draft.apps[appId];
+          if (JSON.stringify(current) === JSON.stringify(expected)) draft.apps[appId] = enabled;
+          else if (JSON.stringify(current) !== JSON.stringify(enabled)) throw new Error('Import changed; reconcile activation');
+        });
+        await deps.runtime.activate(appId);
+        journal = this.current(); entry = journal.entries[appId];
+        entry.role = enabled;
+        entry.phase = 'active';
+        await this.save(journal);
+      }
+    });
+  }
+
+  unconfirmed(appId: string): Array<{ eventId: string; observedAt: string }> {
+    const entry = this.current().entries[appId];
+    if (!entry) throw new Error('Unknown import');
+    return entry.unconfirmed;
+  }
+
+  rollback(appId: string, runtime: Pick<ImportHandoffRuntime, 'stopAndConfirm' | 'collectUnconfirmed' | 'restoreExternal'>): Promise<void> {
+    return this.chain.run(async () => {
+      let journal = this.current();
+      let entry = journal.entries[appId];
+      if (!entry || !['verifying', 'verified', 'binding', 'activating', 'active', 'rolling_back', 'rolled_back'].includes(entry.phase)) throw new Error('Import is not in handoff');
+      if (entry.phase === 'rolled_back') return;
+      const role = this.options.catalog.get().apps[appId];
+      const expected = entry.role;
+      const candidates = [expected, { ...expected, enabled: true }, ...(entry.target ? [{ ...expected, target: entry.target }, { ...expected, target: entry.target, enabled: true }] : [])];
+      if (!role || !candidates.some(candidate => JSON.stringify(candidate) === JSON.stringify(role))) throw new Error('Import changed; reconcile rollback');
+      entry.role = { ...role, enabled: false };
+      entry.phase = 'rolling_back';
+      await this.save(journal);
+      const disabled = entry.role;
+      await this.options.catalog.update(draft => {
+        const current = draft.apps[appId];
+        if (JSON.stringify(current) !== JSON.stringify(role) && JSON.stringify(current) !== JSON.stringify(disabled)) throw new Error('Import changed; reconcile rollback');
+        draft.apps[appId] = disabled;
+      });
+      await runtime.stopAndConfirm(appId);
+      const observed = z.array(eventSchema).parse(await runtime.collectUnconfirmed(appId));
+      journal = this.current(); entry = journal.entries[appId];
+      for (const item of observed) {
+        const existing = entry.unconfirmed.find(event => event.eventId === item.eventId);
+        if (existing && existing.observedAt !== item.observedAt) throw new Error('Conflicting event evidence');
+        if (!existing) entry.unconfirmed.push(item);
+      }
+      await this.save(journal);
+      await runtime.restoreExternal(appId);
+      journal = this.current(); journal.entries[appId].phase = 'rolled_back';
+      await this.save(journal);
+    });
+  }
+
   withdraw(appId: string, runtime: { stopAndConfirm(appId: string): Promise<void> }): Promise<void> {
     return this.chain.run(async () => {
       let journal = this.current();
       const entry = journal.entries[appId];
       if (!entry) throw new Error('Unknown import');
       if (entry.phase === 'withdrawn') return;
-      if (entry.phase === 'saving') throw new Error('Import requires reconciliation');
+      if (!['draft', 'rolled_back', 'withdrawing'].includes(entry.phase)) throw new Error('Rollback required before withdrawal');
       const current = this.options.catalog.get().apps[appId];
       if (current && JSON.stringify(current) !== JSON.stringify(entry.role)) throw new Error('Import changed; reconcile before withdrawal');
       if (entry.phase !== 'withdrawing') {
