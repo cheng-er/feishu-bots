@@ -2239,11 +2239,33 @@ function createRoleQueue(
     const data = store.get();
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
+  const statusLane = createStatusLane({
+    store,
+    channel: {
+      sendCard: (chatId, card, uuid, options) => {
+        const job = store.get().jobs.find(row => core.statusCardUuid(row.id) === uuid && row.chatId === chatId);
+        const valid = () => !!job && allowed(job);
+        if (!valid()) return Promise.resolve({ kind: "rejected", code: "STOPPED" });
+        return source.sendCard(chatId, card, uuid, { ...options, beforePost: valid });
+      },
+      patchCard: async (messageId, card) => {
+        const job = store.get().jobs.find(row => row.card?.messageId === messageId);
+        if (!job || !allowed(job)) return { kind: "rejected", code: "STOPPED" };
+        const outcome = await source.patchGuardedCard(messageId, card, () => allowed(job));
+        return outcome.kind === "dispatched" ? outcome.result : { kind: "rejected", code: "STOPPED" };
+      },
+      uploadImage: (bytes, name) => source.uploadImage(bytes, name),
+    },
+    clock: { ...systemClock, now },
+    texts: () => en,
+    progressOf: () => null,
+    isActive: () => !signal.aborted,
+  });
   const nextJob = () => core.resumable(store.get()).find(job => job.requestKey && !job.legacyResult);
   const update = (job: Job) => store.update(draft => {
     if (signal.aborted) return;
     const index = draft.jobs.findIndex(entry => entry.id === job.id);
-    if (index >= 0) draft.jobs[index] = job;
+    if (index >= 0) draft.jobs[index] = { ...job, card: draft.jobs[index].card };
   });
 
   async function step(job: Job): Promise<number> {
@@ -2312,7 +2334,7 @@ function createRoleQueue(
       const job = nextJob();
       if (!job) return;
       let retry = 0;
-      try { retry = await step(job); }
+      try { retry = await step(job); statusLane.kick(job.id); }
       catch (error) {
         if (signal.aborted) return;
         const code = error instanceof UserFacingError ? error.code : isConnectionError(error) ? "PASEO_UNAVAILABLE" : "INTERNAL";
@@ -2358,6 +2380,8 @@ function createRoleQueue(
         appId, ownerOpenId: target.ownerOpenId, boundAt, requestKey: "fb-role:" + hash([appId, message.messageId]),
       });
     });
+    const created = store.get().jobs.find(job => job.id === message.messageId);
+    if (created && allowed(created)) statusLane.kick(created.id);
     kick();
   }
 
@@ -2375,7 +2399,8 @@ function createRoleQueue(
     kick();
   }
 
-  return { receive, membership, kick, drain: () => worker };
+  for (const job of store.get().jobs) if (allowed(job)) statusLane.kick(job.id);
+  return { receive, membership, kick, drain: async () => { await statusLane.stop(); await worker; } };
 }
 
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent };

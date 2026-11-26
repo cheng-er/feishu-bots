@@ -14,6 +14,9 @@ import { FakePaseo } from "../fakes/fake-paseo.ts";
 const apps = ["cli_0000000000000111", "cli_0000000000000222"];
 const now = "2026-01-01T00:00:00.000Z";
 const ids = ["ou_t", "ou_t2"];
+const statusCards = lark => lark.sent.filter(card => card.uuid.startsWith("st:"));
+const replies = lark => lark.sent.filter(card => !card.uuid.startsWith("st:"));
+const sentKeys = cards => cards.map(card => [card.uuid, card.chatId]);
 const mention = (openId, key) => ({ key, id: { open_id: openId } });
 const event = (i, id, options = {}) => {
   const { type = "group", chatId = "group", sender = "owner" + i, senderType = "user",
@@ -42,6 +45,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     fake.botInfo = { code: 0, bot: missingBot && n === 0 ? {} : { open_id: ids[n] } };
     return fake;
   });
+  const clientApps = apps.map(() => []);
   const hosts = apps.map(() => ({
     sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [],
     connected: () => true, async close() {},
@@ -83,7 +87,13 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
     root, home: root, feishu: larks[0].deps, connect: async () => compat,
-    feishuForApp: async id => larks[apps.indexOf(id)].deps,
+    feishuForApp: async id => {
+      const n = apps.indexOf(id), deps = larks[n].deps;
+      return { ...deps, createClient: (credentials, ...args) => {
+        clientApps[n].push(credentials.appId);
+        return deps.createClient(credentials, ...args);
+      } };
+    },
     connectRole: async (_home, { clientId }) => {
       const host = hosts[apps.indexOf(clientId.slice("feishu-bots:".length))];
       return { ...host, agent: {
@@ -108,11 +118,11 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   }, createRuntime);
   await coordinator.start();
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
-  return { coordinator, larks, hosts, compatSends, persisted };
+  return { coordinator, larks, hosts, compatSends, persisted, clientApps };
 }
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {
-  const { larks, hosts } = await fixture(t);
+  const { larks, hosts } = await fixture(t, { hold: true });
   for (const [id, options] of [
     ["none", {}], ["all", { mentions: [mention("all", "@_all")] }],
     ["bot", { senderType: "app", mentions: [mention(ids[0], "@_t")] }],
@@ -126,19 +136,25 @@ test("M2b-01 group mention requires this bot ID and its authorized user", async 
     await larks[i].emit(event(i, "single", { mentions: [self] }));
     await larks[i].emit(event(i, "double", { mentions: both }));
   }
-  await until(() => larks[0].sent.length === 2 && larks[1].sent.length === 1);
+  await until(() => statusCards(larks[0]).length === 2 && statusCards(larks[1]).length === 1);
+  hosts.forEach(host => host.gate.resolve());
+  await until(() => replies(larks[0]).length === 2 && replies(larks[1]).length === 1);
   assert.deepEqual(hosts.map(host => host.sends.length), [2, 1]);
   assert.ok(hosts[0].sends.every(send => !send.text.includes("@_t")));
-  assert.deepEqual(larks.map(lark => lark.sent.map(reply => reply.chatId)), [["group", "group"], ["group"]]);
+  assert.deepEqual(larks.map(lark => sentKeys(replies(lark))), [[["single:0", "group"], ["double:0", "group"]], [["double:0", "group"]]]);
+  assert.deepEqual(larks.map(lark => sentKeys(statusCards(lark))), [[["st:single", "group"], ["st:double", "group"]], [["st:double", "group"]]]);
 });
 
 test("M2b-02 unknown bot ID closes the group route but keeps private chat", async t => {
-  const { larks, hosts } = await fixture(t, { missingBot: true });
+  const { larks, hosts } = await fixture(t, { missingBot: true, hold: true });
   await larks[0].emit(event(0, "group", { mentions: [mention(ids[0], "@_t")] }));
   await larks[0].emit(event(0, "private", { type: "p2p", chatId: "private" }));
-  await until(() => larks[0].sent.length === 1);
+  await until(() => statusCards(larks[0]).length === 1);
+  hosts[0].gate.resolve();
+  await until(() => replies(larks[0]).length === 1);
   assert.equal(hosts[0].sends.length, 1);
-  assert.equal(larks[0].sent[0].chatId, "private");
+  assert.deepEqual(sentKeys(replies(larks[0])), [["private:0", "private"]]);
+  assert.deepEqual(sentKeys(statusCards(larks[0])), [["st:private", "private"]]);
 });
 
 test("M2b-03 app-scoped keys reconcile a lost receipt and preserve queue order across chats", async t => {
@@ -152,19 +168,25 @@ test("M2b-03 app-scoped keys reconcile a lost receipt and preserve queue order a
   await larks[0].emit(event(0, "stop", { mentions: [mention(ids[0], "@_t")], text: "@_t 停止" }));
   assert.equal(hosts[0].sends.length, 1);
   assert.notEqual(hosts[0].sends[0].key, hosts[1].sends[0].key);
+  await until(() => statusCards(larks[0]).length === 2 && statusCards(larks[1]).length === 1);
   hosts[0].gate.resolve();
   hosts[1].gate.resolve();
-  await until(() => larks[0].sent.length === 2 && larks[1].sent.length === 1);
+  await until(() => replies(larks[0]).length === 2 && replies(larks[1]).length === 1);
   await until(async () => (await persisted(0)).jobs.every(job => job.reply?.state === "sent"));
   const jobs = (await persisted(0)).jobs;
   assert.deepEqual(jobs.map(job => [job.id, job.requestKey, job.dispatch, job.reply.state]),
     hosts[0].sends.map((send, i) => [i === 0 ? "same-id" : "next", send.key, "sent", "sent"]));
   assert.ok(hosts[0].reconciled.includes(jobs[0].requestKey));
   assert.ok(hosts.every(host => host.sends.every(send => send.behavior === "queue")));
-  assert.deepEqual(larks[0].sent.map(reply => reply.chatId), ["private-t", "group"]);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["same-id:0", "private-t"], ["next:0", "group"]]);
+  assert.deepEqual(sentKeys(statusCards(larks[0])), [["st:same-id", "private-t"], ["st:next", "group"]]);
+  assert.deepEqual(sentKeys(replies(larks[1])), [["same-id:0", "private-t2"]]);
+  assert.deepEqual(sentKeys(statusCards(larks[1])), [["st:same-id", "private-t2"]]);
   await coordinator.setEnabled(apps[0], false);
   await larks[1].emit(event(1, "after-stop", { type: "p2p", chatId: "private-t2" }));
-  await until(() => larks[1].sent.length === 2);
+  await until(() => replies(larks[1]).length === 2);
+  assert.deepEqual(sentKeys(replies(larks[1])), [["same-id:0", "private-t2"], ["after-stop:0", "private-t2"]]);
+  assert.deepEqual(sentKeys(statusCards(larks[1])), [["st:same-id", "private-t2"], ["st:after-stop", "private-t2"]]);
   assert.equal(hosts[0].sends.length, 2);
 });
 
@@ -177,14 +199,17 @@ test("M2b-04 stale group generation cannot reply after bot removal and rejoin", 
     const raw = wireEvent({ chat_id: "group" }, kind);
     return larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0], event_id: id } });
   };
+  await until(() => statusCards(larks[0]).length === 1);
   await membership("im.chat.member.bot.deleted_v1", "remove");
   await larks[0].emit(event(0, "inactive", tagged));
   await membership("im.chat.member.bot.added_v1", "rejoin");
   await larks[0].emit(event(0, "new-group", tagged));
+  await until(() => statusCards(larks[0]).length === 2);
   hosts[0].gate.resolve();
-  await until(() => larks[0].sent.length === 1);
+  await until(() => replies(larks[0]).length === 1);
   assert.equal(hosts[0].sends.length, 2);
-  assert.equal(larks[0].sent[0].uuid, "new-group:0");
+  assert.deepEqual(sentKeys(replies(larks[0])), [["new-group:0", "group"]]);
+  assert.deepEqual(sentKeys(statusCards(larks[0])), [["st:old-group", "group"], ["st:new-group", "group"]]);
 });
 
 test("M2b-06 re-enable reconciles the recorded send before accepting more work", async t => {
@@ -193,17 +218,19 @@ test("M2b-06 re-enable reconciles the recorded send before accepting more work",
   const message = event(0, "resume-id", { type: "p2p", chatId: "original" });
   await larks[0].emit(message);
   await until(() => hosts[0].sends.length === 1);
+  await until(() => statusCards(larks[0]).length === 1);
   await coordinator.setEnabled(apps[0], false);
   const before = (await persisted(0)).jobs[0];
   assert.equal(before.dispatch, "sending");
   assert.equal(before.requestKey, hosts[0].sends[0].key);
   await coordinator.setEnabled(apps[0], true);
   await larks[0].emit(message);
-  await until(() => larks[0].sent.length === 1);
+  await until(() => replies(larks[0]).length === 1);
   assert.equal(hosts[0].sends.length, 1);
   assert.deepEqual(hosts[0].reconciled, [before.requestKey]);
   assert.equal((await persisted(0)).jobs[0].dispatch, "sent");
-  assert.equal(larks[0].sent[0].chatId, "original");
+  assert.deepEqual(sentKeys(replies(larks[0])), [["resume-id:0", "original"]]);
+  assert.deepEqual(sentKeys(statusCards(larks[0])), [["st:resume-id", "original"]]);
 });
 
 test("M2b-05 legacy unmentioned message keeps its key and legacy pairing rejects a role's agent", async t => {
@@ -215,4 +242,28 @@ test("M2b-05 legacy unmentioned message keeps its key and legacy pairing rejects
   await larks[0].emit(event(0, "old-request"));
   await until(() => compatSends.includes("old-request"));
   assert.deepEqual(compatSends, ["old-request"]);
+});
+
+test("M5a-01 both applications create status cards while their own jobs run", async t => {
+  const { larks, hosts, clientApps } = await fixture(t, { hold: true });
+  await Promise.all([0, 1].map(i => larks[i].emit(event(i, "m5a-" + i, { type: "p2p", chatId: "private-" + i }))));
+  await until(() => hosts.every(host => host.sends.length === 1));
+  await until(() => larks.every(lark => statusCards(lark).length === 1));
+  assert.deepEqual(larks.map(lark => sentKeys(statusCards(lark))), [[["st:m5a-0", "private-0"]], [["st:m5a-1", "private-1"]]]);
+  assert.deepEqual(larks.map(lark => replies(lark).length), [0, 0]);
+  assert.ok(clientApps.every((ids, n) => ids.length > 0 && ids.every(id => id === apps[n])));
+});
+
+test("M5a-02 one app's rejected status card does not block the other app", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  larks[0].sendResults.push({ code: 99991672, msg: "permission denied" });
+  await Promise.all([0, 1].map(i => larks[i].emit(event(i, "denied-" + i, { type: "p2p", chatId: "private-" + i }))));
+  await until(() => hosts.every(host => host.sends.length === 1));
+  await until(() => larks.every(lark => statusCards(lark).length === 1));
+  await until(async () => (await persisted(1)).jobs[0].card?.messageId != null);
+  assert.deepEqual(larks.map(lark => sentKeys(statusCards(lark))), [[["st:denied-0", "private-0"]], [["st:denied-1", "private-1"]]]);
+  assert.equal((await persisted(1)).jobs[0].card.messageId, "out-1");
+  hosts[1].gate.resolve();
+  await until(() => replies(larks[1]).length === 1);
+  assert.deepEqual(sentKeys(replies(larks[1])), [["denied-1:0", "private-1"]]);
 });
