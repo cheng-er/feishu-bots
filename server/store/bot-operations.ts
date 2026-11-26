@@ -17,6 +17,7 @@ export const BotSetupOperationSchema = z.object({
   profileId: id, profileFingerprint: z.string().min(1).max(512), cwd: z.string().min(1).max(4096),
   expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(),
   confirmationClosedReason: z.enum(["cancelled", "expired"]).optional(), plannedAgentId: id.optional(),
+  agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
   welcomeUuid: id.optional(), welcomeMessageId: id.optional(), errorCode: z.string().min(1).max(128).optional(),
 }).strict();
 export const BotOperationsSchema = z.object({
