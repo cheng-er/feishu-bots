@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { BotCatalogStore, AgentOwnership } from "../../server/store/bot-catalog.ts";
 import { StateStore } from "../../server/store/state-store.ts";
+import { AUTO_DIRECTORY_KEY } from "../../shared/provision.ts";
 import { directoryFingerprint, profileFingerprint } from "../../server/paseo/provision-agent.ts";
 const api = await import("../../server/paseo/provision-agent.ts") as Record<string, any>;
 const profile = { provider:"codex", model:"model", modeId:"auto", thinkingOptionId:"low", options:{fast:true} };
@@ -15,7 +16,7 @@ async function fixture() {
   const operations=new BotOperationsStore({root}); const catalog=new BotCatalogStore({root}); const legacy=new StateStore({root});
   await operations.load(); await catalog.load(); await legacy.load();
   const directories={version:1 as const,directories:[{key:"work",name:"Work",path:cwd}]};
-  await operations.update(d => { d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"verifying_owner",name:"Bot",description:"",profileId:"low",profileFingerprint:profileFingerprint(profile),directoryFingerprint:directoryFingerprint(directories),cwd,appId:"cli_app"}; });
+  await operations.update(d => { d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"verifying_owner",name:"Bot",description:"",profileId:"low",profileFingerprint:profileFingerprint(profile),directoryFingerprint:directoryFingerprint(directories),directoryKey:"work",cwd,appId:"cli_app"}; });
   const ownership=new AgentOwnership({operations,catalog,legacy});
   const cleanup=async()=>{await operations.close();await catalog.close();await legacy.close();await rm(root,{recursive:true,force:true});};
   const args={operations,ownership,verified:{operationId:"op1",appId:"cli_app",ownerOpenId:"owner"}, profile:{id:"low",config:profile}, directories, newId:()=>"agent-1"};
@@ -56,7 +57,7 @@ test("M3d-09 recovery never recreates a removed automatic working directory", as
   try {
     const path=await (await import("../../server/store/provision-directory.ts")).planAutoDirectory(f.root,"Bot","op1");
     const dirs={version:1,directories:[],autoCreateRoot:f.root};
-    await f.operations.update(d=>{d.operations.op1.cwd=path;d.operations.op1.directoryFingerprint=directoryFingerprint(dirs);});
+    await f.operations.update(d=>{d.operations.op1.cwd=path;d.operations.op1.directoryFingerprint=directoryFingerprint(dirs);d.operations.op1.directoryKey=AUTO_DIRECTORY_KEY;});
     const args={...f.args,directories:dirs,host:h};
     assert.equal((await api.provisionAgent(args)).kind,"ready");
     await rm(path,{recursive:true});

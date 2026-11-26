@@ -75,33 +75,31 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
   const read = async (agentId: string) => { try { return await host.read(agentId); } catch { return { kind: "unknown" as const }; } };
   // A reserved ID may already exist, even when local configuration is no longer usable.
   let result = op.plannedAgentId ? await read(op.plannedAgentId) : undefined;
+  const { directoryKey } = op;
   let config: AgentConfig;
   try {
+    if (!directoryKey) throw new Error("Ambiguous legacy directory: missing directory key");
     if (op.plannedAgentId && (!op.agentIdempotencyKey || op.agentOwnerOpenId !== verified.ownerOpenId)) throw new Error("Incomplete reservation");
     if (op.profileId !== profile.id || op.profileFingerprint !== profileFingerprint(profile.config)) throw new Error("Profile changed");
     config = mapProfile(profile.config);
     const dirs = BotDirsConfigSchema.parse(input.directories);
     if (!op.directoryFingerprint || op.directoryFingerprint !== directoryFingerprint(dirs)) throw new Error("Directory configuration changed");
-    // Legacy records lack a key. Only a unique path candidate may be checked;
-    // a case-fold collision cannot identify which entry the user selected.
-    const candidates = op.directoryKey ? [] : dirs.directories.filter(entry =>
-      process.platform === "win32" ? entry.path.toLowerCase() === op.cwd.toLowerCase() : entry.path === op.cwd);
-    if (candidates.length > 1) throw new Error("Ambiguous legacy directory");
-    const preset = op.directoryKey && op.directoryKey !== AUTO_DIRECTORY_KEY
-      ? dirs.directories.find(entry => entry.key === op.directoryKey)
-      : candidates[0];
+    const preset = directoryKey === AUTO_DIRECTORY_KEY ? undefined : dirs.directories.find(entry => entry.key === directoryKey);
     if (preset) {
       const configured = await validatePresetDirectory(preset.path);
       const selected = await validatePresetDirectory(op.cwd);
       if (configured !== selected) throw new Error("Directory configuration changed");
-    } else if ((!op.directoryKey || op.directoryKey === AUTO_DIRECTORY_KEY) && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
+    } else if (directoryKey === AUTO_DIRECTORY_KEY && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
       await createAutoDirectory(dirs.autoCreateRoot, op.cwd, op.id, !!op.plannedAgentId);
     } else throw new Error("Directory configuration changed");
   } catch (error) {
-    if (op.plannedAgentId) await ownership.updateOperations(draft => {
+    if (op.plannedAgentId || !directoryKey) await ownership.updateOperations(draft => {
       const current = draft.operations[op.id];
-      if (!current || current.phase !== op.phase || current.plannedAgentId !== op.plannedAgentId || current.appId !== verified.appId || current.agentOwnerOpenId !== op.agentOwnerOpenId || current.agentIdempotencyKey !== op.agentIdempotencyKey) throw new Error("Reservation changed");
-      current.phase = "needs_reconciliation"; current.errorCode = "AGENT_LOCAL_INVALID";
+      if (!current || current.phase !== op.phase || current.plannedAgentId !== op.plannedAgentId || current.appId !== verified.appId ||
+          current.agentOwnerOpenId !== op.agentOwnerOpenId || current.agentIdempotencyKey !== op.agentIdempotencyKey ||
+          current.directoryKey !== directoryKey) throw new Error("Reservation changed");
+      current.phase = "needs_reconciliation";
+      current.errorCode = directoryKey ? "AGENT_LOCAL_INVALID" : "AGENT_DIRECTORY_KEY_MISSING";
     });
     throw error;
   }

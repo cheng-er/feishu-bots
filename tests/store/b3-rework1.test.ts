@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSetupSnapshot } from "../../shared/provision.ts";
+import { AUTO_DIRECTORY_KEY, createSetupSnapshot } from "../../shared/provision.ts";
 import { prepareProvision, acceptProvision } from "../../server/bots/provision.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { BotCatalogStore, AgentOwnership } from "../../server/store/bot-catalog.ts";
@@ -26,7 +26,7 @@ async function fixture() {
     const nextOwnership=new AgentOwnership({operations,catalog:nextCatalog,legacy:nextLegacy});
     return {operations, ownership:nextOwnership, close:async()=>{await operations.close();await nextCatalog.close();await nextLegacy.close();}};
   }
-  async function seed() {await operations.update(d=>{d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"creating_agent",name:"Bot",description:"",profileId:profile.id,profileFingerprint:profileFingerprint(profile.config),directoryFingerprint:directoryFingerprint(dirs),cwd,appId:"cli_app",plannedAgentId:"agent-1",agentIdempotencyKey:"key-1",agentOwnerOpenId:"owner"};});}
+  async function seed() {await operations.update(d=>{d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"creating_agent",name:"Bot",description:"",profileId:profile.id,profileFingerprint:profileFingerprint(profile.config),directoryFingerprint:directoryFingerprint(dirs),directoryKey:"work",cwd,appId:"cli_app",plannedAgentId:"agent-1",agentIdempotencyKey:"key-1",agentOwnerOpenId:"owner"};});}
   return {root,cwd,dirs,verified,operations,ownership,seed,reopen,close:async()=>{await operations.close();await catalog.close();await legacy.close();await rm(root,{recursive:true,force:true});}};
 }
 
@@ -86,7 +86,7 @@ test("B3-返工1 R05 automatic directory removal after creation reads the origin
     const {planAutoDirectory}=await import("../../server/store/provision-directory.ts");
     const path=await planAutoDirectory(f.root,"Bot","op1");
     const dirs={version:1 as const,directories:[],autoCreateRoot:f.root};
-    await f.operations.update(d=>{d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"verifying_owner",name:"Bot",description:"",profileId:profile.id,profileFingerprint:profileFingerprint(profile.config),directoryFingerprint:directoryFingerprint(dirs),cwd:path,appId:"cli_app"};});
+    await f.operations.update(d=>{d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"verifying_owner",name:"Bot",description:"",profileId:profile.id,profileFingerprint:profileFingerprint(profile.config),directoryFingerprint:directoryFingerprint(dirs),directoryKey:AUTO_DIRECTORY_KEY,cwd:path,appId:"cli_app"};});
     const host:ProvisionAgentHost={async read(id){reads.push(id);return agent?{kind:"found",agent}:{kind:"absent"};},async create(request){creates++;agent={id:request.agentId,cwd:request.cwd,config:request.config,background:true,archived:false,operationId:request.operationId,appId:request.appId,ownerOpenId:request.ownerOpenId};}};
     assert.equal((await provisionAgent({operations:f.operations,ownership:f.ownership,host,verified:f.verified,profile,directories:dirs,newId:()=>"agent-1"})).kind,"ready");
     await rm(path,{recursive:true}); reads.length=0; const r=await f.reopen();
