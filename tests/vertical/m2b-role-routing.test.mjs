@@ -15,6 +15,7 @@ import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeLark, wireEvent, wireCardAction } from "../fakes/fake-lark.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
+import { declaration as g4Declaration, taskEvent, roadmapEvent, buttonValue } from "../g/cards/fixtures.ts";
 
 const apps = ["cli_0000000000000111", "cli_0000000000000222"];
 const now = "2026-01-01T00:00:00.000Z";
@@ -44,7 +45,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -55,6 +56,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   const resourceReads = apps.map(() => []);
   const outboundUploads = apps.map(() => []);
   const outboundPosts = apps.map(() => []);
+  const pins = apps.map(() => new Set());
   const hosts = apps.map((_, n) => ({
     sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false, uploads: [], unknownReceipt: false, interruptEnabled: false,
     connected: () => true, async close() { onClose(n); },
@@ -108,21 +110,39 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         bindings: [{ bindingId: "shared", agentId: "agent" + n, chatId: "group", boundAt: now }],
         roleSlots: [], capabilities: n === 0 ? [{ bindingId: "shared", capability: "notify" }] : [], routes: [], producers: [] }));
     }
+    if (g4) {
+      const directory = join(root, "apps", appId, "extensions");
+      await mkdir(directory, { recursive: true });
+      const template = structuredClone(g4Declaration.cards[g4 === "interactive" ? 0 : 2]);
+      template.appId = appId;
+      template.binding = { agentId: "agent" + n, chatId: "group", boundAt: now };
+      await writeFile(join(directory, "interactive-cards.v1.json"), JSON.stringify({version:1,cards:[template]}));
+      await writeFile(join(directory, "capabilities.v1.json"), JSON.stringify({version:1,appId,
+        bindings:[{bindingId:"shared",agentId:"agent"+n,chatId:"group",boundAt:now}],roleSlots:[],
+        capabilities:n===0?[{bindingId:"shared",capability:"interactive_cards"}]:[],routes:[],
+        producers:[{producerId:"scheduler",destinations:[{destinationAlias:"card-sync",type:"card-data",target:{bindingId:"shared"}}]}]}));
+    }
   }
   await writeFile(join(root, "bots.v2.json"), JSON.stringify({ version: 2,
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
     root, home: root, feishu: larks[0].deps, connect: async () => compat, ...(noCards ? { statusCards: false } : {}),
+    ...(g4 ? {claimApplication:async()=>async()=>{}} : {}),
     mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && (media === "both" || id === apps[0]) && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
     feishuForApp: async id => {
       const n = apps.indexOf(id), deps = larks[n].deps;
       return { ...deps, createClient: (credentials, ...args) => {
         clientApps[n].push(credentials.appId);
         const client = deps.createClient(credentials, ...args);
-        if (f7) client.im.v1.chat.get = async () => ({ code: 0, data: { chat_mode: "group" } });
+        if (f7 || g4) client.im.v1.chat.get = async () => ({ code: 0, data: { chat_mode: "group" } });
+        if (g4) client.im.v1.pin = {
+          list: async () => ({code:0,data:{items:[...pins[n]].map(message_id=>({message_id,operator_id:ids[n],operator_id_type:"open_id",create_time:"1767225600000"})),has_more:false}}),
+          create: async ({data}) => {pins[n].add(data.message_id);return {code:0};},
+          delete: async ({path}) => {pins[n].delete(path.message_id);return {code:0};},
+        };
         const originalCreate = client.im.v1.message.create;
         client.im.v1.message.create = async request => {
-          if ((f7 || g6) && args[1] === "f7Card") {
+          if ((f7 || g6 || g4) && args[1] === "f7Card") {
             await originalCreate(request);
             return { code: 0, data: { message_id: "fixture-card" } };
           }
@@ -188,8 +208,62 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   }, createRuntime);
   await coordinator.start();
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
-  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads, outboundUploads, outboundPosts };
+  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads, outboundUploads, outboundPosts, pins };
 }
+
+test("M5b-G4-02 command, pin and callbacks remain in the originating application", async t => {
+  const monotonic=performance.now.bind(performance);
+  let offset=0;
+  t.mock.method(performance,"now",()=>monotonic()+offset);
+  const {root,larks,hosts,persisted,pins}=await fixture(t,{media:"both",g4:"interactive"});
+  const value={producerId:"scheduler",eventId:"roadmap-1",type:"card-data",version:1,
+    expiresAt:new Date(Date.now()+3600000).toISOString(),destinationAlias:"card-sync",payload:roadmapEvent(1).payload};
+  const directory=join(root,"apps",apps[0],"events");
+  await mkdir(directory,{recursive:true});
+  await writeFile(join(directory,"roadmap.json"),JSON.stringify(value));
+  await until(async()=>(await persisted(0)).gCardData?.length===1,9000);
+  await larks[0].emit(event(0,"command",{mentions:[mention(ids[0],"@_t")],text:"@_t roadmap"}));
+  await until(()=>larks[0].sent.length===1,5000);
+  await until(async()=>(await persisted(0)).gCardInstances?.[0]?.pin==="pinned",5000);
+  assert.equal(hosts[0].sends.length,0);
+  assert.deepEqual([...pins[0]],["out-1"]);
+  assert.equal(pins[1].size,0);
+  const valueOfButton=buttonValue(larks[0].sent[0].card);
+  offset=60000;
+  const denied=await larks[1].invoke(wireCardAction(valueOfButton,{openId:"owner1",chatId:"group",messageId:"out-1"}));
+  assert.equal(denied.toast?.type,"error");
+  const ok=await larks[0].invoke(wireCardAction(valueOfButton,{openId:"owner0",chatId:"group",messageId:"out-1"}));
+  assert.equal(ok.toast?.type,"info");
+  await until(()=>larks[0].sent.length===2,5000);
+  assert.equal(larks[1].sent.length,0);
+  await until(async()=>(await persisted(0)).gCardActions?.[0]?.state==="sent");
+});
+
+test("M5b-G4-01 card events use the authorized application's declaration and credentials", async t => {
+  const {root,larks,persisted}=await fixture(t,{media:"both",g4:true});
+  const payload=taskEvent("test",1).payload;
+  const value={producerId:"scheduler",eventId:"event-1",type:"card-data",version:1,
+    expiresAt:new Date(Date.now()+3600000).toISOString(),destinationAlias:"card-sync",payload};
+  for (const appId of apps) {
+    const dir=join(root,"apps",appId,"events");
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,"card.json"),JSON.stringify(value));
+  }
+  await until(()=>larks[0].sent.length===1,9000);
+  await until(async()=>(await persisted(0)).gCardInstances?.length===1);
+  assert.deepEqual(larks.map(lark=>lark.sent.map(item=>item.chatId)),[["group"],[]]);
+  assert.equal((await persisted(0)).gCardInstances?.length,1);
+  assert.equal((await persisted(1)).gCardInstances?.length??0,0);
+  await writeFile(join(root,"apps",apps[0],"events","card-next.json"),JSON.stringify({
+    ...value,eventId:"event-2",payload:taskEvent("test",2).payload,
+  }));
+  await until(()=>larks[0].patched.length===1,9000);
+  assert.deepEqual(larks.map(lark=>lark.patched.length),[1,0]);
+  await until(async()=>{
+    const journal=JSON.parse(await readFile(join(root,"apps",apps[0],"notices.json"),"utf8"));
+    return journal.events.length===2 && journal.events.every(entry=>entry.status==="settled");
+  });
+});
 
 test("M5b-G6-04 authorized role notifies from its own app and other role is denied", async t => {
   const { coordinator, larks, clientApps } = await fixture(t, { media: "both", g6: true });

@@ -54,7 +54,7 @@ import { createFollowController } from "./follow/controller.ts";
 import { loadFollowDeclaration } from "./follow/declaration.ts";
 import { nextBindingGeneration, rememberFollowBinding } from "../shared/g-follow.ts";
 import type { GCapabilitiesLoadResult } from "../shared/g-common.ts";
-import { createExtensions } from "./extensions/index.ts";
+import { createExtensions, createGCardsEventConsumer } from "./extensions/index.ts";
 import type { GCardCommandMatch } from "./extensions/cards.ts";
 import type { SharedCardBudget } from "./extensions/budget.ts";
 import type { GCardDataEvent, GCardEventOutcome } from "../shared/g-cards.ts";
@@ -2334,6 +2334,7 @@ function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
   mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale, initiallyPaused: boolean, cardLimiter?: RateLimiter,
+  extensions?: ReturnType<typeof createExtensions>,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2801,6 +2802,15 @@ function createRoleQueue(
       await stop(message);
       return;
     }
+    if (!message.media && message.chatType === "group" && extensions) {
+      const current = store.get();
+      const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
+      const matched = binding && authorized(current) && extensions.matchCommand({ text, appId, binding });
+      if (matched) {
+        await extensions.openCommand(matched, signal);
+        return;
+      }
+    }
     if (message.media) {
       const current = store.get();
       const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
@@ -3112,6 +3122,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let f7Tool: ReturnType<typeof createF7AgentTool> | undefined;
   let roleNotices: ReturnType<typeof createNoticeManager> | undefined;
   let noticeTool: ReturnType<typeof createNoticeAgentTool> | undefined;
+  let roleExtensions: ReturnType<typeof createExtensions> | undefined;
 
   function readRoleF7Session(): F7SessionSnapshot {
     const session = readRoleMediaSession();
@@ -3201,15 +3212,28 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         checkCurrent();
         mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
         f7Tool = createF7AgentTool(storage.sidecarRoot, readRoleF7Session, deps.mediaLocale ?? (() => "en"), deps.cardBudget);
+        const extension = createExtensions({ root: storage.sidecarRoot,
+          store: () => ({ get: () => storage.state.get(), update: mutator => storage.state.update(draft => {
+            if (signal.aborted) throw new UserFacingError("STOPPED");
+            mutator(draft);
+          }, () => { if (signal.aborted) throw new UserFacingError("STOPPED"); }) }),
+          readSession: readRoleF7Session, texts: () => messages(deps.mediaLocale?.() ?? "en"),
+          clock: { now: () => new Date().toISOString() }, nowMs: () => performance.now(),
+          random: () => randomBytes(16).toString("hex"), ...(deps.cardBudget ? { budget: deps.cardBudget } : {}),
+          log: logDiagnostic });
+        roleExtensions = extension;
+        await extension.start(signal);
+        checkCurrent();
         const manager = createNoticeManager({ root: storage.sidecarRoot,
-          clock: { ...systemClock, now: () => new Date().toISOString() }, readSession: readRoleF7Session });
+          clock: { ...systemClock, now: () => new Date().toISOString() }, readSession: readRoleF7Session,
+          consumers: [createGCardsEventConsumer(() => extension)] });
         roleNotices = manager;
         noticeTool = createNoticeAgentTool(manager, deps.mediaLocale ?? (() => "en"));
         signal.addEventListener("abort", () => {
           void manager.closeAndDrain().catch(() => logDiagnostic("INTERNAL", { operation: "role.notices.stop" }));
         }, { once: true });
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
-          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter);
+          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter, extension);
       }
       await channel.start(async message => {
         if (!current() || state !== "ready") return;
@@ -3226,7 +3250,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         state = next;
         if (next === "ready") { queue?.kick(); roleNotices?.kick(); }
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
-      }, queue?.cardAction, appId, undefined, undefined, current);
+      }, async action => {
+        if (!current() || state !== "ready") return {};
+        const result = await roleExtensions?.action(action, appId);
+        return result ?? await queue?.cardAction(action) ?? {};
+      }, appId, undefined, undefined, current);
       checkCurrent();
       if (roleNotices) await roleNotices.resume();
       checkCurrent();
@@ -3258,15 +3286,16 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     f7Tool?.stop();
     f7Tool = undefined;
     const stoppingNotices = roleNotices?.closeAndDrain();
+    const stoppingExtensions = roleExtensions?.stop();
     noticeTool = undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([draining, stoppingMedia, stoppingTasks, stoppingNotices]),
+        Promise.allSettled([draining, stoppingMedia, stoppingTasks, stoppingNotices, stoppingExtensions]),
         new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1000); }),
       ]);
     } finally { clearTimeout(graceTimer); }
-    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks, stoppingNotices]);
+    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks, stoppingNotices, stoppingExtensions]);
     const results = [...await socketResult, ...await workResults];
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
@@ -3275,6 +3304,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     await Promise.allSettled(verificationWork);
     queue = undefined;
     roleNotices = undefined;
+    roleExtensions = undefined;
     await storage.drain();
     await release?.();
     release = undefined;
