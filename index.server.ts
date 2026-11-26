@@ -16,6 +16,12 @@ import { createSharedCardBudget } from "./server/extensions/budget.ts";
 import { createGCardsEventConsumer } from "./server/extensions/index.ts";
 import type { GEventConsumption, GEventDelivery } from "./shared/g-events.ts";
 
+export function selectMediaTool<T>(input: { purpose: string; background: boolean | undefined; legacy: T | undefined; roles: readonly T[] }): T | undefined {
+  if (input.purpose !== "interactive") return undefined;
+  const candidates = input.background === false && input.legacy ? [input.legacy, ...input.roles] : input.roles;
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
   const mediaCapabilities = createMediaCapabilities(root);
@@ -44,14 +50,17 @@ export default function contribute(server: PluginServerContext) {
   let unregisterTools: (() => void) | undefined;
   try {
     unregisterTools = server.addHook("agent.open.before", async ({ request }, { signal }) => {
-      if (signal.aborted || request.purpose !== "interactive" || request.background !== false) return;
+      if (signal.aborted || request.purpose !== "interactive") return;
       const tools = [...request.tools];
-      if (f7.approved(request.agentId)) tools.push(f7.tool);
-      const transferTool = transfer.current(request.agentId);
-      if (transferTool) tools.push(transferTool);
-      if (g6.approved(request.agentId)) tools.push(g6.tool);
-      const approvedMedia = [ ...(media.approved(request.agentId) ? [media.tool] : []), ...bots.mediaToolsFor(request.agentId) ];
-      if (approvedMedia.length === 1) tools.push(approvedMedia[0]);
+      if (request.background === false) {
+        if (f7.approved(request.agentId)) tools.push(f7.tool);
+        const transferTool = transfer.current(request.agentId);
+        if (transferTool) tools.push(transferTool);
+        if (g6.approved(request.agentId)) tools.push(g6.tool);
+      }
+      const approvedMedia = selectMediaTool({ purpose: request.purpose, background: request.background,
+        legacy: media.approved(request.agentId) ? media.tool : undefined, roles: bots.mediaToolsFor(request.agentId) });
+      if (approvedMedia) tools.push(approvedMedia);
       return tools.length === request.tools.length ? undefined : { ...request, tools };
     });
   } catch {
