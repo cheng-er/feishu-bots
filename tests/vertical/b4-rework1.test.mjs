@@ -61,6 +61,9 @@ test("B4-RV-01 legacy login survives a setup recovery write failure", async t =>
     message: { message_id: "legacy-msg", chat_id: "group", chat_type: "group", create_time: "1767225600000", message_type: "text", content: '{"text":"hello"}' } }));
   for (let i = 0; i < 200 && !host.calls.length; i++) await delay(10);
   assert.equal(host.calls.length, 1);
+  const hasReply = () => fake.sent.some(item => item.chatId === "group" && JSON.stringify(item.card).includes("reply"));
+  for (let i = 0; i < 200 && !hasReply(); i++) await delay(10);
+  assert.ok(hasReply(), "legacy reply is sent after recovery failure");
   await coordinator.dispose();
   const reopened = new BotOperationsStore({ root });
   await reopened.load();
