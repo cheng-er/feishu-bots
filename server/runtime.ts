@@ -1896,9 +1896,9 @@ export function createRuntime(deps: Dependencies) {
                 (value.action === "new_bot_submit" || value.action === "new_bot_cancel"))) return activeSetup.action(action);
             return cardAction(action, token);
           } : undefined,
-          deps.withIdentityLock ? cred.appId : undefined,
+          undefined,
           activeSetup ? event => activeSetup.menu(event) : undefined,
-          activeSetup ? cred.appId : undefined,
+          activeSetup || deps.withIdentityLock ? cred.appId : undefined,
         );
       } finally {
         // An injected factory can reuse the channel for the next startup.

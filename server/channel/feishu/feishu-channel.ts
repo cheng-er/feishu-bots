@@ -714,7 +714,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         const handlers: Parameters<DispatcherLike["register"]>[0] = {
           "im.message.receive_v1": async raw => {
             if (!current()) throw new Error("Feishu channel stopped");
-            if (!matchesApp(raw)) return;
+            if (!matchesApp(raw) || !matchesId(raw, expectedManagerAppId)) return;
             const message = normalizeEvent(raw, this.#openId);
             if (message) await onMessage(message);
           },
