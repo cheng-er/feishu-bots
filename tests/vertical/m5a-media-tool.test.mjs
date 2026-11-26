@@ -5,7 +5,8 @@ import * as plugin from "../../index.server.ts";
 test("M5a-21 background roles receive only their uniquely approved media tool", () => {
   assert.equal(typeof plugin.selectMediaTool, "function");
   const legacy = { id: "legacy" }, role = { id: "role" }, other = { id: "other" };
-  assert.equal(plugin.selectMediaTool({ purpose: "interactive", background: true, legacy, roles: [role] }), role);
+  assert.equal(plugin.selectMediaTool({ purpose: "interactive", background: true, legacy: undefined, roles: [role] }), role);
+  assert.equal(plugin.selectMediaTool({ purpose: "interactive", background: true, legacy, roles: [role] }), undefined);
   assert.equal(plugin.selectMediaTool({ purpose: "interactive", background: true, legacy, roles: [] }), undefined);
   assert.equal(plugin.selectMediaTool({ purpose: "interactive", background: true, legacy, roles: [role, other] }), undefined);
   assert.equal(plugin.selectMediaTool({ purpose: "interactive", background: false, legacy, roles: [] }), legacy);
