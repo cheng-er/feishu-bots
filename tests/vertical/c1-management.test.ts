@@ -201,3 +201,18 @@ test("C1-16 取消确认只允许同一确认卡与主人，取消后无法执�
   await assert.rejects(f.service.confirm({ ...ctx, messageId: "confirm-card" }, op.token));
   assert.ok(f.catalog.get().apps.cli_0);
 });
+
+test("C1-17 删除清理与移除目录保持在同一运行时隔离区内", async t => {
+  const f = await fixture(t); let held = false;
+  f.runtime.withQuiesced = async (_id, work) => { assert.equal(held, false); held = true; try { return await work(); } finally { held = false; } };
+  const update = f.catalog.update.bind(f.catalog);
+  f.catalog.update = async mutator => {
+    const draft = f.catalog.get(); mutator(draft);
+    if (!draft.apps.cli_0) assert.equal(held, true, "catalog removal must remain quiesced");
+    return update(mutator);
+  };
+  const op = await f.service.prepare(ctx, "delete", "cli_0", (await f.service.list(ctx)).rows[0]!.generation);
+  await f.service.bindConfirmation(ctx, op.token, "confirm-card");
+  await f.service.confirm({ ...ctx, messageId: "confirm-card" }, op.token);
+  assert.equal(f.catalog.get().apps.cli_0, undefined);
+});

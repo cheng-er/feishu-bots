@@ -128,9 +128,9 @@ export class ManagementService {
     });
   }
   private async finishOperation(token: string) {
-      let op = this.operation(token);
+    let op = this.operation(token);
+    await this.options.runtime.withQuiesced(op.appId, async () => {
       if (op.state === "running") {
-        await this.options.runtime.withQuiesced(op.appId, async () => {
           await this.options.catalog.update(draft => {
             const role = draft.apps[op.appId];
             if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
@@ -142,7 +142,6 @@ export class ManagementService {
             await this.options.runtime.retire(op.appId);
             await deleteAppSecret(appDataRoot(this.options.root, op.appId));
           }
-        });
         if (op.action === "delete") {
           const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cleaned"; await this.save(next);
           op = this.operation(token);
@@ -156,6 +155,7 @@ export class ManagementService {
         });
       }
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "done"; await this.save(next);
+    });
   }
   async enable(context: ManagementContext, appId: string, generation: string) {
     return this.chain.run(async () => {
