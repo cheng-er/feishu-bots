@@ -164,7 +164,7 @@ export class BotCatalogStore {
   drain(): Promise<void> { return this.chain.drain(); }
 }
 
-const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations?: BotOperationsStore }>();
+const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations: BotOperationsStore }>();
 
 export function legacyAgents(state: PluginState): Set<string> {
   const agents = new Set(state.bindings.map(binding => binding.agentId));
@@ -184,8 +184,9 @@ export function legacyAgents(state: PluginState): Set<string> {
 // The enclosing runtime must provide one coordinator for the shared stores.
 export class AgentOwnership {
   private readonly chain: WriteChain;
-  private readonly stores: { catalog: BotCatalogStore; legacy: StateStore; operations?: BotOperationsStore };
-  constructor(stores: { catalog: BotCatalogStore; legacy: StateStore; operations?: BotOperationsStore }) {
+  private readonly stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore };
+  constructor(stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore }) {
+    if (!stores.operations) throw new Error("Operations store is required");
     const existing = ownershipQueues.get(stores.catalog);
     if (existing && existing.legacy !== stores.legacy) throw new Error("Catalog already has a different legacy store");
     if (existing && existing.operations !== stores.operations) throw new Error("Catalog already has a different operations store");
@@ -201,7 +202,7 @@ export class AgentOwnership {
       if (!bot) throw new Error("Unknown application");
       if (target) {
         if (legacyAgents(this.stores.legacy.get()).has(target.agentId)) throw new Error("Agent is occupied");
-        if (Object.values(this.stores.operations?.get().operations ?? {}).some(op => op.plannedAgentId === target.agentId && op.appId !== appId)) throw new Error("Agent is occupied");
+        if (Object.values(this.stores.operations.get().operations).some(op => op.plannedAgentId === target.agentId && op.appId !== appId)) throw new Error("Agent is occupied");
         for (const [otherId, other] of Object.entries(draft.apps)) {
           if (otherId !== appId && other.target?.agentId === target.agentId) throw new Error("Agent is occupied");
         }
@@ -218,7 +219,7 @@ export class AgentOwnership {
         throw new Error("Ownership mutators must be synchronous");
       }
       const agents = legacyAgents(draft);
-      for (const operation of Object.values(this.stores.operations?.get().operations ?? {})) {
+      for (const operation of Object.values(this.stores.operations.get().operations)) {
         if (operation.plannedAgentId && agents.has(operation.plannedAgentId)) throw new Error("Agent is occupied");
       }
       for (const bot of Object.values(this.stores.catalog.get().apps)) {
@@ -228,7 +229,6 @@ export class AgentOwnership {
   }
 
   updateOperations(mutator: (draft: BotOperations) => void): Promise<BotOperations> {
-    if (!this.stores.operations) throw new Error("Operations store is required");
     const operations = this.stores.operations;
     return this.chain.run(() => operations.update(draft => {
       const result: unknown = mutator(draft);

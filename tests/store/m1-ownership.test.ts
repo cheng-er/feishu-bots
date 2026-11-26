@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { StateStore } from "../../server/store/state-store.ts";
 import { BotCatalogStore } from "../../server/store/bot-catalog.ts";
+import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import type { BotCatalog } from "../../shared/bots.ts";
 
 async function scratch(t: TestContext) {
@@ -16,23 +17,31 @@ const target = (agentId: string) => ({ agentId, cwd: "D:/work", ownerOpenId: "ow
 function addRoles(d: BotCatalog) {
   for (const appId of ["cli_a", "cli_b"]) d.apps[appId] = { appId, name: appId, description: "", origin: "import", managedBy: { appId: "cli_manager", openId: "owner" }, enabled: false, target: null };
 }
-async function ownership(catalog: BotCatalogStore, legacy: StateStore) {
+const operationsByCatalog = new WeakMap<BotCatalogStore, BotOperationsStore>();
+async function ownership(catalog: BotCatalogStore, legacy: StateStore, root: string, t: TestContext) {
   const module = await import("../../server/store/bot-catalog.ts");
-  const Constructor = (module as typeof module & { AgentOwnership?: new (input: {catalog: BotCatalogStore; legacy: StateStore}) => any }).AgentOwnership;
+  const Constructor = module.AgentOwnership;
   assert.equal(typeof Constructor, "function");
-  return new Constructor!({catalog, legacy});
+  let operations = operationsByCatalog.get(catalog);
+  if (!operations) {
+    operations = new BotOperationsStore({root}); await operations.load();
+    operationsByCatalog.set(catalog, operations);
+    const opened = operations;
+    t.after(() => opened.close());
+  }
+  return new Constructor({catalog, legacy, operations});
 }
 test("M1-09 并发占用同一 agent 最多一个，重启后仍拒绝", async t => {
   const root = await scratch(t);
   const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root});
   await catalog.load(); await legacy.load(); await catalog.update(addRoles);
-  const owners = await ownership(catalog, legacy);
+  const owners = await ownership(catalog, legacy, root, t);
   const results = await Promise.allSettled([owners.assignRole("cli_a", target("agent")), owners.assignRole("cli_b", target("agent"))]);
   assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
   assert.equal(results.filter(r => r.status === "rejected").length, 1);
   await catalog.close(); await legacy.close();
   const c2 = new BotCatalogStore({root}); const s2 = new StateStore({root}); await c2.load(); await s2.load();
-  const owners2 = await ownership(c2,s2);
+  const owners2 = await ownership(c2,s2,root,t);
   const loser = Object.values(c2.get().apps).find(app => app.target === null)!;
   await assert.rejects(owners2.assignRole(loser.appId, target("agent")));
   await c2.close(); await s2.close();
@@ -41,7 +50,7 @@ test("M1-10 兼容绑定和有效配对预留阻止角色占用，角色阻止�
   const root = await scratch(t);
   const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root});
   await catalog.load(); await legacy.load(); await catalog.update(addRoles);
-  const owners = await ownership(catalog,legacy);
+  const owners = await ownership(catalog,legacy,root,t);
   await owners.updateLegacy((draft: ReturnType<StateStore["get"]>) => {
     draft.bindings.push({chatId:"chat",agentId:"bound",ownerOpenId:"owner",boundAt:"time"});
     draft.pairings.push({agentId:"reserved",codeHash:"a".repeat(64),createdAt:"2026-01-01T00:00:00Z",expiresAt:"2099-01-01T00:00:00Z"});
@@ -59,7 +68,7 @@ test("M1-11 同一目录的两个协调器竞争仍只有一个成功", async t 
   const root = await scratch(t);
   const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root});
   await catalog.load(); await legacy.load(); await catalog.update(addRoles);
-  const first = await ownership(catalog,legacy); const second = await ownership(catalog,legacy);
+  const first = await ownership(catalog,legacy,root,t); const second = await ownership(catalog,legacy,root,t);
   const outcomes = await Promise.allSettled([first.assignRole("cli_a",target("agent")), second.assignRole("cli_b",target("agent"))]);
   assert.equal(outcomes.filter(r => r.status === "fulfilled").length, 1);
   await catalog.close(); await legacy.close();
@@ -68,7 +77,7 @@ test("M1-12 两协调器的角色占用与兼容绑定竞争只允许一方成�
   const root = await scratch(t);
   const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root});
   await catalog.load(); await legacy.load(); await catalog.update(addRoles);
-  const first = await ownership(catalog,legacy); const second = await ownership(catalog,legacy);
+  const first = await ownership(catalog,legacy,root,t); const second = await ownership(catalog,legacy,root,t);
   const outcomes = await Promise.allSettled([
     first.assignRole("cli_a", target("agent")),
     second.updateLegacy((draft: ReturnType<StateStore["get"]>) => { draft.bindings.push({chatId:"chat",agentId:"agent",ownerOpenId:"owner",boundAt:"time"}); }),
@@ -130,4 +139,12 @@ test("M1-24 persisted reservation blocks another role and legacy binding after r
   await assert.rejects(next.assignRole("cli_b", target("agent")));
   await assert.rejects(next.updateLegacy(d => { d.bindings.push({chatId:"chat", agentId:"agent", ownerOpenId:"owner", boundAt:"time"}); }));
   await Promise.all([c.close(), s.close(), o.close()]);
+});
+
+test("M1-28 coordinator cannot silently omit the reservation store", async t => {
+  const root = await scratch(t);
+  const { AgentOwnership } = await import("../../server/store/bot-catalog.ts");
+  const catalog = new BotCatalogStore({ root }); const legacy = new StateStore({ root });
+  assert.throws(() => new AgentOwnership({ catalog, legacy } as never), /Operations store is required/);
+  await Promise.all([catalog.close(), legacy.close()]);
 });
