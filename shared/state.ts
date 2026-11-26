@@ -118,6 +118,7 @@ export const JobSchema = z
     appId: AppIdSchema.optional(),
     ownerOpenId: id.optional(),
     sendStartedAt: isoTime.optional(),
+    requestKey: id.optional(), // Roles persist a host key alongside the original Feishu message ID.
     // G5: old-generation started result kept for reconciliation; the cursor
     // and request id stay on the row and are never reused for delivery.
     legacyResult: z.enum(["accepted", "uncertain"]).optional(),
@@ -523,6 +524,7 @@ export const PluginStateSchema = z
     version: z.literal(1),
     bindings: z.array(StoredBindingSchema).max(bindingLimit),
     seen: z.array(id).max(1000),
+    roleSessions: z.array(z.object({ chatId: id, generation: isoTime, active: z.boolean() }).strict()).max(bindingLimit).optional(),
     jobs: z.array(JobSchema).max(200),
     pairings: z.array(PairingSchema).max(50).default([]),
     pairLocks: z.array(PairLockSchema).max(500).default([]),
@@ -555,6 +557,7 @@ export const PluginStateSchema = z
   .superRefine((state, ctx) => {
     unique(state.bindings, b => b.chatId, "bindings", ctx);
     unique(state.bindings, b => b.agentId, "bindings", ctx);
+    unique(state.roleSessions ?? [], session => session.chatId, "roleSessions", ctx);
     unique(state.pairings, p => p.agentId, "pairings", ctx);
     unique(state.pairings, p => p.codeHash, "pairings", ctx);
     unique(state.pairLocks, l => l.chatId, "pairLocks", ctx);
