@@ -125,7 +125,9 @@ export async function createSetupService(ports: SetupServicePorts) {
     registerApp: ports.registerApp, secrets: ports.secrets,
     cards: { send: async (owner, card) => {
       const operation = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && op.phase === "awaiting_confirmation");
-      if (!operation?.formChatId || stopped) throw new Error("Confirmation source unavailable");
+      const identity = ports.identity();
+      if (!operation?.formChatId || !operation.managerVerifiedAt || stopped || identity?.appId !== ports.appId ||
+          identity.openId !== owner || identity.verifiedAt !== operation.managerVerifiedAt) throw new Error("Confirmation source unavailable");
       const result = await ports.send(owner, card);
       if (result.chatId !== operation.formChatId) throw new Error("Confirmation chat changed");
       return result.messageId;

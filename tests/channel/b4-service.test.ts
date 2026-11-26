@@ -53,3 +53,23 @@ test("B4-12 restart retries a failed withdrawal for a closed confirmation", asyn
     assert.equal(store.get().operations.op.phase, "needs_reconciliation");
   } finally { await svc.stop(); await store.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("B4-15 confirmation is withheld when the owner's verification generation changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "b4-identity-")); const store = new BotOperationsStore({ root }); await store.load();
+  let verifiedAt = "2026-01-01T00:00:00Z", sent = 0; let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const svc = await (api as any).createSetupService({ appId: "cli_manager", locale: "en", store,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ profiles: [{ id: "p", name: "P", config: { provider: "codex" } }], directories: { version: 1, directories: [{ key: "w", name: "W", path: root }] } }),
+    send: async (_: string, card: any) => { sent++; return { messageId: `msg${sent}`, chatId: "private", card }; }, update: async () => {},
+    secrets: () => ({ read: async () => null, write: async () => {} }),
+    registerApp: async (options: any) => { await gate; await options.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 60 }); throw new Error("pending"); }, randomId: () => "id" });
+  try {
+    await svc.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+    const action = { operatorOpenId: "owner", chatId: "private", messageId: "msg1", value: { action: "new_bot_submit", formId: "id" }, formValue: { role: "Bot", profile: "p", cwd: "w" } };
+    assert.equal((await svc.action(action)).toast.type, "info");
+    verifiedAt = "2026-01-02T00:00:00Z"; release();
+    for (let i = 0; i < 100 && store.get().operations.id.phase !== "needs_reconciliation"; i++) await delay(10);
+    await delay(50); assert.equal(sent, 1); assert.equal(store.get().operations.id.phase, "needs_reconciliation");
+  } finally { release(); await svc.stop(); await store.close(); await rm(root, { recursive: true, force: true }); }
+});
