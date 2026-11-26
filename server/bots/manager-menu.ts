@@ -24,28 +24,27 @@ type Ports = {
   config(): Promise<{ profiles?: unknown; directories: unknown }>;
   catalog?(): Promise<unknown>;
   send(owner: string, card: object): Promise<{ messageId: string; chatId: string }>;
+  update?(messageId: string, card: object): Promise<void>;
   start(operationId: string): Promise<unknown>;
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
   randomId?: () => string;
   now?: () => number;
 };
-type Form = { owner:string; verifiedAt:string; messageId:string; chatId:string; snapshot:WizardSnapshot; expiresAt:number; operationId:string; step:1|2|3|4; revision:number; draft:Partial<WizardSelection>; pending:boolean };
+type Form = { owner:string; verifiedAt:string; messageId:string; chatId:string; snapshot:WizardSnapshot; expiresAt:number; operationId:string; step:1|2|3|4; revision:number; draft:Partial<WizardSelection>; pending:boolean; closed?:boolean; withdrawn?:boolean };
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
   const forms = new Map<string, Form>(Object.entries(ports.store.get().wizardForms ?? {})
     .filter(([, form]) => form.appId === ports.appId)
     .map(([id, { appId: _appId, ...form }]) => [id, form]));
-  const save = async (id: string, form: Form) => {
+  const save = async (id: string, form: Form, closing = false) => {
     const saved = structuredClone(form);
     await ports.store.update(state => {
+      if (stopped || (!closing && (!authorized(form.owner, form.verifiedAt) || now() >= form.expiresAt))) throw new Error("Form expired or authorization changed");
       state.wizardForms ??= {};
-      for (const [key, old] of Object.entries(state.wizardForms)) {
-        if (old.expiresAt <= now() && key !== id) delete state.wizardForms[key];
-      }
       state.wizardForms[id] = { appId: ports.appId, ...saved };
     });
-    for (const [key, old] of forms) if (old.expiresAt <= now() && key !== id) forms.delete(key);
+    if (stopped || (!closing && (!authorized(form.owner, form.verifiedAt) || now() >= form.expiresAt))) throw new Error("Form expired or authorization changed");
     forms.set(id, saved);
   };
   const tasks = new Set<Promise<unknown>>();
@@ -57,8 +56,13 @@ export function createManagerMenu(ports: Ports) {
   const snapshot = async () => { const [options, config] = await within(Promise.all([catalog(),ports.config()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
   const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
+  const closedCard = () => ({schema:"2.0",body:{elements:[{tag:"markdown",content:texts.m3ConfirmationClosed}]}});
   const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
   const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step as 1|2|3,snapshot:form.snapshot,draft:form.draft});
+  const closeForm = async (id:string, form:Form):Promise<CardActionResponse> => {
+    if(!form.closed){form.closed=true;form.pending=false;await save(id,form,true);}
+    return {card:{type:"raw",data:closedCard()}};
+  };
   async function menu(event:{eventKey:string;operatorOpenId:string}):Promise<void> {
     if(stopped||event.eventKey!=="new_bot"||!authorized(event.operatorOpenId)) return;
     const verifiedAt=ports.identity()!.verifiedAt; let data:WizardSnapshot;
@@ -83,7 +87,10 @@ export function createManagerMenu(ports: Ports) {
     const id=input.value.formId, storedForm=forms.get(id), form=storedForm && structuredClone(storedForm);
     const existing=Object.values(ports.store.get().operations).find(op=>op.managerAppId===ports.appId&&op.managerOwnerOpenId===input.operatorOpenId&&op.formMessageId===input.messageId);
     if(existing) return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
-    if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId||form.expiresAt<=now()) return denied();
+    if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId) return denied();
+    if(form.closed||form.expiresAt<=now()) {
+      return closeForm(id,form);
+    }
     if(form.pending&&form.step===4&&input.value.direction==="next"&&input.value.revision===form.revision-1) {
       if (validating.has(id)) return checking();
       form.pending=false;form.revision++;await save(id,form);
@@ -96,7 +103,8 @@ export function createManagerMenu(ports: Ports) {
       let latest: WizardSnapshot;
       try { latest=await within(snapshot(),1200,abort.signal); }
       catch { return denied(); }
-      if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) return denied();
+      if(stopped||!authorized(form.owner,form.verifiedAt)) return denied();
+      if(now()>=form.expiresAt) return closeForm(id,form);
       if(direction!=="restart" && JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
         form.snapshot=latest;form.revision++;await save(id,form);
         return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
@@ -166,7 +174,23 @@ export function createManagerMenu(ports: Ports) {
     void current.finally(() => { if (lanes.get(key) === current) lanes.delete(key); }).catch(() => {});
     return current;
   }
-  return {menu,action,async stop(){stopped=true;abort.abort();await Promise.allSettled([...lanes.values(),...tasks]);}};
+  async function expireForms() {
+    for (const [id, entry] of forms) {
+      if (stopped || entry.expiresAt>now() || entry.withdrawn) continue;
+      const previous=lanes.get(id) ?? Promise.resolve();
+      const work=previous.catch(()=>{}).then(async()=>{
+        const current=forms.get(id);if(stopped||!current||current.expiresAt>now()||current.withdrawn)return;
+        const form=structuredClone(current);
+        if(!form.closed){form.closed=true;form.pending=false;await save(id,form,true);}
+        if(stopped||!ports.update)return;
+        await ports.update(form.messageId,closedCard());
+        if(stopped)return;
+        form.withdrawn=true;await save(id,form,true);
+      });
+      lanes.set(id,work);try{await work;}finally{if(lanes.get(id)===work)lanes.delete(id);}
+    }
+  }
+  return {menu,action,expireForms,async stop(){stopped=true;abort.abort();await Promise.allSettled([...lanes.values(),...tasks]);}};
 }
 type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   registerApp: RegisterApp;
@@ -227,6 +251,7 @@ export async function createSetupService(ports: SetupServicePorts) {
   ports.signal?.throwIfAborted();
   const timer = setInterval(() => {
     if (stopped) return;
+    void track(manager.expireForms()).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
       if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
