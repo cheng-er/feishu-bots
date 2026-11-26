@@ -37,6 +37,14 @@ const wizardModel = wizardOption.extend({ isDefault: z.boolean().nullable().opti
 const wizardProvider = z.object({ provider: z.string().min(1).max(128), label: z.string().min(1).max(200), enabled: z.boolean(), status: z.string(), modes: z.array(wizardOption).default([]), models: z.array(wizardModel).default([]) }).passthrough();
 export const WizardSelectionSchema = z.object({ role: z.string().trim().min(1).max(200).refine(v => !/[\u0000-\u001f\u007f]/.test(v)), directoryKey: z.string().min(1), provider: z.string().min(1), model: z.string().min(1), thinkingOptionId: z.string().min(1).optional(), modeId: z.string().min(1).optional() }).strict();
 export type WizardSelection = z.infer<typeof WizardSelectionSchema>;
+export const WizardSnapshotSchema = z.object({
+  providers: z.array(z.object({
+    id: z.string(), label: z.string(), modes: z.array(z.object({id:z.string(),label:z.string()})),
+    models: z.array(z.object({id:z.string(),label:z.string(),isDefault:z.boolean(),
+      thinkingOptions:z.array(z.object({id:z.string(),label:z.string()})),defaultThinkingOptionId:z.string().nullable()})),
+  })),
+  directories: BotDirsConfigSchema,
+});
 export type WizardSnapshot = ReturnType<typeof createWizardSnapshot>;
 export function createWizardSnapshot(input: unknown, dirs: unknown) {
   const parsed = z.array(wizardProvider).parse(input);

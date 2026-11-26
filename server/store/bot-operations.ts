@@ -4,6 +4,7 @@ import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import { join } from "node:path";
+import { WizardSelectionSchema, WizardSnapshotSchema } from "../../shared/provision.ts";
 
 const id = z.string().min(1).max(128);
 const time = z.string().min(1).max(40);
@@ -23,6 +24,12 @@ export const BotSetupOperationSchema = z.object({
 }).strict();
 export const BotOperationsSchema = z.object({
   version: z.literal(1), operations: z.record(id, BotSetupOperationSchema),
+  wizardForms: z.record(id, z.object({
+    appId: AppIdSchema, owner: id, verifiedAt: time, messageId: id, chatId: id,
+    snapshot: WizardSnapshotSchema, expiresAt: z.number(), operationId: id,
+    step: z.union([z.literal(1),z.literal(2),z.literal(3),z.literal(4)]),
+    revision: z.number().int().nonnegative(), draft: WizardSelectionSchema.partial(), pending: z.boolean(),
+  }).strict()).optional(),
 }).strict().superRefine((state, ctx) => {
   for (const [key, operation] of Object.entries(state.operations)) {
     if (key !== operation.id) ctx.addIssue({ code: "custom", message: "Operation ID does not match key", path: ["operations", key] });

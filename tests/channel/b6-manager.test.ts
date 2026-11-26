@@ -8,6 +8,37 @@ import {BotOperationsStore} from "../../server/store/bot-operations.ts";
 
 const catalog=[{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Ask"},{id:"full-access",label:"Full"}],models:[{id:"m",label:"Model",isDefault:true,thinkingOptions:[{id:"high",label:"High"}],defaultThinkingOptionId:"high"}]}];
 
+test("B6-11 form draft survives service restart and keeps selected provider",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-restart-"));const store=new BotOperationsStore({root});await store.load();
+ const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
+ let w=manager.createManagerMenu(ports);
+ const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
+ try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});await w.action(act(0,{role:"Bot",directoryKey:"w",provider:"codex"}));await w.stop();await store.close();
+ const reopened=new BotOperationsStore({root});await reopened.load();w=manager.createManagerMenu({...ports,store:reopened});
+ const response=await w.action(act(1,{model:"m"}));assert.equal(response.card?.type,"raw");assert.match(JSON.stringify(response.card?.data),/High/);
+ await w.stop();await reopened.close();
+ }finally{await w.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
+test("B6-12 interrupted validation allows an old callback to reopen selection without creating",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-pending-"));let store=new BotOperationsStore({root});await store.load();let n=0,entered!:()=>void,release!:()=>void;const gate=new Promise<void>(r=>{release=r;}),ready=new Promise<void>(r=>{entered=r;});let starts=0;
+ const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++n>1){entered();await gate;}return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"};
+ let w=manager.createManagerMenu(ports);const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
+ try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});await w.action(act(0,{role:"Bot",directoryKey:"w",provider:"codex"}));await w.action(act(1,{model:"m"}));const final=act(2,{thinkingOptionId:"high",modeId:"auto"});await w.action(final);await ready;const stopping=w.stop();release();await stopping;await store.close();
+ store=new BotOperationsStore({root});await store.load();w=manager.createManagerMenu({...ports,store});const result=await w.action(final);assert.equal(result.card?.type,"raw");assert.match(JSON.stringify(result.card?.data),/restart/);assert.equal(starts,0);assert.equal(Object.keys(store.get().operations).length,0);
+ }finally{release();await w.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
+test("B6-13 failed draft persistence does not advance the form or acknowledge the next screen",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-write-"));const store=new BotOperationsStore({root});await store.load();
+ const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
+ const input={operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision:0,direction:"next"},formValue:{role:"Bot",directoryKey:"w",provider:"codex"}};
+ try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const original=store.update.bind(store);store.update=async()=>{throw Error("disk failed");};
+ await assert.rejects(w.action(input),/disk failed/);assert.equal(store.get().wizardForms?.id.step,1);
+ store.update=original;const response=await w.action(input);assert.equal(response.card?.type,"raw");assert.match(JSON.stringify(response.card?.data),/Model/);
+ }finally{await w.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
 test("B6-10 submitting withdraws the original form buttons while validation is pending",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-withdraw-"));const store=new BotOperationsStore({root});await store.load();let count=0,release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
  const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++count>1)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});

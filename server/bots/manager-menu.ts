@@ -33,8 +33,23 @@ type Form = { owner:string; verifiedAt:string; messageId:string; chatId:string; 
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
-  const forms = new Map<string, Form>();
+  const forms = new Map<string, Form>(Object.entries(ports.store.get().wizardForms ?? {})
+    .filter(([, form]) => form.appId === ports.appId)
+    .map(([id, { appId: _appId, ...form }]) => [id, form]));
+  const save = async (id: string, form: Form) => {
+    const saved = structuredClone(form);
+    await ports.store.update(state => {
+      state.wizardForms ??= {};
+      for (const [key, old] of Object.entries(state.wizardForms)) {
+        if (old.expiresAt <= now() && key !== id) delete state.wizardForms[key];
+      }
+      state.wizardForms[id] = { appId: ports.appId, ...saved };
+    });
+    for (const [key, old] of forms) if (old.expiresAt <= now() && key !== id) forms.delete(key);
+    forms.set(id, saved);
+  };
   const tasks = new Set<Promise<unknown>>();
+  const validating = new Set<string>();
   const abort = new AbortController();
   const randomId = ports.randomId ?? randomUUID, now = ports.now ?? Date.now, texts = messages(ports.locale);
   let stopped = false;
@@ -54,9 +69,9 @@ export function createManagerMenu(ports: Ports) {
     if(stopped||!authorized(form.owner,verifiedAt)) return;
     const delivery=await ports.send(form.owner,card(formId,form));
     if(!delivery.messageId||!delivery.chatId||stopped||!authorized(form.owner,verifiedAt)) throw new Error("Form delivery unavailable");
-    form.messageId=delivery.messageId;form.chatId=delivery.chatId;forms.set(formId,form);
+    form.messageId=delivery.messageId;form.chatId=delivery.chatId;await save(formId,form);forms.set(formId,form);
   }
-  async function action(input:CardAction):Promise<CardActionResponse> {
+  async function handleAction(input:CardAction):Promise<CardActionResponse> {
     if(stopped||!object(input.value)||!authorized(input.operatorOpenId)) return denied();
     if(input.value.action==="new_bot_cancel"&&typeof input.value.operationId==="string") {
       const op=ports.store.get().operations[input.value.operationId];
@@ -65,35 +80,40 @@ export function createManagerMenu(ports: Ports) {
       catch {logDiagnostic("INTERNAL",{operation:"bot.cancelRegistration"});return denied();}
     }
     if(input.value.action!=="new_bot_submit"||typeof input.value.formId!=="string") return denied();
-    const id=input.value.formId, form=forms.get(id);
+    const id=input.value.formId, storedForm=forms.get(id), form=storedForm && structuredClone(storedForm);
     const existing=Object.values(ports.store.get().operations).find(op=>op.managerAppId===ports.appId&&op.managerOwnerOpenId===input.operatorOpenId&&op.formMessageId===input.messageId);
     if(existing) return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
     if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId||form.expiresAt<=now()) return denied();
-    if(form.pending&&form.step===4&&input.value.direction==="next"&&input.value.revision===form.revision-1) return checking();
+    if(form.pending&&form.step===4&&input.value.direction==="next"&&input.value.revision===form.revision-1) {
+      if (validating.has(id)) return checking();
+      form.pending=false;form.revision++;await save(id,form);
+      return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
+    }
     if(input.value.revision!==form.revision||form.pending) return denied();
     const raw=object(input.formValue)?input.formValue:{};
     const direction=input.value.direction;
-    if(direction==="restart") {form.step=1;form.draft={};form.revision++;return {card:{type:"raw",data:card(id,form)}};}
-    if(direction==="back"&&form.step>1&&form.step<4) {form.step=(form.step-1) as 1|2;form.revision++;return {card:{type:"raw",data:card(id,form)}};}
+    if(direction==="restart") {form.step=1;form.draft={};form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
+    if(direction==="back"&&form.step>1&&form.step<4) {form.step=(form.step-1) as 1|2;form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
     if(direction!=="next"||form.step===4) return denied();
-    const fail=():CardActionResponse=>{form.revision++;return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
+    const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
     if(form.step===1) {
       if(typeof raw.role!=="string"||!raw.role.trim()||raw.role.trim().length>200||/[\u0000-\u001f\u007f]/.test(raw.role)||typeof raw.directoryKey!=="string"||typeof raw.provider!=="string") return fail();
       const directory=form.snapshot.directories.directories.some(d=>d.key===raw.directoryKey)||(raw.directoryKey==="__auto__"&&!!form.snapshot.directories.autoCreateRoot);
       const provider=form.snapshot.providers.find(p=>p.id===raw.provider);
       if(!directory||!provider||!provider.models.length) return fail();
-      form.draft={role:raw.role.trim(),directoryKey:raw.directoryKey,provider:raw.provider};form.step=2;form.revision++;
+      form.draft={role:raw.role.trim(),directoryKey:raw.directoryKey,provider:raw.provider};form.step=2;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
     if(form.step===2) {
       const provider=form.snapshot.providers.find(p=>p.id===form.draft.provider);
       if(typeof raw.model!=="string"||!provider?.models.some(m=>m.id===raw.model)) return fail();
-      form.draft={...form.draft,model:raw.model,thinkingOptionId:undefined,modeId:undefined};form.step=3;form.revision++;
+      form.draft={...form.draft,model:raw.model,thinkingOptionId:undefined,modeId:undefined};form.step=3;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
     const selection={...form.draft,...(typeof raw.thinkingOptionId==="string"?{thinkingOptionId:raw.thinkingOptionId}:{}),...(typeof raw.modeId==="string"?{modeId:raw.modeId}:{})};
     if(!validateWizardSelection(selection,form.snapshot).ok) return fail();
-    form.pending=true;form.step=4;form.revision++;
+    form.pending=true;form.step=4;form.revision++;await save(id,form);
+    validating.add(id);
     const work=(async()=>{
       try {
         const latest=await snapshot();
@@ -102,7 +122,7 @@ export function createManagerMenu(ports: Ports) {
         if(!valid.ok||JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
           form.snapshot=latest;form.pending=false;
           const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision}));
-          if(delivery.chatId===form.chatId&&authorized(form.owner,form.verifiedAt)) form.messageId=delivery.messageId;
+          if(delivery.chatId===form.chatId&&authorized(form.owner,form.verifiedAt)) {form.messageId=delivery.messageId;await save(id,form);}
           return;
         }
         const data=await prepareWizardProvision(selection,latest,form.operationId);
@@ -114,17 +134,26 @@ export function createManagerMenu(ports: Ports) {
         logDiagnostic("INTERNAL",{operation:"bot.setupAcceptance"});
         form.pending=false;
         if(!stopped&&authorized(form.owner,form.verifiedAt)) {
-          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})); if(delivery.chatId===form.chatId) form.messageId=delivery.messageId; }
+          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})); if(delivery.chatId===form.chatId) {form.messageId=delivery.messageId;await save(id,form);} }
           catch {logDiagnostic("INTERNAL",{operation:"bot.setupFeedback"});}
         }
       }
     })();
-    tasks.add(work);void work.then(()=>tasks.delete(work),()=>tasks.delete(work));
+    tasks.add(work);void work.then(()=>{tasks.delete(work);validating.delete(id);},()=>{tasks.delete(work);validating.delete(id);});
     return { ...checking(), card: { type: "raw", data: { schema: "2.0", body: { elements: [
       { tag: "markdown", content: texts.b6Checking },
     ] } } } };
   }
-  return {menu,action,async stop(){stopped=true;abort.abort();await Promise.allSettled([...tasks]);}};
+  const lanes = new Map<string, Promise<unknown>>();
+  function action(input: CardAction): Promise<CardActionResponse> {
+    const key = object(input.value) && typeof input.value.formId === "string" ? input.value.formId : "";
+    const previous = lanes.get(key) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(() => handleAction(input));
+    lanes.set(key, current);
+    void current.finally(() => { if (lanes.get(key) === current) lanes.delete(key); }).catch(() => {});
+    return current;
+  }
+  return {menu,action,async stop(){stopped=true;abort.abort();await Promise.allSettled([...lanes.values(),...tasks]);}};
 }
 type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   registerApp: RegisterApp;
