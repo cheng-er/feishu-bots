@@ -6,7 +6,7 @@ import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-oper
 import type { Credentials } from "../../store/secret-store.ts";
 
 type Card = ReturnType<typeof setupConfirmationCard> | ReturnType<typeof setupResultCard> | object;
-type RegisterResult = { client_id: string; client_secret: string; user_info?: { open_id?: string } };
+type RegisterResult = { client_id: string; client_secret: string; user_info?: { open_id?: string; union_id?: string } };
 export type RegisterApp = (options: { source: string; createOnly: true; appPreset: { name: string; desc: string };
   onQRCodeReady: (info: { url: string; expireIn: number }) => Promise<void> }) => Promise<RegisterResult>;
 export interface RegistrationPorts {
@@ -102,6 +102,7 @@ export class ProvisionRegistration {
       }
       current.appId = appId; current.phase = "saving_credentials";
       if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
+      if (result.user_info?.union_id) current.creatorUnionId = result.user_info.union_id;
     });
     const vault = this.ports.secrets(appId);
     const existing = await vault.read();
@@ -119,7 +120,8 @@ export class ProvisionRegistration {
     await this.change(id, current => {
       if (current.confirmationClosedReason) {
         current.phase = "needs_reconciliation";
-      } else { current.phase = "verifying_owner"; if (current.errorCode !== "CONFIRMATION_DELIVERY_UNKNOWN") delete current.errorCode; }
+      } else if (!current.creatorOpenId) { current.phase = "needs_reconciliation"; current.errorCode = "CREATOR_ID_MISSING";
+      } else { current.agentOwnerOpenId = current.creatorOpenId; current.phase = "verifying_owner"; if (current.errorCode !== "CONFIRMATION_DELIVERY_UNKNOWN") delete current.errorCode; }
     });
     await Promise.all(links);
     if (linkFailed) throw new Error("Confirmation processing failed; check operation state");
