@@ -85,3 +85,29 @@ test("M5a-27 failed startup cleanup can be retried without losing the lease", as
   assert.equal(closes, 2);
   assert.equal(releases, 1);
 });
+
+for (const outcome of ["resolve", "reject"]) test(`M5a-28 late ${outcome} of startup cannot replace next role generation`, async t => {
+  const root = await mkdtemp(join(tmpdir(), "m5a-late-start-"));
+  const appId = outcome === "resolve" ? "cli_0000000000000558" : "cli_0000000000000559";
+  const owner = "owner", boundAt = "2026-01-01T00:00:00.000Z";
+  const storage = assembleStorage(root, appId), lark = new FakeLark(), gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  let connections = 0, closes = 0, releases = 0;
+  const runtime = createRoleRuntime({ appId, name: "fixture", description: "", origin: "import", enabled: true,
+    managedBy: { appId, openId: owner }, target: { agentId: "agent", ownerOpenId: owner, boundAt, cwd: root } }, storage, {
+    home: root, claimApplication: async () => async () => { releases++; }, feishuForApp: async () => lark.deps,
+    connectRole: async () => { if (++connections === 1) { entered.resolve(); await gate.promise; }
+      return { connected: () => true, close: async () => { closes++; },
+        agent: { receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }) } }; },
+  });
+  t.after(async () => { gate.resolve(); await runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  await storage.secrets.write({ appId, appSecret: "fixture" });
+  await storage.state.update(state => { state.f6AppId = appId; state.verifiedFeishuIdentity = { appId, openId: owner, verifiedAt: boundAt }; });
+  const first = runtime.start(); await entered.promise;
+  const stopping = runtime.stop(); const restart = runtime.start();
+  if (outcome === "resolve") gate.resolve(); else gate.reject(new Error("late failure"));
+  await Promise.all([first, stopping, restart]);
+  assert.equal(connections, 2);
+  assert.equal(closes, outcome === "resolve" ? 1 : 0);
+  assert.equal(releases, 1);
+  assert.equal(runtime.status().hostConnected, true);
+});
