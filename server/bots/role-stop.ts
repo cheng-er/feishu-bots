@@ -1,5 +1,6 @@
 ﻿import type { BotCatalog } from '../../shared/bots.ts';
 import type { Job, PluginState } from '../../shared/state.ts';
+import { createHash } from 'node:crypto';
 import { resumable } from '../core/jobs.ts';
 import { executeStop, type StopAgent, type StopResult } from '../commands/stop.ts';
 import { systemClock } from '../paseo/deadline.ts';
@@ -30,7 +31,13 @@ export async function stopRoleTasks(input: { root: string; appId: string; target
     }
     if (store.get().approvals.some(item => item.jobId === id && item.appId === appId && item.state === 'answering')) throw new Error('Approval outcome requires reconciliation');
     const binding = { chatId: job.chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt };
-    const current = () => input.stillCurrent() && store.get().jobs.some(row => row.id === id && row.appId === appId && row.boundAt === job.boundAt && !row.stoppedAt);
+    const current = () => {
+      if (!input.stillCurrent()) return false;
+      const state = store.get();
+      const session = state.roleSessions?.find(item => item.chatId === job.chatId);
+      const bindingGeneration = session ? session.active ? createHash('sha256').update(JSON.stringify([target.boundAt, session.generation])).digest('hex').slice(0, 32) : null : target.boundAt;
+      return job.boundAt === bindingGeneration && state.jobs.some(row => row.id === id && row.appId === appId && row.boundAt === job.boundAt && !row.stoppedAt);
+    };
     if (!current()) throw new Error('In-flight task changed');
     if (job.dispatch === 'pending' && !job.sendStartedAt) {
       await store.update(draft => {
