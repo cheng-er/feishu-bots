@@ -48,6 +48,7 @@ interface DispatcherLike {
     "im.chat.member.bot.added_v1": Handler;
     "im.chat.member.bot.deleted_v1": Handler;
     "card.action.trigger"?: (raw: unknown) => Promise<object>;
+    "application.bot.menu_v6"?: Handler;
   }): unknown;
 }
 interface WSClientLike {
@@ -683,6 +684,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     onConnection?: (state: ConnectionState) => void,
     onCardAction?: (action: CardAction) => Promise<CardActionResponse>,
     expectedAppId?: string,
+    onMenu?: (event: { eventKey: string; operatorOpenId: string }) => Promise<void>,
   ): Promise<void> {
     validateAppId(this.#cred.appId);
     if (this.#session || this.#stopping) throw new UserFacingError("INTERNAL");
@@ -719,6 +721,14 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
           const handleCard = cardActionHandler(action => current() ? onCardAction(action) : Promise.resolve({}));
           handlers["card.action.trigger"] = raw => matchesApp(raw) ? handleCard(raw) : Promise.resolve({});
         }
+        if (onMenu) handlers["application.bot.menu_v6"] = async raw => {
+          if (!current() || !matchesApp(raw)) return;
+          const envelope = fields(raw);
+          const data = Object.keys(fields(envelope.event)).length ? fields(envelope.event) : envelope;
+          const operator = fields(fields(data.operator).operator_id);
+          if (typeof data.event_key !== "string" || !data.event_key || typeof operator.open_id !== "string" || !operator.open_id) return;
+          await onMenu({ eventKey: data.event_key, operatorOpenId: operator.open_id });
+        };
         dispatcher.register(handlers);
       },
     };
