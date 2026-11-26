@@ -94,6 +94,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         status: async appId => {
           const connection = status(appId);
           if (connection && "repair" in connection && connection.repair) return "repair";
+          if (connection?.connection === "ready" && "mode" in connection && connection.mode !== "verified") return "repair";
           return connection?.connection === "ready" ? "online" : "error";
         },
         profileName: id => legacy.profileName(id),

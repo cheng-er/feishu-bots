@@ -189,3 +189,10 @@ test("M2a-05 active approvals and unfinished results occupy legacy agents", () =
   assert.deepEqual([...legacyAgents(state)].sort(),
     ["approval", "legacy-unknown", "queued-reply", "turn", "unknown-reply"]);
 });
+
+test('C4-16 尚未完成身份核对的连接显示待核对', async t => {
+  const {coordinator} = await fixture(t);
+  assert.equal(coordinator.status(tId).mode, 'verification');
+  const rows = await (await coordinator.management()).listLocal();
+  assert.equal(rows.find(row => row.appId === tId).status, 'repair');
+});
