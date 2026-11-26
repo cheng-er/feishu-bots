@@ -2588,7 +2588,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     generation?.abort();
     const socketClosed = channel?.stop();
     return stopping = (async () => {
-      await Promise.all([connecting, socketClosed]);
+      // A failed startup may itself have failed while closing. Its rejection
+      // belongs to the startup caller; it must not prevent a fresh cleanup.
+      await Promise.allSettled([connecting, socketClosed]);
       await close();
       connecting = undefined;
       state = "stopped";

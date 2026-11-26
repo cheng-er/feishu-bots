@@ -126,8 +126,16 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         },
       };
       managementService = new ManagementService({ root: deps.root, catalog, ownership, runtime: adapter });
-      await managementService.load();
-      await managementService.recover();
+      try {
+        await managementService.load();
+        await managementService.recover();
+      } catch (error) {
+        result.managementAvailable = false;
+        logDiagnostic(error instanceof StoreCorruptError ? "STORE_CORRUPT" : "INTERNAL", { operation: "bots.managementRecovery" });
+        // Keep the service for disposal if closing itself fails.
+        try { await managementService.close(); managementService = undefined; }
+        catch { logDiagnostic("INTERNAL", { operation: "bots.managementClose" }); }
+      }
     }
     return result;
   }
@@ -196,6 +204,6 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose,
-    async management() { await prepare(); if (!managementService || disposed) throw new UserFacingError("STOPPED"); return managementService; },
+    async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

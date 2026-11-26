@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createBotCoordinator } from '../../server/bots/coordinator.ts';
+import { createRuntime } from '../../server/runtime.ts';
+import { assembleStorage } from '../../server/store/paths.ts';
+import { FakeLark, wireEvent, wireCardAction } from '../fakes/fake-lark.ts';
+import { FakeClock } from '../fakes/fake-clock.ts';
+import { FakePaseo } from '../fakes/fake-paseo.ts';
+
+ 
+test('RV-C4-01 corrupt management journal does not stop readable v1 manager', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
+  const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
+  const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
+  await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
+  const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
+  await role.state.update(s => { s.f6AppId=roleId; s.verifiedFeishuIdentity={appId:roleId,openId:'owner',verifiedAt:now}; }); await role.close();
+  await writeFile(join(root,'bots.v2.json'),JSON.stringify({version:2,legacy:{layout:'root'},apps:{[roleId]:{appId:roleId,name:'Role',description:'',origin:'import',enabled:true,managedBy:{appId:managerId,openId:'owner'},target:{agentId:'agent',cwd:root,ownerOpenId:'owner',boundAt:now}}}}));
+  const managerLark = new FakeLark(), roleLark = new FakeLark(), sent = [];
+  const feishu = {...managerLark.deps,createClient:(cred,signal,purpose)=>{
+    const client=managerLark.deps.createClient(cred,signal,purpose), old=client.im.v1.message.create;
+    client.im.v1.message.create=async req=>{if(req.params.receive_id_type!=='open_id')return old(req); sent.push(JSON.parse(req.data.content)); return {code:0,data:{message_id:`msg${sent.length}`,chat_id:'private'}};}; return client;
+  }};
+  const host = new FakePaseo(new FakeClock());
+  let coordinator;
+  t.after(async()=>{await coordinator?.dispose();await rm(root,{recursive:true,force:true});});
+  const options={root,home:root,feishu,connect:async()=>host,managementAvailable:()=>coordinator.managementAvailable(),
+    feishuForApp:async()=>roleLark.deps,connectRole:async()=>({connected:()=>true,close:async()=>{},agent:{receiptsSupported:async()=>true,snapshot:async()=>({archived:false,busy:false})}}),
+    setupRegisterApp:async()=>{throw new Error('unexpected');}};
+
+  await writeFile(join(root,'management.v1.json'),'{');
+  coordinator=createBotCoordinator(options,createRuntime);
+  const startup = await coordinator.start().catch(error => error.message);
+  await new Promise(resolve => setTimeout(resolve,100));
+  console.log({startup,manager:coordinator.legacy.status().code,managerSockets:managerLark.started,roleSockets:roleLark.started});
+  assert.equal(managerLark.started,1,'readable compatibility manager must start with a corrupt management journal');
+  assert.equal(roleLark.started,1,'healthy role must still start');
+  assert.equal(await readFile(join(root,'management.v1.json'),'utf8'),'{');
+  assert.equal(coordinator.managementAvailable(),false);
+  await assert.rejects(coordinator.management());
+
+});
+
+test('RV-C4-02 late enable failure must permit close retry and lease handoff', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
+  const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
+  const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
+  await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
+  const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
+  await role.state.update(s => { s.f6AppId=roleId; s.verifiedFeishuIdentity={appId:roleId,openId:'owner',verifiedAt:now}; }); await role.close();
+  await writeFile(join(root,'bots.v2.json'),JSON.stringify({version:2,legacy:{layout:'root'},apps:{[roleId]:{appId:roleId,name:'Role',description:'',origin:'import',enabled:true,managedBy:{appId:managerId,openId:'owner'},target:{agentId:'agent',cwd:root,ownerOpenId:'owner',boundAt:now}}}}));
+  const managerLark = new FakeLark(), roleLark = new FakeLark(), sent = [];
+  const feishu = {...managerLark.deps,createClient:(cred,signal,purpose)=>{
+    const client=managerLark.deps.createClient(cred,signal,purpose), old=client.im.v1.message.create;
+    client.im.v1.message.create=async req=>{if(req.params.receive_id_type!=='open_id')return old(req); sent.push(JSON.parse(req.data.content)); return {code:0,data:{message_id:`msg${sent.length}`,chat_id:'private'}};}; return client;
+  }};
+  const host = new FakePaseo(new FakeClock());
+  let coordinator;
+  t.after(async()=>{await coordinator?.dispose();await rm(root,{recursive:true,force:true});});
+  const options={root,home:root,feishu,connect:async()=>host,managementAvailable:()=>coordinator.managementAvailable(),
+    feishuForApp:async()=>roleLark.deps,connectRole:async()=>({connected:()=>true,close:async()=>{},agent:{receiptsSupported:async()=>true,snapshot:async()=>({archived:false,busy:false})}}),
+    setupRegisterApp:async()=>{throw new Error('unexpected');}};
+
+  const catalogFile=join(root,'bots.v2.json');
+  const catalog=JSON.parse(await readFile(catalogFile,'utf8'));
+  catalog.apps[roleId].enabled=false;
+  await writeFile(catalogFile,JSON.stringify(catalog));
+  const entered=Promise.withResolvers(), closing=Promise.withResolvers();
+  let closeAttempts=0;
+  options.connectRole=async()=>({connected:()=>true,close:async()=>{
+    closeAttempts++;
+    if (closeAttempts===1) { entered.resolve(); return closing.promise; }
+  }, agent:{receiptsSupported:async()=>{throw new Error('enable receipts failure');}}});
+  coordinator=createBotCoordinator(options,createRuntime);
+  await coordinator.start();
+  const service=await coordinator.management();
+  const generation=(await service.listLocal())[0].generation;
+  const enabling=service.enable({managerAppId:managerId,ownerOpenId:'owner',chatId:'private',messageId:'list',privateChat:true},roleId,generation).catch(e=>e.message);
+  await entered.promise;
+  await coordinator.dispose();
+  closing.reject(new Error('first host close failed'));
+  const enableError=await enabling;
+  const retry=await coordinator.dispose().then(()=>null,e=>e.message);
+  const final=JSON.parse(await readFile(catalogFile,'utf8'));
+  const {claimBotLease}=await import('../../server/bots/coordinator.ts');
+  const canonical=await (await import('node:fs/promises')).realpath(root);
+  const rootLease=await claimBotLease('root:'+(process.platform==='win32'?canonical.toLowerCase():canonical)).catch(()=>null);
+  await rootLease?.();
+  console.log({rootLeaseReleased:!!rootLease});
+  const appLease=await claimBotLease('app:'+roleId).catch(()=>null);
+  await appLease?.();
+  console.log({enableError,retry,closeAttempts,enabledAfterLateRollback:final.apps[roleId].enabled,appLeaseReleased:!!appLease});
+  coordinator=undefined;
+  assert.deepEqual({retry,closeAttempts,appLeaseReleased:!!appLease},{retry:null,closeAttempts:2,appLeaseReleased:true});
+
+});
+
+test("RV-C4-07 late connect success during enable can be retired", async t=>{
+  const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
+  const managerId = 'cli_0000000000000101', roleId = 'cli_00000000000001c1', now = '2026-01-01T00:00:00.000Z';
+  const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
+  await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
+  const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
+  await role.state.update(s => { s.f6AppId=roleId; s.verifiedFeishuIdentity={appId:roleId,openId:'owner',verifiedAt:now}; }); await role.close();
+  await writeFile(join(root,'bots.v2.json'),JSON.stringify({version:2,legacy:{layout:'root'},apps:{[roleId]:{appId:roleId,name:'Role',description:'',origin:'import',enabled:true,managedBy:{appId:managerId,openId:'owner'},target:{agentId:'agent',cwd:root,ownerOpenId:'owner',boundAt:now}}}}));
+  const managerLark = new FakeLark(), roleLark = new FakeLark(), sent = [];
+  const feishu = {...managerLark.deps,createClient:(cred,signal,purpose)=>{
+    const client=managerLark.deps.createClient(cred,signal,purpose), old=client.im.v1.message.create;
+    client.im.v1.message.create=async req=>{if(req.params.receive_id_type!=='open_id')return old(req); sent.push(JSON.parse(req.data.content)); return {code:0,data:{message_id:`msg${sent.length}`,chat_id:'private'}};}; return client;
+  }};
+  const host = new FakePaseo(new FakeClock());
+  let coordinator;
+  t.after(async()=>{await coordinator?.dispose();await rm(root,{recursive:true,force:true});});
+  const options={root,home:root,feishu,connect:async()=>host,managementAvailable:()=>coordinator.managementAvailable(),
+    feishuForApp:async()=>roleLark.deps,connectRole:async()=>({connected:()=>true,close:async()=>{},agent:{receiptsSupported:async()=>true,snapshot:async()=>({archived:false,busy:false})}}),
+    setupRegisterApp:async()=>{throw new Error('unexpected');}};
+
+
+  const catalogFile=join(root,'bots.v2.json');
+  const catalog=JSON.parse(await readFile(catalogFile,'utf8')); catalog.apps[roleId].enabled=false;
+  await writeFile(catalogFile,JSON.stringify(catalog));
+  const entered=Promise.withResolvers(), connecting=Promise.withResolvers();
+  let closeAttempts=0;
+  options.connectRole=async()=>{entered.resolve(); return connecting.promise;};
+  coordinator=createBotCoordinator(options,createRuntime);
+  await coordinator.start();
+  const service=await coordinator.management();
+  const generation=(await service.listLocal())[0].generation;
+  const enabling=service.enable({managerAppId:managerId,ownerOpenId:'owner',chatId:'private',messageId:'list',privateChat:true},roleId,generation).catch(e=>e.message);
+  await entered.promise;
+  const disposing=coordinator.dispose();
+  if ("success"==='success') connecting.resolve({connected:()=>true,close:async()=>{closeAttempts++;}});
+  else connecting.reject(new Error('late connect rejected'));
+  await enabling; await disposing;
+  const {claimBotLease}=await import('../../server/bots/coordinator.ts');
+  const lease=await claimBotLease('app:'+roleId);
+  await lease();
+  assert.equal(closeAttempts,"success"==='success'?1:0);
+  assert.equal(roleLark.started,0);
+  assert.equal(JSON.parse(await readFile(catalogFile,'utf8')).apps[roleId].enabled,false);
+});
+
+test("RV-C4-07 late connect rejection during enable can be retired", async t=>{
+  const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
+  const managerId = 'cli_0000000000000101', roleId = 'cli_00000000000001c2', now = '2026-01-01T00:00:00.000Z';
+  const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
+  await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
+  const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
+  await role.state.update(s => { s.f6AppId=roleId; s.verifiedFeishuIdentity={appId:roleId,openId:'owner',verifiedAt:now}; }); await role.close();
+  await writeFile(join(root,'bots.v2.json'),JSON.stringify({version:2,legacy:{layout:'root'},apps:{[roleId]:{appId:roleId,name:'Role',description:'',origin:'import',enabled:true,managedBy:{appId:managerId,openId:'owner'},target:{agentId:'agent',cwd:root,ownerOpenId:'owner',boundAt:now}}}}));
+  const managerLark = new FakeLark(), roleLark = new FakeLark(), sent = [];
+  const feishu = {...managerLark.deps,createClient:(cred,signal,purpose)=>{
+    const client=managerLark.deps.createClient(cred,signal,purpose), old=client.im.v1.message.create;
+    client.im.v1.message.create=async req=>{if(req.params.receive_id_type!=='open_id')return old(req); sent.push(JSON.parse(req.data.content)); return {code:0,data:{message_id:`msg${sent.length}`,chat_id:'private'}};}; return client;
+  }};
+  const host = new FakePaseo(new FakeClock());
+  let coordinator;
+  t.after(async()=>{await coordinator?.dispose();await rm(root,{recursive:true,force:true});});
+  const options={root,home:root,feishu,connect:async()=>host,managementAvailable:()=>coordinator.managementAvailable(),
+    feishuForApp:async()=>roleLark.deps,connectRole:async()=>({connected:()=>true,close:async()=>{},agent:{receiptsSupported:async()=>true,snapshot:async()=>({archived:false,busy:false})}}),
+    setupRegisterApp:async()=>{throw new Error('unexpected');}};
+
+
+  const catalogFile=join(root,'bots.v2.json');
+  const catalog=JSON.parse(await readFile(catalogFile,'utf8')); catalog.apps[roleId].enabled=false;
+  await writeFile(catalogFile,JSON.stringify(catalog));
+  const entered=Promise.withResolvers(), connecting=Promise.withResolvers();
+  let closeAttempts=0;
+  options.connectRole=async()=>{entered.resolve(); return connecting.promise;};
+  coordinator=createBotCoordinator(options,createRuntime);
+  await coordinator.start();
+  const service=await coordinator.management();
+  const generation=(await service.listLocal())[0].generation;
+  const enabling=service.enable({managerAppId:managerId,ownerOpenId:'owner',chatId:'private',messageId:'list',privateChat:true},roleId,generation).catch(e=>e.message);
+  await entered.promise;
+  const disposing=coordinator.dispose();
+  if ("rejection"==='success') connecting.resolve({connected:()=>true,close:async()=>{closeAttempts++;}});
+  else connecting.reject(new Error('late connect rejected'));
+  await enabling; await disposing;
+  const {claimBotLease}=await import('../../server/bots/coordinator.ts');
+  const lease=await claimBotLease('app:'+roleId);
+  await lease();
+  assert.equal(closeAttempts,"rejection"==='success'?1:0);
+  assert.equal(roleLark.started,0);
+  assert.equal(JSON.parse(await readFile(catalogFile,'utf8')).apps[roleId].enabled,false);
+});
