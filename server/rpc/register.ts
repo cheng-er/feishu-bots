@@ -109,30 +109,40 @@ export function registerCredentials(server: Pick<PluginServerContext, "handle">,
   return () => { active = false; };
 }
 
-export function registerF6(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["f6"]) {
+export function registerF6(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["f6"],
+  select?: (appId: string) => ReturnType<typeof createRuntime>["f6"] | undefined) {
   const lifetime = new AbortController();
   function guard() {
     if (lifetime.signal.aborted) throw new UserFacingError("STOPPED");
   }
-  registerRpc<typeof f6Get>(server, f6Get, () => {
+  function forApp(appId?: string) {
+    if (appId === undefined) return api;
+    const selected = select?.(appId);
+    if (!selected) throw new UserFacingError("NOT_CONFIGURED");
+    return selected;
+  }
+  registerRpc<typeof f6Get>(server, f6Get, input => {
     guard();
-    return { ok: true, ...api.get() };
+    return { ok: true, ...forApp(input.appId).get() };
   });
-  registerRpc<typeof f6StartIdentity>(server, f6StartIdentity, async () => {
+  registerRpc<typeof f6StartIdentity>(server, f6StartIdentity, async input => {
     guard();
-    return { ok: true, ...await api.startIdentity() };
+    return { ok: true, ...await forApp(input.appId).startIdentity() };
   });
   registerRpc<typeof f6CreateChat>(server, f6CreateChat, async (input, context) => {
     guard();
-    return { ok: true, ...await api.create(input, context.paseo, lifetime.signal) };
+    const { appId, ...request } = input;
+    return { ok: true, ...await forApp(appId).create(request, context.paseo, lifetime.signal) };
   });
   registerRpc<typeof f6Retry>(server, f6Retry, async input => {
     guard();
-    return { ok: true, ...await api.retry(input) };
+    const { appId, ...request } = input;
+    return { ok: true, ...await forApp(appId).retry(request) };
   });
   registerRpc<typeof f6Abandon>(server, f6Abandon, async input => {
     guard();
-    return { ok: true, ...await api.abandon(input) };
+    const { appId, ...request } = input;
+    return { ok: true, ...await forApp(appId).abandon(request) };
   });
   return () => lifetime.abort();
 }

@@ -45,7 +45,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -87,6 +87,11 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       await store.state.update(state => {
         state.f6AppId = appId;
         state.verifiedFeishuIdentity = { appId, openId: "owner" + n, verifiedAt: now };
+        if (f6 === "foreign" && n === 1) {
+          const id="10000000-0000-4000-8000-000000000099";
+          state.groupCreations.push({id,uuid:id,appId,agentId:"foreign-agent",openId:"owner1",name:"foreign",chatId:"old-group",external:false,
+            state:"checking_member",code:null,createdAt:now,updatedAt:now,revision:1,createAttempts:1,retryNotBefore:null});
+        }
         if (media) state.bindings.push({ chatId: "group", ownerOpenId: "owner" + n, agentId: "agent" + n, boundAt: now });
       });
       rows[appId] = { appId, name: "Role " + n, description: "", enabled: true, origin: "import",
@@ -108,8 +113,10 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       await mkdir(directory, { recursive: true });
       await writeFile(join(directory, "capabilities.v1.json"), JSON.stringify({ version: 1, appId,
         bindings: [{ bindingId: "shared", agentId: "agent" + n, chatId: "group", boundAt: now }],
-        roleSlots: [], capabilities: n === 0 ? [{ bindingId: "shared", capability: "notify" }] : [], routes: [], producers: [] }));
+        roleSlots: [], capabilities: n === 0 || g6 === "both" ? [{ bindingId: "shared", capability: "notify" }] : [], routes: [], producers: [] }));
     }
+    if (oldNotice && n === 1) await writeFile(join(root,"apps",appId,"notices.json"),
+      await readFile(new URL("../fixtures/m5b-g6-bc29dea-notices.json",import.meta.url)));
     if (g4) {
       const directory = join(root, "apps", appId, "extensions");
       await mkdir(directory, { recursive: true });
@@ -127,7 +134,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
     root, home: root, feishu: larks[0].deps, connect: async () => compat, ...(noCards ? { statusCards: false } : {}),
-    ...(g4 ? {claimApplication:async()=>async()=>{}} : {}),
+    ...(g4 || f6 || oldNotice ? {claimApplication:async()=>async()=>{}} : {}),
     mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && (media === "both" || id === apps[0]) && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
     feishuForApp: async id => {
       const n = apps.indexOf(id), deps = larks[n].deps;
@@ -210,6 +217,91 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
   return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads, outboundUploads, outboundPosts, pins };
 }
+
+test("M5b-F6-08 a foreign agent reservation cannot resume in a role application", async t => {
+  const {coordinator,larks,persisted}=await fixture(t,{f6:"foreign"});
+  assert.equal(coordinator.status(apps[1]).connection,"failed");
+  assert.equal(coordinator.status(apps[0]).connection,"ready");
+  assert.equal(larks[1].createdChats.length,0);
+  assert.equal(larks[1].memberLookups.length,0);
+  assert.equal((await persisted(1)).groupCreations[0].state,"checking_member");
+});
+
+test("M5b-G6-08 a persisted bc29dea sending record recovers without a duplicate post", async t => {
+  const {coordinator,larks,root}=await fixture(t,{media:"both",g6:"both",oldNotice:true});
+  const path=join(root,"apps",apps[1],"notices.json");
+  const data=JSON.parse(await readFile(path,"utf8"));
+  assert.equal(data.items.length,0);
+  assert.equal(data.requests[0].result,"uncertain");
+  assert.equal(data.requests[0].code,"SEND_UNCERTAIN");
+  assert.equal(data.requests[0].appId,apps[1]);
+  assert.deepEqual(larks.map(lark=>lark.sent.length),[0,0]);
+  await until(()=>coordinator.noticeToolsFor("agent1").length===1);
+  const tool=coordinator.noticeToolsFor("agent1")[0];
+  const result=await tool.execute({requestId:"10000000-0000-4000-8000-000000000088",text:"Synthetic preserved notice"},
+    {agent:{id:"agent1",background:false},signal:new AbortController().signal});
+  assert.equal(result.structuredContent.status,"uncertain");
+  assert.deepEqual(larks.map(lark=>lark.sent.length),[0,0]);
+});
+
+test("M5b-F6-03 restart resumes the original membership check without recreating the group", {timeout:10000}, async t => {
+  const {coordinator,larks,persisted}=await fixture(t,{f6:true});
+  const gate=Promise.withResolvers();
+  t.after(()=>gate.resolve({code:0,data:{items:[],has_more:false}}));
+  larks[1].memberResults.push(gate.promise);
+  const paseo={agents:{ref:()=>({refresh:async()=>({agent:{title:"Role 1",archivedAt:null}})})}};
+  const result=await coordinator.f6For(apps[1]).create({agentId:"agent1",previousOperationId:null},paseo,new AbortController().signal);
+  await until(()=>larks[1].memberLookups.length>0);
+  const first=(await persisted(1)).groupCreations.find(row=>row.id===result.operation.id);
+  assert.equal(first.state,"checking_member");
+  await coordinator.setEnabled(apps[1],false);
+  gate.resolve({code:0,data:{items:[],has_more:false}});
+  await coordinator.setEnabled(apps[1],true);
+  await until(()=>larks[1].memberLookups.length>=2);
+  const after=(await persisted(1)).groupCreations.find(row=>row.id===first.id);
+  assert.equal(after.uuid,first.uuid);
+  assert.equal(after.appId,apps[1]);
+  assert.equal(after.chatId,first.chatId);
+  assert.equal(larks[1].createdChats.length,1);
+  assert.equal(larks[0].createdChats.length,0);
+});
+
+test("M5b-F6-02 stopping during challenge publication prevents the late write", async t => {
+  const {coordinator,larks,persisted,root}=await fixture(t,{f6:true});
+  const before=await persisted(1), destination=join(root,"apps",apps[1],"state.json");
+  const entered=Promise.withResolvers(), gate=Promise.withResolvers(), original=fsPromises.open;
+  fsPromises.open=async(path,...args)=>{const handle=await original(path,...args);if(String(path).startsWith(destination+".")){
+    const close=handle.close.bind(handle);handle.close=async()=>{await close();entered.resolve();await gate.promise;};}return handle;};
+  syncBuiltinESMExports();
+  t.after(()=>{gate.resolve();fsPromises.open=original;syncBuiltinESMExports();});
+  const challenge=coordinator.f6For(apps[1]).startIdentity().then(()=>"published",()=>"rejected");
+  await entered.promise;
+  const stopping=coordinator.setEnabled(apps[1],false);
+  await until(()=>larks[1].closed>0);
+  gate.resolve();
+  assert.equal(await challenge,"rejected");
+  await stopping;
+  assert.deepEqual(await persisted(1),before);
+});
+
+test("M5b-F6-01 role identity challenges and creation stay in their own application", async t => {
+  const {coordinator,larks,hosts,persisted}=await fixture(t,{f6:true});
+  const a=coordinator.f6For(apps[0]), b=coordinator.f6For(apps[1]);
+  const first=await a.startIdentity(), second=await b.startIdentity();
+  const before=await persisted(1);
+  await larks[1].emit(event(1,"wrong-f6",{type:"p2p",text:first.codeText}));
+  assert.deepEqual(await persisted(1),before);
+  assert.equal(hosts[1].sends.length,0);
+  await larks[1].emit(event(1,"right-f6",{type:"p2p",text:second.codeText}));
+  assert.equal((await persisted(1)).feishuIdentityChallenge,null);
+  const paseo={agents:{ref:()=>({refresh:async()=>({agent:{title:"Role 1",archivedAt:null}})})}};
+  const result=await b.create({agentId:"agent1",previousOperationId:null},paseo,new AbortController().signal);
+  await until(()=>larks[1].createdChats.length===1);
+  assert.equal(larks[0].createdChats.length,0);
+  const operation=(await persisted(1)).groupCreations.find(row=>row.id===result.operation.id);
+  assert.equal(operation.appId,apps[1]);
+  assert.equal(larks[1].createdChats[0].params.uuid,operation.uuid);
+});
 
 test("M5b-G4-02 command, pin and callbacks remain in the originating application", async t => {
   const monotonic=performance.now.bind(performance);

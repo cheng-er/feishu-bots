@@ -30,6 +30,7 @@ export interface GroupWorkerContext {
 }
 
 export interface GroupWorkerDeps {
+  fenceWrites?: boolean;
   clock: GroupWorkerClock;
   isSessionCurrent(generation: number, store: StateStore, appId: string): boolean;
   onStoreError(code: ErrorCode): void;
@@ -86,7 +87,7 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
         );
         if (change.kind !== "updated") throw new SkipPersist();
         Object.assign(draft, change.state);
-      });
+      }, deps.fenceWrites ? () => { if (!isContextValid(ctx)) throw new SkipPersist(); } : undefined);
     } catch (error) {
       if (error instanceof SkipPersist) return;
       reportStoreFailure(ctx, error, "f6.markReview");
@@ -160,7 +161,7 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
             }
           }
           throw new SkipPersist();
-        });
+        }, deps.fenceWrites ? () => { if (!isContextValid(ctx)) throw new SkipPersist(); } : undefined);
       } catch (error) {
         if (!(error instanceof SkipPersist)) {
           reportStoreFailure(ctx, error, "f6.saveChat");
@@ -255,7 +256,7 @@ export function createGroupWorker(deps: GroupWorkerDeps) {
         if (change.kind !== "updated") throw new SkipPersist();
         Object.assign(draft, change.state);
         if (change.operation.state === "bound") authorizeBindingStatus(draft, ctx.appId, chatId);
-      });
+      }, deps.fenceWrites ? () => { if (!isContextValid(ctx)) throw new SkipPersist(); } : undefined);
     } catch (error) {
       if (error instanceof SkipPersist) return;
       reportStoreFailure(ctx, error, "f6.commitMember");

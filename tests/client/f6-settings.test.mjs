@@ -2728,3 +2728,30 @@ test('C4-14 settings confirmation shows task count and submits its snapshot', as
     assert.deepEqual(surface.rpcCalls.find(call=>call.name==='bots.disable').input,{appId:'cli_One',generation:'gen',confirmed:true,inFlightGeneration:'tasks-hash'});
   } finally { surface.unmount(); }
 });
+
+test("M5b-F6-06 settings select a role and call its own identity and creation APIs", async () => {
+  const rows=[{appId:"cli_One",name:"Alpha",status:"online",profile:"P",cwd:"/alpha",generation:"a"},
+    {appId:"cli_Two",name:"Beta",status:"online",profile:"P",cwd:"/beta",generation:"b"}];
+  const challengeId="30000000-0000-4000-8000-000000000001", codeText="F6-ID 0123456789abcdef01234567";
+  let challenged=false;
+  const surface=await createSurface({rpcHandlers:{
+    "bots.list":async()=>({ok:true,bots:rows}),
+    "f6.get":async({appId})=>({ok:true,agentId:appId==="cli_Two"?"agent-b":"agent-a",identity:{verifiedAt:verifiedIso},
+      challenge:challenged?{id:challengeId,expiresAt:futureIso}:null,operations:[]}),
+    "f6.identity.start":async()=>{challenged=true;return {ok:true,challengeId,codeText,expiresAt:futureIso};},
+    "f6.create":async({agentId})=>({ok:true,operation:makeOp({agentId})}),
+  }});
+  const colors={foreground:"#111",foregroundMuted:"#666",surface1:"#fff",surface2:"#eee",border:"#ccc",accent:"#00f",accentForeground:"#fff",statusDanger:"#f00",statusWarning:"#fa0",statusSuccess:"#0a0",surface0:"#fff"};
+  try {
+    surface.render(surface.exports.BotStatusList,{colors,compact:false});await surface.flush();
+    const beta=surface.collectNodes().find(n=>n.type==="SettingsRow" && n.props.label==="Beta");
+    surface.findButton(en.f6CreateChat,beta).props.onPress();await surface.flush();
+    assert.deepEqual(surface.rpcCalls.filter(call=>call.name==="f6.get").map(call=>call.input),[{appId:"cli_Two"}]);
+    surface.findButton(en.f6IdentityGenerate).props.onPress();await surface.flush();
+    assert.ok(surface.allTexts().includes(codeText));
+    assert.deepEqual(surface.rpcCalls.find(call=>call.name==="f6.identity.start").input,{appId:"cli_Two"});
+    const buttons=surface.collectNodes().filter(n=>n.props?.accessibilityLabel===en.f6CreateChat && typeof n.props.onPress==="function");
+    buttons.at(-1).props.onPress();await surface.flush();
+    assert.deepEqual(surface.rpcCalls.find(call=>call.name==="f6.create").input,{appId:"cli_Two",agentId:"agent-b",previousOperationId:null});
+  } finally {surface.unmount();}
+});

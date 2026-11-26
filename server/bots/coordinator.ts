@@ -385,7 +385,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     });
   }
 
-  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor, refreshProvisioning,
+  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor,
+    f6For: (appId: string) => { const role = roles.get(appId); if (!role) throw new UserFacingError("NOT_CONFIGURED"); return role.connection.f6; }, refreshProvisioning,
     async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

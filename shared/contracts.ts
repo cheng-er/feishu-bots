@@ -138,12 +138,13 @@ export const F6OperationViewSchema = z.object({
 }).strict();
 
 const f6Read = z.object({
+  agentId: groupCreation.agentId.optional(),
   identity: VerifiedFeishuIdentitySchema.pick({ verifiedAt: true }).nullable(),
   challenge: FeishuIdentityChallengeSchema.pick({ id: true, expiresAt: true }).nullable(),
   operations: z.array(F6OperationViewSchema).max(50),
 }).strict();
 
-const f6Action = z.object({ operationId: groupCreation.id, revision: groupCreation.revision }).strict();
+const f6Action = z.object({ appId: AppIdSchema.optional(), operationId: groupCreation.id, revision: groupCreation.revision }).strict();
 const f6OperationResult = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), operation: F6OperationViewSchema }).strict(),
   failure,
@@ -151,13 +152,13 @@ const f6OperationResult = z.discriminatedUnion("ok", [
 
 export const f6Get = defineRpc({
   name: "f6.get",
-  input: z.object({}).strict(),
+  input: z.object({ appId: AppIdSchema.optional() }).strict(),
   output: z.discriminatedUnion("ok", [f6Read.extend({ ok: z.literal(true) }), failure]),
 });
 
 export const f6StartIdentity = defineRpc({
   name: "f6.identity.start",
-  input: z.object({}).strict(),
+  input: z.object({ appId: AppIdSchema.optional() }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({
       ok: z.literal(true),
@@ -171,7 +172,7 @@ export const f6StartIdentity = defineRpc({
 
 export const f6CreateChat = defineRpc({
   name: "f6.create",
-  input: z.object({ agentId: groupCreation.agentId, previousOperationId: groupCreation.id.nullable() }).strict(),
+  input: z.object({ appId: AppIdSchema.optional(), agentId: groupCreation.agentId, previousOperationId: groupCreation.id.nullable() }).strict(),
   output: f6OperationResult,
 });
 

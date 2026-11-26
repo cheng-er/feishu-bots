@@ -111,6 +111,7 @@ export async function recoverStoreOnStart(
   targetAppId: string | null,
   now: string,
   current: () => boolean,
+  fenceWrites = false,
 ): Promise<GroupCreation | null> {
   const preview = applyStartupRecoveryState(store.get(), targetAppId, now);
   if (!preview.changed) return preview.resumeOp;
@@ -121,6 +122,6 @@ export async function recoverStoreOnStart(
     const applied = applyStartupRecoveryState(draft, targetAppId, now);
     resumeOp = applied.resumeOp;
     if (applied.changed) Object.assign(draft, applied.state);
-  });
+  }, fenceWrites ? () => { if (!current()) throw new UserFacingError("STOPPED"); } : undefined);
   return resumeOp;
 }

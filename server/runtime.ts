@@ -48,6 +48,8 @@ import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
 import { createGroupStatus, groupStatusAuthorization, hasGroupStatusReply, isGroupStatusCommand,
   matchesGroupStatusScope, rememberGroupStatusReply, type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
 import { createF6Controller } from "./f6/controller.ts";
+import { attemptIdentityChallenge, parseIdentityCommand } from "./core/feishu-identity.ts";
+import { hashIdentityCode } from "./pairing/identity-code.ts";
 import type { F7SessionSnapshot } from "./f7/send.ts";
 import { createF7AgentTool } from "./f7/agent-tool.ts";
 import { createFollowController } from "./follow/controller.ts";
@@ -3123,6 +3125,19 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let roleNotices: ReturnType<typeof createNoticeManager> | undefined;
   let noticeTool: ReturnType<typeof createNoticeAgentTool> | undefined;
   let roleExtensions: ReturnType<typeof createExtensions> | undefined;
+  const roleF6 = createF6Controller({
+    fenceWrites: true,
+    clock: { ...systemClock, now: () => new Date().toISOString() },
+    runtimeState: () => state === "ready" ? "running" : state === "connecting" ? "starting" :
+      state === "not_configured" ? "not_configured" : state === "stopped" ? "stopped" : "error",
+    runtimeCode: () => code, generation: () => generationNumber, isLoaded: () => stateLoaded,
+    isLive: () => {
+      if (!verified || !role.target || state !== "ready" || signalStopped()) return false;
+      const identity = storage.state.get().verifiedFeishuIdentity;
+      return identity?.appId === appId && identity.openId === role.target.ownerOpenId;
+    },
+    isStopping: () => signalStopped(), hasChannel: () => !!channel,
+  });
 
   function readRoleF7Session(): F7SessionSnapshot {
     const session = readRoleMediaSession();
@@ -3188,6 +3203,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       checkCurrent();
       release = await deps.claimApplication(appId);
       checkCurrent();
+      if (verified && role.target) {
+        const target = role.target;
+        if (storage.state.get().groupCreations.some(op => ["creating", "checking_member", "needs_reconciliation"].includes(op.state) &&
+            (op.appId !== appId || op.agentId !== target.agentId || op.openId !== target.ownerOpenId))) {
+          throw new UserFacingError("G_NOT_AUTHORIZED");
+        }
+        await roleF6.onSessionStart(generationNumber, storage.state, appId, current);
+      }
+      checkCurrent();
       failure = "PASEO_UNAVAILABLE";
       if (deps.connectRole) host = await deps.connectRole(deps.home, { clientId, signal });
       else {
@@ -3237,6 +3261,17 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       }
       await channel.start(async message => {
         if (!current() || state !== "ready") return;
+        if (!message.media && parseIdentityCommand(message.text).kind === "consume") {
+          if (message.chatType !== "p2p" || message.senderType !== "user" || message.senderOpenId !== role.target?.ownerOpenId) return;
+          const snapshot = storage.state.get();
+          const checked = attemptIdentityChallenge(snapshot, appId, message, new Date().toISOString(), hashIdentityCode);
+          if (checked.state !== snapshot) await storage.state.update(draft => {
+            checkCurrent();
+            const fresh = attemptIdentityChallenge(draft, appId, message, new Date().toISOString(), hashIdentityCode);
+            if (fresh.state !== draft) Object.assign(draft, fresh.state);
+          }, checkCurrent);
+          return;
+        }
         if (queue) return queue.receive(message);
         if (!verified &&
             message.chatType === "p2p" && message.senderType === "user" && !message.media && message.text.trim()) {
@@ -3245,10 +3280,26 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           verificationWork.add(verify);
           try { await verify; } finally { verificationWork.delete(verify); }
         }
-      }, queue?.membership, next => {
+      }, async event => {
+        if (!current() || state !== "ready") return;
+        if (event.kind === "bot_removed" && storage.state.get().groupCreations.some(op =>
+          op.appId === appId && op.chatId === event.chatId && op.state === "checking_member")) {
+          let cancel: string | null = null;
+          await storage.state.update(draft => {
+            checkCurrent();
+            cancel = roleF6.onBotRemoved(draft, appId, event.chatId, new Date().toISOString());
+          }, checkCurrent);
+          if (cancel) roleF6.cancelOperation(cancel);
+        }
+        await queue?.membership(event);
+      }, next => {
         if (!current()) return;
         state = next;
-        if (next === "ready") { queue?.kick(); roleNotices?.kick(); }
+        if (next === "ready") {
+          if (channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
+            { snapshot: host.agent.snapshot.bind(host.agent), connected: host.connected.bind(host) }, appId, signal);
+          queue?.kick(); roleNotices?.kick();
+        }
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
       }, async action => {
         if (!current() || state !== "ready") return {};
@@ -3256,6 +3307,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         return result ?? await queue?.cardAction(action) ?? {};
       }, appId, undefined, undefined, current);
       checkCurrent();
+      if (channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
+        { snapshot: host.agent.snapshot.bind(host.agent), connected: host.connected.bind(host) }, appId, signal);
       if (roleNotices) await roleNotices.resume();
       checkCurrent();
       started = true;
@@ -3287,15 +3340,16 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     f7Tool = undefined;
     const stoppingNotices = roleNotices?.closeAndDrain();
     const stoppingExtensions = roleExtensions?.stop();
+    const stoppingF6 = roleF6.stop();
     noticeTool = undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([draining, stoppingMedia, stoppingTasks, stoppingNotices, stoppingExtensions]),
+        Promise.allSettled([draining, stoppingMedia, stoppingTasks, stoppingNotices, stoppingExtensions, stoppingF6]),
         new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1000); }),
       ]);
     } finally { clearTimeout(graceTimer); }
-    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks, stoppingNotices, stoppingExtensions]);
+    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks, stoppingNotices, stoppingExtensions, stoppingF6]);
     const results = [...await socketResult, ...await workResults];
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
@@ -3305,6 +3359,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     queue = undefined;
     roleNotices = undefined;
     roleExtensions = undefined;
+    roleF6.onSessionReset();
     await storage.drain();
     await release?.();
     release = undefined;
@@ -3408,10 +3463,29 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     }
   }
 
+  function requireRoleF6Operation(operationId: string) {
+    if (!stateLoaded) throw new UserFacingError("STOPPED");
+    const op = storage.state.get().groupCreations.find(row => row.id === operationId);
+    if (!role.target || !op || op.appId !== appId || op.agentId !== role.target.agentId || op.openId !== role.target.ownerOpenId) {
+      throw new UserFacingError("G_NOT_AUTHORIZED");
+    }
+  }
+
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     f7ToolFor: (agentId: string) => readRoleF7Session().kind === "ready" && f7Tool?.approved(agentId) ? f7Tool.tool : undefined,
     noticeToolFor: (agentId: string) => noticeTool?.approved(agentId) ? noticeTool.tool : undefined,
+    f6: { ...roleF6.api, get: () => ({ ...roleF6.api.get(), ...(role.target ? { agentId: role.target.agentId } : {}) }),
+      create: (...args: Parameters<typeof roleF6.api.create>) => {
+      if (!role.target || args[0].agentId !== role.target.agentId) throw new UserFacingError("G_NOT_AUTHORIZED");
+      return roleF6.api.create(...args);
+    }, retry: (input: Parameters<typeof roleF6.api.retry>[0]) => {
+      requireRoleF6Operation(input.operationId);
+      return roleF6.api.retry(input);
+    }, abandon: (input: Parameters<typeof roleF6.api.abandon>[0]) => {
+      requireRoleF6Operation(input.operationId);
+      return roleF6.api.abandon(input);
+    } },
     start, stop,
     async inFlightTasks() {
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }

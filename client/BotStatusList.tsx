@@ -8,6 +8,7 @@ import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.t
 import { useMessages } from "./messages.ts";
 import { errorKey } from "./model.ts";
 import { createReader } from "./refresh.ts";
+import { RoleGroupCreation } from "./RoleGroupCreation.tsx";
 
 export function BotStatusList({ colors, compact }: { colors: Colors; compact: boolean }) {
   const t = useMessages(), list = useRpc(botsList), disable = useRpc(botsDisable);
@@ -15,6 +16,7 @@ export function BotStatusList({ colors, compact }: { colors: Colors; compact: bo
   const [readError, setReadError] = useState<ErrorCode | null>(null);
   const [actionError, setActionError] = useState<ErrorCode | null>(null);
   const [target, setTarget] = useState<BotStatusRow | null>(null);
+  const [groupTarget, setGroupTarget] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const locked = useRef(false), mounted = useRef(false);
   const reader = useMemo(() => createReader(() => list({}), result => {
@@ -37,9 +39,12 @@ export function BotStatusList({ colors, compact }: { colors: Colors; compact: bo
   return <SettingsSection title={t("botStatusTitle")}><SettingsCard>
     {!rows && !readError && <Loading />}
     {rows && !rows.length && <SettingsRow label={t("botStatusEmpty")} />}
-    {rows?.map(row => <SettingsRow key={row.appId} label={row.name} hint={`${t(labels[row.status])} · ${row.profile} · ${row.cwd}`}>
-      {row.status !== "disabled" && row.status !== "repair" && <Button colors={colors} kind="danger" label={t("botDisable")} disabled={busy} onPress={() => setTarget(row)} />}
-    </SettingsRow>)}
+    {rows?.map(row => <View key={row.appId}><SettingsRow label={row.name} hint={`${t(labels[row.status])} · ${row.profile} · ${row.cwd}`}>
+      <Actions compact={compact}>
+        {row.status === "online" && <Button colors={colors} label={t("f6CreateChat")} disabled={busy} onPress={() => setGroupTarget(old => old === row.appId ? null : row.appId)} />}
+        {row.status !== "disabled" && row.status !== "repair" && <Button colors={colors} kind="danger" label={t("botDisable")} disabled={busy} onPress={() => setTarget(row)} />}
+      </Actions>
+    </SettingsRow>{row.status === "online" && groupTarget === row.appId && <RoleGroupCreation appId={row.appId} colors={colors} compact={compact} />}</View>)}
     <View style={{ padding: 14, gap: 10 }}><Actions compact={compact}>
       <Button colors={colors} label={t("botRefresh")} disabled={busy} onPress={() => void reader.refresh(true)} />
     </Actions>{readError && <Notice color={colors.statusDanger}>{t(errorKey(readError))}</Notice>}

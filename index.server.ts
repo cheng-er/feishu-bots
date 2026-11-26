@@ -38,7 +38,7 @@ export default function contribute(server: PluginServerContext) {
   const unregister = registerStatus(server, runtime.status);
   const unregisterPairing = registerPairing(server, runtime.pairing);
   const unregisterCredentials = registerCredentials(server, runtime.credentials);
-  const unregisterF6 = registerF6(server, runtime.f6);
+  const unregisterF6 = registerF6(server, runtime.f6, appId => bots.f6For(appId));
   const unregisterBotStatus = registerBotStatus(server, {
     list: async () => (await bots.management()).listLocal(),
     disable: async (appId, generation, taskGeneration) => {

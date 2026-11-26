@@ -50,6 +50,7 @@ class ReadOnlyOutcome {
 }
 
 export interface F6ControllerDeps {
+  fenceWrites?: boolean;
   clock: GroupWorkerClock;
   runtimeState(): RuntimeStateKind;
   runtimeCode(): ErrorCode | null;
@@ -72,6 +73,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
 
   const worker = createGroupWorker({
     clock: deps.clock,
+    fenceWrites: deps.fenceWrites,
     isSessionCurrent(generation, store, appId) {
       return deps.isLive()
         && !deps.isStopping()
@@ -198,7 +200,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
     synced = false;
     pendingResume = null;
 
-    const resumeOp = await recoverStoreOnStart(store, targetAppId, deps.clock.now(), current);
+    const resumeOp = await recoverStoreOnStart(store, targetAppId, deps.clock.now(), current, deps.fenceWrites);
     if (!current()) return;
     synced = true;
     if (resumeOp) pendingResume = { generation: token, op: resumeOp };
@@ -301,13 +303,14 @@ export function createF6Controller(deps: F6ControllerDeps) {
 
     async startIdentity(): Promise<Omit<Extract<F6StartIdentityOutput, { ok: true }>, "ok">> {
       const { store, appId } = requireFeishuReady();
+      const token = deps.generation();
       const generated = generateIdentityCode(appId);
       const saved = await store.update(draft => {
         assertSessionFeishuReady(store, appId);
         const now = deps.clock.now();
         const base = !hasF6Data(draft) ? syncIdentityApp(draft, appId) : draft;
         Object.assign(draft, issueIdentityChallenge(base, appId, { id: generated.id, codeHash: generated.codeHash }, now));
-      });
+      }, deps.fenceWrites ? () => { assertSessionFeishuReady(store, appId); if (deps.generation() !== token) throw new UserFacingError("STOPPED"); } : undefined);
       return {
         challengeId: generated.id,
         codeText: generated.codeText,
@@ -345,7 +348,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
           if (change.kind === "existing") throw new ReadOnlyOutcome(change.operation);
           Object.assign(draft, change.state);
           startedOp = change.operation;
-        });
+        }, deps.fenceWrites ? () => assertSessionActionReady(session) : undefined);
       } catch (error) {
         if (error instanceof ReadOnlyOutcome) {
           return {
@@ -401,7 +404,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
           if (change.kind === "existing") throw new ReadOnlyOutcome(change.operation);
           Object.assign(draft, change.state);
           startedOp = change.operation;
-        });
+        }, deps.fenceWrites ? () => assertSessionActionReady(session) : undefined);
       } catch (error) {
         if (error instanceof ReadOnlyOutcome) {
           return {
@@ -448,6 +451,7 @@ export function createF6Controller(deps: F6ControllerDeps) {
 
     async abandon(input: F6AbandonInput): Promise<Omit<Extract<F6AbandonOutput, { ok: true }>, "ok">> {
       const store = requireLoadedForLocal();
+      const token = deps.generation();
       let updatedOp: GroupCreation | null = null;
       let savedState: PluginState;
       try {
@@ -460,7 +464,9 @@ export function createF6Controller(deps: F6ControllerDeps) {
           if (change.kind === "existing") throw new ReadOnlyOutcome(change.operation);
           Object.assign(draft, change.state);
           updatedOp = change.operation;
-        });
+        }, deps.fenceWrites ? () => {
+          if (deps.isStopping() || deps.runtimeState() === "stopped" || currentStore !== store || deps.generation() !== token) throw new UserFacingError("STOPPED");
+        } : undefined);
       } catch (error) {
         if (error instanceof ReadOnlyOutcome) {
           return {
