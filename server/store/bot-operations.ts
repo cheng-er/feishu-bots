@@ -8,7 +8,7 @@ import { join } from "node:path";
 const id = z.string().min(1).max(128);
 const time = z.string().min(1).max(40);
 export const BotSetupOperationSchema = z.object({
-  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, formMessageId: id,
+  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, formMessageId: id, formChatId: id.optional(),
   confirmationMessageId: id.optional(),
   phase: z.enum(["starting", "awaiting_confirmation", "needs_reconciliation", "saving_credentials",
     "verifying_owner", "creating_agent", "connecting", "sending_welcome", "updating_confirmation",
