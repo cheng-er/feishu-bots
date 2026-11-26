@@ -665,3 +665,20 @@ test("M5a-22 a confirmed stop releases the next conversation without waiting for
   assert.equal(hosts[0].cancels, 1);
   assert.equal(replies(larks[0]).length, 0);
 });
+
+test("M5a-23 stopping a waiting turn retires its approval card", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].permissionMode = true;
+  await larks[0].emit(event(0, "stop-approval", { type: "p2p", chatId: "private-0" }));
+  await until(async () => (await persisted(0)).approvals.some(row => row.state === "open"));
+  const approval = (await persisted(0)).approvals[0];
+  const raw = event(0, "stop-waiting", { type: "p2p", chatId: "private-0", text: "\u505c\u6b62" });
+  raw.event.message.create_time = String(Date.now());
+  await larks[0].emit(raw);
+  await until(async () => !!(await persisted(0)).jobs[0]?.stoppedAt);
+  await until(async () => (await persisted(0)).approvals[0]?.state === "elsewhere");
+  const click = wireCardAction({ fb: 1, a: approval.id, n: approval.nonce, c: "allow" },
+    { openId: "owner0", chatId: "private-0", messageId: approval.messageId });
+  await larks[0].invoke({ ...click, header: { ...click.header, app_id: apps[0] } });
+  assert.equal(hosts[0].responds.length, 0);
+});

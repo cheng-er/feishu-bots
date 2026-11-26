@@ -2277,30 +2277,41 @@ function createRoleQueue(
     mediaCapabilities.approve(job.media.binding, appId, "receive_media") !== null;
   const limiter = cardLimiter ?? createRateLimiter(clock);
   const progress = new Map<string, AgentProgress>();
+  const approvalBelongs = (approval: Approval) => {
+    const job = store.get().jobs.find(row => row.id === approval.jobId);
+    return !!job && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
+      approval.agentId === job.agentId && approval.ownerOpenId === job.ownerOpenId && approval.boundAt === job.boundAt;
+  };
   const approvalCurrent = (approval: Approval) => {
     const job = store.get().jobs.find(row => row.id === approval.jobId);
-    return !!job && job.reply === null && job.turnEnded === undefined && !job.stoppedAt && !stopIntents.has(job.id) && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
-      approval.agentId === job.agentId && approval.ownerOpenId === job.ownerOpenId && approval.boundAt === job.boundAt;
+    return !!job && job.reply === null && job.turnEnded === undefined && !job.stoppedAt &&
+      !stopIntents.has(job.id) && approvalBelongs(approval);
   };
   const approvalLane = createApprovalLane({
     store, clock, isActive: () => !signal.aborted, gate: limiter.gate(),
     channel: {
       sendCard: (chatId, card, uuid) => {
         const approval = store.get().approvals.find(row => "ap:" + row.id === uuid && row.chatId === chatId);
-        const valid = () => !!approval && approvalCurrent(approval);
+        const valid = () => {
+          const current = store.get().approvals.find(row => row.id === approval?.id);
+          return !!current && current.state === "sending" && approvalCurrent(current);
+        };
         if (!valid()) return Promise.resolve({ kind: "rejected", code: "STOPPED" });
         return source.sendCard(chatId, card, uuid, { beforePost: valid });
       },
       patchCard: async (messageId, card) => {
         const approval = store.get().approvals.find(row => row.messageId === messageId);
-        if (!approval || !approvalCurrent(approval)) return { kind: "rejected", code: "STOPPED" };
-        const result = await source.patchGuardedCard(messageId, card, () => approvalCurrent(approval));
+        if (!approval || !approvalBelongs(approval)) return { kind: "rejected", code: "STOPPED" };
+        const result = await source.patchGuardedCard(messageId, card, () => {
+          const current = store.get().approvals.find(row => row.id === approval.id && row.messageId === messageId);
+          return !!current && approvalBelongs(current);
+        });
         return result.kind === "dispatched" ? result.result : { kind: "rejected", code: "STOPPED" };
       },
     },
     port: { respondPermission: (agentId, requestId, reply, activeSignal) => {
       const approval = store.get().approvals.find(row => row.agentId === agentId && row.requestId === requestId);
-      return approval && approvalCurrent(approval) ? agent.respondPermission(agentId, requestId, reply, activeSignal)
+      return approval && approval.state === "answering" && approvalCurrent(approval) ? agent.respondPermission(agentId, requestId, reply, activeSignal)
         : Promise.resolve({ kind: "gone" });
     } },
     logic: {
@@ -2713,13 +2724,21 @@ function createRoleQueue(
 
   async function settleRoleStop(entry: PendingStop) {
     let settled = false;
+    const changedApprovals: string[] = [];
     await store.update(draft => {
       const job = draft.jobs.find(row => row.id === entry.jobId);
       if (!job || !stopEntryMatches(entry, job) || !allowed(job)) return;
       if (job.reply?.state !== "sent") job.stoppedAt ??= now();
+      draft.approvals = draft.approvals.map(approval => {
+        if (approval.jobId !== job.id) return approval;
+        const next = core.reconcileApprovals([approval], job.agentId, [])[0];
+        if (next.state !== approval.state) changedApprovals.push(approval.id);
+        return next;
+      });
       settled = true;
     });
     if (!settled) return false;
+    for (const id of changedApprovals) approvalLane.kick(id);
     await clearPendingStop(sidecarRoot, entry.jobId);
     stopIntents.delete(entry.jobId);
     kickStatus(entry.jobId);
