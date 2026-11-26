@@ -30,6 +30,7 @@ export default function contribute(server: PluginServerContext) {
     root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)),
     // 11-25 user decision: status cards show status only; the reply body is posted once as its own message.
     streaming: false, approvals: true, mediaCapabilities, cardBudget: budget, eventConsumers: [cardConsumer],
+    managementAvailable: () => bots.managementAvailable(),
   }, createRuntime);
   runtime = bots.legacy;
   const unregisterAgents = registerAgents(server);

@@ -1,4 +1,4 @@
-﻿import { z } from "zod";
+import { z } from "zod";
 import { AppIdSchema } from "../../shared/state.ts";
 import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
@@ -8,14 +8,16 @@ import { join } from "node:path";
 const id = z.string().min(1).max(128);
 const time = z.string().min(1).max(40);
 export const BotSetupOperationSchema = z.object({
-  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, formMessageId: id,
+  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, managerVerifiedAt: time.optional(), formMessageId: id, formChatId: id.optional(),
   confirmationMessageId: id.optional(),
   phase: z.enum(["starting", "awaiting_confirmation", "needs_reconciliation", "saving_credentials",
     "verifying_owner", "creating_agent", "connecting", "sending_welcome", "updating_confirmation",
     "complete", "cancelled", "expired"]),
   name: z.string().min(1).max(200), description: z.string().max(4000),
-  profileId: id, profileFingerprint: z.string().min(1).max(512), cwd: z.string().min(1).max(4096),
-  expiresAt: time.optional(), appId: AppIdSchema.optional(), plannedAgentId: id.optional(),
+  profileId: id, profileFingerprint: z.string().min(1).max(512), directoryFingerprint: z.string().min(1).max(512).optional(), directoryKey: id.optional(), cwd: z.string().min(1).max(4096),
+  expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(),
+  confirmationClosedReason: z.enum(["cancelled", "expired"]).optional(), plannedAgentId: id.optional(),
+  agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
   welcomeUuid: id.optional(), welcomeMessageId: id.optional(), errorCode: z.string().min(1).max(128).optional(),
 }).strict();
 export const BotOperationsSchema = z.object({

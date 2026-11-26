@@ -1,4 +1,13 @@
 export const en = { title: "Feishu Bots", status: "Not connected",
+  // M3 新建机器人
+  m3Title: "Create a bot", m3Role: "Role name", m3Profile: "Model profile", m3Directory: "Working directory",
+  m3Auto: "Create automatically", m3Submit: "Submit", m3ConfirmTitle: "Confirm creation",
+  m3ConfirmBody: "Open the link to confirm creation in Feishu.", m3Expires: "Link validity (seconds)",
+  m3Confirm: "Confirm creation", m3Cancel: "Cancel", m3Created: "Created", m3CreatedBody: "The bot has been created.",
+  m3Failed: "Creation needs attention", m3FailedBody: "Check the operation status before trying again.",
+  m3SetupUnavailable: "Model profiles or working directories are unavailable. Check the host configuration and try again.",
+  m3Submitted: "Request received. Preparing the confirmation link.", m3ConfirmationClosed: "Confirmation closed; creation result requires reconciliation.",
+  m3ApplicationCreated: "Application Created", m3IdentityPending: "Application created; awaiting identity verification.",
   inbound: "Untrusted text from a Feishu user:",
   unavailable: "Agent unavailable.", replyFailed: "Failed to fetch reply. Check Paseo.",
   interrupted: "Turn interrupted without a reply.",

@@ -48,6 +48,7 @@ interface DispatcherLike {
     "im.chat.member.bot.added_v1": Handler;
     "im.chat.member.bot.deleted_v1": Handler;
     "card.action.trigger"?: (raw: unknown) => Promise<object>;
+    "application.bot.menu_v6"?: Handler;
   }): unknown;
 }
 interface WSClientLike {
@@ -86,7 +87,7 @@ interface ClientLike {
     };
     message: {
       create(options: {
-        params: { receive_id_type: "chat_id" };
+        params: { receive_id_type: "chat_id" | "open_id" };
         data: {
           receive_id: string;
           msg_type: "interactive" | "text" | "image" | "file";
@@ -683,6 +684,8 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     onConnection?: (state: ConnectionState) => void,
     onCardAction?: (action: CardAction) => Promise<CardActionResponse>,
     expectedAppId?: string,
+    onMenu?: (event: { eventKey: string; operatorOpenId: string }) => Promise<void>,
+    expectedManagerAppId?: string,
   ): Promise<void> {
     validateAppId(this.#cred.appId);
     if (this.#session || this.#stopping) throw new UserFacingError("INTERNAL");
@@ -694,11 +697,12 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     const session: ConnectSession = {
       onConnection, retries: 0,
       register: (dispatcher, current) => {
-        const matchesApp = (raw: unknown) => {
-          if (expectedAppId === undefined) return true;
+        const matchesId = (raw: unknown, appId: string | undefined) => {
+          if (appId === undefined) return true;
           const envelope = fields(raw);
-          return [envelope.app_id, fields(envelope.header).app_id].every(id => id === undefined || id === expectedAppId);
+          return [envelope.app_id, fields(envelope.header).app_id].every(id => id === undefined || id === appId);
         };
+        const matchesApp = (raw: unknown) => matchesId(raw, expectedAppId);
         const handleMembership: Handler = async raw => {
           if (!current()) throw new Error("Feishu channel stopped");
           if (!onMembership || !matchesApp(raw)) return;
@@ -717,8 +721,22 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         };
         if (onCardAction) {
           const handleCard = cardActionHandler(action => current() ? onCardAction(action) : Promise.resolve({}));
-          handlers["card.action.trigger"] = raw => matchesApp(raw) ? handleCard(raw) : Promise.resolve({});
+          handlers["card.action.trigger"] = raw => {
+            const envelope = fields(raw);
+            const data = Object.keys(fields(envelope.event)).length ? fields(envelope.event) : envelope;
+            const value = fields(fields(data.action).value);
+            const managerAction = value.action === "new_bot_submit" || value.action === "new_bot_cancel";
+            return matchesApp(raw) && (!managerAction || matchesId(raw, expectedManagerAppId)) ? handleCard(raw) : Promise.resolve({});
+          };
         }
+        if (onMenu) handlers["application.bot.menu_v6"] = async raw => {
+          if (!current() || !matchesApp(raw) || !matchesId(raw, expectedManagerAppId)) return;
+          const envelope = fields(raw);
+          const data = Object.keys(fields(envelope.event)).length ? fields(envelope.event) : envelope;
+          const operator = fields(fields(data.operator).operator_id);
+          if (typeof data.event_key !== "string" || !data.event_key || typeof operator.open_id !== "string" || !operator.open_id) return;
+          await onMenu({ eventKey: data.event_key, operatorOpenId: operator.open_id });
+        };
         dispatcher.register(handlers);
       },
     };
@@ -846,6 +864,17 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
       return classify(error, true, now);
     }
+  }
+
+  async sendPrivateCard(ownerOpenId: string, card: object, uuid: string): Promise<{ messageId: string; chatId: string }> {
+    const response = fields(await this.#client.im.v1.message.create({
+      params: { receive_id_type: "open_id" },
+      data: { receive_id: ownerOpenId, msg_type: "interactive", content: JSON.stringify(card), uuid },
+    }));
+    const data = fields(response.data);
+    if (response.code !== 0 || typeof data.message_id !== "string" || !data.message_id ||
+        typeof data.chat_id !== "string" || !data.chat_id) throw new Error("Private card delivery unconfirmed");
+    return { messageId: data.message_id, chatId: data.chat_id };
   }
 
   async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,
