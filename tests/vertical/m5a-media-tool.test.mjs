@@ -21,7 +21,7 @@ test("M5a-21b plugin hook exposes approved media for a background role", async t
   const fake = {
     bots: { legacy: { status() {}, pairing: {}, credentials: {}, f6: { api: {} }, locale: () => "en",
       transfer: {}, notices: {}, readF7Session() {}, readMediaSession() {} },
-      mediaToolsFor: id => id === "role-agent" ? [roleTool] : [], f7ToolsFor: () => [], start: async () => {}, dispose: async () => {} },
+      mediaToolsFor: id => id === "role-agent" ? [roleTool] : [], f7ToolsFor: () => [], noticeToolsFor: () => [], start: async () => {}, dispose: async () => {} },
   };
   Reflect.set(globalThis, key, fake);
   const modules = {

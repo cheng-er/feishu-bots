@@ -9,7 +9,7 @@ test("M5b-02a tool routing keeps each application's approved card tool separate"
   const fixture = { legacyCard, legacyNotice, roleCard, collision: false,
     bots: { legacy: { status() {}, pairing: {}, credentials: {}, f6: {}, locale: () => "en", transfer: {}, notices: {}, readF7Session() {}, readMediaSession() {} },
       f7ToolsFor: id => id === "role" || (id === "legacy" && fixture.collision) ? [roleCard] : [],
-      mediaToolsFor: () => [], start: async () => {}, dispose: async () => {} } };
+      mediaToolsFor: () => [], noticeToolsFor: () => [], start: async () => {}, dispose: async () => {} } };
   Reflect.set(globalThis, key, fixture);
   const modules = {
     "./server/bots/coordinator.ts": 'export const createBotCoordinator=()=>globalThis[Symbol.for("m5b.route.fixture")].bots',

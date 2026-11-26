@@ -60,6 +60,7 @@ import type { SharedCardBudget } from "./extensions/budget.ts";
 import type { GCardDataEvent, GCardEventOutcome } from "../shared/g-cards.ts";
 import type { TransferPort, TransferSession, TransferStore } from "./transfer/types.ts";
 import { createNoticeManager, type NoticeSessionSnapshot } from "./notices/manager.ts";
+import { createNoticeAgentTool } from "./notices/tool.ts";
 import type { GEventConsumption, GEventConsumer, GEventDelivery, GSlotBindingResolver } from "../shared/g-events.ts";
 import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
@@ -3109,6 +3110,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let queue: ReturnType<typeof createRoleQueue> | undefined;
   let mediaTool: ReturnType<typeof createMediaAgentTool> | undefined;
   let f7Tool: ReturnType<typeof createF7AgentTool> | undefined;
+  let roleNotices: ReturnType<typeof createNoticeManager> | undefined;
+  let noticeTool: ReturnType<typeof createNoticeAgentTool> | undefined;
 
   function readRoleF7Session(): F7SessionSnapshot {
     const session = readRoleMediaSession();
@@ -3198,6 +3201,13 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         checkCurrent();
         mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
         f7Tool = createF7AgentTool(storage.sidecarRoot, readRoleF7Session, deps.mediaLocale ?? (() => "en"), deps.cardBudget);
+        const manager = createNoticeManager({ root: storage.sidecarRoot,
+          clock: { ...systemClock, now: () => new Date().toISOString() }, readSession: readRoleF7Session });
+        roleNotices = manager;
+        noticeTool = createNoticeAgentTool(manager, deps.mediaLocale ?? (() => "en"));
+        signal.addEventListener("abort", () => {
+          void manager.closeAndDrain().catch(() => logDiagnostic("INTERNAL", { operation: "role.notices.stop" }));
+        }, { once: true });
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
           pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter);
       }
@@ -3214,9 +3224,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       }, queue?.membership, next => {
         if (!current()) return;
         state = next;
-        if (next === "ready") queue?.kick();
+        if (next === "ready") { queue?.kick(); roleNotices?.kick(); }
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
       }, queue?.cardAction, appId, undefined, undefined, current);
+      checkCurrent();
+      if (roleNotices) await roleNotices.resume();
       checkCurrent();
       started = true;
     } catch (error) {
@@ -3245,14 +3257,16 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     mediaTool = undefined;
     f7Tool?.stop();
     f7Tool = undefined;
+    const stoppingNotices = roleNotices?.closeAndDrain();
+    noticeTool = undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([draining, stoppingMedia, stoppingTasks]),
+        Promise.allSettled([draining, stoppingMedia, stoppingTasks, stoppingNotices]),
         new Promise<void>(resolve => { graceTimer = setTimeout(resolve, 1000); }),
       ]);
     } finally { clearTimeout(graceTimer); }
-    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks]);
+    const workResults = Promise.allSettled([host?.close(), draining, stoppingMedia, stoppingTasks, stoppingNotices]);
     const results = [...await socketResult, ...await workResults];
     const failed = results.find(result => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
@@ -3260,6 +3274,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     host = undefined;
     await Promise.allSettled(verificationWork);
     queue = undefined;
+    roleNotices = undefined;
     await storage.drain();
     await release?.();
     release = undefined;
@@ -3366,6 +3381,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     f7ToolFor: (agentId: string) => readRoleF7Session().kind === "ready" && f7Tool?.approved(agentId) ? f7Tool.tool : undefined,
+    noticeToolFor: (agentId: string) => noticeTool?.approved(agentId) ? noticeTool.tool : undefined,
     start, stop,
     async inFlightTasks() {
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }

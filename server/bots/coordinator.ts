@@ -378,7 +378,14 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     });
   }
 
-  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, refreshProvisioning,
+  function noticeToolsFor(agentId: string) {
+    return [...roles.values()].flatMap(({ connection }) => {
+      const tool = connection.noticeToolFor(agentId);
+      return tool ? [tool] : [];
+    });
+  }
+
+  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor, refreshProvisioning,
     async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

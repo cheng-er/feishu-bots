@@ -77,6 +77,7 @@ export interface NoticeManager {
   resume(): Promise<void>;
   suspend(): Promise<void>;
   close(budgetMs?: number): Promise<void>;
+  closeAndDrain(): Promise<void>;
   scan(): Promise<void>;
   counts(): { items: number; requests: number; events: number };
 }
@@ -248,6 +249,8 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   let broken = false;
   let loop: Promise<void> | null = null;
   let scanning: Promise<void> | null = null;
+  let retiringStore: NoticeStore | null = null;
+  let draining: Promise<void> | null = null;
   let pollTimer: unknown;
   let wakeTimer: unknown;
   let scanCursor: string | null = null;
@@ -1173,6 +1176,31 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     }
   }
 
+  function closeAndDrain(): Promise<void> {
+    if (draining) return draining;
+    closed = true;
+    suspended = true;
+    resumeGeneration++;
+    declarationLoader.abort();
+    clearPoll();
+    clearWake();
+    retiringStore ??= store;
+    const retired = retiringStore;
+    const currentLoop = loop;
+    const currentScan = scanning;
+    // Close the fence before yielding, and keep the caller's lease until all
+    // old work and its serialized writes have finished.
+    const fence = retired?.close();
+    draining = (async () => {
+      await fence;
+      await Promise.allSettled([currentLoop, currentScan, loadPromise]);
+      await retired?.drain();
+      if (store === retired) store = null;
+      retiringStore = null;
+    })().catch(error => { draining = null; throw error; });
+    return draining;
+  }
+
   function counts() {
     const data = store?.get() ?? emptyNoticeData();
     return { items: data.items.length, requests: data.requests.length, events: data.events.length };
@@ -1186,6 +1214,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     resume,
     suspend,
     close,
+    closeAndDrain,
     scan,
     counts,
   };
