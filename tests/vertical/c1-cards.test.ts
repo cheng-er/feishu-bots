@@ -9,3 +9,24 @@ test("C1-01 management card generator and empty state", async () => {
   const card = managementListCard([]);
   assert.match(JSON.stringify(card), /暂无机器人/);
 });
+
+test("C1-02 列表卡显示每个角色状态、档位、目录及适用操作", async () => {
+  const { managementListCard } = await import("../../server/bots/management-cards.ts");
+  const card = managementListCard([
+    { appId: "cli_a", name: "Alpha", status: "online", profile: "Pro", cwd: "/work/a", generation: "g1" },
+    { appId: "cli_b", name: "Beta", status: "disabled", profile: "Basic", cwd: "/work/b", generation: "g2" },
+    { appId: "cli_c", name: "Gamma", status: "error", profile: "Pro", cwd: "/work/c", generation: "g3" },
+    { appId: "cli_d", name: "Delta", status: "repair", profile: "-", cwd: "-", generation: "g4" },
+  ]);
+  const json = JSON.stringify(card);
+  for (const text of ["Alpha", "在线", "停用", "错误", "待核对", "Pro", "/work/a", "disable", "enable", "delete"]) assert.ok(json.includes(text), text);
+  assert.equal(card.schema, "2.0");
+});
+
+test("C1-03 列表页按钮携带受控页令牌，确认卡绑定操作及来源", async () => {
+  const { managementListCard, managementConfirmCard } = await import("../../server/bots/management-cards.ts");
+  const page = JSON.stringify(managementListCard([], { nextToken: "opaque-next", locale: "en" }));
+  assert.match(page, /opaque-next/); assert.match(page, /Next/); assert.match(page, /No bots/);
+  const confirmation = JSON.stringify(managementConfirmCard({ action: "delete", token: "opaque-confirm", name: "Alpha", locale: "zh-CN" }));
+  assert.match(confirmation, /二次确认/); assert.match(confirmation, /opaque-confirm/); assert.match(confirmation, /Alpha/);
+});

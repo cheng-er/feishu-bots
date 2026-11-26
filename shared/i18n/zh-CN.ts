@@ -226,3 +226,6 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
 
 // G2: the exact stop command is not localized.
 export const stopCommand = "停止";
+
+// M4 管理
+export const managementZhCN = { title: "我的机器人", empty: "暂无机器人", online: "在线", disabled: "停用", error: "错误", repair: "待核对", disable: "停用", enable: "启用", delete: "删除本地记录", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "二次确认", disableImpact: "在途任务可能受到影响。", deleteImpact: "仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
