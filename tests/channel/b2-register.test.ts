@@ -60,3 +60,47 @@ test("B2-03 cancellation or expiry followed by late success preserves credential
     } finally { await f.close(); }
   }
 });
+
+test("B2-04 restart and unknown SDK result never start a second registration", async () => {
+  assert.equal(typeof api.ProvisionRegistration.prototype.recover,"function");
+  const f=await fixture();
+  try {
+    let calls=0;
+    const svc=new api.ProvisionRegistration({store:f.store,registerApp:async()=>{ calls++; throw new Error("uncertain network response"); },secrets:f.secrets,cards:f.cards,locale:"en"});
+    assert.equal((await svc.start("op1")).phase,"needs_reconciliation");
+    const restarted=new api.ProvisionRegistration({store:f.store,registerApp:async()=>{ calls++; throw new Error("must not call"); },secrets:f.secrets,cards:f.cards,locale:"en"});
+    assert.equal((await restarted.recover("op1")).phase,"needs_reconciliation");
+    await assert.rejects(restarted.start("op1")); assert.equal(calls,1);
+    assert.equal((await acceptProvision(f.store,{...input,id:"other",formMessageId:"other"})).kind,"busy");
+  } finally { await f.close(); }
+});
+
+test("B2-05 credential write uncertainty retains same app and recovery reads back before continuing", async () => {
+  assert.equal(typeof api.ProvisionRegistration.prototype.recover,"function");
+  for(const persisted of [false,true]) {
+    const f=await fixture();
+    try {
+      let calls=0;
+      const faulty=(appId:string)=>({read:()=>f.secrets(appId).read(),write:async (value:any)=>{if(persisted) await f.secrets(appId).write(value); throw new Error("write uncertain");}});
+      const svc=new api.ProvisionRegistration({store:f.store,registerApp:async()=>{calls++; return {client_id:"cli_new",client_secret:secret};},secrets:faulty,cards:f.cards,locale:"en"});
+      const stopped=await svc.start("op1"); assert.equal(stopped.phase,"needs_reconciliation"); assert.equal(stopped.appId,"cli_new");
+      const restarted=new api.ProvisionRegistration({store:f.store,registerApp:async()=>{calls++; throw new Error("must not call");},secrets:f.secrets,cards:f.cards,locale:"en"});
+      const recovered=await restarted.recover("op1");
+      assert.equal(recovered.phase,persisted?"verifying_owner":"needs_reconciliation");
+      await assert.rejects(restarted.start("op1")); assert.equal(calls,1);
+    } finally { await f.close(); }
+  }
+});
+
+test("B2-06 restart after pending link or saving phase requires reconciliation unless credentials are confirmed", async () => {
+  assert.equal(typeof api.ProvisionRegistration.prototype.recover,"function");
+  for(const phase of ["awaiting_confirmation","saving_credentials"]) {
+    const f=await fixture();
+    try {
+      await f.store.update(d=>{d.operations.op1.phase=phase; if(phase==="saving_credentials") d.operations.op1.appId="cli_new";});
+      const svc=new api.ProvisionRegistration({store:f.store,registerApp:async()=>{throw new Error("must not call");},secrets:f.secrets,cards:f.cards,locale:"en"});
+      assert.equal((await svc.recover("op1")).phase,"needs_reconciliation");
+      await assert.rejects(svc.start("op1"));
+    } finally { await f.close(); }
+  }
+});
