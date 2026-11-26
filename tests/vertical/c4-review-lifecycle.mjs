@@ -10,8 +10,8 @@ import { FakeLark, wireEvent, wireCardAction } from '../fakes/fake-lark.ts';
 import { FakeClock } from '../fakes/fake-clock.ts';
 import { FakePaseo } from '../fakes/fake-paseo.ts';
 
- 
-test('RV-C4-01 corrupt management journal does not stop readable v1 manager', async t => {
+
+test('C4-返工1-RV-C4-01 corrupt management journal does not stop readable v1 manager', async t => {
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
   const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
@@ -44,7 +44,7 @@ test('RV-C4-01 corrupt management journal does not stop readable v1 manager', as
 
 });
 
-test('RV-C4-02 late enable failure must permit close retry and lease handoff', async t => {
+test('C4-返工1-RV-C4-02 late enable failure must permit close retry and lease handoff', async t => {
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
   const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
@@ -98,7 +98,7 @@ test('RV-C4-02 late enable failure must permit close retry and lease handoff', a
 
 });
 
-test("RV-C4-07 late connect success during enable can be retired", async t=>{
+test("C4-返工1-RV-C4-07 late connect success during enable can be retired", async t=>{
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
   const managerId = 'cli_0000000000000101', roleId = 'cli_00000000000001c1', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
@@ -143,7 +143,7 @@ test("RV-C4-07 late connect success during enable can be retired", async t=>{
   assert.equal(JSON.parse(await readFile(catalogFile,'utf8')).apps[roleId].enabled,false);
 });
 
-test("RV-C4-07 late connect rejection during enable can be retired", async t=>{
+test("C4-返工1-RV-C4-07 late connect rejection during enable can be retired", async t=>{
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
   const managerId = 'cli_0000000000000101', roleId = 'cli_00000000000001c2', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});

@@ -54,13 +54,13 @@ async function fixture(t, verify = async () => {}) {
     },
     onVerification: verify,
   }, createRuntime);
-  
+
   await coordinator.start();
   return { coordinator, feishu, host, root };
 }
 
 
-test('RV-C4-03 concurrent retiring branch stays exclusive until it settles', async t => {
+test('C4-返工1-RV-C4-03 concurrent retiring branch stays exclusive until it settles', async t => {
   const {coordinator,feishu,host,root}=await fixture(t);
   const {claimBotLease}=await coordinatorModule();
   const canonical=await realpath(root);
