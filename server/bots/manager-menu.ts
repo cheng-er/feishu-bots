@@ -17,7 +17,7 @@ export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, 
 
 type Ports = {
   appId: string; locale: Locale; store: BotOperationsStore;
-  identity(): { appId: string; openId: string } | null;
+  identity(): { appId: string; openId: string; verifiedAt: string } | null;
   config(): Promise<{ profiles: unknown; directories: unknown }>;
   send(owner: string, card: object): Promise<{ messageId: string; chatId: string }>;
   start(operationId: string): Promise<unknown>;
@@ -25,7 +25,7 @@ type Ports = {
   randomId?: () => string;
   now?: () => number;
 };
-type Form = { owner: string; messageId: string; chatId: string; snapshot: SetupSnapshot; expiresAt: number; operationId: string };
+type Form = { owner: string; verifiedAt: string; messageId: string; chatId: string; snapshot: SetupSnapshot; expiresAt: number; operationId: string };
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
@@ -36,24 +36,25 @@ export function createManagerMenu(ports: Ports) {
   const texts = messages(ports.locale);
   const denied = (): CardActionResponse => ({ toast: { type: "error", content: texts.m3FailedBody } });
   const accepted = (): CardActionResponse => ({ toast: { type: "info", content: texts.m3Submitted } });
-  const authorized = (owner: string) => { const identity = ports.identity(); return identity?.appId === ports.appId && identity.openId === owner; };
+  const authorized = (owner: string, verifiedAt?: string) => { const identity = ports.identity(); return identity?.appId === ports.appId && identity.openId === owner && !!identity.verifiedAt && (verifiedAt === undefined || identity.verifiedAt === verifiedAt); };
   async function menu(event: { eventKey: string; operatorOpenId: string }): Promise<void> {
     if (event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return;
+    const verifiedAt = ports.identity()!.verifiedAt;
     const config = await ports.config();
     const snapshot = createSetupSnapshot(config.profiles, config.directories);
     if (!snapshot.profiles.length || (!snapshot.directories.directories.length && !snapshot.directories.autoCreateRoot)) throw new Error("Setup options unavailable");
     const formId = randomId();
     if (forms.has(formId)) throw new Error("Duplicate form identity");
     const delivery = await ports.send(event.operatorOpenId, setupFormCard({ locale: ports.locale, formId, snapshot }));
-    if (!delivery.messageId || !delivery.chatId || !authorized(event.operatorOpenId)) throw new Error("Form delivery unavailable");
-    forms.set(formId, { owner: event.operatorOpenId, ...delivery, snapshot, expiresAt: now() + 30 * 60_000, operationId: randomId() });
+    if (!delivery.messageId || !delivery.chatId || !authorized(event.operatorOpenId, verifiedAt)) throw new Error("Form delivery unavailable");
+    forms.set(formId, { owner: event.operatorOpenId, verifiedAt, ...delivery, snapshot, expiresAt: now() + 30 * 60_000, operationId: randomId() });
   }
   async function action(input: CardAction): Promise<CardActionResponse> {
     if (!object(input.value) || !authorized(input.operatorOpenId)) return denied();
     if (input.value.action === "new_bot_cancel" && typeof input.value.operationId === "string") {
       const op = ports.store.get().operations[input.value.operationId];
       if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId ||
-          op.formChatId !== input.chatId || op.confirmationMessageId !== input.messageId) return denied();
+          !op.managerVerifiedAt || !authorized(input.operatorOpenId, op.managerVerifiedAt) || op.formChatId !== input.chatId || op.confirmationMessageId !== input.messageId) return denied();
       try {
         await ports.cancel({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: input.operatorOpenId, messageId: input.messageId });
         return { toast: { type: "info", content: texts.m3ConfirmationClosed } };
@@ -66,17 +67,17 @@ export function createManagerMenu(ports: Ports) {
     const formId = input.value.formId;
     const form = forms.get(formId);
     const existing = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === input.operatorOpenId && op.formMessageId === input.messageId);
-    if (existing) return existing.formChatId === input.chatId ? accepted() : denied();
-    if (!form || form.owner !== input.operatorOpenId || form.messageId !== input.messageId || form.chatId !== input.chatId || form.expiresAt <= now()) return denied();
+    if (existing) return existing.managerVerifiedAt && authorized(input.operatorOpenId, existing.managerVerifiedAt) && existing.formChatId === input.chatId ? accepted() : denied();
+    if (!form || form.owner !== input.operatorOpenId || !authorized(input.operatorOpenId, form.verifiedAt) || form.messageId !== input.messageId || form.chatId !== input.chatId || form.expiresAt <= now()) return denied();
     const previous = pending.get(formId);
     if (previous) return previous;
     const work = (async (): Promise<CardActionResponse> => {
       try {
         const config = await ports.config();
         const data = await prepareProvision(input.formValue, form.snapshot, config.profiles, config.directories, form.operationId);
-        if (!authorized(input.operatorOpenId)) return denied();
+        if (!authorized(input.operatorOpenId, form.verifiedAt)) return denied();
         const result = await acceptProvision(ports.store, { id: form.operationId, managerAppId: ports.appId,
-          managerOwnerOpenId: input.operatorOpenId, formMessageId: input.messageId, formChatId: input.chatId, description: "", ...data });
+          managerOwnerOpenId: input.operatorOpenId, managerVerifiedAt: form.verifiedAt, formMessageId: input.messageId, formChatId: input.chatId, description: "", ...data });
         if (result.kind === "busy") return denied();
         if (result.kind === "accepted") void Promise.resolve().then(() => ports.start(result.operation.id))
           .catch(() => logDiagnostic("INTERNAL", { operation: "bot.registration" }));

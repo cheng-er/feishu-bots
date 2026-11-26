@@ -14,7 +14,7 @@ test("B4-08 menu to SDK sends confirmation and stores returned credentials once"
   let finish!: (value: unknown) => void; let calls = 0; const sent: any[] = []; const patched: any[] = []; let credential: any;
   const sdkResult = new Promise(resolve => { finish = resolve; });
   const svc = await factory({ root, appId: "cli_manager", locale: "en", store,
-    identity: () => ({ appId: "cli_manager", openId: "owner" }),
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
     config: async () => ({ profiles: [{ id: "p", name: "P", config: { provider: "codex" } }], directories: { version: 1, directories: [{ key: "work", name: "W", path: root }] } }),
     send: async (_owner: string, card: any) => { sent.push(card); return { messageId: `msg${sent.length}`, chatId: "private" }; },
     update: async (id: string, card: any) => { patched.push({ id, card }); },

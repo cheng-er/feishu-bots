@@ -17,7 +17,7 @@ test("B4-01 authenticated menu and form accept once while registration blocks", 
     let form: any; let calls = 0; let finish!: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
     const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store,
-      identity: () => ({ appId: "cli_manager", openId: "owner" }),
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
       config: async () => ({ profiles, directories }),
       send: async (_owner: string, card: any) => { form = card; return { messageId: "msg", chatId: "private" }; },
       privateChat: async (chat: string, owner: string) => chat === "private" && owner === "owner",
@@ -46,7 +46,7 @@ test("B4-05 accepted operation records private chat for authenticated replay", a
   try {
     let sent: any;
     const ports = { appId: "cli_manager", locale: "en", store,
-      identity: () => ({ appId: "cli_manager", openId: "owner" }),
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
       config: async () => ({ profiles: [{ id: "p", name: "P", config: { provider: "codex" } }], directories: { version: 1, directories: [{ key: "work", name: "W", path: root }] } }),
       send: async (_owner: string, card: any) => { sent = card; return { messageId: "msg", chatId: "private" }; },
       privateChat: async (chat: string) => chat === "private", start: async () => {}, randomId: () => "id" };
@@ -66,9 +66,9 @@ test("B4-07 cancel checks private chat, manager identity and original confirmati
   assert.equal(typeof api.createManagerMenu, "function");
   const root = await mkdtemp(join(tmpdir(), "b4-cancel-")); const store = new BotOperationsStore({ root }); await store.load();
   try {
-    await store.update(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", formChatId: "private", confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot", description: "", profileId: "p", profileFingerprint: "fp", cwd: root }; });
+    await store.update(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", managerVerifiedAt: "2026-01-01T00:00:00Z", formMessageId: "form", formChatId: "private", confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot", description: "", profileId: "p", profileFingerprint: "fp", cwd: root }; });
     let calls = 0;
-    const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store, identity: () => ({ appId: "cli_manager", openId: "owner" }),
+    const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store, identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
       config: async () => ({}), send: async () => ({ messageId: "unused", chatId: "private" }), start: async () => {},
       cancel: async () => { calls++; } });
     const action = { operatorOpenId: "owner", chatId: "private", messageId: "confirm", value: { action: "new_bot_cancel", operationId: "op" } };
@@ -77,5 +77,22 @@ test("B4-07 cancel checks private chat, manager identity and original confirmati
     assert.equal((await menu.action({ ...action, operatorOpenId: "other" })).toast.type, "error");
     assert.equal(calls, 0);
     assert.equal((await menu.action(action)).toast.type, "info"); assert.equal(calls, 1);
+  } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("B4-10 old form cannot be submitted after owner identity generation changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "b4-generation-")); const store = new BotOperationsStore({ root }); await store.load();
+  try {
+    let verifiedAt = "2026-01-01T00:00:00Z", sent: any, calls = 0;
+    const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store,
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+      config: async () => ({ profiles: [{ id: "p", name: "P", config: { provider: "codex" } }], directories: { version: 1, directories: [{ key: "w", name: "W", path: root }] } }),
+      send: async (_: string, card: any) => { sent = card; return { messageId: "form", chatId: "private" }; },
+      start: async () => { calls++; }, cancel: async () => {}, randomId: () => "id" });
+    await menu.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+    const formId = sent.body.elements[0].elements[3].behaviors[0].value.formId;
+    verifiedAt = "2026-01-02T00:00:00Z";
+    const result = await menu.action({ operatorOpenId: "owner", chatId: "private", messageId: "form", value: { action: "new_bot_submit", formId }, formValue: { role: "Bot", profile: "p", cwd: "w" } });
+    assert.equal(result.toast.type, "error"); assert.equal(calls, 0); assert.equal(Object.keys(store.get().operations).length, 0);
   } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 });

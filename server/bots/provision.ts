@@ -19,9 +19,9 @@ export async function prepareProvision(form: unknown, saved: unknown, profiles: 
 }
 
 const InputSchema = BotSetupOperationSchema.pick({ id: true, managerAppId: true, managerOwnerOpenId: true,
-  formMessageId: true, formChatId: true, name: true, description: true, profileId: true, profileFingerprint: true, directoryFingerprint: true, cwd: true }).strict();
+  managerVerifiedAt: true, formMessageId: true, formChatId: true, name: true, description: true, profileId: true, profileFingerprint: true, directoryFingerprint: true, cwd: true }).strict();
 export type ProvisionInput = Pick<BotSetupOperation, "id" | "managerAppId" | "managerOwnerOpenId" | "formMessageId" |
-  "formChatId" | "name" | "description" | "profileId" | "profileFingerprint" | "directoryFingerprint" | "cwd">;
+  "managerVerifiedAt" | "formChatId" | "name" | "description" | "profileId" | "profileFingerprint" | "directoryFingerprint" | "cwd">;
 export type Acceptance = { kind: "accepted" | "duplicate" | "busy"; operation: BotSetupOperation };
 
 // Call only after authenticating the form, its owner and its trusted snapshot.
