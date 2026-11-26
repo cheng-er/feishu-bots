@@ -9,6 +9,8 @@ import { BotOperationsStore } from "../store/bot-operations.ts";
 import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
+import { createProvisionVerifier } from "./provision.ts";
+import { logDiagnostic } from "../diag/log.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
@@ -38,7 +40,11 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
   const operations = new BotOperationsStore({ root: deps.root });
-  const roles = new Map<string, { connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain }>();
+  const roles = new Map<string, { connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage }>();
+  const verifiers = new Map<string, ReturnType<typeof createProvisionVerifier>>();
+  const issued = new Set<string>();
+  const provisioning = new WriteChain();
+  let provisioningTimer: ReturnType<typeof setInterval> | undefined;
   let releaseRoot: Release | undefined;
   let legacyStorage: Storage | undefined;
   let startupResult: Awaited<ReturnType<typeof loadStartup>> | undefined;
@@ -76,13 +82,76 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (disposed) return result;
     for (const role of Object.values(result.ready)) {
       const storage = assembleStorage(deps.root, role.appId);
-      roles.set(role.appId, { connection: createRoleRuntime(role, storage, { ...deps, claimApplication }), actions: new WriteChain() });
+      addRole(role, storage);
     }
     return result;
   }
 
   const prepare = () => preparation ??= initialize();
   const legacy = buildLegacy({ ...deps, prepareStorage: async () => (await prepare()).legacy, claimApplication });
+
+  function managerIdentity() {
+    if (!legacyStorage || legacy.status().state !== "running" || legacy.connectionStatus()?.connection !== "ready") return null;
+    const identity = legacyStorage.state.get().verifiedFeishuIdentity;
+    return identity?.appId === legacy.connectionStatus()?.appId ? identity : null;
+  }
+
+  function addRole(role: Parameters<typeof createRoleRuntime>[0], storage: Storage) {
+    const connection = createRoleRuntime(role, storage, { ...deps, claimApplication,
+      onVerification: async (appId, message, signal) => {
+        const verifier = verifiers.get(appId);
+        const op = Object.values(operations.get().operations).find(row => row.appId === appId && row.phase === "verifying_owner");
+        if (verifier && op && !signal.aborted) await verifier.receive(op.id, appId, message);
+        else await deps.onVerification?.(appId, message, signal);
+      } });
+    roles.set(role.appId, { connection, storage, actions: new WriteChain() });
+  }
+
+  function refreshProvisioning() {
+    return provisioning.run(async () => {
+      const startup = await prepare();
+      if (disposed || !startup.managementAvailable) return;
+      const manager = managerIdentity();
+      if (!manager) return;
+      for (const op of Object.values(operations.get().operations)) {
+        if (op.phase !== "verifying_owner" || !op.appId || !op.managerVerifiedAt || op.managerAppId !== manager.appId ||
+            op.managerOwnerOpenId !== manager.openId || op.managerVerifiedAt !== manager.verifiedAt) continue;
+        if (op.appId.toLowerCase() === manager.appId.toLowerCase()) throw new Error("Provision app conflicts with manager");
+        const duplicates = Object.values(operations.get().operations).filter(row => row.appId?.toLowerCase() === op.appId!.toLowerCase() && row.phase === "verifying_owner");
+        if (duplicates.length !== 1) throw new Error("Provision app has conflicting operations");
+        let role = catalog.get().apps[op.appId];
+        if (!role) {
+          const appId = op.appId;
+          await catalog.update(draft => {
+            if (Object.keys(draft.apps).some(id => id.toLowerCase() === appId.toLowerCase())) throw new Error("Provision app conflicts with catalog");
+            draft.apps[appId] = { appId, name: op.name, description: op.description, origin: "register", enabled: true,
+              managedBy: { appId: op.managerAppId, openId: op.managerOwnerOpenId }, target: null };
+          });
+          role = catalog.get().apps[appId];
+        }
+        if (role.origin !== "register" || role.target || role.managedBy.appId !== op.managerAppId ||
+            role.managedBy.openId !== op.managerOwnerOpenId) throw new Error("Provision catalog ownership mismatch");
+        let app = roles.get(op.appId);
+        if (!app) {
+          const storage = legacy.takeProvisionStorage(op.appId) ?? assembleStorage(deps.root, op.appId);
+          addRole(role, storage);
+          app = roles.get(op.appId)!;
+        }
+        if (!verifiers.has(op.appId)) verifiers.set(op.appId, createProvisionVerifier({ operations, state: app.storage.state,
+          identity: managerIdentity, now: deps.clock ? () => deps.clock!.now() : undefined,
+          send: (_owner, text) => legacy.sendProvisionChallenge(op.id, text) }));
+        if (!role.enabled) continue;
+        await app.actions.run(() => app!.connection.start());
+        if (app.connection.status().connection !== "ready") continue;
+        const saved = app.storage.state.get();
+        if (saved.verifiedFeishuIdentity?.appId === op.appId) continue;
+        const challenge = saved.feishuIdentityChallenge;
+        if (issued.has(op.id) && challenge && Date.parse(challenge.expiresAt) > now()) continue;
+        await verifiers.get(op.appId)!.issue(op.id);
+        issued.add(op.id);
+      }
+    });
+  }
 
   let starting: Promise<void> | undefined;
   async function startAll() {
@@ -93,6 +162,11 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const role = result.managementAvailable ? catalog.get().apps[appId] : result.ready[appId];
       if (!disposed && role.enabled) await app.connection.start();
     }))]);
+    try { await refreshProvisioning(); }
+    catch { logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" }); }
+    if (disposed) return;
+    provisioningTimer = setInterval(() => { void refreshProvisioning().catch(() => logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" })); }, 5000);
+    provisioningTimer.unref();
   }
 
   function status(appId: string) {
@@ -119,8 +193,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
   function dispose() {
     disposed = true;
+    if (provisioningTimer) clearInterval(provisioningTimer);
     return disposal ??= (async () => {
       await preparation?.catch(() => {});
+      await provisioning.drain();
       await Promise.all([legacy.dispose(), ...[...roles.values()].map(async app => {
         await app.connection.stop();
         await app.actions.drain();
@@ -132,6 +208,6 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     })().catch(error => { disposal = undefined; throw error; });
   }
 
-  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose,
+  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, refreshProvisioning,
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

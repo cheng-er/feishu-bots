@@ -1,0 +1,48 @@
+﻿import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { assembleStorage } from "../../server/store/paths.ts";
+import { BotOperationsStore } from "../../server/store/bot-operations.ts";
+import { createBotCoordinator } from "../../server/bots/coordinator.ts";
+import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
+const manager = "cli_0000000000000001", app = "cli_0000000000000002", opId = "00000000-0000-4000-8000-000000000001";
+const verifiedAt = "2026-01-01T00:00:00.000Z";
+
+test("B5-04 coordinator starts a pending role in verification mode and binds only new-app DM sender", async t => {
+  const root = await mkdtemp(join(tmpdir(), "b5-coordinator-"));
+  const legacyStorage = assembleStorage(root), roleStorage = assembleStorage(root, app);
+  await legacyStorage.state.load();
+  await legacyStorage.state.update(s => { s.f6AppId = manager; s.verifiedFeishuIdentity = { appId: manager, openId: "manager", verifiedAt }; });
+  await roleStorage.secrets.write({ appId: app, appSecret: "fixture-secret" });
+  await legacyStorage.close(); await roleStorage.close();
+  const ops = new BotOperationsStore({ root }); await ops.load();
+  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", profileId: "p", profileFingerprint: "fp", cwd: root, appId: app, creatorOpenId: "creator" }; }); await ops.close();
+  const fake = new FakeLark(), sent = [];
+  const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }),
+    takeProvisionStorage: () => undefined, sendProvisionChallenge: async (_op, text) => sent.push(text) };
+  const coordinator = createBotCoordinator({ root, home: root, feishuForApp: async () => fake.deps,
+    connectRole: async () => ({ connected: () => true, close: async () => {} }), claimApplication: async () => async () => {} }, () => legacy);
+  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
+  await coordinator.start();
+  assert.equal(typeof coordinator.refreshProvisioning, "function");
+  await coordinator.refreshProvisioning();
+  assert.equal(coordinator.status(app).mode, "verification");
+  assert.equal(sent.length, 1);
+  const event = (type, owner, id) => wireEvent({ message: { message_id: id, chat_id: "chat", chat_type: type, create_time: "1700000000000", message_type: "text", content: JSON.stringify({ text: sent[0] }) }, sender: { sender_type: "user", sender_id: { open_id: owner } } });
+  await fake.emit(event("group", "creator", "group"));
+  await fake.emit(event("p2p", "wrong", "wrong"));
+  await fake.emit(event("p2p", "creator", "good"));
+  await coordinator.dispose();
+  const saved = assembleStorage(root, app); await saved.state.load();
+  assert.equal(saved.state.get().verifiedFeishuIdentity?.openId, "creator");
+  assert.equal(saved.state.get().feishuIdentityChallenge, null); await saved.close();
+  const reopened = createBotCoordinator({ root, home: root, feishuForApp: async () => fake.deps,
+    connectRole: async () => ({ connected: () => true, close: async () => {} }), claimApplication: async () => async () => {} }, () => legacy);
+  try {
+    await reopened.start();
+    assert.equal(reopened.status(app).mode, "verification");
+    assert.equal(sent.length, 1, "verified state survives restart without issuing another challenge");
+  } finally { await reopened.dispose(); }
+});

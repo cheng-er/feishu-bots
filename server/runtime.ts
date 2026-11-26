@@ -2241,6 +2241,21 @@ export function createRuntime(deps: Dependencies) {
   }
   return {
     status, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    takeProvisionStorage: (appId: string) => {
+      const owned = setupStorage.get(appId);
+      if (owned) setupStorage.delete(appId);
+      return owned;
+    },
+    async sendProvisionChallenge(operationId: string, text: string) {
+      const op = operationsForLegacy(store)?.get().operations[operationId];
+      const owner = store.get().verifiedFeishuIdentity;
+      if (!live || connectionState !== "ready" || !channel || !op || op.phase !== "verifying_owner" ||
+          !op.managerVerifiedAt || owner?.appId !== op.managerAppId || owner.openId !== op.managerOwnerOpenId ||
+          owner.verifiedAt !== op.managerVerifiedAt || channelAppId !== op.managerAppId) throw new Error("Provision manager unavailable");
+      await channel.sendPrivateCard(owner.openId, { schema: "2.0", body: { elements: [
+        { tag: "markdown", content: `请在新机器人私聊中发送以下验身内容：\n\n${text}` },
+      ] } }, randomUUID());
+    },
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {

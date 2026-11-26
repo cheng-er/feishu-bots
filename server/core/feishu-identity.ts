@@ -89,6 +89,7 @@ function provisionHash(op: ProvisionIdentityOperation, suffix: string): string {
 export function issueProvisionIdentity(state: PluginState, op: ProvisionIdentityOperation, manager: ManagerIdentity,
   suffix: string, now: string): PluginState {
   if (!provisionAuthorized(op, manager) || !op.appId || !/^[0-9a-f]{24}$/i.test(suffix)) throw new Error("Provision identity source unavailable");
+  if (state.f6AppId !== null && state.f6AppId !== op.appId) throw new Error("Application identity scope mismatch");
   const next = syncIdentityApp(state, op.appId);
   if (next.verifiedFeishuIdentity) throw new Error("Application identity already verified");
   return issueIdentityChallenge(next, op.appId, { id: op.id, codeHash: provisionHash(op, suffix) }, now);
