@@ -1,6 +1,6 @@
 ﻿import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { assembleStorage } from "../../server/store/paths.ts";
@@ -46,4 +46,27 @@ test("B5-04 coordinator starts a pending role in verification mode and binds onl
     assert.equal(reopened.status(app).mode, "verification");
     assert.equal(sent.length, 1, "verified state survives restart without issuing another challenge");
   } finally { await reopened.dispose(); }
+});
+
+test("B5-08 pending operation never starts a catalog role that already has a dispatch target", async t => {
+  const root = await mkdtemp(join(tmpdir(), "b5-conflict-"));
+  const storage = assembleStorage(root, app);
+  await storage.secrets.write({ appId: app, appSecret: "fixture-secret" });
+  await storage.state.load();
+  await storage.state.update(s => { s.f6AppId = app; s.verifiedFeishuIdentity = { appId: app, openId: "creator", verifiedAt }; });
+  await storage.close();
+  await writeFile(join(root, "bots.v2.json"), JSON.stringify({ version: 2, legacy: null, apps: { [app]: {
+    appId: app, name: "test", description: "", origin: "register", enabled: true,
+    managedBy: { appId: manager, openId: "manager" }, target: { agentId: "agent", cwd: root, ownerOpenId: "creator", boundAt: verifiedAt },
+  } } }));
+  const ops = new BotOperationsStore({ root }); await ops.load();
+  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", profileId: "p", profileFingerprint: "fp", cwd: root, appId: app }; }); await ops.close();
+  const fake = new FakeLark();
+  const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }) };
+  const coordinator = createBotCoordinator({ root, home: root, feishuForApp: async () => fake.deps,
+    connectRole: async () => ({ connected: () => true, close: async () => {} }), claimApplication: async () => async () => {} }, () => legacy);
+  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
+  await coordinator.start();
+  assert.equal(coordinator.status(app)?.repair, "identity");
+  assert.equal(fake.started, 0);
 });

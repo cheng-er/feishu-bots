@@ -76,6 +76,14 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         delete result.ready[appId];
       }
     }
+    if (operationsLoaded) {
+      for (const op of Object.values(operations.get().operations)) {
+        if (op.phase === "verifying_owner" && op.appId && result.ready[op.appId]?.target) {
+          result.repair[op.appId] = "identity";
+          delete result.ready[op.appId];
+        }
+      }
+    }
     new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
       () => result.managementAvailable ? catalog.get().apps : result.ready,
       () => operationsLoaded ? operations.get() : { version: 1, operations: {} });
