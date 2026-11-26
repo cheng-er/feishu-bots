@@ -26,10 +26,13 @@ export function managementListCard(rows: readonly ManagementRow[], options: { lo
   return { schema: "2.0" as const, header: { title: plain(t.title), template: "blue" }, body: { elements } };
 }
 
-export function managementConfirmCard(input: { action: "disable" | "delete"; token: string; name: string; locale?: ManagementLocale }) {
+export function managementConfirmCard(input: { action: "disable" | "delete"; token: string; name: string; locale?: ManagementLocale; inFlightCount?: number }) {
   const t = strings(input.locale);
+  const impact = input.inFlightCount && input.inFlightCount > 0
+    ? (input.locale === "en" ? `There are ${input.inFlightCount} tasks in progress; disabling will stop them first.` : `还有 ${input.inFlightCount} 个任务在进行，停用会先停止这些任务`)
+    : "";
   return { schema: "2.0" as const, header: { title: plain(t.confirmation), template: "orange" }, body: { elements: [
-    { tag: "div", text: plain(`${t[input.action]}：${bounded(input.name, 120)}\n${input.action === "delete" ? t.deleteImpact : t.disableImpact}`) },
+    { tag: "div", text: plain(`${t[input.action]}：${bounded(input.name, 120)}\n${input.action === "delete" ? t.deleteImpact : t.disableImpact}${impact ? `\n${impact}` : ""}`) },
     button(t.confirm, { action: "confirm", token: input.token }), button(t.cancel, { action: "cancel", token: input.token }),
   ] } };
 }

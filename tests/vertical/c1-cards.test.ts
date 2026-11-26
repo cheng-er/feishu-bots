@@ -38,3 +38,9 @@ test("C1-14 行内操作与文本长度受控，待核对优先显示", async t 
   assert.equal(card.body.elements[0]!.tag, "column_set");
   assert.ok(JSON.stringify(card).length < 3000);
 });
+
+test("C4-01 停用确认显示在途任务数量及先停止任务", async () => {
+  const { managementConfirmCard } = await import("../../server/bots/management-cards.ts");
+  const card = JSON.stringify(managementConfirmCard({ action: "disable", token: "t", name: "Alpha", inFlightCount: 3 }));
+  assert.match(card, /还有 3 个任务在进行，停用会先停止这些任务/);
+});
