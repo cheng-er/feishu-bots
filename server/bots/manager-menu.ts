@@ -92,6 +92,17 @@ export function createManagerMenu(ports: Ports) {
     if(input.value.revision!==form.revision||form.pending) return denied();
     const raw=object(input.formValue)?input.formValue:{};
     const direction=input.value.direction;
+    if ((direction==="next" && form.step<3) || direction==="restart" || direction==="back") {
+      let latest: WizardSnapshot;
+      try { latest=await within(snapshot(),1200,abort.signal); }
+      catch { return denied(); }
+      if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) return denied();
+      if(direction!=="restart" && JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
+        form.snapshot=latest;form.revision++;await save(id,form);
+        return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
+      }
+      form.snapshot=latest;
+    }
     if(direction==="restart") {form.step=1;form.draft={};form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
     if(direction==="back"&&form.step>1&&form.step<4) {form.step=(form.step-1) as 1|2;form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
     if(direction!=="next"||form.step===4) return denied();
