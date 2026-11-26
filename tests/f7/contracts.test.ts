@@ -42,7 +42,7 @@ test("F7s-01 legacy state and the public RPC list keep their existing shape", ()
     .map(value => value.name)
     .sort();
   assert.deepEqual(names, [
-    "agents.list", "bindings.list", "bindings.remove", "connection.restart",
+    "agents.list", "bindings.list", "bindings.remove", "bots.disable", "bots.list", "connection.restart",
     "credentials.clear", "credentials.get", "credentials.save", "credentials.test",
     "f6.abandon", "f6.create", "f6.get", "f6.identity.start", "f6.retry",
     "pairing.cancel", "pairing.create", "status",

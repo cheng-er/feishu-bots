@@ -222,6 +222,8 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   groupStatusLastReply: "最后一次确认送达的回复：{{value}}",
   groupStatusNever: "暂无",
   groupStatusSampledAt: "采样时间：{{value}}",
+  // M4 管理
+  botStatusTitle: "机器人状态", botStatusEmpty: "暂无机器人", botOnline: "在线", botDisabled: "停用", botError: "错误", botRepair: "待核对", botDisable: "停用", botRefresh: "刷新", botDisableQuestion: "停用 {{name}}？", botDisableImpact: "在途任务可能受到影响，机器人连接将停止。",
 } satisfies Record<keyof typeof en, string>;
 
 // G2: the exact stop command is not localized.

@@ -61,6 +61,7 @@ async function loadBundle() {
         contents: [
           'export * from "./client/GroupCreation.tsx";',
           'export { Bindings } from "./client/Bindings.tsx";',
+          'export { BotStatusList } from "./client/BotStatusList.tsx";',
           'export { useDashboard, useAction } from "./client/hooks.ts";',
           'export { bindingTime } from "./client/model.ts";',
         ].join("\n"),
@@ -2633,4 +2634,44 @@ test("F6e-28 actions stay disabled until initial credentials arrive then accept 
     });
     await surface.flush();
   }
+});
+
+test("C2-03 status list refreshes, confirms disable, retains other bot and shows failure", async () => {
+  const bots = [
+    { appId: "cli_One", name: "Alpha", status: "online", profile: "P", cwd: "/alpha", generation: "a" },
+    { appId: "cli_Two", name: "Beta", status: "online", profile: "P", cwd: "/beta", generation: "b" },
+    { appId: "cli_Three", name: "Gamma", status: "repair", profile: "P", cwd: "/gamma", generation: "c" },
+  ];
+  let reject = false;
+  const surface = await createSurface({ rpcHandlers: {
+    "bots.list": async () => ({ ok: true, bots: structuredClone(bots) }),
+    "bots.disable": async ({ appId }) => {
+      if (reject) return { ok: false, code: "STOPPED" };
+      bots.find(row => row.appId === appId).status = "disabled";
+      return { ok: true };
+    },
+  } });
+  const colors = { foreground: "#111", foregroundMuted: "#666", surface1: "#fff", surface2: "#eee", border: "#ccc", accent: "#00f", accentForeground: "#fff", statusDanger: "#f00", statusWarning: "#fa0", statusSuccess: "#0a0", surface0: "#fff" };
+  const props = { colors, compact: false };
+  surface.render(surface.exports.BotStatusList, props);
+  await surface.flush();
+  assert.ok(surface.allTexts().includes("Alpha"));
+  assert.ok(surface.allTexts().some(text => text.includes(en.botRepair)));
+  surface.findButton(en.botRefresh).props.onPress(); await surface.flush();
+  assert.equal(surface.rpcCalls.filter(call => call.name === "bots.list").length, 2);
+  surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+  assert.equal(surface.rpcCalls.filter(call => call.name === "bots.disable").length, 0);
+  const modal = surface.collectNodes().find(n => String(n.type) === "Modal");
+  surface.findButton(en.botDisable, modal).props.onPress(); await surface.flush();
+  assert.deepEqual(surface.rpcCalls.find(call => call.name === "bots.disable").input, { appId: "cli_One", generation: "a", confirmed: true });
+  assert.ok(surface.allTexts().some(text => text.includes(en.botDisabled)));
+  assert.ok(surface.allTexts().some(text => text.includes(en.botOnline)));
+  reject = true;
+  surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+  surface.findButton(en.botDisable, surface.collectNodes().find(n => String(n.type) === "Modal")).props.onPress(); await surface.flush();
+  assert.ok(surface.allTexts().includes(en.errSTOPPED));
+  surface.unmount();
+  surface.render(surface.exports.BotStatusList, props); await surface.flush();
+  assert.ok(surface.allTexts().some(text => text.includes(en.botDisabled)));
+  surface.unmount();
 });

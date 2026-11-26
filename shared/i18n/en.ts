@@ -220,6 +220,8 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   groupStatusLastReply: "Last confirmed reply: {{value}}",
   groupStatusNever: "None",
   groupStatusSampledAt: "Sampled at: {{value}}",
+  // M4 管理
+  botStatusTitle: "Bot status", botStatusEmpty: "No bots", botOnline: "Online", botDisabled: "Disabled", botError: "Error", botRepair: "Needs review", botDisable: "Disable", botRefresh: "Refresh", botDisableQuestion: "Disable {{name}}?", botDisableImpact: "Active work may be interrupted. The bot connection will be stopped.",
 } as const;
 
 // M4 管理
