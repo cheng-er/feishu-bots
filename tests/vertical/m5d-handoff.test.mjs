@@ -21,13 +21,14 @@ async function fixture(t) {
   const calls = [];
   const runtime = {
     confirmExternalStopped: async id => { assert.equal(id, appId); calls.push('external-stopped'); },
+    collectForwardUnconfirmed: async () => [],
     startVerification: async id => { assert.equal(id, appId); calls.push('verify-only'); },
     stopAndConfirm: async id => { assert.equal(id, appId); calls.push('plugin-stopped'); },
     collectUnconfirmed: async () => { calls.push('collect'); return [{ eventId: 'event-1', observedAt: '2026-11-26T00:00:00Z' }]; },
     restoreExternal: async () => { calls.push('external-restored'); },
     activate: async () => { calls.push('active'); },
   };
-  const verifier = { consume: async ({ event }) => event.valid && event.private === true && !event.expired ? { appId, ownerOpenId: 'new-app-owner' } : null };
+  const verifier = { consume: async ({ event }) => event.valid && event.private === true && !event.expired ? { appId, ownerOpenId: 'new-app-owner', verificationId: 'original-event', expiresAt: '2099-01-01T00:00:00.000Z' } : null };
   const agent = { ensure: async ({ ownerOpenId }) => ({ agentId: 'agent-1', cwd: '/agent', ownerOpenId, boundAt: '2026-11-26T00:00:00Z' }) };
   const ownership = { assignRole: async (id, target, expected) => catalog.update(draft => { assert.deepEqual(draft.apps[id], expected); draft.apps[id].target = target; }) };
   return { service, catalog, appId, calls, runtime, verifier, agent, ownership, root, secretFor };
