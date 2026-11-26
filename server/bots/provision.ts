@@ -1,5 +1,23 @@
 ﻿import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
+import { createSetupSnapshot, validateSetupForm } from "../../shared/provision.ts";
+import { mapProfile, profileFingerprint } from "../paseo/provision-agent.ts";
+import { planAutoDirectory, validatePresetDirectory } from "../store/provision-directory.ts";
+
+// Invoke before durable acceptance, using the authenticated server-side snapshot.
+export async function prepareProvision(form: unknown, saved: unknown, profiles: unknown, directories: unknown, operationId: string) {
+  const validated = validateSetupForm(form, saved, profiles, directories);
+  if (!validated.ok) throw new Error(`Setup form ${validated.reason}`);
+  const snapshot = createSetupSnapshot(profiles, directories);
+  const profile = snapshot.profiles.find(item => item.id === validated.value.profileId);
+  if (!profile) throw new Error("Profile unavailable");
+  mapProfile(profile.config);
+  const cwd = validated.value.directory.kind === "preset"
+    ? await validatePresetDirectory(validated.value.directory.path)
+    : await planAutoDirectory(validated.value.directory.root, validated.value.role, operationId);
+  return { name: validated.value.role, profileId: profile.id, profileFingerprint: profileFingerprint(profile.config), cwd };
+}
+
 const InputSchema = BotSetupOperationSchema.pick({ id: true, managerAppId: true, managerOwnerOpenId: true,
   formMessageId: true, name: true, description: true, profileId: true, profileFingerprint: true, cwd: true }).strict();
 export type ProvisionInput = Pick<BotSetupOperation, "id" | "managerAppId" | "managerOwnerOpenId" | "formMessageId" |
