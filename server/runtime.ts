@@ -1896,7 +1896,7 @@ export function createRuntime(deps: Dependencies) {
                 (value.action === "new_bot_submit" || value.action === "new_bot_cancel"))) return activeSetup.action(action);
             return cardAction(action, token);
           } : undefined,
-          undefined,
+          deps.withIdentityLock ? cred.appId : undefined,
           activeSetup ? event => activeSetup.menu(event) : undefined,
           activeSetup ? cred.appId : undefined,
         );
@@ -2531,6 +2531,7 @@ function createRoleQueue(
   const kickStatus = (id: string) => { if (statusCardsEnabled) statusLane.kick(id); };
   const resumableRoleJobs = () => core.resumable(store.get()).filter(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
   const nextJob = () => {
+    if (!canDispatch()) return undefined;
     const jobs = resumableRoleJobs();
     const runnable = stopIntents.size ? jobs.filter(job => !stopIntents.has(job.id) &&
       !hasStopInGeneration(job.chatId, job.boundAt)) : jobs;
@@ -2547,7 +2548,7 @@ function createRoleQueue(
   const update = async (job: Job) => {
     const changed: string[] = [];
     await store.update(draft => {
-    if (signal.aborted) return;
+    if (signal.aborted || !canDispatch()) return;
     const index = draft.jobs.findIndex(entry => entry.id === job.id);
     if (index >= 0 && !draft.jobs[index].stoppedAt && !draft.jobs[index].supersededBy && !stopIntents.has(job.id)) {
       const current = draft.jobs[index];
@@ -2569,7 +2570,9 @@ function createRoleQueue(
 
   async function step(job: Job, workSignal: AbortSignal): Promise<number> {
     if (uncommittedMedia) await settleSavedMedia();
-    if (paused || signal.aborted) return 0;
+    // A cutover revokes dispatch without invalidating the job. Leave it
+    // available to the handoff ledger after the worker and socket stop.
+    if (paused || signal.aborted || !canDispatch()) return 0;
     if (!allowed(job)) {
       const legacyResult = job.dispatch === "sent" ? "accepted" : job.sendStartedAt ? "uncertain" : undefined;
       await update(legacyResult ? { ...job, legacyResult } : { ...job, dispatch: "failed" });

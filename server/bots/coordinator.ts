@@ -268,7 +268,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   function isImport(appId: string, role = roles.get(appId)?.record) {
-    return role?.importHandoff === true || importService?.has(appId) === true || (!importService && role?.origin === "import");
+    return role?.importHandoff === true || importService?.has(appId) === true;
   }
 
   function allowsRoleStart(appId: string) {
@@ -385,16 +385,17 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         await confirmImportStopped(appId);
         assertCurrent();
         app.connection.setProvisionTarget(next);
-        try {
-          await startReady(app.connection, () => {
-            try { assertCurrent(); return !app.pendingDisables; }
-            catch { return false; }
-          });
-        } catch (error) {
-          await app.connection.stopAndConfirm();
-          throw error;
-        }
+        await startReady(app.connection, () => {
+          try { assertCurrent(); return !app.pendingDisables; }
+          catch { return false; }
+        });
       } },
+    }).catch(async error => {
+      if (service.connectionPolicy(appId) === "blocked") {
+        try { await app.connection.stopAndConfirm(); }
+        catch (closeError) { throw new AggregateError([error, closeError], "Blocked import cleanup incomplete"); }
+      }
+      throw error;
     });
     app.connection.kick();
     if (await service.claimWelcome(appId)) {
