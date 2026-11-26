@@ -79,6 +79,7 @@ export function createManagerMenu(ports: Ports) {
         const result = await acceptProvision(ports.store, { id: form.operationId, managerAppId: ports.appId,
           managerOwnerOpenId: input.operatorOpenId, managerVerifiedAt: form.verifiedAt, formMessageId: input.messageId, formChatId: input.chatId, description: "", ...data });
         if (result.kind === "busy") return denied();
+        if (!authorized(input.operatorOpenId, form.verifiedAt)) return denied();
         if (result.kind === "accepted") void Promise.resolve().then(() => ports.start(result.operation.id))
           .catch(() => logDiagnostic("INTERNAL", { operation: "bot.registration" }));
         return accepted();

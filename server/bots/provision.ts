@@ -34,6 +34,7 @@ export async function acceptProvision(store: BotOperationsStore, input: Provisio
     const same = operations.find(op => op.managerAppId === proposed.managerAppId && op.formMessageId === proposed.formMessageId);
     if (same) {
       if (same.managerOwnerOpenId !== proposed.managerOwnerOpenId) throw new Error("Form owner mismatch");
+      if (same.formChatId !== proposed.formChatId || same.managerVerifiedAt !== proposed.managerVerifiedAt) throw new Error("Form source mismatch");
       result = { kind: "duplicate", operation: same };
       return;
     }
