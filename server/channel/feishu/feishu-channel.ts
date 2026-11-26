@@ -87,7 +87,7 @@ interface ClientLike {
     };
     message: {
       create(options: {
-        params: { receive_id_type: "chat_id" };
+        params: { receive_id_type: "chat_id" | "open_id" };
         data: {
           receive_id: string;
           msg_type: "interactive" | "text" | "image" | "file";
@@ -856,6 +856,17 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
       return classify(error, true, now);
     }
+  }
+
+  async sendPrivateCard(ownerOpenId: string, card: object, uuid: string): Promise<{ messageId: string; chatId: string }> {
+    const response = fields(await this.#client.im.v1.message.create({
+      params: { receive_id_type: "open_id" },
+      data: { receive_id: ownerOpenId, msg_type: "interactive", content: JSON.stringify(card), uuid },
+    }));
+    const data = fields(response.data);
+    if (response.code !== 0 || typeof data.message_id !== "string" || !data.message_id ||
+        typeof data.chat_id !== "string" || !data.chat_id) throw new Error("Private card delivery unconfirmed");
+    return { messageId: data.message_id, chatId: data.chat_id };
   }
 
   async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,
