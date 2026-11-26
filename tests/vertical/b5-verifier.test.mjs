@@ -55,3 +55,41 @@ test("B5-05 recovers an identity committed to the operation before the role stat
     assert.equal(state.get().feishuIdentityChallenge, null);
   } finally { await ops.close(); await state.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("B5-06 reissuing after restart invalidates the previously delivered challenge", async () => {
+  const root = await mkdtemp(join(tmpdir(), "b5-reissue-"));
+  const ops = new BotOperationsStore({ root });
+  let state = new StateStore({ root: join(root, "app") });
+  try {
+    await ops.load(); await state.load(); await ops.update(d => { d.operations[id] = op; });
+    let verifier = provision.createProvisionVerifier({ operations: ops, state, identity: () => manager, now: () => now,
+      code: () => "0123456789abcdef01234567", send: async () => {} });
+    await verifier.issue(id);
+    await state.close(); state = new StateStore({ root: join(root, "app") }); await state.load();
+    verifier = provision.createProvisionVerifier({ operations: ops, state, identity: () => manager, now: () => now,
+      code: () => "fedcba9876543210fedcba98", send: async () => {} });
+    await verifier.issue(id);
+    assert.equal(await verifier.receive(id, appId, message), false);
+    assert.equal(await verifier.receive(id, appId, { ...message, text: "F6-ID fedcba9876543210fedcba98" }), true);
+    assert.equal(state.get().verifiedFeishuIdentity.openId, "creator");
+  } finally { await ops.close(); await state.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("B5-07 changed manager identity cannot receive or consume a challenge", async () => {
+  const root = await mkdtemp(join(tmpdir(), "b5-owner-"));
+  const ops = new BotOperationsStore({ root });
+  const state = new StateStore({ root: join(root, "app") });
+  let identity = manager, sent = 0;
+  try {
+    await ops.load(); await state.load(); await ops.update(d => { d.operations[id] = op; });
+    const verifier = provision.createProvisionVerifier({ operations: ops, state, identity: () => identity, now: () => now,
+      code: () => "0123456789abcdef01234567", send: async () => { sent++; } });
+    await verifier.issue(id);
+    identity = { ...manager, verifiedAt: "2026-01-01T00:00:01.000Z" };
+    assert.equal(await verifier.receive(id, appId, message), false);
+    await assert.rejects(verifier.issue(id), /source unavailable/);
+    assert.equal(sent, 1);
+    assert.equal(state.get().verifiedFeishuIdentity, null);
+    assert.equal(ops.get().operations[id].agentOwnerOpenId, undefined);
+  } finally { await ops.close(); await state.close(); await rm(root, { recursive: true, force: true }); }
+});
