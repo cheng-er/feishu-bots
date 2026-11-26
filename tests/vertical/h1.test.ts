@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as tick } from "node:timers/promises";
 import { settleInterrupt } from "../../server/core/jobs.ts";
+import { rememberFollowBinding } from "../../shared/g-follow.ts";
 import { createMediaCapabilities } from "../../server/media/capabilities.ts";
 import { createAgentPort } from "../../server/paseo/agents.ts";
 import { createRuntime } from "../../server/runtime.ts";
@@ -24,7 +25,7 @@ type Api = Parameters<typeof createAgentPort>[0]["api"];
 type Handle = ReturnType<Api["agents"]["ref"]>;
 type Stream = Parameters<Parameters<Handle["timeline"]["subscribe"]>[0]>[0];
 
-async function setup(t: TestContext, options: { legacy?: boolean; approvals?: boolean; streaming?: boolean; zh?: boolean } = {}) {
+async function setup(t: TestContext, options: { legacy?: boolean; approvals?: boolean; streaming?: boolean; zh?: boolean; retiredImage?: boolean } = {}) {
   const home = await mkdtemp(join(tmpdir(), "feishu-h1-"));
   const root = join(home, "plugin-data", "feishu-bots");
   const clock = new FakeClock();
@@ -40,6 +41,21 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
   await store.load();
   await store.update(draft => {
     draft.bindings.push(binding, { ...binding, agentId: "other-agent", chatId: "oc_other" });
+    if (options.retiredImage) {
+      const oldTime = new Date(Date.parse(clock.now()) - 3_600_001).toISOString();
+      const oldBinding = { ...binding, boundAt: oldTime };
+      draft.bindings[0] = { ...binding, agentId: "replacement-agent" };
+      rememberFollowBinding(draft, draft.bindings[0]);
+      draft.jobs.push({
+        id: "retired-image", chatId, agentId, text: "", createdAt: oldTime, boundAt: oldTime, ownerOpenId, appId,
+        dispatch: "failed", legacyResult: "accepted", after: null, reply: null, card: null,
+        media: { kind: "image", fileKey: imageKey, fileName: null, appId, binding: oldBinding,
+          stage: "uploaded", path: "media/11111111111111111111111111111111/11111111111111111111111111111111.png",
+          savedAt: oldTime, mimeType: "image/png",
+          upload: { id: "uf_retired", fileName: "old.png", mimeType: "image/png", size: PNG.byteLength, path: "old.png" },
+        },
+      });
+    }
     if (options.legacy) draft.jobs.push({ id: "legacy", chatId, agentId, text: "legacy body",
       createdAt: clock.now(), dispatch: "pending", after: null, reply: null, card: null });
   });
@@ -598,3 +614,41 @@ test("H2-06 invalid attachment still sends its failure reason", async t => {
   assert.equal((await f.job("j1"))?.reply?.text, "Attachment type or content is unsupported.");
   assert.match(JSON.stringify(f.replies()[0].card), /Attachment type or content is unsupported/);
 });
+
+test("H2-R1-01 retired attachment is not queued again after restart", async t => {
+  const f = await setup(t, { retiredImage: true });
+  await f.until(async () => (await f.job("retired-image"))?.card?.closed === true, "old uncreated card closes");
+  const job = await f.job("retired-image");
+  assert.equal(job?.legacyResult, "accepted");
+  assert.equal(job?.card?.messageId, null);
+  assert.deepEqual(f.keys(), []);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.lark.sent.filter(row => row.uuid === "media:retired-image:0").length, 0);
+  assert.equal(f.lark.sent.filter(row => row.uuid === "st:retired-image").length, 0);
+});
+
+for (const stop of [false, true]) {
+  test(stop ? "H2-R1-04 stopped image abandons retry without receipt" : "H2-R1-03 superseded image abandons retry without receipt", async t => {
+    const f = await setup(t);
+    const original = f.lark.send!;
+    f.lark.send = req => req.data.uuid === "st:j1"
+      ? { body: { code: 99991663, msg: "fixture rejection" } } : original(req);
+    await f.emit("j1", "", chatId, true);
+    await sent(f, "j1");
+    await f.until(async () => (await f.job("j1"))?.card?.attempts === 1, "initial card rejected");
+    if (stop) {
+      await f.emit("stop", "\u505c\u6b62");
+      await f.until(() => f.lark.sent.some(row => row.uuid === "stop:stop:0"), "stop receipt");
+      assert.ok((await f.job("j1"))?.stoppedAt);
+    } else {
+      await interrupt(f);
+      await f.until(async () => (await f.job("j1"))?.supersededBy?.id === "j2", "supersession committed");
+    }
+    await f.advanceUntil(async () => (await f.job("j1"))?.card?.closed === true, "pending card abandoned");
+    const card = (await f.job("j1"))?.card;
+    assert.equal(card?.messageId, null);
+    assert.equal(card?.attempts, 1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 0);
+  });
+}

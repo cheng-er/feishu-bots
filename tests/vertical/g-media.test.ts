@@ -606,3 +606,19 @@ test("G1-R3-05 an unconfirmed outbound tool result directs the user to the origi
     });
   }
 });
+
+test("H2-R1-02 disabled card receipt arrives before upload completes", async t => {
+  const f = await setup(t);
+  await f.start();
+  const gate = Promise.withResolvers<void>();
+  f.paseo.uploadGate = gate.promise;
+  f.lark.resource("om_h2_r1", imageKey, "image", { kind: "bytes", chunks: [PNG], contentType: "image/png" });
+  try {
+    await f.send("image", "om_h2_r1", { image_key: imageKey });
+    await f.waitFor(() => f.paseo.uploads.length === 1, "upload blocked");
+    assert.equal(f.paseo.mediaSends.length, 0);
+    assert.equal(f.lark.sent.filter(row => row.uuid === "media:om_h2_r1:0").length, 1);
+  } finally {
+    gate.resolve();
+  }
+});

@@ -1838,7 +1838,12 @@ export function createRuntime(deps: Dependencies) {
           isStopped,
           isStopInFlight: id => stopLatches.get(id) === "inFlight",
           onCreateFailed: job => {
-            if (job.media) whenLive(token, active => active.notify(job.chatId, texts().mediaQueued, "media:" + job.id));
+            const current = resumableJobs().find(row => row.id === job.id);
+            if (current?.media && current.reply === null && current.turnEnded === undefined &&
+                !stopPreparing.has(current.id) && !stopLatches.has(current.id) &&
+                mediaStillCurrent(current.media) && jobBindingCurrent(current)) {
+              whenLive(token, active => active.notify(current.chatId, texts().mediaQueued, "media:" + current.id));
+            }
           },
         });
         for (const job of store.get().jobs) {
