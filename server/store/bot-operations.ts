@@ -23,6 +23,7 @@ export const BotSetupOperationSchema = z.object({
   agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
   welcomeUuid: id.optional(), welcomeMessageId: id.optional(),
   welcomeStartedAt: time.optional(), welcomeNextAt: time.optional(), welcomeLocale: z.enum(locales).optional(),
+  confirmationNextAt: z.number().nonnegative().optional(), welcomeFailureReported: z.boolean().optional(),
   errorCode: z.string().min(1).max(128).optional(),
 }).strict();
 export const BotOperationsSchema = z.object({

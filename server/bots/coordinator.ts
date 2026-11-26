@@ -15,7 +15,7 @@ import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
 import { provisionAgent } from "../paseo/provision-agent.ts";
-import { setupResultCard, setupWelcomeCard } from "./setup-cards.ts";
+import { setupResultCard, setupWelcomeCard, setupWelcomeFailureCard } from "./setup-cards.ts";
 import { ManagementService, type ManagementContext, type ManagementRuntime } from "./management.ts";
 import { systemClock, wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
@@ -28,6 +28,8 @@ type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDep
 type Role = BotCatalog["apps"][string];
 type RoleEntry = { record: Role; connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage; pendingDisables: number };
 const activationPhases = new Set(["creating_agent", "connecting", "sending_welcome", "updating_confirmation"]);
+const needsWelcomeFailureCard = (op: BotSetupOperation) => op.phase === "needs_reconciliation" &&
+  !!op.welcomeUuid && !op.welcomeMessageId && !!op.errorCode && !op.welcomeFailureReported;
 
 export async function claimBotLease(key: string): Promise<Release> {
   const hash = createHash("sha256").update(key).digest("hex");
@@ -294,7 +296,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
     // Opening the WS and receiving its ready event are distinct. The existing
     // refresh loop revisits the operation after the SDK publishes readiness.
-    await app.connection.start(mayRun);
+    if (!needsWelcomeFailureCard(op)) await app.connection.start(mayRun);
     const ready = () => mayRun() && app.connection.status().connection === "ready" &&
       app.connection.status().mode === "verified";
     if (op.phase === "connecting" || op.phase === "sending_welcome") {
@@ -316,38 +318,52 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           () => ready() && welcomeWindowOpen(op, now()));
         if (result?.kind !== "dispatched" || !mayRun()) return;
         const receipt = result.result;
-        if (receipt.kind !== "sent") {
+        if (receipt.kind === "rejected") {
           await change(row => {
-            if (receipt.kind === "unknown" || row.errorCode === "WELCOME_RECEIPT_UNKNOWN") {
-              row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
-            } else {
-              row.errorCode = "WELCOME_SEND_FAILED";
-            }
+            row.phase = "needs_reconciliation";
+            // A refusal on replay cannot settle an earlier unknown delivery.
+            if (row.errorCode !== "WELCOME_RECEIPT_UNKNOWN") row.errorCode = receipt.code;
+            delete row.welcomeNextAt;
+          }, mayRun);
+        } else if (receipt.kind === "sent") {
+          await change(row => {
+            row.welcomeMessageId = receipt.messageId;
+            row.phase = "updating_confirmation";
+            delete row.welcomeNextAt;
+            delete row.errorCode;
+          }, mayRun);
+        } else {
+          await change(row => {
+            if (receipt.kind === "unknown") row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
             row.welcomeNextAt = new Date(now() + Math.max(5000, receipt.kind === "rate_limited" ? receipt.retryAfterMs ?? 0 : 0)).toISOString();
           }, mayRun);
           return;
         }
-        await change(row => {
-          row.welcomeMessageId = receipt.messageId;
-          row.phase = "updating_confirmation";
-          delete row.welcomeNextAt;
-          delete row.errorCode;
-        }, mayRun);
       }
     }
 
-    if (op.phase !== "updating_confirmation" || !op.welcomeMessageId || !op.confirmationMessageId ||
+    const reportFailure = needsWelcomeFailureCard(op);
+    if ((!reportFailure && (op.phase !== "updating_confirmation" || !op.welcomeMessageId)) ||
+        !op.confirmationMessageId || (op.confirmationNextAt ?? 0) > now() ||
         !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
-    const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId,
-      setupResultCard({ locale: legacy.locale(), state: "created" }), mayRun);
+    const locale = legacy.locale();
+    const card = reportFailure ? setupWelcomeFailureCard(locale, op.errorCode!) : setupResultCard({ locale, state: "created" });
+    const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId, card, mayRun);
     if (result?.kind !== "dispatched" || !mayRun()) return;
-    if (result.result.kind !== "sent") {
-      if (op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
-        await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
-      }
-      return;
+    const receipt = result.result;
+    if (receipt.kind === "rate_limited") {
+      await change(row => {
+        row.confirmationNextAt = now() + Math.max(5000, receipt.retryAfterMs ?? 0);
+      }, mayRun);
+    } else if (receipt.kind === "sent") {
+      await change(row => {
+        delete row.confirmationNextAt;
+        if (reportFailure) row.welcomeFailureReported = true;
+        else { row.phase = "complete"; delete row.errorCode; }
+      }, mayRun);
+    } else if (!reportFailure && op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
+      await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
     }
-    await change(row => { row.phase = "complete"; delete row.errorCode; }, mayRun);
   }
 
   function refreshProvisioning() {
@@ -372,7 +388,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
             row.agentOwnerOpenId === op.agentOwnerOpenId && row.confirmationMessageId === op.confirmationMessageId &&
             !row.confirmationClosedReason;
         };
-        if (activationPhases.has(op.phase)) {
+        if (activationPhases.has(op.phase) || needsWelcomeFailureCard(op)) {
           const app = roles.get(appId);
           if (!app || startup.repair[appId] || !op.creatorOpenId || !op.confirmationMessageId || !sameSource()) continue;
           await app.actions.run(async () => {

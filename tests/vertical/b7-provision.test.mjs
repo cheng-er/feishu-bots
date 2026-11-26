@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 import { createBotCoordinator } from "../../server/bots/coordinator.ts";
+import { ProvisionRegistration } from "../../server/channel/feishu/register-app.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { BotCatalogStore } from "../../server/store/bot-catalog.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
@@ -28,7 +29,9 @@ async function until(check) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { manualReady = false, lostReceipt = false, patchFails = false, createAgent = false, beforeWelcome } = {}) {
+async function fixture(t, { manualReady = false, lostReceipt = false, patchFails = false, createAgent = false, beforeWelcome,
+  welcomeResponse, beforePatch, beforeRoleHost, beforeAgentClose, operationFields,
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), "b7-"));
   const roles = {};
   for (const [appId, openId] of [[manager, "manager-owner"], [app, "creator"], [other, "other-owner"]]) {
@@ -62,6 +65,7 @@ async function fixture(t, { manualReady = false, lostReceipt = false, patchFails
       creatorOpenId: "creator", agentOwnerOpenId: "creator",
       ...(createAgent ? { phase: "verifying_owner", directoryKey: "w", directoryFingerprint: directoryFingerprint(directories) } :
         { plannedAgentId: "reserved-agent" }),
+      ...operationFields,
     };
   });
   await operations.close();
@@ -73,15 +77,27 @@ async function fixture(t, { manualReady = false, lostReceipt = false, patchFails
   const attempts = [], delivered = new Map(), dispatches = [], creates = [];
   let agent;
   const clock = new FakeClock();
-  let coordinator;
+  let coordinator, legacy, managerState;
   function launch() {
+    const managerDeps = larks[manager].deps;
+    const feishu = { ...managerDeps, createClient(...args) {
+      const client = managerDeps.createClient(...args);
+      const patch = client.im.v1.message.patch;
+      client.im.v1.message.patch = async req => {
+        await beforePatch?.();
+        const [guard] = Object.getOwnPropertySymbols(req.data);
+        if (guard && !req.data[guard]()) throw new Error("retired before PATCH");
+        return patch(req);
+      };
+      return client;
+    } };
     coordinator = createBotCoordinator({
-      root, home: root, clock, statusCards: false, feishu: larks[manager].deps,
+      root, home: root, clock, statusCards: false, feishu,
       connect: async () => new FakePaseo(clock),
       claimApplication: async () => async () => {},
       provisionAgentHost: async () => {
         assert.ok(createAgent, "the reserved agent must not be created again");
-        return { close: async () => {}, host: {
+        return { close: async () => { await beforeAgentClose?.(); }, host: {
           read: async id => {
             if (!agent) return { kind: "absent" };
             assert.equal(id, agent.id);
@@ -115,6 +131,7 @@ async function fixture(t, { manualReady = false, lostReceipt = false, patchFails
             const [guard] = Object.getOwnPropertySymbols(req.data);
             if (guard && !req.data[guard]()) throw new Error("retired before POST");
             attempts.push({ appId, recipient: req.data.receive_id, uuid: req.data.uuid });
+            if (welcomeResponse) return welcomeResponse(attempts.length, req.data.uuid);
             delivered.set(req.data.uuid, "welcome-receipt");
             if (lostReceipt && attempts.length === 1) throw new Error("response lost after delivery");
             return { code: 0, data: { message_id: delivered.get(req.data.uuid), chat_id: "role-dm" } };
@@ -122,19 +139,31 @@ async function fixture(t, { manualReady = false, lostReceipt = false, patchFails
           return client;
         } };
       },
-      connectRole: async (_home, {clientId}) => ({
-        connected: () => true, close: async () => {}, agent: {
-          receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }),
-          tail: async () => ({ epoch: "fixture", seq: 0 }),
-          send: async (agent, text, key) => { dispatches.push({ clientId, agent, text, key }); return "accepted"; },
-          permissions: async () => [], finalReply: async () => ({ kind: "reply", text: "B7 reply" }),
-        },
-      }),
-    }, createRuntime);
+      connectRole: async (_home, {clientId}) => {
+        if (clientId === "feishu-bots:" + app) await beforeRoleHost?.();
+        return {
+          connected: () => true, close: async () => {}, agent: {
+            receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }),
+            tail: async () => ({ epoch: "fixture", seq: 0 }),
+            send: async (agent, text, key) => { dispatches.push({ clientId, agent, text, key }); return "accepted"; },
+            permissions: async () => [], finalReply: async () => ({ kind: "reply", text: "B7 reply" }),
+          },
+        };
+      },
+    }, deps => {
+      legacy = createRuntime({ ...deps, prepareStorage: async () => {
+        const storage = await deps.prepareStorage();
+        managerState = storage.state;
+        return storage;
+      } });
+      return legacy;
+    });
     return coordinator.start();
   }
   t.after(async () => { await coordinator?.dispose(); await rm(root, { recursive: true, force: true }); });
-  return { root, larks, attempts, delivered, dispatches, creates, saved, launch, clock, get coordinator() { return coordinator; } };
+  return { root, larks, attempts, delivered, dispatches, creates, saved, launch, clock, get coordinator() { return coordinator; },
+    get legacy() { return legacy; }, get managerState() { return managerState; },
+  };
 }
 
 test("B7-01 waits for ready, sends from the new app, patches the original card, and routes the first DM", async t => {
@@ -248,4 +277,190 @@ test("B7-06 queued disable prevents a late welcome or original-card update", asy
     assert.deepEqual(f.larks[manager].patched, []);
     assert.equal((await f.saved()).phase, "sending_welcome");
   } finally { release.resolve(); await start; }
+});
+
+test("B7-返工1 R1 a refused welcome stays terminal and explains the Feishu error on the original card", async t => {
+  const f = await fixture(t, { welcomeResponse: () => ({ code: 230001 }) });
+  await f.launch();
+  const first = await f.saved();
+  f.clock.advance(6000);
+  await f.coordinator.refreshProvisioning();
+  await f.coordinator.dispose();
+  f.clock.advance(60 * 60_000);
+  await f.launch();
+  assert.equal(f.attempts.length, 1);
+  assert.equal(first.phase, "needs_reconciliation");
+  assert.equal(first.errorCode, "FEISHU_230001");
+  assert.equal((await f.saved()).errorCode, "FEISHU_230001");
+  assert.equal(f.larks[manager].patched.length, 1);
+  const [patch] = f.larks[manager].patched;
+  assert.equal(patch.messageId, "original-card");
+  assert.match(JSON.stringify(patch.card), /FEISHU_230001/);
+  assert.doesNotMatch(JSON.stringify(patch.card), /Created|open_url|callback/);
+});
+
+test("B7-返工1 R1 a rejection after unknown keeps the original outcome uncertain and stops replaying", async t => {
+  const f = await fixture(t, { welcomeResponse(attempt) {
+    if (attempt === 1) throw new Error("welcome result lost");
+    return { code: 230001 };
+  } });
+  await f.launch();
+  const before = await f.saved();
+  assert.equal(before.errorCode, "WELCOME_RECEIPT_UNKNOWN");
+  f.clock.advance(5000);
+  await f.coordinator.refreshProvisioning();
+  f.clock.advance(5000);
+  await f.coordinator.refreshProvisioning();
+  assert.deepEqual(f.attempts.map(item => item.uuid), [before.welcomeUuid, before.welcomeUuid]);
+  assert.equal((await f.saved()).errorCode, "WELCOME_RECEIPT_UNKNOWN");
+  assert.equal((await f.saved()).phase, "needs_reconciliation");
+  assert.doesNotMatch(JSON.stringify(f.larks[manager].patched), /Created/);
+});
+
+test("B7-返工1 M1 original PATCH waits for Retry-After across restart", async t => {
+  const f = await fixture(t);
+  f.larks[manager].patchResults.push(Object.assign(new Error("limited"), {
+    response: { status: 429, headers: { "retry-after": "30" } },
+  }));
+  await f.launch();
+  assert.equal((await f.saved()).phase, "updating_confirmation");
+  await f.coordinator.dispose();
+  f.clock.advance(5000);
+  await f.launch();
+  f.clock.advance(24_999);
+  await f.coordinator.refreshProvisioning();
+  assert.equal(f.larks[manager].patched.length, 1);
+  assert.equal((await f.saved()).phase, "updating_confirmation");
+  f.clock.advance(1);
+  await f.coordinator.refreshProvisioning();
+  assert.equal((await f.saved()).phase, "complete");
+  assert.equal(f.attempts.length, 1);
+  assert.deepEqual(f.larks[manager].patched.map(patch => patch.messageId), ["original-card", "original-card"]);
+});
+
+for (const action of ["revoke", "change manager binding", "restart manager"]) {
+  test(`B7-返工1 M8 ${action} at the PATCH boundary blocks the wire request`, async t => {
+    const ready = Promise.withResolvers(), proceed = Promise.withResolvers();
+    const f = await fixture(t, { beforePatch: async () => { ready.resolve(); await proceed.promise; } });
+    const start = f.launch();
+    try {
+      await ready.promise;
+      if (action === "restart manager") {
+        await f.legacy.credentials.restart();
+        await f.legacy.start();
+        assert.equal(f.legacy.connectionStatus().connection, "ready");
+      } else {
+        await f.managerState.update(row => {
+          if (action === "revoke") row.verifiedFeishuIdentity = null;
+          else row.verifiedFeishuIdentity.verifiedAt = "2026-01-02T00:00:00.000Z";
+        });
+      }
+      proceed.resolve();
+      await start;
+      assert.equal(f.larks[manager].patched.length, 0);
+      assert.equal((await f.saved()).phase, "updating_confirmation");
+      assert.equal(f.attempts.length, 1);
+    } finally { proceed.resolve(); await start; }
+  });
+}
+
+for (const action of ["revoke", "change manager binding", "restart manager", "change role target"]) {
+  test(`B7-返工1 M9 ${action} before role startup blocks WS and both writes`, async t => {
+    const ready = Promise.withResolvers(), proceed = Promise.withResolvers();
+    const f = await fixture(t, { beforeRoleHost: async () => { ready.resolve(); await proceed.promise; } });
+    const start = f.launch();
+    try {
+      await ready.promise;
+      if (action === "restart manager") {
+        await f.legacy.credentials.restart();
+        await f.legacy.start();
+        assert.equal(f.legacy.connectionStatus().connection, "ready");
+      } else if (action === "change role target") {
+        // Supply the later catalog generation at the read boundary while the old
+        // startup is blocked inside the host connection.
+        const get = BotCatalogStore.prototype.get;
+        t.mock.method(BotCatalogStore.prototype, "get", function () {
+          const snapshot = get.call(this);
+          if (this.root === f.root && snapshot.apps[app]?.target) {
+            snapshot.apps[app].target.agentId = "replacement";
+            snapshot.apps[app].target.boundAt = "2026-01-02T00:00:00.000Z";
+          }
+          return snapshot;
+        });
+      } else {
+        await f.managerState.update(row => {
+          if (action === "revoke") row.verifiedFeishuIdentity = null;
+          else row.verifiedFeishuIdentity.verifiedAt = "2026-01-02T00:00:00.000Z";
+        });
+      }
+      proceed.resolve();
+      await start;
+      assert.equal(f.larks[app].started, 0);
+      assert.deepEqual(f.attempts, []);
+      assert.deepEqual(f.larks[manager].patched, []);
+    } finally { proceed.resolve(); await start; }
+  });
+}
+
+test("B7-返工1 disposal during agent readback cannot publish the target or open a route", async t => {
+  const ready = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const f = await fixture(t, { createAgent: true, beforeAgentClose: async () => { ready.resolve(); await proceed.promise; } });
+  const start = f.launch();
+  try {
+    await ready.promise;
+    assert.equal((await f.saved()).phase, "creating_agent");
+    const stop = f.coordinator.dispose();
+    proceed.resolve();
+    await Promise.all([start, stop]);
+    const catalog = JSON.parse(await readFile(join(f.root, "bots.v2.json"), "utf8"));
+    assert.equal(catalog.apps[app].target, null);
+    assert.equal(f.larks[app].started, 0);
+    assert.deepEqual(f.attempts, []);
+    assert.deepEqual(f.larks[manager].patched, []);
+  } finally { proceed.resolve(); await start; }
+});
+
+for (const reason of ["cancelled", "expired"]) {
+  test(`B7-返工1 a ${reason} confirmation never starts the role or updates the card`, async t => {
+    const f = await fixture(t, { operationFields: { confirmationClosedReason: reason } });
+    await f.launch();
+    assert.equal(f.larks[app].started, 0);
+    assert.deepEqual(f.attempts, []);
+    assert.deepEqual(f.larks[manager].patched, []);
+  });
+}
+
+for (const agentFields of [{ plannedAgentId: "reserved-agent" }, { plannedAgentId: undefined, errorCode: "AGENT_DIRECTORY_KEY_MISSING" }]) {
+  test(`B7-返工1 M10 old cancel and expiry cannot replace ${agentFields.plannedAgentId ?? agentFields.errorCode}`, async t => {
+    const f = await fixture(t, { operationFields: { phase: "needs_reconciliation", expiresAt: verifiedAt, ...agentFields } });
+    const store = new BotOperationsStore({ root: f.root });
+    await store.load();
+    const registration = new ProvisionRegistration({ store, locale: "en", cards: {
+      update: async () => assert.fail("must not withdraw the agent operation"),
+    } });
+    const before = await f.saved();
+    try {
+      await assert.rejects(registration.cancel({ operationId: "op", managerAppId: manager,
+        ownerOpenId: "manager-owner", messageId: "original-card" }), /no longer active/);
+      await assert.rejects(registration.expire("op", new Date("2026-01-02")), /has not expired/);
+      assert.deepEqual(await f.saved(), before);
+    } finally { await store.close(); }
+  });
+}
+
+test("B7-返工1 dedupe without a message ID stays unknown and leaves the confirmation untouched", async t => {
+  const f = await fixture(t, { welcomeResponse(attempt) {
+    if (attempt === 1) throw new Error("welcome result lost");
+    return { code: 0, data: {} };
+  } });
+  await f.launch();
+  const before = await f.saved();
+  f.clock.advance(5000);
+  await f.coordinator.refreshProvisioning();
+  const after = await f.saved();
+  assert.deepEqual(f.attempts.map(item => item.uuid), [before.welcomeUuid, before.welcomeUuid]);
+  assert.equal(after.phase, "sending_welcome");
+  assert.equal(after.errorCode, "WELCOME_RECEIPT_UNKNOWN");
+  assert.equal(after.welcomeMessageId, undefined);
+  assert.deepEqual(f.larks[manager].patched, []);
 });
