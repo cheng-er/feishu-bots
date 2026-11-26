@@ -80,3 +80,40 @@ test("C1-07 启动失败后恢复停用，重试会重新校验并连接", async
   assert.equal(f.catalog.get().apps.cli_0!.enabled, false); assert.equal(stops, 1);
   await f.service.enable(ctx, "cli_0", gen); assert.equal(attempts, 2);
 });
+
+test("C1-08 删除确认仅清除目标本地目录项与密钥，重复投递不影响其他记录", async t => {
+  const f = await fixture(t, 2);
+  const { appDataRoot } = await import("../../server/store/paths.ts");
+  const { writeAppSecret, readAppSecret } = await import("../../server/store/secret-store.ts");
+  await writeAppSecret(appDataRoot(f.root, "cli_0"), { appId: "cli_0", appSecret: "dummy-0" });
+  await writeAppSecret(appDataRoot(f.root, "cli_1"), { appId: "cli_1", appSecret: "dummy-1" });
+  let retired = 0; f.runtime.retire = async () => { retired++; };
+  const gen = (await f.service.list(ctx)).rows[0]!.generation;
+  const op = await f.service.prepare(ctx, "delete", "cli_0", gen);
+  await f.service.bindConfirmation(ctx, op.token, "delete-card");
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "wrong" }, op.token));
+  await f.service.confirm({ ...ctx, messageId: "delete-card" }, op.token);
+  await f.service.confirm({ ...ctx, messageId: "delete-card" }, op.token);
+  assert.equal(retired, 1); assert.equal(f.catalog.get().apps.cli_0, undefined);
+  assert.equal(await readAppSecret(appDataRoot(f.root, "cli_0")), null);
+  assert.ok(f.catalog.get().apps.cli_1); assert.ok(await readAppSecret(appDataRoot(f.root, "cli_1")));
+});
+
+test("C1-09 删除中断后重载并重试可恢复，过期确认不可删除改动过的条目", async t => {
+  const f = await fixture(t); let attempts = 0;
+  f.runtime.retire = async () => { if (++attempts === 1) throw new Error("interrupted"); };
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const stale = await f.service.prepare(ctx, "delete", "cli_0", generation);
+  await f.service.bindConfirmation(ctx, stale.token, "stale-card");
+  await f.catalog.update(d => { d.apps.cli_0!.name = "edited"; });
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "stale-card" }, stale.token));
+  const op = await f.service.prepare(ctx, "delete", "cli_0", (await f.service.list(ctx)).rows[0]!.generation);
+  await f.service.bindConfirmation(ctx, op.token, "delete-card");
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "delete-card" }, op.token), /interrupted/);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+  await f.service.close();
+  const { ManagementService } = await import("../../server/bots/management.ts");
+  const resumed = new ManagementService({ root: f.root, catalog: f.catalog, ownership: f.ownership, runtime: f.runtime });
+  await resumed.load(); await resumed.confirm({ ...ctx, messageId: "delete-card" }, op.token);
+  assert.equal(f.catalog.get().apps.cli_0, undefined); assert.equal(attempts, 2); await resumed.close();
+});

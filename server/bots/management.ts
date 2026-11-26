@@ -5,6 +5,8 @@ import type { BotCatalog } from "../../shared/bots.ts";
 import type { BotCatalogStore, AgentOwnership } from "../store/bot-catalog.ts";
 import { atomicWrite, readJsonStrict } from "../store/files.ts";
 import { ensureDir } from "../store/paths.ts";
+import { appDataRoot } from "../store/paths.ts";
+import { deleteAppSecret } from "../store/secret-store.ts";
 import { WriteChain } from "../store/chain.ts";
 import type { ManagementRow, ManagementStatus } from "./management-cards.ts";
 
@@ -29,7 +31,7 @@ const contextSchema = z.object({ managerAppId: z.string().min(1), ownerOpenId: z
 const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), action: z.enum(["disable", "delete"]), appId: z.string().min(1),
   generation: z.string().regex(/^[a-f0-9]{64}$/), disabledGeneration: z.string().regex(/^[a-f0-9]{64}$/),
   context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(),
-  state: z.enum(["pending", "running", "done"]) }).strict();
+  state: z.enum(["pending", "running", "cleaned", "done"]) }).strict();
 const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(10000) }).strict();
 type Journal = z.infer<typeof journalSchema>;
 const active = new WeakSet<BotCatalogStore>();
@@ -64,9 +66,13 @@ export class ManagementService {
     if (!operation) throw new Error("Unknown confirmation");
     return operation;
   }
+  private assertIdle(appId: string) {
+    if (this.getJournal().operations.some(op => op.appId === appId && (op.state === "running" || op.state === "cleaned"))) throw new Error("Application operation needs recovery");
+  }
   async prepare(context: ManagementContext, action: "disable" | "delete", appId: string, generation: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
+      this.assertIdle(appId);
       const role = this.role(context, appId);
       if (roleGeneration(role) !== generation) throw new Error("Stale application");
       const inFlight = await this.options.runtime.hasInFlight(appId);
@@ -97,21 +103,38 @@ export class ManagementService {
         if (op.expires <= Date.now() || roleGeneration(this.role(context, op.appId)) !== op.generation) throw new Error("Stale confirmation");
         const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "running"; await this.save(next); op = this.operation(token);
       }
-      if (op.action !== "disable") throw new Error("Delete not implemented");
-      await this.options.runtime.withQuiesced(op.appId, async () => {
+      if (op.state === "running") {
+        await this.options.runtime.withQuiesced(op.appId, async () => {
+          await this.options.catalog.update(draft => {
+            const role = draft.apps[op.appId];
+            if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
+            role.enabled = false;
+          });
+          await this.options.runtime.stop(op.appId);
+          if (op.action === "delete") {
+            await this.options.runtime.retire(op.appId);
+            await deleteAppSecret(appDataRoot(this.options.root, op.appId));
+          }
+        });
+        if (op.action === "delete") {
+          const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cleaned"; await this.save(next);
+          op = this.operation(token);
+        }
+      }
+      if (op.action === "delete" && op.state === "cleaned") {
         await this.options.catalog.update(draft => {
           const role = draft.apps[op.appId];
-          if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
-          role.enabled = false;
+          if (role && roleGeneration(role) !== op.disabledGeneration) throw new Error("Stale application");
+          if (role) delete draft.apps[op.appId];
         });
-        await this.options.runtime.stop(op.appId);
-      });
+      }
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "done"; await this.save(next);
     });
   }
   async enable(context: ManagementContext, appId: string, generation: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
+      this.assertIdle(appId);
       const role = this.role(context, appId);
       if (role.enabled && roleGeneration({ ...role, enabled: false }) === generation) return;
       if (role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
