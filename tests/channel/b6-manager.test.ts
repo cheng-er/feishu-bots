@@ -8,6 +8,15 @@ import {BotOperationsStore} from "../../server/store/bot-operations.ts";
 
 const catalog=[{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Ask"},{id:"full-access",label:"Full"}],models:[{id:"m",label:"Model",isDefault:true,thinkingOptions:[{id:"high",label:"High"}],defaultThinkingOptionId:"high"}]}];
 
+test("B6-10 submitting withdraws the original form buttons while validation is pending",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-withdraw-"));const store=new BotOperationsStore({root});await store.load();let count=0,release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
+ const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++count>1)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
+ try {await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
+ await w.action(act(0,{role:"Bot",directoryKey:"w",provider:"codex"}));await w.action(act(1,{model:"m"}));const response=await w.action(act(2,{thinkingOptionId:"high",modeId:"auto"}));
+ assert.equal(response.card?.type,"raw");assert.doesNotMatch(JSON.stringify(response.card?.data),/new_bot_submit|callback/);assert.equal(Object.keys(store.get().operations).length,0);
+ }finally{release();await w.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
 test("B6-06 three steps update the same card and validate live before accepting",async()=>{
   const root=await mkdtemp(join(tmpdir(),"b6-wizard-"));const store=new BotOperationsStore({root});await store.load();
   let source:any=catalog, calls=0;let sent:any[]=[];let started=0;let release!:()=>void;const gate=new Promise<void>(r=>{release=r;});

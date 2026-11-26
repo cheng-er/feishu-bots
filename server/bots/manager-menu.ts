@@ -120,7 +120,9 @@ export function createManagerMenu(ports: Ports) {
       }
     })();
     tasks.add(work);void work.then(()=>tasks.delete(work),()=>tasks.delete(work));
-    return checking();
+    return { ...checking(), card: { type: "raw", data: { schema: "2.0", body: { elements: [
+      { tag: "markdown", content: texts.b6Checking },
+    ] } } } };
   }
   return {menu,action,async stop(){stopped=true;abort.abort();await Promise.allSettled([...tasks]);}};
 }
