@@ -2816,6 +2816,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     if (signalStopped()) return { kind: "stopped" };
     if (state === "not_configured") return { kind: "not_configured" };
     if (state !== "ready" || !channel || !host?.agent || !role.target || !verified) return { kind: "unavailable" };
+    const identity = storage.state.get().verifiedFeishuIdentity;
+    if (identity?.appId !== appId || identity.openId !== role.target.ownerOpenId) return { kind: "unavailable" };
     const active = host.agent;
     const target = role.target;
     return {
