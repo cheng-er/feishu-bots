@@ -25,6 +25,7 @@ test('C4-02 菜单发列表，确认卡绑定来源与主人，回调执行服�
   assert.deepEqual(calls.slice(1), ['list:list','prepare:disable:role:gen','bind:tok:confirmation']);
   assert.match(JSON.stringify(deliveries), /还有 3 个任务在进行/);
   await handler.action({ operatorOpenId:'owner', chatId:'chat', messageId:'confirmation', value:{action:'confirm', token:'tok'} });
-  assert.equal(calls.at(-1), 'confirm:confirmation:tok');
+  assert.ok(calls.includes('confirm:confirmation:tok'));
+  assert.equal(calls.at(-1), 'list:list');
 });
 

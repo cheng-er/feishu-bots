@@ -88,6 +88,9 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       const host = hosts[apps.indexOf(clientId.slice("feishu-bots:".length))];
       return { ...host, agent: {
         receiptsSupported: async () => true,
+        stopSnapshot: async () => ({ archived: false, busy: !host.cancelled, activeTurnId: host.cancelled ? null : 'turn' }),
+        turnOf: async (_agent, _cursor, key) => host.sends.some(send => send.key === key) ? 'turn' : null,
+        cancelAgent: async () => { host.cancelled = true; },
         snapshot: async () => ({ archived: false, busy: false }),
         tail: async () => ({ epoch: "epoch", seq: host.sends.length }),
         submitted: async (_agent, _cursor, key) => {
@@ -215,4 +218,32 @@ test("M2b-05 legacy unmentioned message keeps its key and legacy pairing rejects
   await larks[0].emit(event(0, "old-request"));
   await until(() => compatSends.includes("old-request"));
   assert.deepEqual(compatSends, ["old-request"]);
+});
+
+test('C4-08 协调器本机停用真实目标连接并保留另一连接', async t => {
+  const { coordinator, larks } = await fixture(t);
+  const management = await coordinator.management();
+  const rows = await management.listLocal();
+  const row = rows.find(item => item.appId === apps[0]);
+  assert.equal(row.status, 'online');
+  await assert.rejects(management.disableLocal(apps[0], 'outdated', row.inFlightGeneration));
+  await management.disableLocal(apps[0], row.generation, row.inFlightGeneration);
+  assert.equal(coordinator.status(apps[0]).connection, 'stopped');
+  assert.equal(coordinator.status(apps[1]).connection, 'ready');
+  assert.equal(larks[0].closed, 1);
+  assert.equal((await management.listLocal()).find(item => item.appId === apps[0]).status, 'disabled');
+});
+
+test('C4-10 本机停用先取消角色任务，再关闭目标连接', async t => {
+  const { coordinator, larks, hosts, persisted } = await fixture(t, { hold: true });
+  await larks[0].emit(event(0, 'work', { type: 'p2p', chatId: 'private-t' }));
+  await until(() => hosts[0].sends.length === 1);
+  const management = await coordinator.management();
+  const row = (await management.listLocal()).find(item => item.appId === apps[0]);
+  assert.equal(row.inFlightCount, 1);
+  await management.disableLocal(apps[0], row.generation, row.inFlightGeneration);
+  assert.equal(hosts[0].cancelled, true);
+  assert.equal(coordinator.status(apps[0]).connection, 'stopped');
+  assert.equal(coordinator.status(apps[1]).connection, 'ready');
+  assert.equal((await persisted(0)).jobs[0].turnEnded, 'canceled');
 });

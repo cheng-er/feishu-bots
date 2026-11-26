@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
 import { roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
+import type { ManagementService } from "./bots/management.ts";
 import { operationsForLegacy } from "./store/bot-catalog.ts";
 import { readBotDirsConfig } from "../shared/provision.ts";
 import { assembleStorage } from "./store/paths.ts";
@@ -1798,6 +1799,7 @@ export function createRuntime(deps: Dependencies) {
         setupAbort = new AbortController();
         const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), setupAbort.signal);
         setupService = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
+          management: deps.managementService?.(),
           identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
           config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
             directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
@@ -1831,8 +1833,8 @@ export function createRuntime(deps: Dependencies) {
         connectionChanged,
         deps.approvals === true || setupService ? (action: CardAction) => {
           const value = action.value;
-          if (setupService && value && typeof value === "object" && "action" in value &&
-              (value.action === "new_bot_submit" || value.action === "new_bot_cancel")) return setupService.action(action);
+          if (setupService && (setupService.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
+              (value.action === "new_bot_submit" || value.action === "new_bot_cancel"))) return setupService.action(action);
           return cardAction(action, token);
         } : undefined,
         undefined,
@@ -2242,6 +2244,15 @@ export function createRuntime(deps: Dependencies) {
   }
   return {
     status, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    async profileName(id?: string) {
+      if (!id) return "-";
+      const profiles = deps.setupProfiles ?? port?.setupProfiles;
+      if (!profiles) return id;
+      const rows = await profiles();
+      if (!Array.isArray(rows)) throw new Error("Profiles unavailable");
+      const match = rows.find(row => row && typeof row === "object" && row.id === id);
+      return typeof match?.name === "string" && match.name ? match.name : id;
+    },
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
@@ -2562,6 +2573,12 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
       return roleInFlightTasks(storage.state.get(), appId);
     },
+    async validateEnable() {
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      const identity = storage.state.get().verifiedFeishuIdentity;
+      const credentials = await storage.secrets.read();
+      if (!role.target || !identity?.verifiedAt || identity.appId !== appId || identity.openId !== role.target.ownerOpenId || credentials?.appId !== appId) throw new Error("Role identity or credentials unavailable");
+    },
     async withQuiesced<T>(work: () => Promise<T>) {
       await queue?.pause();
       try { return await work(); }
@@ -2586,6 +2603,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 type ProbeInput = RpcInput<typeof credentialsTest>;
 interface Dependencies {
   managementAvailable?: () => boolean;
+  managementService?: () => ManagementService | undefined;
   setupProfiles?: () => Promise<unknown>;
   setupRegisterApp?: RegisterApp;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;

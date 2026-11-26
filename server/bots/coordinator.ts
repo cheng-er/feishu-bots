@@ -9,6 +9,7 @@ import { BotOperationsStore } from "../store/bot-operations.ts";
 import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
+import { ManagementService, type ManagementRuntime } from "./management.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
@@ -42,6 +43,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   let releaseRoot: Release | undefined;
   let legacyStorage: Storage | undefined;
   let startupResult: Awaited<ReturnType<typeof loadStartup>> | undefined;
+  let managementService: ManagementService | undefined;
   let preparation: Promise<Awaited<ReturnType<typeof loadStartup>>> | undefined;
   let disposed = false;
   let disposal: Promise<void> | undefined;
@@ -70,7 +72,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         delete result.ready[appId];
       }
     }
-    new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
+    const ownership = new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
       () => result.managementAvailable ? catalog.get().apps : result.ready,
       () => operationsLoaded ? operations.get() : { version: 1, operations: {} });
     if (disposed) return result;
@@ -78,11 +80,50 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const storage = assembleStorage(deps.root, role.appId);
       roles.set(role.appId, { connection: createRoleRuntime(role, storage, { ...deps, claimApplication }), actions: new WriteChain() });
     }
+    if (result.managementAvailable) {
+      const role = (appId: string) => {
+        const entry = roles.get(appId);
+        if (!entry) throw new Error("Role unavailable");
+        return entry;
+      };
+      const adapter: ManagementRuntime = {
+        authorize: async context => {
+          const identity = legacyStorage!.state.get().verifiedFeishuIdentity;
+          return !disposed && context.privateChat && !!identity?.verifiedAt && identity.appId === context.managerAppId && identity.openId === context.ownerOpenId;
+        },
+        status: async appId => {
+          const connection = status(appId);
+          if (connection && "repair" in connection && connection.repair) return "repair";
+          return connection?.connection === "ready" ? "online" : "error";
+        },
+        profileName: id => legacy.profileName(id),
+        hasInFlight: async appId => (await role(appId).connection.inFlightTasks()).length > 0,
+        inFlightTasks: appId => role(appId).connection.inFlightTasks(),
+        stopInFlight: (appId, tasks) => role(appId).connection.stopInFlight(tasks),
+        validateEnable: async appId => {
+          const item = catalog.get().apps[appId];
+          if (!item || !item.target || result.repair[appId]) throw new Error("Role requires repair");
+          await role(appId).connection.validateEnable();
+        },
+        start: async appId => {
+          const connection = role(appId).connection;
+          await connection.start();
+          if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
+        },
+        stop: appId => role(appId).connection.stop(),
+        retire: async appId => { const entry = role(appId); await entry.connection.dispose(); roles.delete(appId); },
+        withQuiesced: (appId, work) => { const entry = role(appId); return entry.actions.run(() => entry.connection.withQuiesced(work)); },
+      };
+      managementService = new ManagementService({ root: deps.root, catalog, ownership, runtime: adapter });
+      await managementService.load();
+      await managementService.recover();
+    }
     return result;
   }
 
   const prepare = () => preparation ??= initialize();
-  const legacy = buildLegacy({ ...deps, prepareStorage: async () => (await prepare()).legacy, claimApplication });
+  const legacy = buildLegacy({ ...deps, prepareStorage: async () => (await prepare()).legacy, claimApplication,
+    managementService: () => managementService });
 
   let starting: Promise<void> | undefined;
   async function startAll() {
@@ -121,6 +162,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     disposed = true;
     return disposal ??= (async () => {
       await preparation?.catch(() => {});
+      await managementService?.close();
       await Promise.all([legacy.dispose(), ...[...roles.values()].map(async app => {
         await app.connection.stop();
         await app.actions.drain();
@@ -133,5 +175,6 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose,
+    async management() { await prepare(); if (!managementService || disposed) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

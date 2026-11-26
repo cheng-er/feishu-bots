@@ -10,7 +10,7 @@ type Ports = { appId: string; locale: Locale; identity(): Identity; service: Ser
   update(messageId: string, card: object): Promise<void>;
 };
 
-type Card = { owner: string; verifiedAt: string; chatId: string; kind: 'list' | 'confirmation'; token?: string };
+type Card = { owner: string; verifiedAt: string; chatId: string; kind: 'list' | 'confirmation'; token?: string; listId?: string };
 export function createManagementHandler(ports: Ports) {
   const cards = new Map<string, Card>();
   const denied = (): CardActionResponse => ({ toast: { type: 'error', content: ports.locale === 'en' ? 'Action unavailable. Refresh and try again.' : '操作不可用，请刷新后重试。' } });
@@ -42,6 +42,14 @@ export function createManagementHandler(ports: Ports) {
       if (card.kind === 'confirmation' && (value.action === 'confirm' || value.action === 'cancel') && value.token === card.token) {
         if (value.action === 'confirm') await ports.service.confirm(ctx, card.token!);
         else await ports.service.cancel(ctx, card.token!);
+        if (value.action === 'confirm' && card.listId && identityValid(card.owner, card.verifiedAt)) {
+          try {
+            const page = await ports.service.list(context(card.owner, card.chatId, card.listId));
+            await ports.update(card.listId, managementListCard(page.rows, { ...page, locale: ports.locale }));
+          } catch {
+            return { toast: { type: 'info', content: ports.locale === 'en' ? 'Done. Reopen the list to refresh.' : '操作已完成，请重新打开列表刷新。' } };
+          }
+        }
         return { toast: { type: 'info', content: ports.locale === 'en' ? 'Done' : '操作已完成' } };
       }
       if (card.kind !== 'list') return denied();
@@ -52,7 +60,8 @@ export function createManagementHandler(ports: Ports) {
       if (typeof value.appId !== 'string' || typeof value.generation !== 'string') return denied();
       if (value.action === 'enable') {
         await ports.service.enable(ctx, value.appId, value.generation);
-        return { toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled' : '已启用' } };
+        const page = await ports.service.list(ctx);
+        return { card: { type: 'raw', data: managementListCard(page.rows, { ...page, locale: ports.locale }) }, toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled' : '已启用' } };
       }
       if (value.action !== 'disable' && value.action !== 'delete') return denied();
       // Resolve the name from an authorized page, never from button data.
@@ -62,10 +71,10 @@ export function createManagementHandler(ports: Ports) {
       if (!row) return denied();
       const prepared = await ports.service.prepare(ctx, value.action, value.appId, value.generation);
       const confirmation = await ports.send(card.owner, managementConfirmCard({ action: value.action, token: prepared.token, name: row.name, locale: ports.locale,
-        inFlightCount: 'inFlightCount' in prepared ? Number(prepared.inFlightCount) : undefined }));
+        inFlightCount: prepared.inFlightCount }));
       if (!identityValid(card.owner, card.verifiedAt) || confirmation.chatId !== card.chatId || !confirmation.messageId) throw new Error('Confirmation delivery unavailable');
       await ports.service.bindConfirmation(ctx, prepared.token, confirmation.messageId);
-      cards.set(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token });
+      cards.set(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId });
       return { toast: { type: 'info', content: ports.locale === 'en' ? 'Confirm in the new card' : '请在新卡片中确认' } };
     } catch { return denied(); }
   }
