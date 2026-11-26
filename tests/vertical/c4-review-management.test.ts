@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BotCatalogStore, AgentOwnership } from "../../server/store/bot-catalog.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { StateStore } from "../../server/store/state-store.ts";
+import { assembleStorage } from "../../server/store/paths.ts";
 
 const ctx = { managerAppId: "cli_manager", ownerOpenId: "owner", chatId: "chat", messageId: "card", privateChat: true };
 async function fixture(t: TestContext, count = 1) {
@@ -15,6 +16,7 @@ async function fixture(t: TestContext, count = 1) {
   await catalog.update(d => { for (let i = 0; i < count; i++) { const appId = `cli_${i}`; d.apps[appId] = { appId, name: `bot${i}`, description: "", origin: "import", enabled: true, managedBy: { appId: "cli_manager", openId: "owner" }, target: { agentId: `agent${i}`, cwd: `/work/${i}`, profileId: "p", ownerOpenId: "owner", boundAt: `gen${i}` } }; } });
   const ownership = new AgentOwnership({ catalog, legacy, operations });
   const runtime = { authorize: async (c: typeof ctx) => c.ownerOpenId === "owner" && c.managerAppId === "cli_manager" && c.privateChat,
+    isActive: () => true,
     status: async () => "online" as const, profileName: async () => "Pro", hasInFlight: async () => false,
     validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {}, forget: async () => {},
     withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn(),
@@ -103,4 +105,44 @@ test('C4-返工1 owner reverified during enable cannot start the old request', a
   await entered.promise;generation='v2';gate.resolve();
   await assert.rejects(result,/Unauthorized/);
   assert.equal(starts,0);assert.equal(f.catalog.get().apps.cli_0!.enabled,false);
+});
+
+test('C4-返工1 revoked owner cannot delete credentials after retirement returns', async t=>{
+  const f=await fixture(t), storage=assembleStorage(f.root,'cli_0');
+  await storage.secrets.write({appId:'cli_0',appSecret:'fixture'});await storage.close();
+  const current=(await f.service.list(ctx)).rows[0]!;
+  const op=await f.service.prepare(ctx,'delete','cli_0',current.generation);
+  await f.service.bindConfirmation(ctx,op.token,'confirm');
+  const entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();let authorized=true;
+  f.runtime.authorize=async()=>authorized;
+  f.runtime.retire=async()=>{entered.resolve();await gate.promise;};
+  const confirm=f.service.confirm({...ctx,messageId:'confirm'},op.token);
+  await entered.promise;authorized=false;gate.resolve();
+  await assert.rejects(confirm,/Unauthorized/);
+  await access(join(f.root,'apps','cli_0','secrets','app.json'));
+  assert.ok(f.catalog.get().apps.cli_0);
+});
+
+test('C4-返工1 local disable does not persist stale intent after task snapshot', async t=>{
+  const f=await fixture(t), current=(await f.service.listLocal())[0]!;
+  const entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();
+  f.runtime.inFlightTasks=async()=>{entered.resolve();await gate.promise;return [];};
+  const disabling=f.service.disableLocal('cli_0',current.generation,current.inFlightGeneration);
+  await entered.promise;await f.catalog.update(d=>{d.apps.cli_0!.name='changed';});gate.resolve();
+  await assert.rejects(disabling,/Stale/);
+  const journal=JSON.parse(await readFile(join(f.root,'management.v1.json'),'utf8').catch((error: NodeJS.ErrnoException)=>{if(error.code==='ENOENT')return '{"operations":[]}';throw error;}));
+  assert.equal(journal.operations.length,0);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled,true);
+});
+
+test('C4-返工1 coordinator shutdown fences a late local task snapshot', async t=>{
+  const f=await fixture(t),current=(await f.service.listLocal())[0]!;
+  const entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>();let active=true,stops=0;
+  f.runtime.isActive=()=>active;
+  f.runtime.inFlightTasks=async()=>{entered.resolve();await gate.promise;return [];};
+  f.runtime.stopInFlight=async()=>{stops++;};
+  const disabling=f.service.disableLocal('cli_0',current.generation,current.inFlightGeneration);
+  await entered.promise;active=false;gate.resolve();
+  await assert.rejects(disabling,/stopped/i);
+  assert.equal(stops,0);assert.equal(f.catalog.get().apps.cli_0!.enabled,true);
 });

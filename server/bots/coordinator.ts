@@ -91,6 +91,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         return entry;
       };
       const adapter: ManagementRuntime = {
+        isActive: () => !disposed,
         authorize: async context => {
           const identity = legacyStorage!.state.get().verifiedFeishuIdentity;
           return !disposed && context.privateChat && !!identity?.verifiedAt && identity.appId === context.managerAppId && identity.openId === context.ownerOpenId && (context.verifiedAt === undefined || identity.verifiedAt === context.verifiedAt);

@@ -14,6 +14,7 @@ import type { ManagementRow, ManagementStatus } from "./management-cards.ts";
 type Role = BotCatalog["apps"][string];
 export type ManagementContext = { managerAppId: string; ownerOpenId: string; chatId: string; messageId: string; privateChat: boolean; verifiedAt?: string };
 export interface ManagementRuntime {
+  isActive?(): boolean;
   authorize(context: ManagementContext): Promise<boolean>;
   status(appId: string): Promise<ManagementStatus>;
   profileName(profileId?: string): Promise<string>;
@@ -60,7 +61,7 @@ export class ManagementService {
     this.accepting = false;
     return this.closing ??= (async () => { await this.fence.close(); await this.chain.drain(); this.journal = undefined; if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); })().catch(error => { this.closing = undefined; throw error; });
   }
-  private assertActive() { if (!this.accepting) throw new Error("Management service stopped"); }
+  private assertActive() { if (!this.accepting || this.options.runtime.isActive?.() === false) throw new Error("Management service stopped"); }
   private getJournal(): Journal { if (!this.journal) throw new Error("Management service not loaded"); return this.journal; }
   private async save(journal: Journal) {
     this.assertActive();
@@ -190,8 +191,9 @@ export class ManagementService {
           if (op.context) await this.authorize(op.context); else this.assertActive();
           if (op.action === "delete") {
             await this.options.runtime.retire(op.appId);
-            this.assertActive();
+            if (op.context) await this.authorize(op.context); else this.assertActive();
             await deleteAppSecret(appDataRoot(this.options.root, op.appId));
+            if (op.context) await this.authorize(op.context); else this.assertActive();
           }
         if (op.action === "delete") {
           const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cleaned"; await this.save(next);
@@ -205,6 +207,7 @@ export class ManagementService {
           if (role && roleGeneration(role) !== op.disabledGeneration) throw new Error("Stale application");
           if (role) delete draft.apps[op.appId];
         });
+        if (op.context) await this.authorize(op.context); else this.assertActive();
         await this.options.runtime.forget(op.appId);
       }
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "done"; await this.save(next);
@@ -231,6 +234,8 @@ export class ManagementService {
           if (!current.enabled || roleGeneration({ ...current, enabled: false }) !== generation) throw new Error("Stale application");
           await this.options.runtime.start(appId);
           await this.authorize(context);
+          const started = this.role(context, appId);
+          if (!started.enabled || roleGeneration({ ...started, enabled: false }) !== generation) throw new Error("Stale application");
         }
         catch (error) {
           const failures: unknown[] = [error];
@@ -310,6 +315,9 @@ export class ManagementService {
         const role = this.options.catalog.get().apps[appId];
         if (!role || !role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
         const tasks = (await this.options.runtime.inFlightTasks(appId)).sort();
+        this.assertActive();
+        const current = this.options.catalog.get().apps[appId];
+        if (!current || !current.enabled || roleGeneration(current) !== generation) throw new Error("Stale application");
         if (fingerprint(tasks) !== inFlightGeneration) throw new Error("In-flight work changed; new confirmation required");
         const token = randomBytes(24).toString("hex"), disabledRevision = revision();
         const next = structuredClone(this.getJournal());
