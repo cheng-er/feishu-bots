@@ -108,7 +108,7 @@ async function setup(t: TestContext, manifest: object, bindings: BindingSeed[] =
   const factoryKey = Symbol.for("feishu.test.g3.runtime");
   Reflect.set(globalThis, factoryKey, (deps: Parameters<typeof createRuntime>[0]) => {
     assert.equal(deps.root, root);
-    runtime = createRuntime({ ...deps, connect: async () => paseo, feishu, clock, statusCards: false });
+    runtime = createRuntime({ ...deps, claimApplication: async () => async () => {}, connect: async () => paseo, feishu, clock, statusCards: false });
     return runtime;
   });
   const resolve = registerHooks({

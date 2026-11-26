@@ -1,6 +1,7 @@
 import type { Binding } from "../../shared/state.ts";
 import type { NormalizedMessage } from "./types.ts";
 import { isBlank } from "./text.ts";
+import { stripMentions } from "./mentions.ts";
 
 type Route = { kind: "dispatch"; agentId: string }
   | { kind: "ignore"; reason: "UNBOUND_CHAT" | "NOT_OWNER" | "NOT_USER" | "EMPTY" };
@@ -12,4 +13,12 @@ export function route(message: NormalizedMessage, bindings: Binding[]): Route {
   if (message.senderOpenId !== binding.ownerOpenId) return { kind: "ignore", reason: "NOT_OWNER" };
   if (isBlank(message.text)) return { kind: "ignore", reason: "EMPTY" };
   return { kind: "dispatch", agentId: binding.agentId };
+}
+
+export function roleText(message: NormalizedMessage, ownerOpenId: string, botOpenId: string | null): string | null {
+  if (message.senderType !== "user" || message.senderOpenId !== ownerOpenId || message.media) return null;
+  if (message.chatType === "group" &&
+      (!botOpenId || !message.mentions.some(mention => mention.openId === botOpenId))) return null;
+  const text = botOpenId ? stripMentions(message.text, message.mentions, botOpenId) : message.text.trim();
+  return isBlank(text) ? null : text;
 }
