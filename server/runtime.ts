@@ -2634,15 +2634,24 @@ function createRoleQueue(
   }
 
   async function receive(message: NormalizedMessage) {
-    const text = roleText(message.media ? { ...message, media: null, text: "media" } : message, target.ownerOpenId, source.botOpenId());
+    const text = message.media
+      ? message.chatType === "group" && message.senderType === "user" && message.senderOpenId === target.ownerOpenId ? "media" : null
+      : roleText(message, target.ownerOpenId, source.botOpenId());
     if (text === null || isGroupStatusCommand(text)) return;
     if (isStopCommand(text)) {
       await stop(message);
       return;
     }
+    if (message.media) {
+      const current = store.get();
+      const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
+      if (!authorized(current) || !binding || !mediaCapabilities.approve(binding, appId, "receive_media")) return;
+    }
     await store.update(draft => {
       if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
+      const binding = draft.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
+      if (message.media && (!binding || !mediaCapabilities.approve(binding, appId, "receive_media"))) return;
       if (message.chatType === "group") {
         const sessions = draft.roleSessions ??= [];
         if (!sessions.some(entry => entry.chatId === message.chatId)) {
@@ -2651,8 +2660,6 @@ function createRoleQueue(
       }
       const boundAt = bindingGeneration(draft, message.chatId);
       if (boundAt === null) return;
-      const binding = draft.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
-      if (message.media && (message.chatType !== "group" || !binding || !mediaCapabilities.approve(binding, appId, "receive_media"))) return;
       if (draft.jobs.length === 200) {
         const evict = draft.jobs.findIndex(job => !job.legacyResult && (job.reply?.state === "sent" ||
           (job.reply?.state === "failed" && job.reply.code !== "SEND_UNCERTAIN") || (job.dispatch === "failed" && !job.reply)));

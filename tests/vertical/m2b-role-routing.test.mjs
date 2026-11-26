@@ -92,7 +92,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
     root, home: root, feishu: larks[0].deps, connect: async () => compat, ...(noCards ? { statusCards: false } : {}),
-    mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && id === apps[0] && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
+    mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && (media === "both" || id === apps[0]) && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
     feishuForApp: async id => {
       const n = apps.indexOf(id), deps = larks[n].deps;
       return { ...deps, createClient: (credentials, ...args) => {
@@ -759,4 +759,36 @@ test("M5a-R1-01 stale stop journal cannot block a different conversation", async
   await larks[0].emit(event(0, "private-after-restarts", { type: "p2p", chatId: "private-0" }));
   await until(async () => (await persisted(0)).jobs.find(job => job.id === "private-after-restarts")?.reply?.state === "sent");
   assert.equal(hosts[0].cancels, 1);
+});
+
+for (const grants of [true, "both"]) test(`M5a-media-01 bare group file with ${grants === "both" ? "two" : "one"} grants is isolated`, async t => {
+  const { larks, hosts, persisted, resourceReads } = await fixture(t, { media: grants, hold: true });
+  const deniedBefore = await persisted(1);
+  const make = (i, id, type = "group", chatId = "group") => {
+    const raw = wireEvent({sender:{sender_type:"user",sender_id:{open_id:"owner"+i}}, message:{message_type:"file",message_id:id,chat_id:chatId,chat_type:type,content:JSON.stringify({file_key:"fictional-key",file_name:"fictional.txt"}),mentions:[],create_time:String(Date.now())}});
+    return {...raw,header:{...raw.header,app_id:apps[i]}};
+  };
+  for (const i of [0,1]) {
+    await larks[i].emit(event(i,"unmentioned-text",{text:"plain text"}));
+    await larks[i].emit(make(i,"private-file","p2p","private-"+i));
+    await larks[i].emit(make(i,"bare-file"));
+  }
+  await until(()=>hosts[0].uploads.length===1);
+  if (grants === "both") await until(()=>hosts[1].uploads.length===1);
+  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),["bare-file"]);
+  assert.deepEqual((await persisted(1)).jobs.map(j=>j.id),grants === "both" ? ["bare-file"] : []);
+  if (grants !== "both") assert.deepEqual(await persisted(1), deniedBefore, "denied media makes no state change");
+  assert.deepEqual(resourceReads.map(rows=>rows.map(row=>row.path.message_id)),grants === "both" ? [["bare-file"],["bare-file"]] : [["bare-file"],[]]);
+  assert.deepEqual(hosts.map(h=>h.uploads.length),grants === "both" ? [1,1] : [1,0]);
+});
+
+test("M5a-media-02 bare media from non-owner or an unbound group has no effects", async t => {
+  const { larks, hosts, persisted, resourceReads } = await fixture(t, { media: true, hold: true });
+  const before = await persisted(0);
+  for (const [id, sender, chat] of [["other-owner","stranger","group"],["unbound","owner0","unbound-group"]]) {
+    const raw = wireEvent({sender:{sender_type:"user",sender_id:{open_id:sender}}, message:{message_type:"file",message_id:id,chat_id:chat,chat_type:"group",content:JSON.stringify({file_key:"fictional-key",file_name:"fictional.txt"}),mentions:[],create_time:String(Date.now())}});
+    await larks[0].emit({...raw,header:{...raw.header,app_id:apps[0]}});
+  }
+  assert.deepEqual(await persisted(0),before);
+  assert.deepEqual(resourceReads[0],[]); assert.deepEqual(hosts[0].uploads,[]);
 });
