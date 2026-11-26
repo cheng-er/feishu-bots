@@ -2809,7 +2809,23 @@ function createRoleQueue(
       const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
       const matched = binding && authorized(current) && extensions.matchCommand({ text, appId, binding });
       if (matched) {
-        await extensions.openCommand(matched, signal);
+        if (core.isSeen(current.seen, message.messageId)) return;
+        await waitForAdmission();
+        let accepted: GCardCommandMatch | undefined;
+        const stillAuthorized = () => {
+          const data = store.get();
+          return !signal.aborted && !paused && authorized(data) && data.bindings.some(row =>
+            row.chatId === matched.binding.chatId && row.agentId === matched.binding.agentId &&
+            row.ownerOpenId === matched.binding.ownerOpenId && row.boundAt === matched.binding.boundAt);
+        };
+        await store.update(draft => {
+          if (!stillAuthorized() || core.isSeen(draft.seen, message.messageId)) return;
+          const fresh = draft.bindings.find(row => row.chatId === matched.binding.chatId && row.agentId === matched.binding.agentId &&
+            row.ownerOpenId === matched.binding.ownerOpenId && row.boundAt === matched.binding.boundAt);
+          accepted = fresh ? extensions.matchCommand({ text, appId, binding: fresh }) ?? undefined : undefined;
+          if (accepted) draft.seen = core.remember(draft.seen, message.messageId);
+        }, () => { if (!stillAuthorized()) throw new UserFacingError("STOPPED"); });
+        if (accepted) await extensions.openCommand(accepted, signal);
         return;
       }
     }

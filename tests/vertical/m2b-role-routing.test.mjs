@@ -329,6 +329,20 @@ test("M5b-G4-02 command, pin and callbacks remain in the originating application
   await until(()=>larks[0].sent.length===2,5000);
   assert.equal(larks[1].sent.length,0);
   await until(async()=>(await persisted(0)).gCardActions?.[0]?.state==="sent");
+  offset+=60000;
+  const command=event(0,"duplicate-detail",{mentions:[mention(ids[0],"@_t")],text:"@_t roadmap-detail"});
+  await larks[0].emit(command);
+  await until(()=>larks[0].sent.length===3,5000);
+  offset+=60000;
+  await larks[0].emit(command);
+  await delay(200);
+  assert.equal(larks[0].sent.length,3,"redelivery must not create another detail card");
+  offset+=60000;
+  const simultaneous=event(0,"simultaneous-detail",{mentions:[mention(ids[0],"@_t")],text:"@_t roadmap-detail"});
+  await Promise.all([larks[0].emit(simultaneous),larks[0].emit(simultaneous)]);
+  await until(()=>larks[0].sent.length===4,5000);
+  await delay(200);
+  assert.equal(larks[0].sent.length,4,"concurrent delivery must create one detail card");
 });
 
 test("M5b-G4-01 card events use the authorized application's declaration and credentials", async t => {
