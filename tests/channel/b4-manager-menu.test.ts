@@ -61,3 +61,21 @@ test("B4-05 accepted operation records private chat for authenticated replay", a
     assert.equal((await restarted.action({ ...action, chatId: "group" })).toast.type, "error");
   } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("B4-07 cancel checks private chat, manager identity and original confirmation message", async () => {
+  assert.equal(typeof api.createManagerMenu, "function");
+  const root = await mkdtemp(join(tmpdir(), "b4-cancel-")); const store = new BotOperationsStore({ root }); await store.load();
+  try {
+    await store.update(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", formChatId: "private", confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot", description: "", profileId: "p", profileFingerprint: "fp", cwd: root }; });
+    let calls = 0;
+    const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store, identity: () => ({ appId: "cli_manager", openId: "owner" }),
+      config: async () => ({}), send: async () => ({ messageId: "unused", chatId: "private" }), start: async () => {},
+      cancel: async () => { calls++; } });
+    const action = { operatorOpenId: "owner", chatId: "private", messageId: "confirm", value: { action: "new_bot_cancel", operationId: "op" } };
+    assert.equal((await menu.action({ ...action, chatId: "group" })).toast.type, "error");
+    assert.equal((await menu.action({ ...action, messageId: "wrong" })).toast.type, "error");
+    assert.equal((await menu.action({ ...action, operatorOpenId: "other" })).toast.type, "error");
+    assert.equal(calls, 0);
+    assert.equal((await menu.action(action)).toast.type, "info"); assert.equal(calls, 1);
+  } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
+});

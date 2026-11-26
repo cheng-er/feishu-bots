@@ -21,6 +21,7 @@ type Ports = {
   config(): Promise<{ profiles: unknown; directories: unknown }>;
   send(owner: string, card: object): Promise<{ messageId: string; chatId: string }>;
   start(operationId: string): Promise<unknown>;
+  cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
   randomId?: () => string;
   now?: () => number;
 };
@@ -48,9 +49,21 @@ export function createManagerMenu(ports: Ports) {
     forms.set(formId, { owner: event.operatorOpenId, ...delivery, snapshot, expiresAt: now() + 30 * 60_000, operationId: randomId() });
   }
   async function action(input: CardAction): Promise<CardActionResponse> {
-    if (!object(input.value) || input.value.action !== "new_bot_submit" || typeof input.value.formId !== "string") return denied();
+    if (!object(input.value) || !authorized(input.operatorOpenId)) return denied();
+    if (input.value.action === "new_bot_cancel" && typeof input.value.operationId === "string") {
+      const op = ports.store.get().operations[input.value.operationId];
+      if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId ||
+          op.formChatId !== input.chatId || op.confirmationMessageId !== input.messageId) return denied();
+      try {
+        await ports.cancel({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: input.operatorOpenId, messageId: input.messageId });
+        return { toast: { type: "info", content: texts.m3ConfirmationClosed } };
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "bot.cancelRegistration" });
+        return denied();
+      }
+    }
+    if (input.value.action !== "new_bot_submit" || typeof input.value.formId !== "string") return denied();
     const formId = input.value.formId;
-    if (!authorized(input.operatorOpenId)) return denied();
     const form = forms.get(formId);
     const existing = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === input.operatorOpenId && op.formMessageId === input.messageId);
     if (existing) return existing.formChatId === input.chatId ? accepted() : denied();
