@@ -1,4 +1,9 @@
-﻿import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
+import { randomBytes } from "node:crypto";
+import { WriteChain } from "../store/chain.ts";
+import type { StateStore } from "../store/state-store.ts";
+import type { NormalizedMessage } from "../core/types.ts";
+import { attemptProvisionIdentity, issueProvisionIdentity } from "../core/feishu-identity.ts";
+import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
 import { AUTO_DIRECTORY_KEY, createSetupSnapshot, validateSetupForm } from "../../shared/provision.ts";
 import { directoryFingerprint, mapProfile, profileFingerprint } from "../paseo/provision-agent.ts";
@@ -47,4 +52,45 @@ export async function acceptProvision(store: BotOperationsStore, input: Provisio
   });
   if (!result) throw new Error("Acceptance transaction returned no result");
   return structuredClone(result);
+}
+
+// The role state is the durable source of truth for both challenge consumption and owner identity.
+export function createProvisionVerifier(ports: {
+  operations: BotOperationsStore; state: StateStore;
+  identity(): { appId: string; openId: string; verifiedAt: string } | null;
+  send(owner: string, text: string): Promise<unknown>;
+  now?: () => string; code?: () => string;
+}) {
+  const chain = new WriteChain();
+  const now = ports.now ?? (() => new Date().toISOString());
+  const code = ports.code ?? (() => randomBytes(12).toString("hex"));
+  function current(id: string) {
+    const op = ports.operations.get().operations[id];
+    if (!op) throw new Error("Provision operation unavailable");
+    return op;
+  }
+  return {
+    issue: (id: string) => chain.run(async () => {
+      const suffix = code();
+      await ports.state.update(draft => {
+        const next = issueProvisionIdentity(draft, current(id), ports.identity(), suffix, now());
+        Object.assign(draft, next);
+      });
+      const op = current(id);
+      const identity = ports.identity();
+      if (!identity || identity.appId !== op.managerAppId || identity.openId !== op.managerOwnerOpenId ||
+          identity.verifiedAt !== op.managerVerifiedAt || op.phase !== "verifying_owner") throw new Error("Manager identity changed");
+      await ports.send(identity.openId, `F6-ID ${suffix}`);
+    }),
+    receive: (id: string, appId: string, message: Pick<NormalizedMessage, "text" | "chatType" | "senderType" | "senderOpenId">) => chain.run(async () => {
+      let accepted = false;
+      await ports.state.update(draft => {
+        const next = attemptProvisionIdentity(draft, current(id), ports.identity(), appId, message, now());
+        accepted = next !== draft && next.feishuIdentityChallenge === null && !!next.verifiedFeishuIdentity;
+        if (accepted) Object.assign(draft, next);
+      });
+      return accepted;
+    }),
+    drain: () => chain.drain(),
+  };
 }
