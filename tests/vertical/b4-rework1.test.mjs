@@ -38,7 +38,7 @@ test("B4-RV-01 legacy login survives a setup recovery write failure", async t =>
   const fake = new FakeLark();
   const host = new FakePaseo(new FakeClock());
   coordinator = createBotCoordinator({
-    root, home: root, feishu: fake.deps, connect: async () => host,
+    root, home: root, feishu: fake.deps, connect: async () => host, claimApplication: async () => async () => {},
     managementAvailable: () => coordinator.managementAvailable(),
     setupRegisterApp: async () => assert.fail("unexpected registration"),
   }, createRuntime);
@@ -67,7 +67,7 @@ test("B4-RV-01 legacy login survives a setup recovery write failure", async t =>
   assert.equal(reopened.get().operations.op.phase, "awaiting_confirmation");
   await reopened.close();
   const nextFake = new FakeLark();
-  coordinator = createBotCoordinator({ root, home: root, feishu: nextFake.deps, connect: async () => new FakePaseo(new FakeClock()),
+  coordinator = createBotCoordinator({ root, home: root, feishu: nextFake.deps, connect: async () => new FakePaseo(new FakeClock()), claimApplication: async () => async () => {},
     managementAvailable: () => coordinator.managementAvailable(), setupRegisterApp: async () => assert.fail("unexpected registration") }, createRuntime);
   await coordinator.start();
   assert.equal(nextFake.started, 1);
