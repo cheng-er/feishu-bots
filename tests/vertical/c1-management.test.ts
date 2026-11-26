@@ -117,3 +117,30 @@ test("C1-09 删除中断后重载并重试可恢复，过期确认不可删除�
   await resumed.load(); await resumed.confirm({ ...ctx, messageId: "delete-card" }, op.token);
   assert.equal(f.catalog.get().apps.cli_0, undefined); assert.equal(attempts, 2); await resumed.close();
 });
+
+test("C1-10 改名只改本地，换绑在途和已占用目标被拒绝", async t => {
+  const f = await fixture(t, 2);
+  assert.equal(typeof f.service.rename, "function");
+  let generation = (await f.service.list(ctx)).rows[0]!.generation;
+  await f.service.rename(ctx, "cli_0", generation, "New name");
+  assert.equal(f.catalog.get().apps.cli_0!.name, "New name");
+  assert.equal(f.catalog.get().apps.cli_0!.target!.agentId, "agent0");
+  await assert.rejects(f.service.rename(ctx, "cli_0", generation, "stale"));
+  generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const target = { agentId: "agent1", cwd: "/new", profileId: "p", ownerOpenId: "owner" };
+  f.runtime.hasInFlight = async () => true;
+  await assert.rejects(f.service.rebind(ctx, "cli_0", generation, target), /in.flight/i);
+  f.runtime.hasInFlight = async () => false;
+  await assert.rejects(f.service.rebind(ctx, "cli_0", generation, target), /occupied/i);
+  assert.equal(f.catalog.get().apps.cli_0!.target!.agentId, "agent0");
+});
+
+test("C1-11 合法换绑经占用协调器并更新绑定代次", async t => {
+  const f = await fixture(t); assert.equal(typeof f.service.rebind, "function");
+  const old = f.catalog.get().apps.cli_0!.target!.boundAt;
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  await f.service.rebind(ctx, "cli_0", generation, { agentId: "free", cwd: "/new", profileId: "p", ownerOpenId: "owner" });
+  const target = f.catalog.get().apps.cli_0!.target!;
+  assert.equal(target.agentId, "free"); assert.notEqual(target.boundAt, old);
+  await assert.rejects(f.ownership.assignRole("cli_0", { ...target, agentId: "free" }, { ...f.catalog.get().apps.cli_0!, name: "outdated" }));
+});

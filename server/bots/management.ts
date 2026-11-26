@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import type { BotCatalog } from "../../shared/bots.ts";
+import { RoleTargetSchema } from "../../shared/bots.ts";
 import type { BotCatalogStore, AgentOwnership } from "../store/bot-catalog.ts";
 import { atomicWrite, readJsonStrict } from "../store/files.ts";
 import { ensureDir } from "../store/paths.ts";
@@ -159,6 +160,34 @@ export class ManagementService {
           if (failures.length > 1) throw new AggregateError(failures, "Enable failed and cleanup was incomplete");
           throw error;
         }
+      });
+    });
+  }
+  async rename(context: ManagementContext, appId: string, generation: string, name: string) {
+    return this.chain.run(async () => {
+      await this.authorize(context);
+      this.assertIdle(appId);
+      const value = name.trim();
+      if (!value || value.length > 200) throw new Error("Invalid name");
+      await this.options.catalog.update(draft => {
+        const role = draft.apps[appId];
+        if (!role || role.managedBy.appId !== context.managerAppId || role.managedBy.openId !== context.ownerOpenId || roleGeneration(role) !== generation) throw new Error("Stale application");
+        role.name = value;
+      });
+    });
+  }
+  async rebind(context: ManagementContext, appId: string, generation: string, target: Omit<NonNullable<Role["target"]>, "boundAt">) {
+    return this.chain.run(async () => {
+      await this.authorize(context);
+      this.assertIdle(appId);
+      await this.options.runtime.withQuiesced(appId, async () => {
+        const role = this.role(context, appId);
+        if (roleGeneration(role) !== generation) throw new Error("Stale application");
+        if (target.ownerOpenId !== context.ownerOpenId) throw new Error("Invalid target owner");
+        if (await this.options.runtime.hasInFlight(appId)) throw new Error("Application has in-flight work");
+        const previous = Date.parse(role.target?.boundAt ?? "");
+        const boundAt = new Date(Math.max(Date.now(), Number.isFinite(previous) ? previous + 1 : 0)).toISOString();
+        await this.options.ownership.assignRole(appId, RoleTargetSchema.parse({ ...target, boundAt }), role);
       });
     });
   }
