@@ -55,7 +55,10 @@ export function createF7AgentTool(
 
   return {
     tool,
-    approved: (agentId: string) => registry.cards.some(card => card.binding.agentId === agentId),
+    approved: (agentId: string, session?: F7SessionSnapshot) => registry.cards.some(card =>
+      card.binding.agentId === agentId && (session === undefined || (session.kind === "ready" &&
+        card.appId === session.appId && session.bindings.some(binding =>
+          binding.agentId === agentId && binding.chatId === card.binding.chatId && binding.boundAt === card.binding.boundAt)))),
     stop() {
       unload.abort();
       controller.stop();

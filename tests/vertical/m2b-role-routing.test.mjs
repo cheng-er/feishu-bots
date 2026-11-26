@@ -104,7 +104,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       await mkdir(directory, { recursive: true });
       await writeFile(join(directory, "cards.v1.json"), JSON.stringify({ version: 1, cards: [{
         id: "shared.card", appId: f7 === "wrong-app" && n === 1 ? apps[0] : appId,
-        title: "Fixture", binding: { agentId: n === 1 ? "different-agent" : "agent0", chatId: "group", boundAt: now },
+        title: "Fixture", binding: { agentId: n === 1 ? (f7 === "wrong-app" ? "agent1" : "different-agent") : "agent0", chatId: "group", boundAt: now },
         sections: [{ key: "summary", label: "Summary", maxItems: 1 }],
       }] }));
     }
@@ -426,6 +426,14 @@ test("M5b-02b role F7 uses its own app and refuses the other role", async t => {
   const late = await tool.execute({ ...input, requestId: "10000000-0000-4000-8000-000000000002" }, context("agent0"));
   assert.equal(late.structuredContent.ok, false);
   assert.deepEqual(larks.map(lark => lark.sent.length), [1, 0]);
+});
+
+test("M5b-02c role F7 does not inject a foreign-app declaration", async t => {
+  const { coordinator } = await fixture(t, { media: "both", f7: "wrong-app" });
+  await until(() => coordinator.f7ToolsFor("agent0").length === 1);
+  await delay(300);
+  assert.deepEqual(coordinator.f7ToolsFor("agent1"), []);
+  assert.equal(coordinator.f7ToolsFor("agent0").length, 1);
 });
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {

@@ -3489,7 +3489,10 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
-    f7ToolFor: (agentId: string) => readRoleF7Session().kind === "ready" && f7Tool?.approved(agentId) ? f7Tool.tool : undefined,
+    f7ToolFor: (agentId: string) => {
+      const session = readRoleF7Session();
+      return session.kind === "ready" && f7Tool?.approved(agentId, session) ? f7Tool.tool : undefined;
+    },
     noticeToolFor: (agentId: string) => noticeTool?.approved(agentId) ? noticeTool.tool : undefined,
     f6: { ...roleF6.api, get: () => ({ ...roleF6.api.get(), ...(role.target ? { agentId: role.target.agentId } : {}) }),
       create: (...args: Parameters<typeof roleF6.api.create>) => {
