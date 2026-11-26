@@ -18,6 +18,8 @@ export interface ManagementRuntime {
   status(appId: string): Promise<ManagementStatus>;
   profileName(profileId?: string): Promise<string>;
   hasInFlight(appId: string): Promise<boolean>;
+  inFlightTasks(appId: string): Promise<string[]>;
+  stopInFlight(appId: string, tasks: string[]): Promise<void>;
   validateEnable(appId: string): Promise<void>;
   start(appId: string): Promise<void>;
   stop(appId: string): Promise<void>;
@@ -32,7 +34,7 @@ export const roleGeneration = (role: Role) => fingerprint(role);
 const contextSchema = z.object({ managerAppId: z.string().min(1), ownerOpenId: z.string().min(1), chatId: z.string().min(1), messageId: z.string().min(1), privateChat: z.literal(true) }).strict();
 const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), action: z.enum(["disable", "delete"]), appId: z.string().min(1),
   generation: z.string().regex(/^[a-f0-9]{64}$/), disabledGeneration: z.string().regex(/^[a-f0-9]{64}$/), disabledRevision: z.string().regex(/^[a-f0-9]{48}$/),
-  context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(),
+  context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(), inFlightTasks: z.array(z.string().min(1)).optional(),
   state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict();
 const journalLimit = 10000;
 const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(journalLimit) }).strict();
@@ -78,7 +80,8 @@ export class ManagementService {
       this.assertIdle(appId);
       const role = this.role(context, appId);
       if (roleGeneration(role) !== generation) throw new Error("Stale application");
-      const inFlight = await this.options.runtime.hasInFlight(appId);
+      const inFlightTasks = await this.options.runtime.inFlightTasks(appId);
+      const inFlight = inFlightTasks.length > 0;
       const token = randomBytes(24).toString("hex");
       const next = structuredClone(this.getJournal());
       // Retain every recoverable operation and unexpired pending confirmation.
@@ -93,9 +96,9 @@ export class ManagementService {
         }
       }
       const disabledRevision = revision();
-      next.operations.push({ token, action, appId, generation, disabledRevision, disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }), context: { ...context, privateChat: true }, expires: Date.now() + 15 * 60_000, inFlight, state: "pending" });
+      next.operations.push({ token, action, appId, generation, disabledRevision, disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }), context: { ...context, privateChat: true }, expires: Date.now() + 15 * 60_000, inFlight, inFlightTasks, state: "pending" });
       await this.save(next);
-      return { token, inFlight };
+      return { token, inFlight, inFlightCount: inFlightTasks.length };
     });
   }
   async bindConfirmation(context: ManagementContext, token: string, messageId: string) {
@@ -144,6 +147,17 @@ export class ManagementService {
     let op = this.operation(token);
     await this.options.runtime.withQuiesced(op.appId, async () => {
       if (op.state === "running") {
+          const role = this.options.catalog.get().apps[op.appId];
+          if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
+          const tasks = await this.options.runtime.inFlightTasks(op.appId);
+          const authorizedTasks = op.inFlightTasks ?? (op.inFlight ? null : []);
+          if (!authorizedTasks || tasks.some(id => !authorizedTasks.includes(id))) {
+            const next = structuredClone(this.getJournal());
+            next.operations.find(item => item.token === token)!.state = "cancelled";
+            await this.save(next);
+            throw new Error("In-flight work changed; new confirmation required");
+          }
+          await this.options.runtime.stopInFlight(op.appId, tasks);
           await this.options.catalog.update(draft => {
             const role = draft.apps[op.appId];
             if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");

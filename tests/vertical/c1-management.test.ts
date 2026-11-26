@@ -17,7 +17,9 @@ async function fixture(t: TestContext, count = 1) {
   const runtime = { authorize: async (c: typeof ctx) => c.ownerOpenId === "owner" && c.managerAppId === "cli_manager" && c.privateChat,
     status: async () => "online" as const, profileName: async () => "Pro", hasInFlight: async () => false,
     validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {},
-    withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn() };
+    withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn(),
+    inFlightTasks: async (_appId: string): Promise<string[]> => [], stopInFlight: async (_appId: string, _tasks: string[]) => {} };
+  runtime.inFlightTasks = async appId => await runtime.hasInFlight(appId) ? ['legacy-fixture'] : [];
   t.after(async () => { await catalog.close(); await legacy.close(); await operations.close(); await rm(root, { recursive: true, force: true }); });
   const module = await import("../../server/bots/management.ts");
   const service = new module.ManagementService({ root, catalog, ownership, runtime });
@@ -311,4 +313,31 @@ test("C1-返工1-R4 容量全被有效确认占用时明确拒绝，不丢失操
     assert.equal(JSON.parse(await readFile(path, "utf8")).operations.length, 10000);
     await resumed.bindConfirmation(ctx, journal.operations[0].token, "still-valid");
   } finally { await resumed.close(); }
+});
+
+test("C4-03 确认显示准确数量并先停止任务；失败时保持连接及启用状态", async t => {
+  const f = await fixture(t);
+  const calls: string[] = [];
+  Object.assign(f.runtime, { inFlightTasks: async () => ['j1', 'j2'], stopInFlight: async () => { calls.push('tasks'); throw new Error('cancel uncertain'); } });
+  f.runtime.stop = async () => { calls.push('disconnect'); };
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const op = await f.service.prepare(ctx, 'disable', 'cli_0', generation);
+  assert.equal(op.inFlightCount, 2);
+  await f.service.bindConfirmation(ctx, op.token, 'confirm-card');
+  await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirm-card' }, op.token), /cancel uncertain/);
+  assert.deepEqual(calls, ['tasks']);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
+});
+
+test("C4-04 确认后出现新任务则旧确认永久失效，不断连", async t => {
+  const f = await fixture(t); let tasks = ['old']; let stopped = false;
+  f.runtime.inFlightTasks = async () => tasks;
+  f.runtime.stopInFlight = async () => { stopped = true; };
+  const op = await f.service.prepare(ctx, 'disable', 'cli_0', (await f.service.list(ctx)).rows[0]!.generation);
+  await f.service.bindConfirmation(ctx, op.token, 'confirmation');
+  tasks = ['old', 'new'];
+  await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirmation' }, op.token), /new confirmation/);
+  tasks = ['old'];
+  await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirmation' }, op.token), /cancelled/);
+  assert.equal(stopped, false); assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
 });
