@@ -438,7 +438,7 @@ export class NoticeStore {
     return structuredClone(this.data);
   }
 
-  update(mutator: (draft: GNoticeData) => void): Promise<GNoticeData> {
+  update(mutator: (draft: GNoticeData) => void, beforePublish?: () => void): Promise<GNoticeData> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       if (!this.data) await this.reload();
@@ -448,7 +448,10 @@ export class NoticeStore {
       await ensureDir(this.root);
       // Publish in the same synchronous turn as the final fence check. An
       // asynchronous rename could otherwise complete after the role stops.
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => this.fence.assertOpen());
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => {
+        this.fence.assertOpen();
+        beforePublish?.();
+      });
       this.fence.assertOpen();
       this.data = next;
       return this.get();

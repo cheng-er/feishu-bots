@@ -11,6 +11,31 @@ import { createRoleRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeLark } from "../fakes/fake-lark.ts";
 
+test("M5b-G6-07 revocation during queue publication prevents any notice record or send", async t => {
+  const root=await mkdtemp(join(tmpdir(),"m5b-g6-revoke-")), file=join(root,"notices.json");
+  const appId="cli_0000000000000742", boundAt="2026-01-01T00:00:00.000Z";
+  const binding={agentId:"agent",chatId:"group",ownerOpenId:"owner",boundAt};
+  const declaration={version:1,appId,bindings:[{bindingId:"test",agentId:"agent",chatId:"group",boundAt}],roleSlots:[],capabilities:[{bindingId:"test",capability:"notify"}],routes:[],producers:[]};
+  let current=[binding], sends=0;
+  const manager=createNoticeManager({root,clock:{now:()=>new Date().toISOString(),setTimeout,clearTimeout},declaration:()=>declaration,
+    readSession:()=>({kind:"ready",appId,generation:1,source:{sendCard:async()=>{sends++;return {kind:"sent",messageId:"test"};}},bindings:current})});
+  await manager.resume();
+  const entered=Promise.withResolvers(), gate=Promise.withResolvers(), open=fsPromises.open;
+  fsPromises.open=async(path,...args)=>{const handle=await open(path,...args);if(String(path).startsWith(file+".")){
+    const close=handle.close.bind(handle);handle.close=async()=>{await close();entered.resolve();await gate.promise;};}return handle;};
+  syncBuiltinESMExports();
+  t.after(async()=>{gate.resolve();fsPromises.open=open;syncBuiltinESMExports();await manager.closeAndDrain();await rm(root,{recursive:true,force:true});});
+  const pending=manager.submitTool({agentId:"agent",background:false,input:{requestId:"10000000-0000-4000-8000-000000000001",text:"fixture"}});
+  await entered.promise;
+  current=[];
+  gate.resolve();
+  const result=await pending;
+  assert.equal(result.status,"rejected");
+  assert.equal(manager.counts().items,0);
+  assert.equal(sends,0);
+  await assert.rejects(readFile(file,"utf8"),{code:"ENOENT"});
+});
+
 test("M5b-G6-01 notice publication has no asynchronous rename across the stop fence", async t => {
   const root = await mkdtemp(join(tmpdir(), "m5b-notice-fence-"));
   const file = join(root, "notices.json");

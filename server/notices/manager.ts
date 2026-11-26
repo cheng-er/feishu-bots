@@ -1037,6 +1037,19 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     const scope: NoticeScope = {
       appId: session.appId, agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt,
     };
+    const checkAuthorization = () => {
+      if (closed || suspended || call.signal?.aborted) throw new UserFacingError("STOPPED");
+      const live = deps.readSession();
+      const grants = declaration();
+      const liveBinding = live.kind === "ready" ? exactBinding(live.bindings, binding) : undefined;
+      if (live.kind !== "ready" || live.appId !== session.appId || live.generation !== session.generation ||
+          live.source !== session.source || liveBinding?.ownerOpenId !== binding.ownerOpenId || !grants ||
+          grants.appId !== session.appId || !grants.bindings.some(entry => entry.bindingId === declaredBinding.bindingId &&
+            entry.agentId === binding.agentId && entry.chatId === binding.chatId && entry.boundAt === binding.boundAt) ||
+          !grants.capabilities.some(entry => entry.bindingId === declaredBinding.bindingId && entry.capability === "notify")) {
+        throw new UserFacingError("G_NOT_AUTHORIZED");
+      }
+    };
     const fingerprint = gInputFingerprint("notify", parsed.data, sha256);
     const box: { outcome: GOperationResult; evicted: GNoticeQueueItem | null; queued: boolean } = {
       outcome: INTERNAL, evicted: null, queued: false,
@@ -1086,8 +1099,10 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         });
         box.outcome = { status: "queued" };
         box.queued = true;
-      });
-    } catch {
+      }, checkAuthorization);
+    } catch (error) {
+      if (error instanceof UserFacingError && error.code === "STOPPED") return STOPPED;
+      if (error instanceof UserFacingError && error.code === "G_NOT_AUTHORIZED") return UNAUTHORIZED;
       return INTERNAL;
     }
     if (box.evicted) logDiagnostic("G_BUSY", { operation: "notices.evict" });
