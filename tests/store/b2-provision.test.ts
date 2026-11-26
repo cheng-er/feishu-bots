@@ -26,3 +26,18 @@ test("B2-01 persisted acceptance deduplicates concurrent delivery and rejects un
     await reopened.close();
   } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("B2-11 untrusted initial state is rejected and old cancelled or expired operations cannot imply remote absence", async () => {
+  assert.equal(typeof api.acceptProvision,"function");
+  const root=await mkdtemp(join(tmpdir(),"b2-guard-")); const store=new BotOperationsStore({root});
+  try {
+    await store.load();
+    await assert.rejects(api.acceptProvision(store,{...input,appId:"cli_forged",confirmationMessageId:"fake"}));
+    assert.equal(Object.keys(store.get().operations).length,0);
+    await api.acceptProvision(store,input);
+    for(const phase of ["cancelled","expired"]) {
+      await store.update(d=>{d.operations.op1.phase=phase;});
+      assert.equal((await api.acceptProvision(store,{...input,id:"op2",formMessageId:"other"})).kind,"busy");
+    }
+  } finally {await store.close();await rm(root,{recursive:true,force:true});}
+});
