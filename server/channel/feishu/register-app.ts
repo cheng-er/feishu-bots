@@ -56,8 +56,11 @@ export class ProvisionRegistration {
     }
     const appId = AppIdSchema.parse(result.client_id);
     if (typeof result.client_secret !== "string" || !result.client_secret) throw new Error("Registration returned invalid credentials");
-    const interrupted = Boolean(this.get(id).confirmationClosedReason);
+    const completedAt = (this.ports.now?.() ?? new Date()).getTime();
     await this.change(id, current => {
+      if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
+        current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
+      }
       current.appId = appId; current.phase = "saving_credentials";
       if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
     });
@@ -73,12 +76,16 @@ export class ProvisionRegistration {
       return this.get(id);
     }
     const saved = await this.change(id, current => {
-      if (interrupted || current.confirmationClosedReason) {
+      if (current.confirmationClosedReason) {
         current.phase = "needs_reconciliation";
       } else { current.phase = "verifying_owner"; delete current.errorCode; }
     });
     if (saved.phase === "verifying_owner" && saved.confirmationMessageId) {
       try { await this.ports.cards.update(saved.confirmationMessageId, setupResultCard({locale:this.ports.locale,state:"created"})); }
+      catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
+    }
+    if (saved.confirmationClosedReason && saved.confirmationMessageId) {
+      try { await this.ports.cards.update(saved.confirmationMessageId, withdrawnCard(this.ports.locale)); }
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
     return this.get(id);

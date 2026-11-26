@@ -104,3 +104,46 @@ test("B2-06 restart after pending link or saving phase requires reconciliation u
     } finally { await f.close(); }
   }
 });
+
+test("B2-07 success after deadline is held for reconciliation even if expiry timer has not fired", async () => {
+  const f=await fixture();
+  try {
+    let time=new Date("2026-01-01T00:00:00Z");
+    const svc=new api.ProvisionRegistration({store:f.store,secrets:f.secrets,cards:f.cards,locale:"en",now:()=>time,
+      registerApp:async(o:any)=>{await o.onQRCodeReady({url:"https://example.test/private",expireIn:60}); time=new Date("2026-01-01T00:01:01Z"); return {client_id:"cli_new",client_secret:secret};}});
+    const result=await svc.start("op1");
+    assert.equal(result.phase,"needs_reconciliation"); assert.equal(result.confirmationClosedReason,"expired");
+    assert.equal((await f.secrets("cli_new").read())?.appSecret,secret);
+    assert.ok(f.updated.length>0); assert.doesNotMatch(JSON.stringify(f.updated.at(-1).card),/open_url/);
+  } finally { await f.close(); }
+});
+
+test("B2-08 operation write failures never trigger a new registration and preserve reconcilable state", async () => {
+  for (const failureAt of [1,2]) {
+    const f=await fixture();
+    try {
+      let writes=0,calls=0;
+      const store={get:()=>f.store.get(),update:async(fn:any)=>{writes++; if(writes===failureAt) throw new Error("disk write failed"); return f.store.update(fn);}};
+      const svc=new api.ProvisionRegistration({store,secrets:f.secrets,cards:f.cards,locale:"en",registerApp:async()=>{calls++;return {client_id:"cli_new",client_secret:secret};}});
+      await assert.rejects(svc.start("op1"));
+      assert.equal(calls,failureAt===1?0:1);
+      const phase=f.store.get().operations.op1.phase; assert.equal(phase,failureAt===1?"starting":"needs_reconciliation");
+      if(failureAt===2) await assert.rejects(svc.start("op1"));
+      assert.equal(calls,failureAt===1?0:1);
+    } finally { await f.close(); }
+  }
+});
+
+test("B2-09 recovery after late success with uncertain secret write keeps reconciliation", async () => {
+  const f=await fixture();
+  try {
+    let finish:any, ready:any; const linkReady=new Promise<void>(r=>ready=r);
+    const faulty=(id:string)=>({read:()=>f.secrets(id).read(),write:async(v:any)=>{await f.secrets(id).write(v);throw new Error("uncertain");}});
+    const svc=new api.ProvisionRegistration({store:f.store,secrets:faulty,cards:f.cards,locale:"en",registerApp:async(o:any)=>{await o.onQRCodeReady({url:"https://example.test/private",expireIn:60});ready();return await new Promise(r=>finish=r);}});
+    const running=svc.start("op1");await linkReady;
+    await svc.cancel({operationId:"op1",managerAppId:"cli_manager",ownerOpenId:"owner",messageId:"confirm1"});
+    finish({client_id:"cli_new",client_secret:secret});await running;
+    const restart=new api.ProvisionRegistration({store:f.store,secrets:f.secrets,cards:f.cards,locale:"en",registerApp:async()=>{throw new Error("must not call");}});
+    const recovered=await restart.recover("op1");assert.equal(recovered.phase,"needs_reconciliation");assert.equal(recovered.confirmationClosedReason,"cancelled");
+  } finally {await f.close();}
+});
