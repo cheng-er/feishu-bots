@@ -36,3 +36,20 @@ test("B4-08 menu to SDK sends confirmation and stores returned credentials once"
     assert.equal(patched[0].id, "msg2");
   } finally { finish({ client_id: "cli_created", client_secret: "fixture-secret" }); await svc.stop(); await store.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("B4-12 restart retries a failed withdrawal for a closed confirmation", async () => {
+  const factory = (api as any).createSetupService;
+  const root = await mkdtemp(join(tmpdir(), "b4-withdraw-")); const store = new BotOperationsStore({ root }); await store.load();
+  await store.update(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", managerVerifiedAt: "2026-01-01T00:00:00Z", formMessageId: "form", formChatId: "private", confirmationMessageId: "confirm", confirmationClosedReason: "cancelled", phase: "needs_reconciliation", name: "Bot", description: "", profileId: "p", profileFingerprint: "fp", cwd: root }; });
+  let attempts = 0;
+  const svc = await factory({ appId: "cli_manager", locale: "en", store, identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
+    config: async () => ({}), send: async () => ({ messageId: "unused", chatId: "private" }),
+    update: async () => { attempts++; if (attempts === 1) throw new Error("temporary"); },
+    secrets: () => ({}), registerApp: async () => { throw new Error("must not register"); }, sweepIntervalMs: 10 });
+  try {
+    for (let i = 0; i < 200 && attempts < 2; i++) await delay(10);
+    assert.equal(attempts, 2);
+    await delay(40); assert.equal(attempts, 2);
+    assert.equal(store.get().operations.op.phase, "needs_reconciliation");
+  } finally { await svc.stop(); await store.close(); await rm(root, { recursive: true, force: true }); }
+});

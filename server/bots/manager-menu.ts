@@ -98,11 +98,14 @@ type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
   update(messageId: string, card: object): Promise<void>;
+  sweepIntervalMs?: number;
 };
 
 export async function createSetupService(ports: SetupServicePorts) {
   let stopped = false;
   const tasks = new Set<Promise<unknown>>();
+  const withdrawn = new Set<string>();
+  const updating = new Set<string>();
   const track = <T>(promise: Promise<T>): Promise<T> => {
     tasks.add(promise);
     void promise.then(() => tasks.delete(promise), () => tasks.delete(promise));
@@ -116,7 +119,14 @@ export async function createSetupService(ports: SetupServicePorts) {
       const result = await ports.send(owner, card);
       if (result.chatId !== operation.formChatId) throw new Error("Confirmation chat changed");
       return result.messageId;
-    }, update: ports.update } });
+    }, update: async (messageId, card) => {
+      updating.add(messageId);
+      try {
+        await ports.update(messageId, card);
+        const operation = Object.values(ports.store.get().operations).find(op => op.confirmationMessageId === messageId && op.managerAppId === ports.appId);
+        if (operation?.confirmationClosedReason) withdrawn.add(messageId);
+      } finally { updating.delete(messageId); }
+    } } });
   const manager = createManagerMenu({ ...ports,
     start: id => stopped ? Promise.reject(new Error("Setup stopped")) : track(registration.start(id)),
     cancel: input => track(registration.cancel(input)),
@@ -131,8 +141,16 @@ export async function createSetupService(ports: SetupServicePorts) {
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
         void track(registration.expire(op.id)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireRegistration" }));
       }
+      const messageId = op.confirmationMessageId;
+      if (op.managerAppId === ports.appId && op.confirmationClosedReason && messageId && !withdrawn.has(messageId) && !updating.has(messageId)) {
+        updating.add(messageId);
+        const card = { schema: "2.0", body: { elements: [{ tag: "markdown", content: messages(ports.locale).m3ConfirmationClosed }] } };
+        void track(ports.update(messageId, card)).then(() => withdrawn.add(messageId), () => {
+          logDiagnostic("INTERNAL", { operation: "bot.withdrawConfirmation" });
+        }).finally(() => updating.delete(messageId));
+      }
     }
-  }, 5000);
+  }, ports.sweepIntervalMs ?? 5000);
   timer.unref();
   return {
     menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(manager.menu(event)),
