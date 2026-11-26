@@ -19,6 +19,9 @@ function canonical(value: unknown): string {
 export function profileFingerprint(input: unknown): string {
   return createHash("sha256").update(canonical(profileSchema.parse(input))).digest("hex");
 }
+export function directoryFingerprint(input: unknown): string {
+  return createHash("sha256").update(canonical(BotDirsConfigSchema.parse(input))).digest("hex");
+}
 export function mapProfile(input: unknown) {
   const p = profileSchema.parse(input);
   const options = p.options || p.featureValues ? { ...p.featureValues, ...p.options } : undefined;
@@ -72,6 +75,7 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
   if (op.profileId !== profile.id || op.profileFingerprint !== profileFingerprint(profile.config)) throw new Error("Profile changed");
   const config = mapProfile(profile.config);
   const dirs = BotDirsConfigSchema.parse(input.directories);
+  if (!op.directoryFingerprint || op.directoryFingerprint !== directoryFingerprint(dirs)) throw new Error("Directory configuration changed");
   const preset = dirs.directories.find(entry => entry.path === op.cwd);
   if (preset) await validatePresetDirectory(op.cwd);
   else if (dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {

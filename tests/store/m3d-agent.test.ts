@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { BotCatalogStore, AgentOwnership } from "../../server/store/bot-catalog.ts";
 import { StateStore } from "../../server/store/state-store.ts";
-import { profileFingerprint } from "../../server/paseo/provision-agent.ts";
+import { directoryFingerprint, profileFingerprint } from "../../server/paseo/provision-agent.ts";
 const api = await import("../../server/paseo/provision-agent.ts") as Record<string, any>;
 const profile = { provider:"codex", model:"model", modeId:"auto", thinkingOptionId:"low", options:{fast:true} };
 async function fixture() {
@@ -14,10 +14,11 @@ async function fixture() {
   const cwd=join(root,"work"); await mkdir(cwd);
   const operations=new BotOperationsStore({root}); const catalog=new BotCatalogStore({root}); const legacy=new StateStore({root});
   await operations.load(); await catalog.load(); await legacy.load();
-  await operations.update(d => { d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"verifying_owner",name:"Bot",description:"",profileId:"low",profileFingerprint:profileFingerprint(profile),cwd,appId:"cli_app"}; });
+  const directories={version:1 as const,directories:[{key:"work",name:"Work",path:cwd}]};
+  await operations.update(d => { d.operations.op1={id:"op1",managerAppId:"cli_manager",managerOwnerOpenId:"manager",formMessageId:"form",phase:"verifying_owner",name:"Bot",description:"",profileId:"low",profileFingerprint:profileFingerprint(profile),directoryFingerprint:directoryFingerprint(directories),cwd,appId:"cli_app"}; });
   const ownership=new AgentOwnership({operations,catalog,legacy});
   const cleanup=async()=>{await operations.close();await catalog.close();await legacy.close();await rm(root,{recursive:true,force:true});};
-  const args={operations,ownership,verified:{operationId:"op1",appId:"cli_app",ownerOpenId:"owner"}, profile:{id:"low",config:profile}, directories:{version:1,directories:[{key:"work",name:"Work",path:cwd}]}, newId:()=>"agent-1"};
+  const args={operations,ownership,verified:{operationId:"op1",appId:"cli_app",ownerOpenId:"owner"}, profile:{id:"low",config:profile}, directories, newId:()=>"agent-1"};
   return {root,cwd,operations,ownership,args,cleanup};
 }
 function host() {
@@ -55,7 +56,7 @@ test("M3d-09 recovery never recreates a removed automatic working directory", as
   try {
     const path=await (await import("../../server/store/provision-directory.ts")).planAutoDirectory(f.root,"Bot","op1");
     const dirs={version:1,directories:[],autoCreateRoot:f.root};
-    await f.operations.update(d=>{d.operations.op1.cwd=path;});
+    await f.operations.update(d=>{d.operations.op1.cwd=path;d.operations.op1.directoryFingerprint=directoryFingerprint(dirs);});
     const args={...f.args,directories:dirs,host:h};
     assert.equal((await api.provisionAgent(args)).kind,"ready");
     await rm(path,{recursive:true});
@@ -76,4 +77,26 @@ test("M3d-10 unknown lookup and mismatching readback stop, concurrent calls cann
     const bad={async read(){return {kind:"found" as const,agent:{id:"agent-1",cwd:f.cwd,config:api.mapProfile(profile),background:false,archived:false,operationId:"op1",appId:"cli_app",ownerOpenId:"owner"}};},async create(){calls++;}};
     assert.equal((await api.provisionAgent({...f.args,host:bad})).kind,"needs_reconciliation"); assert.equal(calls,0);
   } finally {release();await f.cleanup();}
+});
+
+test("M3d-11 a preexisting host ID, archived agent, or wrong configuration never becomes a binding", async () => {
+  const f=await fixture(); const h=host();
+  try {
+    h.record={id:"agent-1",cwd:f.cwd,config:api.mapProfile(profile),background:true,archived:false,operationId:"foreign",appId:"cli_app",ownerOpenId:"owner"};
+    assert.equal((await api.provisionAgent({...f.args,host:h})).kind,"needs_reconciliation"); assert.equal(h.calls,0);
+    h.record.operationId="op1"; h.record.archived=true;
+    assert.equal((await api.provisionAgent({...f.args,host:h})).kind,"needs_reconciliation");
+    h.record.archived=false; h.record.config={provider:"codex/other"};
+    assert.equal((await api.provisionAgent({...f.args,host:h})).kind,"needs_reconciliation");
+    h.record.config=api.mapProfile(profile); h.record.cwd=f.root;
+    assert.equal((await api.provisionAgent({...f.args,host:h})).kind,"needs_reconciliation"); assert.equal(h.calls,0);
+  } finally {await f.cleanup();}
+});
+
+test("M3d-12 changed directory configuration is rejected even when the old path still appears", async () => {
+  const f=await fixture(); const h=host();
+  try {
+    const changed={...f.args.directories,directories:[{...f.args.directories.directories[0],name:"changed"}]};
+    await assert.rejects(api.provisionAgent({...f.args,directories:changed,host:h})); assert.equal(h.calls,0);
+  } finally {await f.cleanup();}
 });
