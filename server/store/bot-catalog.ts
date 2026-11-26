@@ -186,6 +186,12 @@ export class BotCatalogStore {
 }
 
 const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations: BotOperationsStore }>();
+const legacyOperations = new WeakMap<StateStore, BotOperationsStore>();
+
+// The runtime must use the same loaded store that ownership checks consult.
+export function operationsForLegacy(legacy: StateStore): BotOperationsStore | undefined {
+  return legacyOperations.get(legacy);
+}
 
 export function legacyAgents(state: PluginState, now = Date.now()): Set<string> {
   const agents = new Set(state.bindings.map(binding => binding.agentId));
@@ -225,8 +231,11 @@ export class AgentOwnership {
     const existing = ownershipQueues.get(stores.catalog);
     if (existing && existing.legacy !== stores.legacy) throw new Error("Catalog already has a different legacy store");
     if (existing && existing.operations !== stores.operations) throw new Error("Catalog already has a different operations store");
+    const attached = legacyOperations.get(stores.legacy);
+    if (attached && attached !== stores.operations) throw new Error("Legacy already has a different operations store");
     const queue = existing ?? { chain: new WriteChain(), legacy: stores.legacy, operations: stores.operations };
     ownershipQueues.set(stores.catalog, queue);
+    legacyOperations.set(stores.legacy, stores.operations);
     this.chain = queue.chain;
     this.stores = stores;
     this.now = stores.now ?? Date.now;
