@@ -34,7 +34,7 @@ test("B2-02 one registration sends SDK URL and expiry, persists credentials and 
     assert.match(JSON.stringify(f.sent[0].card), /https:\/\/example.test\/private/); assert.match(JSON.stringify(f.sent[0].card), /120/);
     const op=f.store.get().operations.op1; assert.equal(op.appId,"cli_new"); assert.equal(op.creatorOpenId,"candidate"); assert.equal(op.confirmationMessageId,"confirm1");
     assert.deepEqual(await f.secrets("cli_new").read(),{appId:"cli_new",appSecret:secret});
-    assert.equal(f.updated[0].id,"confirm1"); assert.doesNotMatch(JSON.stringify(f.updated[0].card), /open_url/); assert.match(JSON.stringify(f.updated[0].card), /awaiting identity verification/i);
+    assert.equal(f.updated[0].id,"confirm1"); assert.doesNotMatch(JSON.stringify(f.updated[0].card), /open_url/); assert.equal(f.updated[0].card.body.elements[0].content, "Application created; creator recorded as owner.");
     const disk=await readFile(join(f.root,"bot-operations.v1.json"),"utf8"); assert.ok(!disk.includes(secret)); assert.ok(!disk.includes("example.test/private"));
   } finally { await f.close(); }
 });
@@ -154,7 +154,7 @@ test("B2-10 SDK need not await link callback: credentials persist while card del
     let release:any, persisted:any; const stored=new Promise<void>(r=>persisted=r);
     const cards={...f.cards,send:async(owner:string,card:unknown)=>{await new Promise(r=>release=r);return f.cards.send(owner,card);}};
     const secrets=(id:string)=>({read:()=>f.secrets(id).read(),write:async(v:any)=>{await f.secrets(id).write(v);persisted();}});
-    const svc=new api.ProvisionRegistration({store:f.store,secrets,cards,locale:"en",registerApp:async(o:any)=>{o.onQRCodeReady({url:"https://example.test/private",expireIn:120}); return {client_id:"cli_new",client_secret:secret};}});
+    const svc=new api.ProvisionRegistration({store:f.store,secrets,cards,locale:"en",registerApp:async(o:any)=>{o.onQRCodeReady({url:"https://example.test/private",expireIn:120}); return {client_id:"cli_new",client_secret:secret,user_info:{open_id:"candidate"}};}});
     const running=svc.start("op1");
     await Promise.race([stored,new Promise((_,reject)=>setTimeout(()=>reject(new Error("credentials delayed by card delivery")),2000))]);
     assert.equal((await f.secrets("cli_new").read())?.appSecret,secret);

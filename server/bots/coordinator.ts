@@ -9,7 +9,7 @@ import { BotOperationsStore } from "../store/bot-operations.ts";
 import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
-import { createProvisionVerifier } from "./provision.ts";
+import { bindProvisionOwner } from "./provision.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
 type Release = () => Promise<void>;
@@ -41,8 +41,6 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const catalog = new BotCatalogStore({ root: deps.root });
   const operations = new BotOperationsStore({ root: deps.root });
   const roles = new Map<string, { connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage }>();
-  const verifiers = new Map<string, ReturnType<typeof createProvisionVerifier>>();
-  const issued = new Set<string>();
   const provisioning = new WriteChain();
   let provisioningTimer: ReturnType<typeof setInterval> | undefined;
   let releaseRoot: Release | undefined;
@@ -105,13 +103,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   function addRole(role: Parameters<typeof createRoleRuntime>[0], storage: Storage) {
-    const connection = createRoleRuntime(role, storage, { ...deps, claimApplication,
-      onVerification: async (appId, message, signal) => {
-        const verifier = verifiers.get(appId);
-        const op = Object.values(operations.get().operations).find(row => row.appId === appId && row.phase === "verifying_owner");
-        if (verifier && op && !signal.aborted) await verifier.receive(op.id, appId, message);
-        else await deps.onVerification?.(appId, message, signal);
-      } });
+    const connection = createRoleRuntime(role, storage, { ...deps, claimApplication });
     roles.set(role.appId, { connection, storage, actions: new WriteChain() });
   }
 
@@ -147,24 +139,13 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           addRole(role, storage);
           app = roles.get(op.appId)!;
         }
-        if (!verifiers.has(op.appId)) verifiers.set(op.appId, createProvisionVerifier({ operations, state: app.storage.state,
-          identity: managerIdentity, now: deps.clock ? () => deps.clock!.now() : undefined,
-          send: (_owner, text) => legacy.sendProvisionChallenge(op.id, text) }));
-        if (!role.enabled) continue;
+        if (!role.enabled || !op.creatorOpenId || op.agentOwnerOpenId !== op.creatorOpenId) continue;
+        await app.storage.state.load();
+        if (disposed) return;
+        await bindProvisionOwner(operations, app.storage.state, op.id, deps.clock ? deps.clock.now() : new Date().toISOString(), () => !disposed && managerIdentity()?.verifiedAt === op.managerVerifiedAt && managerIdentity()?.openId === op.managerOwnerOpenId);
+        if (disposed) return;
         await app.actions.run(() => app!.connection.start());
         if (disposed) return;
-        if (app.connection.status().connection !== "ready") continue;
-        if (op.agentOwnerOpenId) await verifiers.get(op.appId)!.recover(op.id);
-        if (disposed) return;
-        const saved = app.storage.state.get();
-        if (saved.verifiedFeishuIdentity) {
-          if (saved.verifiedFeishuIdentity.appId !== op.appId || saved.verifiedFeishuIdentity.openId !== op.agentOwnerOpenId) throw new Error("Provision owner requires reconciliation");
-          continue;
-        }
-        const challenge = saved.feishuIdentityChallenge;
-        if (issued.has(op.id) && challenge && Date.parse(challenge.expiresAt) > now()) continue;
-        await verifiers.get(op.appId)!.issue(op.id);
-        issued.add(op.id);
       }
     });
   }

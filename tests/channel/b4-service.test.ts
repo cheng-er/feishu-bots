@@ -28,13 +28,13 @@ test("B4-08 menu to SDK sends confirmation and stores returned credentials once"
     assert.equal((await svc.action(action)).toast.type, "info");
     for (let i = 0; i < 100 && store.get().operations.id?.confirmationMessageId !== "msg2"; i++) await delay(10);
     assert.equal(sent.length, 2); assert.equal(calls, 1); assert.equal(store.get().operations.id.confirmationMessageId, "msg2");
-    finish({ client_id: "cli_created", client_secret: "fixture-secret" });
+    finish({ client_id: "cli_created", client_secret: "fixture-secret", user_info: { open_id: "creator" } });
     for (let i = 0; i < 100 && store.get().operations.id.phase !== "verifying_owner"; i++) await delay(10);
     assert.equal(store.get().operations.id.phase, "verifying_owner");
     assert.deepEqual(credential, { appId: "cli_created", appSecret: "fixture-secret" });
     for (let i = 0; i < 100 && !patched.length; i++) await delay(10);
     assert.equal(patched[0].id, "msg2");
-  } finally { finish({ client_id: "cli_created", client_secret: "fixture-secret" }); await svc.stop(); await store.close(); await rm(root, { recursive: true, force: true }); }
+  } finally { finish({ client_id: "cli_created", client_secret: "fixture-secret", user_info: { open_id: "creator" } }); await svc.stop(); await store.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test("B4-12 restart retries a failed withdrawal for a closed confirmation", async () => {

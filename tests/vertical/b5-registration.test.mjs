@@ -20,3 +20,11 @@ for (const creator of [{ open_id: 'creator', union_id: 'union' }, undefined]) te
   else { assert.equal(result.phase,'needs_reconciliation'); assert.equal(result.agentOwnerOpenId, undefined); }
  } finally { await secret.close(); await store.close(); await rm(root,{recursive:true,force:true}); }
 });
+
+test('B5 old confirmation card after restart is safely rejected', async () => {
+ const root=await mkdtemp(join(tmpdir(),'b5-old-card-')); const store=new BotOperationsStore({root}); await store.load();
+ await store.update(d=>{d.operations.old={id:'old',managerAppId:'cli_manager',managerOwnerOpenId:'owner',managerVerifiedAt:'2026-01-01T00:00:00Z',formMessageId:'form',formChatId:'private',confirmationMessageId:'card',phase:'verifying_owner',name:'bot',description:'',profileId:'p',profileFingerprint:'fp',cwd:root,appId:'cli_new',creatorOpenId:'creator'};});
+ const {createSetupService}=await import('../../server/bots/manager-menu.ts');
+ const ports={root,appId:'cli_manager',locale:'en',store,identity:()=>({appId:'cli_manager',openId:'owner',verifiedAt:'2026-01-01T00:00:00Z'}),config:async()=>({profiles:[],directories:{version:1,directories:[]}}),send:async()=>({messageId:'x',chatId:'private'}),update:async()=>{},secrets:()=>({read:async()=>null,write:async()=>{}}),registerApp:async()=>{throw new Error('must not register');}};
+ try { let svc=await createSetupService(ports); await svc.stop(); svc=await createSetupService(ports); const result=await svc.action({operatorOpenId:'owner',chatId:'private',messageId:'card',value:{action:'new_bot_cancel',operationId:'old'}}); assert.equal(result.toast.type,'error'); assert.equal(store.get().operations.old.phase,'verifying_owner'); await svc.stop(); } finally {await store.close(); await rm(root,{recursive:true,force:true});}
+});

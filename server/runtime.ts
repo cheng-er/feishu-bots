@@ -2302,16 +2302,6 @@ export function createRuntime(deps: Dependencies) {
       if (owned) setupStorage.delete(appId);
       return owned;
     },
-    async sendProvisionChallenge(operationId: string, text: string) {
-      const op = operationsForLegacy(store)?.get().operations[operationId];
-      const owner = store.get().verifiedFeishuIdentity;
-      if (!live || connectionState !== "ready" || !channel || !op || op.phase !== "verifying_owner" ||
-          !op.managerVerifiedAt || owner?.appId !== op.managerAppId || owner.openId !== op.managerOwnerOpenId ||
-          owner.verifiedAt !== op.managerVerifiedAt || channelAppId !== op.managerAppId) throw new Error("Provision manager unavailable");
-      await channel.sendPrivateCard(owner.openId, { schema: "2.0", body: { elements: [
-        { tag: "markdown", content: `${texts().m3IdentityInstruction}\n\n${text}` },
-      ] } }, randomUUID());
-    },
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
@@ -2521,7 +2511,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     try {
       await storage.state.load();
       const cfg = storage.state.get().verifiedFeishuIdentity;
-      verified = !!role.target && cfg?.appId === appId && cfg.openId === role.target.ownerOpenId;
+      verified = cfg?.appId === appId && (!role.target || cfg.openId === role.target.ownerOpenId);
       const credentials = await storage.secrets.read();
       signal.throwIfAborted();
       if (!credentials) { state = "not_configured"; return; }

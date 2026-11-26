@@ -22,7 +22,7 @@ const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{
 function applicationCreatedCard(locale: Locale) {
   const card = setupResultCard({ locale, state: "created" });
   card.header.title.content = messages(locale).m3ApplicationCreated;
-  card.body.elements[0].content = messages(locale).m3IdentityPending;
+  card.body.elements[0].content = messages(locale).m3CreatorBound;
   return card;
 }
 

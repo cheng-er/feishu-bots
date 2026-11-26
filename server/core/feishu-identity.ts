@@ -70,29 +70,3 @@ export function syncIdentityApp(state: PluginState, appId: string | null): Plugi
   if (state.f6AppId === appId) return state;
   return { ...state, f6AppId: appId, verifiedFeishuIdentity: null, feishuIdentityChallenge: null };
 }
-
-// Provisioning challenges are scoped to the durable operation and its authenticated manager.
-export type ProvisionIdentityOperation = {
-  id: string; appId?: string; phase: string; managerAppId: string; managerOwnerOpenId: string;
-  managerVerifiedAt?: string; creatorOpenId?: string;
-};
-type ManagerIdentity = { appId: string; openId: string; verifiedAt: string } | null;
-function provisionAuthorized(op: ProvisionIdentityOperation, manager: ManagerIdentity): boolean {
-  return op.phase === "verifying_owner" && !!op.appId && !!op.managerVerifiedAt &&
-    manager?.appId === op.managerAppId && manager.openId === op.managerOwnerOpenId && manager.verifiedAt === op.managerVerifiedAt;
-}
-type ProvisionHash = (op: ProvisionIdentityOperation, suffix: string) => string;
-export function issueProvisionIdentity(state: PluginState, op: ProvisionIdentityOperation, manager: ManagerIdentity,
-  suffix: string, now: string, provisionHash: ProvisionHash): PluginState {
-  if (!provisionAuthorized(op, manager) || !op.appId || !/^[0-9a-f]{24}$/i.test(suffix)) throw new Error("Provision identity source unavailable");
-  if (state.f6AppId !== null && state.f6AppId !== op.appId) throw new Error("Application identity scope mismatch");
-  const next = syncIdentityApp(state, op.appId);
-  if (next.verifiedFeishuIdentity) throw new Error("Application identity already verified");
-  return issueIdentityChallenge(next, op.appId, { id: op.id, codeHash: provisionHash(op, suffix) }, now);
-}
-export function attemptProvisionIdentity(state: PluginState, op: ProvisionIdentityOperation, manager: ManagerIdentity,
-  appId: string, message: Pick<NormalizedMessage, "text" | "chatType" | "senderType" | "senderOpenId">, now: string, provisionHash: ProvisionHash): PluginState {
-  if (!provisionAuthorized(op, manager) || op.appId !== appId || state.feishuIdentityChallenge?.id !== op.id ||
-      !message.senderOpenId || (op.creatorOpenId && op.creatorOpenId !== message.senderOpenId)) return state;
-  return attemptIdentityChallenge(state, appId, message, now, (_app, suffix) => provisionHash(op, suffix)).state;
-}
