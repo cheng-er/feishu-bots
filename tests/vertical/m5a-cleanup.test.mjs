@@ -64,3 +64,24 @@ test("M5a-26 failed close retains lease and blocks restart until stop retries", 
   await runtime.start();
   assert.equal(claims, 2);
 });
+
+test("M5a-27 failed startup cleanup can be retried without losing the lease", async t => {
+  const root = await mkdtemp(join(tmpdir(), "m5a-start-cleanup-"));
+  const appId = "cli_0000000000000557", owner = "owner", boundAt = "2026-01-01T00:00:00.000Z";
+  const storage = assembleStorage(root, appId), lark = new FakeLark();
+  let closes = 0, releases = 0;
+  const runtime = createRoleRuntime({ appId, name: "fixture", description: "", origin: "import", enabled: true,
+    managedBy: { appId, openId: owner }, target: { agentId: "agent", ownerOpenId: owner, boundAt, cwd: root } }, storage, {
+    home: root, claimApplication: async () => async () => { releases++; }, feishuForApp: async () => lark.deps,
+    connectRole: async () => ({ connected: () => true, close: async () => { if (++closes === 1) throw new Error("close failed"); },
+      agent: { receiptsSupported: async () => { throw new Error("startup failed"); } } }),
+  });
+  t.after(async () => { try { await runtime.dispose(); } catch {} await rm(root, { recursive: true, force: true }); });
+  await storage.secrets.write({ appId, appSecret: "fixture" });
+  await storage.state.update(state => { state.f6AppId = appId; state.verifiedFeishuIdentity = { appId, openId: owner, verifiedAt: boundAt }; });
+  await assert.rejects(runtime.start(), /close failed/);
+  assert.equal(releases, 0);
+  await runtime.stop();
+  assert.equal(closes, 2);
+  assert.equal(releases, 1);
+});

@@ -2955,7 +2955,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       state = "failed";
       code = error instanceof UserFacingError ? error.code : failure;
       generation?.abort();
-      await close();
+      try { await close(); } catch (cleanupError) {
+        cleanupFailed = true;
+        cleanupFailure = cleanupError;
+        throw cleanupError;
+      }
     }
   }
 
@@ -2963,7 +2967,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     const draining = queue?.drain();
     const stoppingMedia = mediaTool?.stop();
     mediaTool = undefined;
-    await Promise.all([channel?.stop(), host?.close(), draining, stoppingMedia]);
+    const results = await Promise.allSettled([channel?.stop(), host?.close(), draining, stoppingMedia]);
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
     channel = undefined;
     host = undefined;
     await Promise.allSettled(verificationWork);
@@ -2990,7 +2996,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     generation?.abort();
     const socketClosed = channel?.stop();
     stopping = (async () => {
-      await Promise.all([connecting, socketClosed]);
+      await Promise.allSettled([connecting, socketClosed]);
       await close();
       connecting = undefined;
       state = "stopped";
