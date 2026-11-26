@@ -83,6 +83,7 @@ export class ManagementService {
   private assertIdle(appId: string) {
     if (this.getJournal().operations.some(op => op.appId === appId && (op.state === "running" || op.state === "cleaned"))) throw new Error("Application operation needs recovery");
   }
+  private profileName(role: Role) { return this.options.runtime.profileName(role.target?.profileId); }
   async prepare(context: ManagementContext, action: "disable" | "delete", appId: string, generation: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
@@ -282,7 +283,7 @@ export class ManagementService {
       const status = await this.options.runtime.status(role.appId);
       const tasks = (await this.options.runtime.inFlightTasks(role.appId)).sort();
       return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
-        profile: await this.options.runtime.profileName(role.target?.profileId), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role),
+        profile: await this.profileName(role), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role),
         inFlightCount: tasks.length, inFlightGeneration: fingerprint(tasks) };
     }));
   }
@@ -343,7 +344,7 @@ export class ManagementService {
     const rows = await Promise.all(roles.slice(offset, offset + 5).map(async role => {
       const status = await this.options.runtime.status(role.appId);
       return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
-        profile: await this.options.runtime.profileName(role.target?.profileId), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) };
+        profile: await this.profileName(role), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) };
     }));
     return { rows, ...(offset > 0 ? { previousToken: this.page(context, version, Math.max(0, offset - 5)) } : {}),
       ...(offset + 5 < roles.length ? { nextToken: this.page(context, version, offset + 5) } : {}) };
