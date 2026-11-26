@@ -1,5 +1,6 @@
 import { AppIdSchema } from "../../../shared/state.ts";
 import type { Locale } from "../../../shared/settings.ts";
+import { discardUnstartedProvision } from "../../bots/provision.ts";
 import { setupConfirmationCard, setupResultCard } from "../../bots/setup-cards.ts";
 import { messages } from "../../i18n.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
@@ -50,24 +51,38 @@ export class ProvisionRegistration {
     if (!op) throw new Error("Unknown setup operation");
     return op;
   }
-  private async change(id: string, mutate: (op: BotSetupOperation) => void, signal?: AbortSignal): Promise<BotSetupOperation> {
+  private async change(id: string, mutate: (op: BotSetupOperation) => void, signal?: AbortSignal, beforePublish?: () => void): Promise<BotSetupOperation> {
     const state = await this.ports.store.update(draft => {
       signal?.throwIfAborted();
+      beforePublish?.();
       const op = draft.operations[id]; if (!op) throw new Error("Unknown setup operation"); mutate(op);
-    });
+    }, beforePublish);
     return state.operations[id];
   }
-  start(id: string): Promise<BotSetupOperation> {
+  start(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
     const pending = this.running.get(id); if (pending) return pending;
-    const work = this.execute(id).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
+    const work = this.execute(id, isCurrent).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
     this.running.set(id, work); return work;
   }
-  private async execute(id: string): Promise<BotSetupOperation> {
-    const op = await this.change(id, current => {
-      if (current.phase !== "starting") throw new Error("Registration already started or requires reconciliation");
-      current.phase = "needs_reconciliation";
-      current.errorCode = "REGISTRATION_PENDING";
+  private async execute(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
+    const assertCurrent = isCurrent && (() => {
+      if (!isCurrent()) throw new Error("Setup expired or authorization changed before registration");
     });
+    let op: BotSetupOperation;
+    try {
+      op = await this.change(id, current => {
+        if (current.phase !== "starting") throw new Error("Registration already started or requires reconciliation");
+        current.phase = "needs_reconciliation";
+        current.errorCode = "REGISTRATION_PENDING";
+      }, undefined, assertCurrent);
+    } catch (error) {
+      if (isCurrent && !isCurrent()) await discardUnstartedProvision(this.ports.store, id, "starting");
+      throw error;
+    }
+    if (isCurrent && !isCurrent()) {
+      await discardUnstartedProvision(this.ports.store, id, "needs_reconciliation");
+      throw new Error("Setup expired or authorization changed before registration");
+    }
     let result: RegisterResult;
     let linkFailed = false;
     const links: Promise<void>[] = [];

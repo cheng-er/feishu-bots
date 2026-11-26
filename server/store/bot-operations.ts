@@ -63,7 +63,7 @@ export class BotOperationsStore {
     if (!this.state) throw new Error("Bot operations have not been loaded");
     return structuredClone(this.state);
   }
-  update(mutator: (draft: BotOperations) => void): Promise<BotOperations> {
+  update(mutator: (draft: BotOperations) => void, beforePublish?: () => void): Promise<BotOperations> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       if (!this.state) await this.reload();
@@ -75,7 +75,7 @@ export class BotOperationsStore {
       }
       const next = BotOperationsSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
       this.fence.assertOpen();
       this.state = next;
       return this.get();

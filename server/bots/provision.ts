@@ -42,7 +42,18 @@ export async function acceptProvision(store: BotOperationsStore, input: Provisio
     if (draft.operations[proposed.id]) throw new Error("Operation ID already exists");
     draft.operations[proposed.id] = proposed;
     result = { kind: "accepted", operation: proposed };
-  });
+  }, assertCurrent);
   if (!result) throw new Error("Acceptance transaction returned no result");
   return structuredClone(result);
+}
+
+// Only the caller that knows no SDK call was issued can release this reservation.
+export async function discardUnstartedProvision(store: BotOperationsStore, id: string,
+  phase: "starting" | "needs_reconciliation"): Promise<void> {
+  await store.update(draft => {
+    const operation = draft.operations[id];
+    if (operation?.phase === phase && (phase === "starting" || operation.errorCode === "REGISTRATION_PENDING")) {
+      delete draft.operations[id];
+    }
+  });
 }
