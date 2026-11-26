@@ -116,21 +116,32 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       for (const op of Object.values(operations.get().operations)) {
         if (op.phase !== "verifying_owner" || !op.appId || !op.managerVerifiedAt || op.managerAppId !== manager.appId ||
             op.managerOwnerOpenId !== manager.openId || op.managerVerifiedAt !== manager.verifiedAt) continue;
+        const sourceCurrent = () => {
+          const identity = managerIdentity();
+          const current = operations.get().operations[op.id];
+          return !disposed && identity?.appId === op.managerAppId && identity.openId === op.managerOwnerOpenId &&
+            identity.verifiedAt === op.managerVerifiedAt && current?.phase === "verifying_owner" &&
+            current.appId === op.appId && current.creatorOpenId === op.creatorOpenId && current.agentOwnerOpenId === op.agentOwnerOpenId;
+        };
         if (op.appId.toLowerCase() === manager.appId.toLowerCase()) throw new Error("Provision app conflicts with manager");
         const duplicates = Object.values(operations.get().operations).filter(row => row.appId?.toLowerCase() === op.appId!.toLowerCase() && row.phase === "verifying_owner");
         if (duplicates.length !== 1) throw new Error("Provision app has conflicting operations");
         let role = catalog.get().apps[op.appId];
         if (!role) {
           const appId = op.appId;
+          const stopped = new Error("Provision catalog stopped");
+          try {
           await catalog.update(draft => {
-            if (disposed) return;
+            if (!sourceCurrent()) throw stopped;
             if (Object.keys(draft.apps).some(id => id.toLowerCase() === appId.toLowerCase())) throw new Error("Provision app conflicts with catalog");
             draft.apps[appId] = { appId, name: op.name, description: op.description, origin: "register", enabled: true,
               managedBy: { appId: op.managerAppId, openId: op.managerOwnerOpenId }, target: null };
           });
-          if (disposed) return;
+          } catch (error) { if (error !== stopped) throw error; }
+          if (!sourceCurrent()) continue;
           role = catalog.get().apps[appId];
         }
+        if (!sourceCurrent()) continue;
         if (role.origin !== "register" || role.target || role.managedBy.appId !== op.managerAppId ||
             role.managedBy.openId !== op.managerOwnerOpenId) throw new Error("Provision catalog ownership mismatch");
         let app = roles.get(op.appId);
@@ -142,9 +153,22 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (!role.enabled || !op.creatorOpenId || op.agentOwnerOpenId !== op.creatorOpenId) continue;
         await app.storage.state.load();
         if (disposed) return;
-        await bindProvisionOwner(operations, app.storage.state, op.id, deps.clock ? deps.clock.now() : new Date().toISOString(), () => !disposed && managerIdentity()?.verifiedAt === op.managerVerifiedAt && managerIdentity()?.openId === op.managerOwnerOpenId);
+        const authorized = () => {
+          const currentRole = catalog.get().apps[op.appId!];
+          return sourceCurrent() && !!currentRole?.enabled && !currentRole.target && currentRole.origin === "register" &&
+            currentRole.managedBy.appId === op.managerAppId && currentRole.managedBy.openId === op.managerOwnerOpenId &&
+            op.agentOwnerOpenId === op.creatorOpenId;
+        };
+        await bindProvisionOwner(operations, app.storage.state, op.id, deps.clock ? deps.clock.now() : new Date().toISOString(), authorized, () => disposed);
         if (disposed) return;
-        await app.actions.run(() => app!.connection.start());
+        await app.actions.run(async () => {
+          if (!authorized()) return;
+          if (app!.connection.status().mode === "verification" && app!.connection.status().connection === "ready") {
+            await app!.connection.stop();
+            if (!authorized()) return;
+          }
+          await app!.connection.start();
+        });
         if (disposed) return;
       }
     });
@@ -157,7 +181,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     const result = await prepare();
     await Promise.all([startup, ...[...roles].map(([appId, app]) => app.actions.run(async () => {
       const role = result.managementAvailable ? catalog.get().apps[appId] : result.ready[appId];
-      if (!disposed && role.enabled) await app.connection.start();
+      const pending = result.managementAvailable && Object.values(operations.get().operations).some(op => op.appId === appId && op.phase === "verifying_owner");
+      if (!disposed && role.enabled && !pending) await app.connection.start();
     }))]);
     try { await refreshProvisioning(); }
     catch { logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" }); }
@@ -181,11 +206,16 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (!app || !startup.managementAvailable) throw new UserFacingError("STOPPED");
     await app.actions.run(async () => {
       if (disposed) throw new UserFacingError("STOPPED");
-      await catalog.update(draft => { draft.apps[appId].enabled = enabled; });
+      await catalog.update(draft => {
+        if (disposed) throw new UserFacingError("STOPPED");
+        draft.apps[appId].enabled = enabled;
+      });
       if (disposed) return;
-      if (enabled) await app.connection.start();
+      const pending = Object.values(operations.get().operations).some(op => op.appId === appId && op.phase === "verifying_owner");
+      if (enabled && !pending) await app.connection.start();
       else await app.connection.stop();
     });
+    if (enabled && !disposed) await refreshProvisioning();
   }
 
   function dispose() {
@@ -194,8 +224,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     return disposal ??= (async () => {
       await preparation?.catch(() => {});
       const stoppingRoles = [...roles.values()].map(app => app.connection.stop());
+      const closingStates = [...roles.values()].map(app => app.storage.state.close());
       await provisioning.drain();
-      await Promise.all(stoppingRoles);
+      await Promise.all([...stoppingRoles, ...closingStates]);
       await Promise.all([legacy.dispose(), ...[...roles.values()].map(async app => {
         await app.connection.stop();
         await app.actions.drain();

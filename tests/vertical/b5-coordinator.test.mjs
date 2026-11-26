@@ -45,8 +45,8 @@ for (const fail of [false, true]) test(`B5-stop pending provisioning ${fail ? "r
   let enteredResolve, releaseResolve;
   const entered = new Promise(resolve => { enteredResolve = resolve; });
   const gate = new Promise(resolve => { releaseResolve = resolve; });
-  const fake = new FakeLark(), sent = [];
-  const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }), takeProvisionStorage: () => undefined, sendProvisionChallenge: async (_op, text) => sent.push(text) };
+  const fake = new FakeLark();
+  const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }), takeProvisionStorage: () => undefined };
   const coordinator = createBotCoordinator({ root, home: root, feishuForApp: async () => { enteredResolve(); await gate; if (fail) throw new Error("late failure"); return fake.deps; }, connectRole: async () => ({ connected: () => true, close: async () => {} }), claimApplication: async () => async () => {} }, () => legacy);
   t.after(async () => { releaseResolve(); await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
   const start = coordinator.start();
@@ -55,7 +55,6 @@ for (const fail of [false, true]) test(`B5-stop pending provisioning ${fail ? "r
   releaseResolve();
   await Promise.all([start, stop]);
   assert.equal(fake.started, 0, "stopped coordinator must not open a late connection");
-  assert.equal(sent.length, 0);
 });
 
 test('B5 coordinator binds creator and recovers owner after restart without a challenge', async t => {
@@ -67,4 +66,163 @@ test('B5 coordinator binds creator and recovers owner after restart without a ch
  let coordinator=make(); t.after(async()=>{await coordinator.dispose();await rm(root,{recursive:true,force:true});});
  await coordinator.start(); assert.equal(coordinator.status(app).mode,"verified"); await coordinator.dispose(); coordinator=make(); await coordinator.start(); assert.equal(coordinator.status(app).mode,"verified"); await coordinator.dispose();
  const saved=assembleStorage(root,app); await saved.state.load(); assert.equal(saved.state.get().verifiedFeishuIdentity.openId,'creator'); assert.equal(saved.state.get().feishuIdentityChallenge,null); await saved.close();
+});
+
+
+
+import { StateStore } from "../../server/store/state-store.ts";
+import { readFile } from "node:fs/promises";
+
+const fixture = async t => {
+  const root = await mkdtemp(join(tmpdir(), "b5-review-fixture-"));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const legacyStorage = assembleStorage(root), roleStorage = assembleStorage(root, app);
+  await legacyStorage.state.update(s => {
+    s.f6AppId=manager;
+    s.verifiedFeishuIdentity={appId:manager,openId:"manager",verifiedAt};
+  });
+  await roleStorage.secrets.write({appId:app,appSecret:"fixture-secret"});
+  await legacyStorage.close(); await roleStorage.close();
+  const ops = new BotOperationsStore({root});
+  await ops.load();
+  await ops.update(d => { d.operations[opId]={id:opId,managerAppId:manager,
+    managerOwnerOpenId:"manager",managerVerifiedAt:verifiedAt,formMessageId:"form",
+    phase:"verifying_owner",name:"test",description:"",profileId:"p",profileFingerprint:"fp",
+    cwd:root,appId:app,creatorOpenId:"creator",agentOwnerOpenId:"creator"}; });
+  await ops.close();
+  const legacy = {start:async()=>{},dispose:async()=>{},status:()=>({state:"running"}),
+    connectionStatus:()=>({appId:manager,connection:"ready"}),takeProvisionStorage:()=>undefined};
+  return {root, statePath:join(root,"apps",app,"state.json"), make: (feishuForApp, clock) =>
+    createBotCoordinator({root,home:root,feishuForApp,clock,
+      connectRole:async()=>({connected:()=>true,close:async()=>{}}),
+      claimApplication:async()=>async()=>{}},()=>legacy)};
+};
+
+for (const fail of [false,true]) test("review handoff old adapter " + (fail ? "rejection" : "success"), async t => {
+  const f = await fixture(t);
+  const oldFake = new FakeLark(), newFake = new FakeLark();
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+  const old = f.make(async () => { entered.resolve(); await gate.promise;
+    if (fail) throw new Error("late fixture failure"); return oldFake.deps; });
+  const overlapping = f.make(async () => newFake.deps);
+  const next = f.make(async () => newFake.deps);
+  const starting = old.start();
+  try {
+    await entered.promise;
+    const before = await readFile(f.statePath,"utf8");
+    const stopping=old.dispose();
+    await assert.rejects(overlapping.start(), {code:"EADDRINUSE"});
+    gate.resolve();
+    await Promise.all([starting,stopping]);
+    assert.equal(oldFake.started,0);
+    assert.equal(await readFile(f.statePath,"utf8"),before);
+    await next.start();
+    assert.equal(next.status(app).connection,"ready");
+    assert.equal(newFake.started,1);
+    assert.equal(await readFile(f.statePath,"utf8"),before);
+  } finally { gate.resolve(); await Promise.all([starting,old.dispose(),overlapping.dispose(),next.dispose()]); }
+});
+
+test("review stopped binding writes no state file", {timeout:8000}, async t => {
+  const f=await fixture(t);
+  const fake=new FakeLark(), entered=Promise.withResolvers(), gate=Promise.withResolvers();
+  const raw=StateStore.prototype.update;
+  let pause=true;
+  const old=f.make(async()=>fake.deps);
+  StateStore.prototype.update=function(mutator) {
+    if (pause) {
+      pause=false;
+      entered.resolve();
+      return gate.promise.then(()=>raw.call(this,mutator));
+    }
+    return raw.call(this,mutator);
+  };
+  const starting=old.start();
+  try {
+    await entered.promise;
+    const stopping=old.dispose();
+    gate.resolve();
+    await Promise.all([starting,stopping]);
+    assert.equal(fake.started,0);
+    await assert.rejects(readFile(f.statePath),{code:"ENOENT"});
+  } finally { gate.resolve(); StateStore.prototype.update=raw; await Promise.all([starting,old.dispose()]); }
+});
+
+test("review disabled role is not started by a queued refresh", {timeout:8000}, async t => {
+  const f=await fixture(t);
+  const fake=new FakeLark(), entered=Promise.withResolvers(), gate=Promise.withResolvers();
+  const raw=StateStore.prototype.update;
+  let pause=true;
+  const coordinator=f.make(async()=>fake.deps);
+  StateStore.prototype.update=function(mutator) {
+    if (pause) {
+      pause=false;
+      entered.resolve();
+      return gate.promise.then(()=>raw.call(this,mutator));
+    }
+    return raw.call(this,mutator);
+  };
+  const starting=coordinator.start();
+  try {
+    await entered.promise;
+    await coordinator.setEnabled(app,false);
+    gate.resolve();
+    await starting;
+    const catalog=JSON.parse(await readFile(join(f.root,"bots.v2.json"),"utf8"));
+    assert.equal(catalog.apps[app].enabled,false);
+    assert.equal(fake.started,0,"disabled app must not open a websocket");
+  } finally { gate.resolve(); StateStore.prototype.update=raw; await Promise.all([starting,coordinator.dispose()]); }
+});
+
+
+test("review manager rebind during provisioning prevents late start", {timeout:8000}, async t => {
+  const f=await fixture(t);
+  const fake=new FakeLark(), entered=Promise.withResolvers(), gate=Promise.withResolvers();
+  const raw=StateStore.prototype.update;
+  let pause=true;
+  const coordinator=f.make(async()=>fake.deps);
+  StateStore.prototype.update=function(mutator) {
+    if (pause) {
+      pause=false;
+      entered.resolve();
+      return gate.promise.then(()=>raw.call(this,mutator));
+    }
+    return raw.call(this,mutator);
+  };
+  const starting=coordinator.start();
+  try {
+    await entered.promise;
+    // Change the live manager view returned by the coordinator's StateStore.
+    const previous=StateStore.prototype.get;
+    StateStore.prototype.get=function() {
+      const snapshot=previous.call(this);
+      if (snapshot.verifiedFeishuIdentity?.appId===manager) {
+        snapshot.verifiedFeishuIdentity.verifiedAt="2026-01-02T00:00:00.000Z";
+      }
+      return snapshot;
+    };
+    try {
+      gate.resolve();
+      await starting;
+      const stored=JSON.parse(await readFile(f.statePath,"utf8"));
+      assert.equal(stored.verifiedFeishuIdentity,null);
+      assert.equal(fake.started,0,"old manager generation must not start an unverified socket");
+    } finally { StateStore.prototype.get=previous; }
+  } finally { gate.resolve(); StateStore.prototype.update=raw; await Promise.all([starting,coordinator.dispose()]); }
+});
+
+
+test("review restart between catalog commit and identity commit promotes runtime mode", {timeout:8000}, async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.root,"bots.v2.json"),JSON.stringify({version:2,legacy:null,apps:{[app]:{
+    appId:app,name:"test",description:"",origin:"register",enabled:true,target:null,
+    managedBy:{appId:manager,openId:"manager"}
+  }}}));
+  const fake=new FakeLark(), coordinator=f.make(async()=>fake.deps);
+  try {
+    await coordinator.start();
+    const persisted=JSON.parse(await readFile(f.statePath,"utf8"));
+    assert.equal(persisted.verifiedFeishuIdentity.openId,"creator");
+    assert.equal(coordinator.status(app)?.mode,"verified");
+  } finally { await coordinator.dispose(); }
 });

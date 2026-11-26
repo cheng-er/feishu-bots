@@ -50,8 +50,10 @@ export async function acceptProvision(store: BotOperationsStore, input: Provisio
   return structuredClone(result);
 }
 
-export async function bindProvisionOwner(operations: BotOperationsStore, state: StateStore, id: string, now: string, active: () => boolean = () => true) {
-  await state.update(draft => {
+export async function bindProvisionOwner(operations: BotOperationsStore, state: StateStore, id: string, now: string, active: () => boolean = () => true, cancelled: () => boolean = () => false) {
+  const stopped = new Error("Provision binding stopped");
+  try { await state.update(draft => {
+    if (cancelled()) throw stopped;
     if (!active()) return;
     const op = operations.get().operations[id];
     if (!op || op.phase !== "verifying_owner" || !op.appId || !op.creatorOpenId || op.agentOwnerOpenId !== op.creatorOpenId || op.plannedAgentId) throw new Error("Provision owner requires reconciliation");
@@ -63,5 +65,5 @@ export async function bindProvisionOwner(operations: BotOperationsStore, state: 
     draft.f6AppId = op.appId;
     draft.verifiedFeishuIdentity = { appId: op.appId, openId: op.creatorOpenId, verifiedAt: now };
     draft.feishuIdentityChallenge = null;
-  });
+  }); } catch (error) { if (error !== stopped) throw error; }
 }
