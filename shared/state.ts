@@ -5,6 +5,7 @@ import { G_TRANSFER_RECORD_LIMIT, GTransferRecordSchema } from "./g-transfer.ts"
 const id = z.string().min(1).max(128);
 const isoTime = z.string().min(1).max(40);
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
+export const MAX_INTERRUPT_ATTEMPTS = 3;
 export const AppIdSchema = z.string().regex(/^cli_[A-Za-z0-9]{1,60}$/);
 
 export const BindingSchema = z
@@ -125,6 +126,7 @@ export const JobSchema = z
     // H1: successor intent, predecessor terminal marker and positive host turn evidence.
     interruptOf: id.optional(),
     interruptRequested: z.boolean().optional(),
+    interruptAttempts: z.int().min(1).max(MAX_INTERRUPT_ATTEMPTS).optional(),
     supersededBy: z.object({ id, at: isoTime }).strict().optional(),
     turnEnded: z.enum(["completed", "canceled", "failed"]).optional(),
     // G2c: true after the status card's streamed preview was removed following a delivered normal reply.

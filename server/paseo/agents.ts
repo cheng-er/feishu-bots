@@ -9,6 +9,7 @@ type TimelineEntry = Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["t
 type Outcome = { kind: "reply"; text: string } | { kind: "pending" }
   | { kind: "attention"; reason: "permission" | "error" | "unmatched" | "interrupted" };
 export type StopTurnOrigin = { kind: "ours"; turnId: string } | { kind: "other" } | { kind: "unknown" };
+type TurnObservation = { release(): void; settleBufferedEnd(): Promise<void> | undefined };
 
 const PROGRESS_MAX_PAGES = 20;
 const READ_TURN_MAX_PAGES = 5;
@@ -121,7 +122,7 @@ export interface AgentPort {
     behavior?: "interrupt",
   ): Promise<"accepted" | "duplicate" | "uncertain">;
   observeTurn?(agentId: string, after: Cursor, requestKey: string, alreadySent: boolean,
-    onEnd: (outcome: TurnEnd) => void, signal: AbortSignal): Promise<(() => void) | undefined>;
+    onEnd: (outcome: TurnEnd) => void, signal: AbortSignal, onLost: () => void): Promise<TurnObservation | undefined>;
   completedReply?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<Outcome>;
   // G3: hands a prompt to another agent on this host. Omitting activeTurnBehavior is
   // the 0.17.4 agent-source queue; the 0.16.2 types accept the same call shape.
@@ -225,22 +226,30 @@ export function createAgentPort(conn: {
     return { kind: "reply", text };
   }
 
-  async function readCompletedReply(id: string, after: Cursor, key: string, signal?: AbortSignal): Promise<Outcome> {
+  async function readCompletedReply(id: string, after: Cursor, key: string, signal?: AbortSignal,
+    recoverEpoch = false): Promise<Outcome> {
     const agent = ref(id);
+    let cursor = after;
+    if (recoverEpoch) {
+      const tail = await within(agent.timeline.refetch({ direction: "tail", projection: "canonical", limit: 1 }), timeout, signal);
+      if (tail.epoch !== after.epoch) cursor = { epoch: tail.epoch, seq: 0 };
+    }
     for (let attempt = 0; attempt <= 3; attempt++) {
       if (attempt) await wait(2000, signal, opts?.clock);
-      const outcome = await scan(agent, after, key, signal);
+      const outcome = await scan(agent, cursor, key, signal);
       if (outcome) return outcome;
     }
     return { kind: "attention", reason: "unmatched" };
   }
 
   async function observeTurn(id: string, after: Cursor, key: string, alreadySent: boolean,
-    onEnd: (outcome: TurnEnd) => void, signal: AbortSignal): Promise<(() => void) | undefined> {
+    onEnd: (outcome: TurnEnd) => void, signal: AbortSignal, onLost: () => void): Promise<TurnObservation | undefined> {
     const agent = ref(id);
     if (typeof agent.timeline.subscribe !== "function") return;
     let turnId: string | undefined;
     let active = true;
+    let recovery: Promise<void> | undefined;
+    let recoverFromHistory = alreadySent;
     const recentEnds = new Map<string, TurnEnd>();
     function match(id: string) {
       if (!active) return;
@@ -248,9 +257,34 @@ export function createAgentPort(conn: {
       const ended = recentEnds.get(id);
       if (ended) onEnd(ended);
     }
+    function lost() {
+      if (!active) return;
+      active = false;
+      onLost();
+    }
+    function backfill() {
+      if (!active || turnId || recovery) return;
+      recovery = (async () => {
+        // A replacement epoch changes sequence numbers, but the request key still identifies the prompt.
+        const tail = await within(agent.timeline.refetch({ direction: "tail", projection: "canonical", limit: 1 }), timeout, signal);
+        const cursor = tail.epoch === after.epoch ? after : { epoch: tail.epoch, seq: 0 };
+        let matched: string | undefined;
+        const found = await walkTurn(agent, cursor, key, signal, {
+          maxPages: TURN_LOOKUP_MAX_PAGES,
+          onTurnId: id => { matched = id; },
+          onTurnEntry() {},
+        });
+        if (found && matched && !turnId) match(matched);
+      })().catch(lost).finally(() => { recovery = undefined; });
+    }
     const release = agent.timeline.subscribe(({ event }) => {
       if (event.type === "replacement" || event.type === "error") {
-        active = false;
+        lost();
+        return;
+      }
+      if (event.type === "subscription_restored") {
+        recoverFromHistory = true;
+        void backfill();
         return;
       }
       if (!active || !("turnId" in event) || !event.turnId) return;
@@ -264,9 +298,10 @@ export function createAgentPort(conn: {
         : event.type === "turn_failed" ? "failed" : null;
       if (!ended) return;
       if (turnId === event.turnId) onEnd(ended);
-      else if (alreadySent && !turnId) {
+      else if (!turnId) {
         recentEnds.set(event.turnId, ended);
         if (recentEnds.size > 16) recentEnds.delete(recentEnds.keys().next().value!);
+        if (recoverFromHistory) void backfill();
       }
     });
     const stop = () => { active = false; release(); };
@@ -276,16 +311,11 @@ export function createAgentPort(conn: {
       stop();
       throw error;
     }
-    if (alreadySent && !turnId) {
-      // History links a restored request to its turn. Terminal events themselves are live.
-      let matched: string | undefined;
-      void walkTurn(agent, after, key, signal, {
-        maxPages: TURN_LOOKUP_MAX_PAGES,
-        onTurnId: id => { matched = id; },
-        onTurnEntry() {},
-      }).then(found => { if (found && matched && !turnId) match(matched); }, () => {});
-    }
-    return stop;
+    if (recoverFromHistory) void backfill();
+    return {
+      release: stop,
+      settleBufferedEnd: () => recentEnds.size > 0 ? recovery : undefined,
+    };
   }
   const cancelAgent = conn.cancelAgent;
   async function initiatorByForwardScan(
@@ -454,7 +484,7 @@ export function createAgentPort(conn: {
       }
     },
     observeTurn,
-    completedReply: readCompletedReply,
+    completedReply: (id, after, key, signal) => readCompletedReply(id, after, key, signal, true),
     async transfer(id, text, requestKey, sourceAgentId, beforeSend, signal, onRefusal) {
       // The guard and the SDK request stay in one synchronous block: no await between
       // the final session/binding/cancel check and the dispatch.

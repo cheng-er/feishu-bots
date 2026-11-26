@@ -109,12 +109,16 @@ export function applyCardResult(job: Job, cardIndex: number, totalCards: number,
 
 export function dueReplies(state: PluginState, now: string): Job[] {
   const time = timestamp(now);
-  return state.jobs.filter(({ reply, supersededBy }) =>
-    supersededBy === undefined && reply?.state === "pending" && Date.parse(reply.nextAt) <= time);
+  return state.jobs.filter(job =>
+    !withoutReply(job) && job.reply?.state === "pending" && Date.parse(job.reply.nextAt) <= time);
+}
+
+export function withoutReply(job: Job): boolean {
+  return job.supersededBy !== undefined || job.turnEnded === "canceled";
 }
 
 export function resumable(state: PluginState): Job[] {
-  return state.jobs.filter(job => job.supersededBy === undefined && (
+  return state.jobs.filter(job => !withoutReply(job) && (
     job.dispatch === "pending" || job.dispatch === "sending" ||
     (job.dispatch === "sent" && job.reply === null) || job.reply?.state === "pending"));
 }
@@ -125,13 +129,17 @@ export function canInterrupt(previous: Job, next: Job): boolean {
     previous.boundAt === next.boundAt && previous.appId === next.appId && previous.ownerOpenId === next.ownerOpenId;
 }
 
-export function settleInterrupt(previous: Job | undefined, next: Job, now: string): boolean {
-  delete next.interruptOf;
-  delete next.interruptRequested;
-  if (!previous || previous.supersededBy || previous.reply !== null ||
-      previous.stoppedAt !== undefined || previous.turnEnded === "completed") {
-    return false;
-  }
-  previous.supersededBy = { id: next.id, at: now };
-  return true;
+export function clearInterrupt(job: Job): Job {
+  const { interruptOf, interruptRequested, interruptAttempts, ...next } = job;
+  return next;
+}
+
+export function settleInterrupt(previous: Job | undefined, next: Job, now: string): { previous: Job | undefined; next: Job } {
+  return {
+    next: clearInterrupt(next),
+    previous: previous && !previous.supersededBy && previous.reply === null &&
+      previous.stoppedAt === undefined && previous.turnEnded !== "completed"
+      ? { ...previous, supersededBy: { id: next.id, at: now } }
+      : previous,
+  };
 }

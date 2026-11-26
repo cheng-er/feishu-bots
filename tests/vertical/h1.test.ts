@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as tick } from "node:timers/promises";
+import { settleInterrupt } from "../../server/core/jobs.ts";
 import { createMediaCapabilities } from "../../server/media/capabilities.ts";
 import { createAgentPort } from "../../server/paseo/agents.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { preferences } from "../../shared/settings.ts";
-import type { PluginState } from "../../shared/state.ts";
+import type { Job, PluginState } from "../../shared/state.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { wireEvent } from "../fakes/fake-lark.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
@@ -54,7 +55,11 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
   let waitGate: Promise<void> | undefined;
   let waits = 0;
   let permissions: unknown[] = [];
+  let suppressStream = false;
+  let failSubscription = false;
+  let subscriptions = 0;
   function stream(id: string, event: Stream["event"]) {
+    if (suppressStream) return;
     for (const handle of listeners.get(id) ?? []) handle({ agentId: id, event } as Stream);
   }
   function finish(key: string, text: string | null, id = agentId) {
@@ -96,10 +101,13 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
       timeline: {
         ...base.timeline,
         subscribe(listener: (event: Stream) => void) {
+          subscriptions++;
           const set = listeners.get(id) ?? new Set();
           listeners.set(id, set);
           set.add(listener);
-          return Object.assign(() => set.delete(listener), { ready: Promise.resolve() });
+          const ready = failSubscription ? Promise.reject(Error("fixture observation temporarily unavailable")) : Promise.resolve();
+          failSubscription = false;
+          return Object.assign(() => set.delete(listener), { ready });
         },
       },
     };
@@ -128,8 +136,8 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
     }
     assert.ok(await condition(), message);
   }
-  async function advanceUntil(condition: () => boolean | Promise<boolean>, message: string) {
-    for (let i = 0; i < 30; i++) {
+  async function advanceUntil(condition: () => boolean | Promise<boolean>, message: string, maxSteps = 30) {
+    for (let i = 0; i < maxSteps; i++) {
       clock.advance(1000);
       if (await condition()) return;
       await tick(20);
@@ -149,6 +157,11 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
   return {
     clock, lark, host, state, calls, keys, replies, canceled, until, advanceUntil, emit, finish,
     get waits() { return waits; },
+    get subscriptions() { return subscriptions; },
+    suppressStream: (value: boolean) => { suppressStream = value; },
+    failNextSubscription: () => { failSubscription = true; },
+    stream: (event: Stream["event"]) => stream(agentId, event),
+    revokeMedia: () => installDeclaration(root, { ...declaration(agentId, chatId, binding.boundAt), capabilities: [] }),
     setWaitGate: (gate: typeof waitGate) => { waitGate = gate; },
     job: async (id: string) => (await state()).jobs.find(row => row.id === id),
     partial: () => {
@@ -392,4 +405,132 @@ test("H1-13 status and other groups do not interrupt a running turn", async t =>
   assert.notEqual(f.calls[1].behavior, "interrupt");
   assert.deepEqual(f.canceled, []);
   f.finish("j1", "first answer"); await replied(f, "j1");
+});
+
+test("H1-R1-C1 absent successor preserves the turn that completed offline after the send intent", async t => {
+  const f = await setup(t);
+  const gate = Promise.withResolvers<void>();
+  f.setBeforeSend(async key => {
+    if (key !== "j2") return;
+    await gate.promise;
+    throw Error("fixture request never reached the host");
+  });
+  await f.emit("j1", "first"); await sent(f, "j1");
+  await f.emit("j2", "second"); await sent(f, "j2");
+  assert.ok((await f.job("j2"))?.sendStartedAt, "successor send intent is durable");
+  await f.stop();
+  gate.resolve();
+  f.setBeforeSend(undefined);
+  f.finish("j1", "COMPLETE FIRST REPLY");
+  await f.restart();
+  await f.until(() => f.keys().filter(key => key === "j2").length === 2, "successor resumes");
+  assert.deepEqual(f.replies().map(reply => reply.uuid), ["j1:0"], "the complete first reply precedes the successor");
+  assert.match(JSON.stringify(f.replies()[0].card), /COMPLETE FIRST REPLY/);
+  assert.notEqual(f.calls.at(-1)?.behavior, "interrupt");
+  f.finish("j2", "complete second reply");
+  await replied(f, "j1", "j2");
+});
+
+for (const condition of ["expired", "revoked"] as const) {
+  test(`H1-R1-C2 reconciles an accepted image before ${condition} media checks`, async t => {
+    const f = await setup(t);
+    const gate = Promise.withResolvers<void>();
+    f.setAfterSend(async key => { if (key === "j2") await gate.promise; });
+    await f.emit("j1", "first"); await sent(f, "j1"); f.partial();
+    await f.emit("j2", "", chatId, true);
+    await f.until(async () => f.canceled.includes("j1") && (await f.job("j1"))?.turnEnded === "canceled", "host canceled J1 and accepted the image");
+    await f.stop();
+    gate.resolve();
+    if (condition === "expired") f.clock.advance(8 * 24 * 60 * 60 * 1000);
+    else await f.revokeMedia();
+    f.finish("j2", "accepted image answer");
+    await f.restart();
+    await f.advanceUntil(() => f.replies().length > 0, "accepted image reply available");
+    assert.deepEqual(f.replies().map(reply => reply.uuid), ["j2:0"]);
+    assert.match(JSON.stringify(f.replies()[0].card), /accepted image answer/);
+    assert.deepEqual(f.keys(), ["j1", "j2"], "accepted image sent only once");
+  });
+}
+
+test("H1-R1-C2 an explicitly canceled turn cannot reply with a fragment", async t => {
+  const f = await setup(t);
+  await f.emit("j1", "first"); await sent(f, "j1"); f.partial();
+  f.finish("j1", null);
+  await f.until(async () => (await f.job("j1"))?.turnEnded === "canceled", "cancellation recorded");
+  await f.emit("j2", "second");
+  await f.advanceUntil(() => f.keys().includes("j2"), "the canceled turn releases the queue");
+  f.finish("j2", "second answer");
+  await replied(f, "j2");
+});
+
+for (const reason of ["sendAgentMessage rejected", "agent_request_key_conflict"]) {
+  test(`H1-R1-C3 bounds absent retries after ${reason}`, async t => {
+    const f = await setup(t);
+    f.setBeforeSend(async key => { if (key === "j2") throw Error(reason); });
+    await f.emit("j1", "first"); await sent(f, "j1");
+    await f.emit("j2", "second"); await sent(f, "j2");
+    await f.advanceUntil(async () => (await f.job("j2"))?.dispatch === "failed", "absent successor settles within the retry budget", 120);
+    assert.equal(f.calls.filter(call => call.key === "j2").length, 3);
+    f.finish("j1", "complete first reply");
+    await replied(f, "j1", "j2");
+    assert.match(JSON.stringify(f.replies()[0].card), /complete first reply/);
+    assert.match(JSON.stringify(f.replies()[1].card), /could not be sent/i);
+    await f.emit("j3", "another message"); await sent(f, "j3");
+    f.finish("j3", "queue recovered");
+    await replied(f, "j1", "j2", "j3");
+  });
+}
+
+for (const eventType of ["initial failure", "error", "replacement"] as const) {
+  test(`H1-R1-I1 reopens turn observation after ${eventType}`, async t => {
+    const f = await setup(t);
+    if (eventType === "initial failure") f.failNextSubscription();
+    await f.emit("j1", "first"); await sent(f, "j1");
+    if (eventType === "error") f.stream({ type: "error", error: "fixture observation lost" });
+    if (eventType === "replacement") {
+      f.host.epoch = "replacement-e";
+      f.stream({ type: "replacement", epoch: f.host.epoch });
+    }
+    await f.advanceUntil(() => f.subscriptions >= 2, "active job establishes a new timeline subscription");
+    f.setBeforeSend(async key => { if (key === "j2") f.finish("j1", "complete after re-subscribe"); });
+    await f.emit("j2", "second"); await sent(f, "j2");
+    await replied(f, "j1");
+    assert.match(JSON.stringify(f.replies()[0].card), /complete after re-subscribe/);
+    f.finish("j2", "second answer"); await replied(f, "j1", "j2");
+  });
+}
+
+test("H1-R1-I1 reconnect correlates a buffered end event with the missed timeline request", async t => {
+  const f = await setup(t);
+  f.suppressStream(true);
+  await f.emit("j1", "first"); await sent(f, "j1");
+  await f.until(async () => (await f.job("j1"))?.dispatch === "sent", "host accepted the missed request");
+  f.suppressStream(false);
+  f.stream({ type: "subscription_restored" });
+  f.setBeforeSend(async key => { if (key === "j2") f.finish("j1", "complete after reconnect"); });
+  await f.emit("j2", "second"); await sent(f, "j2");
+  await replied(f, "j1");
+  assert.match(JSON.stringify(f.replies()[0].card), /complete after reconnect/);
+  f.finish("j2", "second answer"); await replied(f, "j1", "j2");
+});
+
+test("H1-R1-M2 receipt order survives a backwards wall clock", async t => {
+  const f = await setup(t);
+  await f.emit("j1", "first"); await sent(f, "j1");
+  await f.until(async () => (await f.job("j1"))?.dispatch === "sent", "first job dispatched");
+  f.clock.advance(-60000);
+  await f.emit("j2", "second"); await sent(f, "j2");
+  assert.equal(f.calls[1].behavior, "interrupt");
+  f.finish("j2", "second answer"); await replied(f, "j2");
+});
+
+test("H1-R1-M2 settling an interruption leaves both input jobs unchanged", () => {
+  const previous: Job = { id: "j1", chatId, agentId, text: "first", createdAt: "2026-01-01T00:00:00.000Z",
+    dispatch: "sent", after: { epoch: "e", seq: 0 }, reply: null, card: null };
+  const next: Job = { ...previous, id: "j2", text: "second", interruptOf: "j1", interruptRequested: true };
+  const originals = structuredClone([previous, next]);
+  const result = settleInterrupt(previous, next, previous.createdAt);
+  assert.deepEqual([previous, next], originals);
+  assert.deepEqual(result.previous?.supersededBy, { id: "j2", at: previous.createdAt });
+  assert.equal(result.next.interruptOf, undefined);
 });

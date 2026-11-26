@@ -31,6 +31,7 @@ export interface StatusLaneDeps {
   streaming?: boolean;
   previewOf?: (jobId: string) => string | null;
   isStopped?: (job: Job) => boolean;
+  isStopInFlight?: (jobId: string) => boolean;
 }
 
 interface JobContext {
@@ -107,16 +108,19 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const job = snapshot.jobs.find(j => j.id === jobId);
     if (!job) return null;
     const forAgent = core.resumable(snapshot)
-      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined && !deps.isStopped?.(j))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined && !deps.isStopped?.(j));
     const idx = forAgent.findIndex(j => j.id === job.id);
     const ahead = idx > 0;
     const progress = deps.progressOf(jobId);
     const now = deps.clock.now();
+    const cancellationPending = deps.isStopInFlight?.(job.id) ||
+      snapshot.jobs.some(row => row.interruptOf === job.id && row.legacyResult === undefined);
     // The existing completed layout also clears an interrupted streaming preview.
     const view: CardView = job.supersededBy
       ? { kind: "done", endedAt: job.supersededBy.at }
-      : core.desiredView(job, { ahead, progress, now });
+      : job.turnEnded === "canceled" && !cancellationPending && job.stoppedAt === undefined && !deps.isStopped?.(job)
+        ? { kind: "stopped", endedAt: job.card?.shown?.endedAt ?? now }
+        : core.desiredView(job, { ahead, progress, now });
     return { job, now, view };
   }
 
