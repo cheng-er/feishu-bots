@@ -231,4 +231,9 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   groupStatusLastReply: "Last confirmed reply: {{value}}",
   groupStatusNever: "None",
   groupStatusSampledAt: "Sampled at: {{value}}",
+  // M4 管理
+  botStatusTitle: "Bot status", botStatusEmpty: "No bots", botOnline: "Online", botDisabled: "Disabled", botError: "Error", botRepair: "Needs review", botDisable: "Disable", botRefresh: "Refresh", botDisableQuestion: "Disable {{name}}?", botDisableImpact: "Active work may be interrupted. The bot connection will be stopped.",
 } as const;
+
+// M4 管理
+export const managementEn = { title: "My bots", empty: "No bots", online: "Online", disabled: "Disabled", error: "Error", repair: "Needs review", disable: "Disable", enable: "Enable", delete: "Delete local record", previous: "Previous", next: "Next", confirm: "Confirm", cancel: "Cancel", confirmation: "Confirm action", disableImpact: "Active work may be interrupted.", deleteImpact: "Only the local record and credentials are removed; the remote app, workspace and agent remain." } as const;
