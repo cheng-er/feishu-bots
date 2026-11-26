@@ -88,7 +88,7 @@ test("M1-23 startup prioritizes legacy and outstanding reservations over conflic
     cli_reserved: { ...role("cli_reserved"), target: target("planned-agent") },
     cli_good: { ...role("cli_good"), target: target("free-agent") },
   } }));
-  await writeFile(join(root, "bot-operations.v1.json"), JSON.stringify({ version: 1, operations: { op: { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", profileId: "p", profileFingerprint: "f", cwd: "D:/work", plannedAgentId: "planned-agent" } } }));
+  await writeFile(join(root, "bot-operations.v1.json"), JSON.stringify({ version: 1, operations: { op: { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", provider:"codex", model:"model", cwd: "D:/work", plannedAgentId: "planned-agent" } } }));
   const result = await startup(root);
   assert.deepEqual(Object.keys(result.ready), ["cli_good"]);
   assert.deepEqual(Object.keys(result.repair).sort(), ["cli_legacy", "cli_reserved"]);

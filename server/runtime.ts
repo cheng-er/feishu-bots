@@ -1,10 +1,17 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
+import { roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
+import type { ManagementService } from "./bots/management.ts";
+import { operationsForLegacy } from "./store/bot-catalog.ts";
+import { readBotDirsConfig } from "../shared/provision.ts";
+import { assembleStorage } from "./store/paths.ts";
+import type { RegisterApp } from "./channel/feishu/register-app.ts";
 import { roleText } from "./core/route.ts";
 import type { BotCatalog } from "../shared/bots.ts";
-import { join } from "node:path";
 import { readJsonStrict } from "./store/files.ts";
 import { StateStore } from "./store/state-store.ts";
-import type { assembleStorage } from "./store/paths.ts";
 import { ACTIVE_APPROVAL_STATES } from "./store/bot-catalog.ts";
 import { clearPendingStop, loadPendingStops, savePendingStop, type PendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
@@ -63,6 +70,7 @@ import type { Locale } from "../shared/settings.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
+  modelName?(agentId: string): Promise<string>;
   connected?(): boolean;
   close(): Promise<void>;
   uploadFile?: (input: { fileName: string; mimeType: string; bytes: Uint8Array; requestId?: string }) =>
@@ -129,6 +137,10 @@ export function createRuntime(deps: Dependencies) {
   let stopping: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
+  let setupService: Awaited<ReturnType<typeof createSetupService>> | undefined;
+  let setupAbort: AbortController | undefined;
+  let setupState: "disabled" | "ready" | "needs_reconciliation" = "disabled";
+  const setupStorage = new Map<string, ReturnType<typeof assembleStorage>>();
   let channelAppId: string | undefined;
   let port: Port | undefined;
   let generation = 0;
@@ -204,11 +216,11 @@ export function createRuntime(deps: Dependencies) {
   }
 
   // Finish revoking before opening intake. A crash before marker removal safely repeats the revocation.
-  async function syncStatusApp(appId: string, token: number) {
-    const current = store;
+  async function syncStatusApp(appId: string, current: () => boolean) {
+    const activeStore = store;
     const pending = await hasPendingStatusRevocation(deps.root);
-    if (generation !== token) return;
-    const state = current.get();
+    if (!current()) return;
+    const state = activeStore.get();
     const anchor = state.groupStatusAppAnchor ?? null;
     const legacyClear = state.groupStatusAppCleared ?? false;
     const revoke = pending || legacyClear || (anchor !== null && anchor !== appId);
@@ -216,11 +228,14 @@ export function createRuntime(deps: Dependencies) {
     const hasHistory = state.bindings.length > 0 || anchor !== null || legacyClear ||
       (state.groupStatusApp ?? null) !== null || (state.groupStatusRevoked ?? []).length > 0;
     if (hasHistory && (revoke || legacy)) {
-      await current.update(draft => reconcileBindingStatus(draft, appId, revoke));
+      await activeStore.update(draft => {
+        if (!current()) throw new UserFacingError("STOPPED");
+        reconcileBindingStatus(draft, appId, revoke);
+      });
     }
     if (pending) {
       await statusRevocationWrites.run(async () => {
-        if (generation === token) await clearPendingStatusRevocation(deps.root);
+        if (current()) await clearPendingStatusRevocation(deps.root);
       });
     }
   }
@@ -1665,6 +1680,7 @@ export function createRuntime(deps: Dependencies) {
     const conn = await connectLocalDaemon(deps.home, { signal, clientId: channelAppId ? 'feishu-bots:' + channelAppId : undefined });
     return {
       ...createAgentPort(conn, { clock }),
+      modelName: async agentId => (await within(conn.api.agents.ref(agentId).refresh(), 8000, signal))?.agent.model || "-",
       connected: conn.connected,
       uploadFile: conn.uploadFile,
       close: conn.close,
@@ -1691,52 +1707,59 @@ export function createRuntime(deps: Dependencies) {
     readyDeadline = undefined;
   }
   async function startSession(token: number) {
+    const signal = session.signal;
+    const current = () => generation === token && !stopping && state !== "stopped";
     let failure: ErrorCode = "INTERNAL";
     try {
-      if (storage) store = (await storage()).state;
-      if (generation !== token) return;
-      await prefs.start(session.signal, clock);
-      if (generation !== token) return;
+      if (storage) {
+        const prepared = await storage();
+        if (!current()) return;
+        store = prepared.state;
+      }
+      await prefs.start(signal, clock);
+      if (!current()) return;
       await store.load();
-      if (generation !== token) return;
+      if (!current()) return;
       const pendingStops = await loadPendingStops(deps.root);
-      if (generation !== token) return;
+      if (!current()) return;
       for (const entry of pendingStops) stopLatches.set(entry.jobId, "terminal");
       loaded = true;
-      followDeclaration = await loadFollowDeclaration(deps.root, session.signal);
-      if (generation !== token) return;
+      const declaration = await loadFollowDeclaration(deps.root, signal);
+      if (!current()) return;
+      followDeclaration = declaration;
       if (followDeclaration.status === "invalid") {
         logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
       }
       try {
-        await deps.mediaCapabilities?.load();
+        await deps.mediaCapabilities?.load(current);
       } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
       }
-      if (generation !== token) return;
+      if (!current()) return;
       let mediaRemaining = false;
       try {
-        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now())).remaining > 0;
+        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now(), current)).remaining > 0;
       } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
       }
-      if (generation !== token) return;
+      if (!current()) return;
       const cred = await readSecret();
-      if (generation !== token) return;
-      if (cred) await syncStatusApp(cred.appId, token);
-      if (generation !== token) return;
-      await f6.onSessionStart(token, store, cred?.appId ?? null);
-      if (generation !== token) return;
+      if (!current()) return;
+      if (cred) await syncStatusApp(cred.appId, current);
+      if (!current()) return;
+      await f6.onSessionStart(token, store, cred?.appId ?? null, current);
+      if (!current()) return;
       if (!cred) { state = "not_configured"; return; }
       if (deps.claimApplication) {
         const release = await deps.claimApplication(cred.appId);
-        if (generation !== token) { await release(); return; }
+        if (!current()) { await release(); return; }
         releaseApp = release;
       }
       channelAppId = cred.appId;
       // G5: adopt legacy rows into the current binding generation so effects
       // can always be fenced. Legacy approvals with no generation stay closed.
       await store.update(draft => {
+        if (!current()) throw new UserFacingError("STOPPED");
         for (const job of draft.jobs) {
           if (job.boundAt == null) {
             const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
@@ -1752,20 +1775,26 @@ export function createRuntime(deps: Dependencies) {
           if (approval.boundAt != null && approval.appId == null) approval.appId = cred.appId;
         }
       });
-      if (generation !== token) return;
+      if (!current()) return;
       const jobs = store.get();
       for (const job of resumableJobs(jobs)) waitingAgents.add(job.agentId);
       for (const job of jobs.jobs.filter(plannedInterrupt)) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
-      const connection = await connectWithRetry(session.signal);
-      if (generation !== token) { await connection.close(); return; }
+      const connection = await connectWithRetry(signal);
+      if (!current()) { await connection.close(); return; }
       port = connection;
       code = null;
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
-      if (generation !== token) return;
+      if (!current()) return;
       failure = "FEISHU_UNAVAILABLE";
-      const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps(), !!deps.claimApplication);
-      if (generation !== token) return;
+      let source: FeishuChannel;
+      if (deps.channel) {
+        source = deps.channel(cred);
+      } else {
+        const feishu = await feishuDeps();
+        if (!current()) return;
+        source = new FeishuChannel(cred, feishu, !!deps.claimApplication);
+      }
       channel = source;
       channelAppId = cred.appId;
       const cardExtensions = createExtensions({
@@ -1779,15 +1808,56 @@ export function createRuntime(deps: Dependencies) {
         ...(deps.cardBudget ? { budget: deps.cardBudget } : {}),
         log: logDiagnostic,
       });
+      await cardExtensions.start(signal);
+      if (!current()) {
+        await cardExtensions.stop();
+        return;
+      }
       extensions = cardExtensions;
-      await cardExtensions.start(session.signal);
-      if (generation !== token) return;
       groups = chatNames(source, clock);
       accepting = true;
       notices = createNotices(source, clock, () => live && token === generation, texts);
+      const operations = operationsForLegacy(store);
+      let sessionSetup: typeof setupService;
+      if (operations && deps.managementAvailable?.()) {
+        const controller = new AbortController();
+        setupAbort = controller;
+        try {
+          const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), controller.signal);
+          if (!current()) return;
+          const service = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
+            signal: controller.signal,
+            management: deps.managementService?.(),
+            identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
+            config: async () => ({ directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
+            send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
+            update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
+            registerApp,
+            secrets: appId => {
+              let app = setupStorage.get(appId);
+              if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
+              return app.secrets;
+            },
+          });
+          if (!current()) {
+            await service.stop();
+            return;
+          }
+          setupService = sessionSetup = service;
+          setupState = "ready";
+        } catch (error) {
+          if (!current()) return;
+          controller.abort();
+          setupAbort = undefined;
+          setupState = "needs_reconciliation";
+          const rawCode = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "";
+          const errorCode = /^[A-Z0-9_]{1,40}$/.test(rawCode) ? rawCode : "UNKNOWN";
+          logDiagnostic("INTERNAL", { operation: "bot.setupRecovery", errorCode });
+        }
+      }
       let ready = false;
       function connectionChanged(next: ConnectionState) {
-        if (!accepting || generation !== token) return;
+        if (!accepting || !current()) return;
         connectionState = next;
         ready = next === "ready";
         if (ready) {
@@ -1799,24 +1869,38 @@ export function createRuntime(deps: Dependencies) {
         }
         if (live) state = ready ? "running" : "starting";
       }
-      await source.start(
-        m => receive(m, token, source, cred.appId),
-        event => membership(event, token, cred.appId),
-        connectionChanged,
-        ...(deps.approvals === true ? [(action: CardAction) => cardAction(action, token)] : []),
-      );
-      if (generation !== token) return;
+      const activeSetup = sessionSetup;
+      try {
+        await source.start(
+          m => receive(m, token, source, cred.appId),
+          event => membership(event, token, cred.appId),
+          connectionChanged,
+          deps.approvals === true || activeSetup ? (action: CardAction) => {
+            const value = action.value;
+            if (activeSetup && (activeSetup.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
+                (value.action === "new_bot_submit" || value.action === "new_bot_cancel"))) return activeSetup.action(action);
+            return cardAction(action, token);
+          } : undefined,
+          undefined,
+          activeSetup ? event => activeSetup.menu(event) : undefined,
+          activeSetup ? cred.appId : undefined,
+        );
+      } finally {
+        // An injected factory can reuse the channel for the next startup.
+        if (!current() && (channel !== source || stopping)) await source.stop();
+      }
+      if (!current()) return;
       bot = source.botName() ?? bot;
       try {
         await noticeManager.resume();
       } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "notices.resume" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "notices.resume" });
       }
-      if (generation !== token) return;
+      if (!current()) return;
       live = true;
       state = ready ? "running" : "starting";
       for (const entry of pendingStops) void recoverStop(entry, token);
-      f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      f6.onSessionLive(token, store, source, connection, cred.appId, signal);
       void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
       noticeManager.kick();
       for (const item of earlyStops.splice(0)) {
@@ -1824,7 +1908,8 @@ export function createRuntime(deps: Dependencies) {
       }
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
-          if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
+          if (!current()) return;
+          if (live && !ready) code = "FEISHU_UNAVAILABLE";
           readyDeadline = undefined;
         }, 15_000);
       }
@@ -1912,7 +1997,7 @@ export function createRuntime(deps: Dependencies) {
         approvalLane.resume();
       }
     } catch (error) {
-      if (generation !== token) return;
+      if (!current()) return;
       accepting = false;
       connectionState = "failed";
       earlyStops.length = 0;
@@ -1927,9 +2012,9 @@ export function createRuntime(deps: Dependencies) {
       const active = port;
       port = undefined;
       try { await active?.close(); } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "port.close" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "port.close" });
       } finally {
-        if (generation === token) state = "error";
+        if (current()) state = "error";
       }
     }
   }
@@ -1966,6 +2051,11 @@ export function createRuntime(deps: Dependencies) {
     mediaCleanupUnsubscribe = undefined;
     groups?.stop();
     groups = undefined;
+    setupAbort?.abort();
+    setupAbort = undefined;
+    const setupStopping = setupService?.stop();
+    setupService = undefined;
+    setupState = "disabled";
     const closed = channel?.stop();
     if (storage) void closed?.catch(() => {});
     const unsubscribed = prefs.stop();
@@ -2011,6 +2101,9 @@ export function createRuntime(deps: Dependencies) {
     stopPreparing.clear();
     session.abort();
     if (storage || releaseApp) {
+      await setupStopping;
+      await Promise.all([...setupStorage.values()].map(async app => { await app.drain(); await app.close(); }));
+      setupStorage.clear();
       await port?.close();
       await closed;
       await store.drain();
@@ -2044,11 +2137,16 @@ export function createRuntime(deps: Dependencies) {
     clock,
     texts,
     declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
-    session: () => live && accepting && state === "running" && channelAppId ? {
-      appId: channelAppId,
-      generation,
-      check: () => live && accepting && state === "running" && channelAppId !== undefined ? null : "STOPPED",
-    } : null,
+    session: () => {
+      if (!live || !accepting || state !== "running" || !channelAppId) return null;
+      const appId = channelAppId;
+      const token = generation;
+      return {
+        appId, generation: token,
+        check: () => live && accepting && state === "running" && channelAppId === appId && generation === token
+          ? null : "STOPPED",
+      };
+    },
     inspect: async agentId => {
       const active = port;
       if (!active || !live) return null;
@@ -2077,15 +2175,17 @@ export function createRuntime(deps: Dependencies) {
     },
     deliver: async (record, text) => {
       const source = channel;
+      const token = generation;
       if (!live || !accepting || !source || channelAppId !== record.appId) return "rejected";
       if (!follow.isCurrentBinding(record)) return "rejected";
       const card = core.renderReply(text)[0];
       const uuid = core.cardUuid(record.key, 0);
-      const guard = () => live && accepting && channelAppId === record.appId && follow.isCurrentBinding(record);
+      const guard = () => live && accepting && generation === token && channelAppId === record.appId &&
+        follow.isCurrentBinding(record);
       try {
         const wire = await source.sendF7Card(record.chatId, card, uuid, guard);
         if (wire.kind === "cancelled_before_post") return "rejected";
-        if (!live || !accepting || channelAppId !== record.appId) return "unknown";
+        if (!live || !accepting || generation !== token || channelAppId !== record.appId) return "unknown";
         const result = wire.result;
         if (result.kind === "sent") return "sent";
         if (result.kind === "rejected") return "rejected";
@@ -2201,7 +2301,13 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return {
-    status, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    status, setupStatus: () => setupState, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    takeProvisionStorage: (appId: string) => {
+      const owned = setupStorage.get(appId);
+      if (owned) setupStorage.delete(appId);
+      return owned;
+    },
+    modelName: (agentId: string) => port?.modelName?.(agentId) ?? Promise.resolve("-"),
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
@@ -2225,7 +2331,7 @@ type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" 
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
-  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale, cardLimiter?: RateLimiter,
+  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale, initiallyPaused: boolean, cardLimiter?: RateLimiter,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2233,6 +2339,23 @@ function createRoleQueue(
   const stopIntents = new Map(pending.map(entry => [entry.jobId, entry]));
   const stopWork = new Set<Promise<void>>();
   const unissuedStops = new Set<string>();
+  let paused = initiallyPaused;
+  let releaseWait: (() => void) | undefined;
+  let resumeWait = initiallyPaused ? new Promise<void>(resolve => { releaseWait = resolve; }) : undefined;
+  let workerAbort: AbortController | undefined;
+  async function waitForAdmission() {
+    while (paused) {
+      signal.throwIfAborted();
+      const gate = resumeWait!;
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(new UserFacingError("STOPPED"));
+        signal.addEventListener("abort", abort, { once: true });
+        gate.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+        if (signal.aborted) abort();
+      });
+    }
+    signal.throwIfAborted();
+  }
   const now = () => new Date().toISOString();
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
@@ -2244,14 +2367,16 @@ function createRoleQueue(
     if (!group) return target.boundAt;
     return group.active ? hash([target.boundAt, group.generation]).slice(0, 32) : null;
   }
-  const allowed = (job: Job) => {
+  const ownsJob = (job: Job) => {
     if (signal.aborted || job.appId !== appId || job.agentId !== target.agentId || job.ownerOpenId !== target.ownerOpenId) return false;
     const data = store.get();
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
-  const working = (job: Job) => allowed(job) && !stopIntents.has(job.id) &&
+  const allowed = (job: Job) => !paused && ownsJob(job);
+  const ownsRunnableJob = (job: Job) => ownsJob(job) && !stopIntents.has(job.id) &&
     store.get().jobs.some(row => row.id === job.id && row.appId === job.appId && row.requestKey === job.requestKey &&
       row.boundAt === job.boundAt && row.ownerOpenId === job.ownerOpenId && !row.stoppedAt && !row.supersededBy);
+  const working = (job: Job) => !paused && ownsRunnableJob(job);
   const clock = { ...systemClock, now };
   const texts = () => messages(locale());
   const notices = createNotices(source, clock, () => !signal.aborted, texts);
@@ -2416,8 +2541,9 @@ function createRoleQueue(
     for (const id of changed) approvalLane.kick(id);
   };
 
-  async function step(job: Job): Promise<number> {
+  async function step(job: Job, workSignal: AbortSignal): Promise<number> {
     if (uncommittedMedia) await settleSavedMedia();
+    if (paused || signal.aborted) return 0;
     if (!allowed(job)) {
       const legacyResult = job.dispatch === "sent" ? "accepted" : job.sendStartedAt ? "uncertain" : undefined;
       await update(legacyResult ? { ...job, legacyResult } : { ...job, dispatch: "failed" });
@@ -2426,7 +2552,7 @@ function createRoleQueue(
     const time = now();
     let mediaReceiptChecked = false;
     if (job.media && job.dispatch === "sending" && job.sendStartedAt && job.after && job.requestKey) {
-      const receipt = await agent.submitted(job.agentId, job.after, job.requestKey, signal);
+      const receipt = await agent.submitted(job.agentId, job.after, job.requestKey, workSignal);
       if (!working(job)) return 0;
       if (receipt === "found") { await update(core.markSent(job)); return 0; }
       if (!job.interruptOf) {
@@ -2442,7 +2568,7 @@ function createRoleQueue(
       if (!mediaCurrent(job)) return fail(texts().mediaRejected);
       if (mediaExpired(media, time)) return fail(texts().mediaExpired);
       if (media.stage === "queued") {
-        const acquired = await acquireInbound(media, job.id, source, mediaFiles, clock, signal, () => mediaCurrent(job), async saved => {
+        const acquired = await acquireInbound(media, job.id, source, mediaFiles, clock, workSignal, () => mediaCurrent(job), async saved => {
           uncommittedMedia = { jobId: job.id, path: saved.path };
           try {
             if (mediaCurrent(job)) await update({ ...job, media: { ...media, stage: "saved", path: saved.path,
@@ -2463,7 +2589,7 @@ function createRoleQueue(
       }
       if (media.stage === "saved") {
         if (!uploadFile) return fail(texts().mediaRejected);
-        const uploaded = await uploadInbound(media, job.id, { uploadFile: input => uploadFile({ ...input, requestId: job.requestKey }) }, mediaFiles, clock, signal, () => mediaCurrent(job));
+        const uploaded = await uploadInbound(media, job.id, { uploadFile: input => uploadFile({ ...input, requestId: job.requestKey }) }, mediaFiles, clock, workSignal, () => mediaCurrent(job));
         if (uploaded.kind === "cancelled") return 0;
         if (uploaded.kind === "retry") {
           const count = (mediaAttempts.get(job.id) ?? 0) + 1; mediaAttempts.set(job.id, count);
@@ -2483,11 +2609,12 @@ function createRoleQueue(
       const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
         guard: "reply", beforePost: () => working(job),
       });
-      if (working(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
+      // Quiescing waits for the worker so a posted reply can record its receipt.
+      if (ownsRunnableJob(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
       return 0;
     }
     if (job.dispatch === "pending") {
-      const snapshot = await agent.snapshot(job.agentId, signal);
+      const snapshot = await agent.snapshot(job.agentId, workSignal);
       if (!allowed(job)) return 0;
       if (!snapshot || snapshot.archived) {
         await update(core.queueReply(core.markDispatchFailed(job), en.gone, time, "error"));
@@ -2501,7 +2628,7 @@ function createRoleQueue(
           return 0;
         }
       }
-      const cursor = await agent.tail(job.agentId, signal);
+      const cursor = await agent.tail(job.agentId, workSignal);
       if (allowed(job)) await update(core.markSending(job, cursor));
       return 0;
     }
@@ -2510,7 +2637,7 @@ function createRoleQueue(
     if (!cursor) throw new UserFacingError("STORE_CORRUPT");
     if (job.dispatch === "sending") {
       if (job.sendStartedAt && !mediaReceiptChecked) {
-        const receipt = await agent.submitted(job.agentId, cursor, key, signal);
+        const receipt = await agent.submitted(job.agentId, cursor, key, workSignal);
         if (receipt === "found") {
           await update(core.markSent(job));
           return 0;
@@ -2528,8 +2655,8 @@ function createRoleQueue(
           return 0;
         }
         if (!previous.after || !previous.requestKey || !agent.stopSnapshot || !agent.turnOf) return 1000;
-        const turn = await agent.turnOf(previous.agentId, previous.after, previous.requestKey, signal);
-        const live = await agent.stopSnapshot(previous.agentId, signal);
+        const turn = await agent.turnOf(previous.agentId, previous.after, previous.requestKey, workSignal);
+        const live = await agent.stopSnapshot(previous.agentId, workSignal);
         if (!working(previous) || !working(job) || !turn || !live?.busy || live.activeTurnId !== turn) return 1000;
       }
       const prepared = { ...job, sendStartedAt: time,
@@ -2541,7 +2668,7 @@ function createRoleQueue(
         if (!predecessor || !working(predecessor) || predecessor.reply !== null || predecessor.turnEnded !== undefined) return 0;
       }
       if (job.media && !mediaCurrent(job)) return 0;
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, signal,
+      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, workSignal,
         job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined, job.interruptOf ? "interrupt" : "queue");
       if (result === "accepted") await update(core.markSent(prepared));
       return result === "accepted" ? 0 : 1000;
@@ -2549,14 +2676,14 @@ function createRoleQueue(
     const poll = new AbortController();
     replyPoll = poll;
     let result: Awaited<ReturnType<RoleAgent["finalReply"]>>;
-    try { result = await agent.finalReply(job.agentId, cursor, key, 1000, AbortSignal.any([signal, poll.signal])); }
+    try { result = await agent.finalReply(job.agentId, cursor, key, 1000, AbortSignal.any([workSignal, poll.signal])); }
     catch (error) { if (poll.signal.aborted) return 0; throw error; }
     finally { if (replyPoll === poll) replyPoll = undefined; }
     if (poll.signal.aborted) return 0;
     if (!working(job)) return 0;
     if (result.kind === "pending") {
       if (store.get().approvals.some(row => row.agentId === job.agentId && ACTIVE_APPROVAL_STATES.has(row.state))) {
-        const requests = await agent.permissions(job.agentId, signal);
+        const requests = await agent.permissions(job.agentId, workSignal);
         if (allowed(job)) {
           await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
           if (!requests.length) { progress.delete(job.id); kickStatus(job.id); }
@@ -2567,7 +2694,7 @@ function createRoleQueue(
     if (result.kind === "attention" && result.reason === "permission") {
       progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true });
       kickStatus(job.id);
-      const requests = await agent.permissions(job.agentId, signal);
+      const requests = await agent.permissions(job.agentId, workSignal);
       if (!allowed(job)) return 0;
       const created: string[] = [];
       let fallback = false;
@@ -2607,15 +2734,15 @@ function createRoleQueue(
     return 0;
   }
 
-  async function run() {
-    while (!signal.aborted) {
+  async function run(workSignal: AbortSignal) {
+    while (!workSignal.aborted && !paused) {
       let job = nextJob();
       if (!job) return;
       let retry = 0;
       try {
         const [head, next] = resumableRoleJobs();
         if (!job.interruptOf && head && next && canInterrupt(head, next) && working(head) && working(next)) {
-          const snapshot = await agent.snapshot(head.agentId, signal);
+          const snapshot = await agent.snapshot(head.agentId, workSignal);
           if (snapshot?.busy && !snapshot.archived && working(head) && working(next)) {
             await store.update(draft => {
               const first = draft.jobs.find(row => row.id === head.id);
@@ -2625,31 +2752,46 @@ function createRoleQueue(
             job = nextJob() ?? job;
           }
         }
-        retry = await step(job); kickStatus(job.id);
+        retry = await step(job, workSignal); kickStatus(job.id);
         if (job.interruptOf) kickStatus(job.interruptOf);
       }
       catch (error) {
-        if (signal.aborted) return;
+        if (signal.aborted || workSignal.aborted) return;
         const code = error instanceof UserFacingError ? error.code : isConnectionError(error) ? "PASEO_UNAVAILABLE" : "INTERNAL";
         logDiagnostic(code, { operation: "role.job" });
         retry = 2000;
       }
-      if (retry && !signal.aborted) {
+      if (retry && !workSignal.aborted) {
         const pause = retryWait = new AbortController();
-        try { await wait(retry, AbortSignal.any([signal, pause.signal])); }
-        catch (error) { if (!signal.aborted && !pause.signal.aborted) throw error; }
+        try { await wait(retry, AbortSignal.any([workSignal, pause.signal])); }
+        catch (error) { if (!workSignal.aborted && !pause.signal.aborted) throw error; }
         finally { if (retryWait === pause) retryWait = undefined; }
       }
     }
   }
 
   function kick() {
-    if (signal.aborted) return;
+    if (signal.aborted || paused) return;
     if (worker) { retryWait?.abort(); return; }
-    worker = run().finally(() => {
+    workerAbort = new AbortController();
+    worker = run(AbortSignal.any([signal, workerAbort.signal])).finally(() => {
       worker = undefined;
-      if (!signal.aborted && nextJob()) kick();
+      workerAbort = undefined;
+      if (!signal.aborted && !paused && nextJob()) kick();
     });
+  }
+
+  async function admit(mutate: Parameters<StateStore["update"]>[0]) {
+    for (;;) {
+      await waitForAdmission();
+      let retry = false;
+      const result = await store.update(draft => {
+        if (paused) { retry = true; return; }
+        signal.throwIfAborted();
+        mutate(draft);
+      });
+      if (!retry) return result;
+    }
   }
 
   async function receive(message: NormalizedMessage) {
@@ -2666,7 +2808,7 @@ function createRoleQueue(
       const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
       if (!authorized(current) || !binding || !mediaCapabilities.approve(binding, appId, "receive_media")) return;
     }
-    await store.update(draft => {
+    await admit(draft => {
       if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
       const binding = draft.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
@@ -2704,7 +2846,7 @@ function createRoleQueue(
 
   async function stop(message: NormalizedMessage) {
     let accepted = false;
-    const acceptedState = await store.update(draft => {
+    const acceptedState = await admit(draft => {
       if (signal.aborted || !authorized(draft) || isStopEventExpired(message.createdAt, now()) ||
           hasStopRequest(draft.stopRequests ?? [], appId, message.messageId, now())) return;
       draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, message.messageId, now());
@@ -2868,8 +3010,8 @@ function createRoleQueue(
 
   async function membership(event: MembershipEvent) {
     const key = "membership:" + hash([event.eventId]);
-    await store.update(draft => {
-      if (signal.aborted || core.isSeen(draft.seen, key)) return;
+    await admit(draft => {
+      if (core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
       const sessions = draft.roleSessions ??= [];
       const session = sessions.find(entry => entry.chatId === event.chatId);
@@ -2894,21 +3036,41 @@ function createRoleQueue(
   }
 
   for (const job of store.get().jobs) if (allowed(job)) kickStatus(job.id);
-  approvalLane.resume();
+  if (!paused) approvalLane.resume();
   for (const entry of pending) recoverRoleStop(entry);
-  return { receive, membership, cardAction, kick, drain: async () => {
-    unsubscribeMedia();
-    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
-    await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
-    await worker;
-    await settleSavedMedia();
-    await Promise.allSettled(stopWork);
-    for (const jobId of unissuedStops) {
-      await clearPendingStop(sidecarRoot, jobId);
-      unissuedStops.delete(jobId);
-      stopIntents.delete(jobId);
-    }
-  } };
+  return { receive, membership, cardAction, kick,
+    async pause() {
+      if (!paused) {
+        paused = true;
+        resumeWait = new Promise<void>(resolve => { releaseWait = resolve; });
+      }
+      workerAbort?.abort();
+      await worker;
+      await store.drain();
+    },
+    resume() {
+      paused = false;
+      releaseWait?.();
+      releaseWait = undefined;
+      resumeWait = undefined;
+      for (const job of store.get().jobs) if (allowed(job)) kickStatus(job.id);
+      approvalLane.resume();
+      kick();
+    },
+    drain: async () => {
+      unsubscribeMedia();
+      if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+      await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
+      await worker;
+      await settleSavedMedia();
+      await Promise.allSettled(stopWork);
+      for (const jobId of unissuedStops) {
+        await clearPendingStop(sidecarRoot, jobId);
+        unissuedStops.delete(jobId);
+        stopIntents.delete(jobId);
+      }
+    },
+  };
 }
 
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent; uploadFile?: Port["uploadFile"] };
@@ -2940,6 +3102,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let cleanupFailure: unknown;
   let cleanupFailed = false;
   let fenced = false;
+  let stateLoaded = false;
+  let quiescing = false;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2967,57 +3131,68 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
   function signalStopped() { return !generation || generation.signal.aborted || state === "stopped"; }
 
-  async function open(signal: AbortSignal) {
+  async function open(signal: AbortSignal, mayStart: () => boolean) {
+    let started = false;
+    const current = () => !signal.aborted && (started || mayStart());
+    const checkCurrent = () => {
+      if (!current()) throw new UserFacingError("STOPPED");
+    };
     let failure: ErrorCode = "INTERNAL";
     try {
       await storage.state.load();
+      stateLoaded = true;
+      checkCurrent();
       const cfg = storage.state.get().verifiedFeishuIdentity;
-      verified = !!role.target && cfg?.appId === appId && cfg.openId === role.target.ownerOpenId;
+      verified = cfg?.appId === appId && (!role.target || cfg.openId === role.target.ownerOpenId);
       const credentials = await storage.secrets.read();
-      signal.throwIfAborted();
+      checkCurrent();
       if (!credentials) { state = "not_configured"; return; }
       failure = "FEISHU_AUTH";
       if (credentials.appId !== appId) throw new UserFacingError(failure);
       validateAppId(appId);
       failure = "FEISHU_UNAVAILABLE";
       const adapter = await (deps.feishuForApp?.(appId) ?? loadLark().then(lark => createFeishuDeps(lark)));
+      checkCurrent();
       try {
         await probe(credentials, adapter, systemClock, signal);
       } catch (error) {
+        checkCurrent();
         if (!(error instanceof UserFacingError) || error.code !== "FEISHU_UNAVAILABLE") throw error;
         await wait(1000, signal);
+        checkCurrent();
         await probe(credentials, adapter, systemClock, signal);
       }
-      signal.throwIfAborted();
+      checkCurrent();
       release = await deps.claimApplication(appId);
-      signal.throwIfAborted();
+      checkCurrent();
       failure = "PASEO_UNAVAILABLE";
       if (deps.connectRole) host = await deps.connectRole(deps.home, { clientId, signal });
       else {
         const connection = await connectLocalDaemon(deps.home, { clientId, signal });
         host = { ...connection, agent: createAgentPort(connection) };
       }
-      signal.throwIfAborted();
+      checkCurrent();
       const target = verified ? role.target : null;
       if (target) {
         if (!host.agent || !await host.agent.receiptsSupported()) throw new UserFacingError("PASEO_UNAVAILABLE");
+        checkCurrent();
         const snapshot = await host.agent.snapshot(target.agentId, signal);
+        checkCurrent();
         if (!snapshot || snapshot.archived) throw new UserFacingError("AGENT_GONE");
       }
-      signal.throwIfAborted();
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
       if (target && host.agent) {
         const capabilities = await (deps.mediaCapabilitiesForApp?.(appId) ?? Promise.resolve(createMediaCapabilities(storage.sidecarRoot)));
         await capabilities.load();
         const pending = await loadPendingStops(storage.sidecarRoot);
-        signal.throwIfAborted();
+        checkCurrent();
         mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
-          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), deps.cardLimiter);
+          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter);
       }
       await channel.start(async message => {
-        if (signal.aborted || state !== "ready") return;
+        if (!current() || state !== "ready") return;
         if (queue) return queue.receive(message);
         if (!verified &&
             message.chatType === "p2p" && message.senderType === "user" && !message.media && message.text.trim()) {
@@ -3027,20 +3202,27 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           try { await verify; } finally { verificationWork.delete(verify); }
         }
       }, queue?.membership, next => {
-        if (signal.aborted) return;
+        if (!current()) return;
         state = next;
         if (next === "ready") queue?.kick();
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
-      }, queue?.cardAction, appId);
+      }, queue?.cardAction, appId, undefined, undefined, current);
+      checkCurrent();
+      started = true;
     } catch (error) {
       if (signal.aborted) return;
-      state = "failed";
-      code = error instanceof UserFacingError ? error.code : failure;
+      const retired = !current();
       generation?.abort();
+      state = "failed";
+      code = retired ? null : error instanceof UserFacingError ? error.code : failure;
       try { await close(); } catch (cleanupError) {
         cleanupFailed = true;
         cleanupFailure = cleanupError;
         throw cleanupError;
+      }
+      if (retired) {
+        state = "stopped";
+        connecting = undefined;
       }
     }
   }
@@ -3070,20 +3252,21 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     release = undefined;
   }
 
-  function start(): Promise<void> {
-    if (stopping) return stopping.then(start);
+  function start(mayStart: () => boolean = () => true): Promise<void> {
+    if (!mayStart()) return Promise.resolve();
+    if (stopping) return stopping.then(() => start(mayStart));
     if (cleanupFailed) return Promise.reject(cleanupFailure);
     if (fenced) {
       storage.state.reopen();
       fenced = false;
     }
     if (connecting && state !== "failed" && state !== "not_configured") return connecting;
-    if (connecting) return stop().then(start);
+    if (connecting) return stop().then(() => start(mayStart));
     state = "connecting";
     code = null;
     generationNumber++;
     generation = new AbortController();
-    return connecting = open(generation.signal);
+    return connecting = open(generation.signal, mayStart);
   }
 
   function stop() {
@@ -3093,6 +3276,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     // cancellation of the other resources. close() observes and retries it.
     void Promise.allSettled([channel?.stop()]);
     stopping = (async () => {
+      // Startup rejection must not suppress retrying its failed cleanup.
       await Promise.allSettled([connecting]);
       await close();
       connecting = undefined;
@@ -3127,11 +3311,64 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     start, stop,
+    async inFlightTasks() {
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      return roleInFlightTasks(storage.state.get(), appId);
+    },
+    async validateEnable() {
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      if ((await loadPendingStops(storage.sidecarRoot)).length) throw new Error("Role stop requires reconciliation");
+      const identity = storage.state.get().verifiedFeishuIdentity;
+      const credentials = await storage.secrets.read();
+      if (!role.target || !identity?.verifiedAt || identity.appId !== appId || identity.openId !== role.target.ownerOpenId || credentials?.appId !== appId) throw new Error("Role identity or credentials unavailable");
+    },
+    async withQuiesced<T>(work: () => Promise<T>) {
+      quiescing = true;
+      try {
+        await queue?.pause();
+        return await work();
+      } finally {
+        quiescing = false;
+        if (!(await loadPendingStops(storage.root)).length) queue?.resume();
+      }
+    },
+    async stopInFlight(tasks: string[]) {
+      const pending = await loadPendingStops(storage.root);
+      for (const entry of pending) {
+        const job = storage.state.get().jobs.find(item => item.id === entry.jobId);
+        if (job?.stoppedAt) await clearPendingStop(storage.root, entry.jobId);
+        else if (!tasks.includes(entry.jobId)) throw new Error("Role stop intent requires reconciliation");
+      }
+      if (!tasks.length) return;
+      if (!role.target) throw new Error("Role stop unavailable");
+      const current = generation?.signal.aborted ? undefined : generation;
+      const temporary = current ? undefined : new AbortController();
+      let recoveryHost: RoleHost | undefined;
+      try {
+        if (temporary) {
+          if (deps.connectRole) recoveryHost = await deps.connectRole(deps.home, { clientId, signal: temporary.signal });
+          else {
+            const connection = await connectLocalDaemon(deps.home, { clientId, signal: temporary.signal });
+            recoveryHost = { ...connection, agent: createAgentPort(connection) };
+          }
+        }
+        const agent = (recoveryHost ?? host)?.agent;
+        if (!agent?.stopSnapshot || !agent.turnOf || !agent.cancelAgent) throw new Error("Role stop unavailable");
+        const activeSignal = current?.signal ?? temporary!.signal;
+        await stopRoleTasks({ root: storage.root, appId, target: role.target, store: storage.state,
+          agent: { stopSnapshot: agent.stopSnapshot.bind(agent), turnOf: agent.turnOf.bind(agent), cancelAgent: agent.cancelAgent.bind(agent),
+            ...(agent.turnOrigin ? { turnOrigin: agent.turnOrigin.bind(agent) } : {}) },
+          tasks, stillCurrent: () => !activeSignal.aborted && (temporary !== undefined || generation === current), signal: activeSignal });
+      } finally {
+        if (recoveryHost) await recoveryHost.close();
+        temporary?.abort();
+      }
+    },
     async dispose() {
       await stop();
-      const finish = async () => { await stopping; await storage.close(); await storage.drain(); };
-      if (stopping) void finish().catch(() => logDiagnostic("INTERNAL", { operation: "role.dispose.late" }));
-      else await finish();
+      await stopping;
+      await storage.close();
+      await storage.drain();
     },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),
@@ -3140,6 +3377,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
 interface Dependencies {
+  managementAvailable?: () => boolean;
+  managementService?: () => ManagementService | undefined;
+  setupRegisterApp?: RegisterApp;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
   claimApplication?: (appId: string) => Promise<() => Promise<void>>;
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;

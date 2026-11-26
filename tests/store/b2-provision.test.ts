@@ -1,4 +1,4 @@
-﻿import { test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 
 const api = await import("../../server/bots/provision.ts").catch(() => ({})) as Record<string, any>;
-const input = { id: "op1", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form1", name: "Bot", description: "desc", profileId: "p", profileFingerprint: "fp", cwd: "/work" };
+const input = { id: "op1", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form1", name: "Bot", description: "desc", provider:"codex", model:"model", cwd: "/work" };
 
 test("B2-01 persisted acceptance deduplicates concurrent delivery and rejects unrelated work", async () => {
   assert.equal(typeof api.acceptProvision, "function");

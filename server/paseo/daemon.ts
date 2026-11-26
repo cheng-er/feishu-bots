@@ -5,6 +5,7 @@ import { createHostClient } from "@getpaseo/client/node";
 import { UserFacingError } from "../core/errors.ts";
 import type { HostUploadResult, PermissionReply } from "../core/types.ts";
 import { within } from "./deadline.ts";
+import { randomUUID } from "node:crypto";
 
 function localTarget(listen: string) {
   const path = listen.replace(/^(pipe|unix):\/\//, "");
@@ -71,4 +72,18 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
   } catch {
     try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }
   }
+}
+
+// Read each provider's models from the daemon; never derive options from profiles.
+export async function readWizardCatalog(home: string, opts?: { signal?: AbortSignal; connect?: typeof connectLocalDaemon }) {
+  const conn = await (opts?.connect ?? connectLocalDaemon)(home, { signal: opts?.signal, clientId: "feishu-bots-setup:" + randomUUID() });
+  try {
+    const snapshot = await within(conn.api.providers.waitForReady({ timeoutMs: 30_000 }), 30_000, opts?.signal);
+    const providers = snapshot.entries.filter(entry => entry.enabled && ["ready", "available"].includes(String(entry.status)));
+    return await Promise.all(providers.map(async entry => {
+      const models = await within(conn.api.providers.listModels(entry.provider), 8_000, opts?.signal);
+      if (models.error) throw new Error("Provider models unavailable");
+      return { ...entry, modes: entry.modes ?? [], models: models.models };
+    }));
+  } finally { await conn.close(); }
 }

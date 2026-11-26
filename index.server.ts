@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { preferences } from "./shared/settings.ts";
-import { registerAgents, registerCredentials, registerF6, registerPairing, registerStatus } from "./server/rpc/register.ts";
+import { registerAgents, registerBotStatus, registerCredentials, registerF6, registerPairing, registerStatus } from "./server/rpc/register.ts";
 
 import { dirname } from "node:path";
 import { createRuntime } from "./server/runtime.ts";
@@ -31,6 +31,7 @@ export default function contribute(server: PluginServerContext) {
     root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)),
     // 11-25 user decision: status cards show status only; the reply body is posted once as its own message.
     streaming: false, approvals: true, mediaCapabilities, cardBudget: budget, eventConsumers: [cardConsumer],
+    managementAvailable: () => bots.managementAvailable(),
   }, createRuntime);
   runtime = bots.legacy;
   const unregisterAgents = registerAgents(server);
@@ -38,6 +39,13 @@ export default function contribute(server: PluginServerContext) {
   const unregisterPairing = registerPairing(server, runtime.pairing);
   const unregisterCredentials = registerCredentials(server, runtime.credentials);
   const unregisterF6 = registerF6(server, runtime.f6);
+  const unregisterBotStatus = registerBotStatus(server, {
+    list: async () => (await bots.management()).listLocal(),
+    disable: async (appId, generation, taskGeneration) => {
+      if (!taskGeneration) throw new Error("Task confirmation is required");
+      await (await bots.management()).disableLocal(appId, generation, taskGeneration);
+    },
+  });
   const f7 = createF7AgentTool(root, runtime.readF7Session, runtime.locale, budget);
   const transfer = createTransferTool({ root, ...runtime.transfer });
   const g6 = createNoticeAgentTool(runtime.notices, runtime.locale);
@@ -79,6 +87,7 @@ export default function contribute(server: PluginServerContext) {
     unregisterPairing();
     unregisterCredentials();
     unregisterF6();
+    unregisterBotStatus();
     return Promise.all([stoppingMedia, bots.dispose()]).then(() => {});
   };
 }

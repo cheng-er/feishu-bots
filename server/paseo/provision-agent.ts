@@ -1,13 +1,4 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
-
-const jsonRecord = z.record(z.string(), z.json());
-const profileSchema = z.object({
-  id: z.string().optional(), name: z.string().optional(), icon: z.string().optional(), color: z.string().optional(), notes: z.string().optional(),
-  provider: z.string().min(1).refine(value => !value.includes("/")), model: z.string().min(1).optional(),
-  modeId: z.string().min(1).optional(), thinkingOptionId: z.string().min(1).optional(),
-  options: jsonRecord.optional(), featureValues: jsonRecord.optional(),
-}).strict();
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value !== null && typeof value === "object") {
@@ -16,18 +7,12 @@ function canonical(value: unknown): string {
   }
   return JSON.stringify(value);
 }
-export function profileFingerprint(input: unknown): string {
-  return createHash("sha256").update(canonical(profileSchema.parse(input))).digest("hex");
-}
 export function directoryFingerprint(input: unknown): string {
   return createHash("sha256").update(canonical(BotDirsConfigSchema.parse(input))).digest("hex");
 }
-export function mapProfile(input: unknown) {
-  const p = profileSchema.parse(input);
-  const options = p.options || p.featureValues ? { ...p.featureValues, ...p.options } : undefined;
-  return { provider: p.model ? `${p.provider}/${p.model}` : p.provider,
-    ...(p.modeId ? { modeId: p.modeId } : {}), ...(p.thinkingOptionId ? { thinkingOptionId: p.thinkingOptionId } : {}),
-    ...(options ? { options } : {}) };
+export function selectionAgentConfig(input: Pick<BotSetupOperation, "provider" | "model" | "modeId" | "thinkingOptionId">) {
+  return { provider: `${input.provider}/${input.model}`,
+    ...(input.modeId ? { modeId: input.modeId } : {}), ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}) };
 }
 
 import { randomUUID } from "node:crypto";
@@ -36,7 +21,7 @@ import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operati
 import type { AgentOwnership } from "../store/bot-catalog.ts";
 import { createAutoDirectory, planAutoDirectory, validatePresetDirectory } from "../store/provision-directory.ts";
 
-type AgentConfig = ReturnType<typeof mapProfile>;
+type AgentConfig = ReturnType<typeof selectionAgentConfig>;
 export type AgentReadback = { id: string; cwd: string; config: AgentConfig; background: boolean; archived: boolean;
   operationId: string; appId: string; ownerOpenId: string };
 export interface ProvisionAgentHost {
@@ -50,11 +35,10 @@ export interface ProvisionAgentInput {
   host: ProvisionAgentHost;
   // This is a trusted result of M3c, not a card payload or the registerApp candidate.
   verified: { operationId: string; appId: string; ownerOpenId: string };
-  profile: { id: string; config: unknown };
   directories: unknown;
   newId?: () => string;
 }
-export type ProvisionAgentResult = { kind: "ready"; target: { agentId: string; cwd: string; ownerOpenId: string; profileId: string } } |
+export type ProvisionAgentResult = { kind: "ready"; target: { agentId: string; cwd: string; ownerOpenId: string } } |
   { kind: "needs_reconciliation" };
 const running = new WeakMap<BotOperationsStore, Set<string>>();
 export async function provisionAgent(input: ProvisionAgentInput): Promise<ProvisionAgentResult> {
@@ -66,7 +50,7 @@ export async function provisionAgent(input: ProvisionAgentInput): Promise<Provis
   try { return await provisionOnce(input); } finally { active.delete(id); }
 }
 async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgentResult> {
-  const { operations, ownership, host, verified, profile } = input;
+  const { operations, ownership, host, verified } = input;
   let op = operations.get().operations[verified.operationId];
   if (!op || op.appId !== verified.appId || !verified.ownerOpenId ||
       !["verifying_owner", "creating_agent", "needs_reconciliation"].includes(op.phase) ||
@@ -80,8 +64,7 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
   try {
     if (!directoryKey) throw new Error("Ambiguous legacy directory: missing directory key");
     if (op.plannedAgentId && (!op.agentIdempotencyKey || op.agentOwnerOpenId !== verified.ownerOpenId)) throw new Error("Incomplete reservation");
-    if (op.profileId !== profile.id || op.profileFingerprint !== profileFingerprint(profile.config)) throw new Error("Profile changed");
-    config = mapProfile(profile.config);
+    config = selectionAgentConfig(op);
     const dirs = BotDirsConfigSchema.parse(input.directories);
     if (!op.directoryFingerprint || op.directoryFingerprint !== directoryFingerprint(dirs)) throw new Error("Directory configuration changed");
     const preset = directoryKey === AUTO_DIRECTORY_KEY ? undefined : dirs.directories.find(entry => entry.key === directoryKey);
@@ -128,7 +111,7 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
       if (!current || current.plannedAgentId !== op.plannedAgentId || current.appId !== verified.appId || current.agentOwnerOpenId !== verified.ownerOpenId) throw new Error("Reservation changed");
       current.phase = "creating_agent"; delete current.errorCode;
     });
-    return { kind: "ready", target: { agentId: op.plannedAgentId, cwd: op.cwd, ownerOpenId: verified.ownerOpenId, profileId: op.profileId } };
+    return { kind: "ready", target: { agentId: op.plannedAgentId, cwd: op.cwd, ownerOpenId: verified.ownerOpenId } };
   }
   await ownership.updateOperations(draft => {
     const current = draft.operations[op.id];

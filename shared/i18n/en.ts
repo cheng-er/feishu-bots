@@ -1,12 +1,15 @@
 export const en = { title: "Feishu Bots", status: "Not connected",
+  b6Provider: "Provider", b6Model: "Model", b6Thinking: "Thinking effort", b6Mode: "Permission mode", b6Next: "Next", b6Back: "Back", b6Create: "Create",
+  b6Checking: "Checking the selection.", b6Invalid: "This selection is no longer available. Please choose again.", b6Restart: "Choose again",
   // M3 新建机器人
-  m3Title: "Create a bot", m3Role: "Role name", m3Profile: "Model profile", m3Directory: "Working directory",
+  m3Title: "Create a bot", m3Role: "Role name", m3Directory: "Working directory",
   m3Auto: "Create automatically", m3Submit: "Submit", m3ConfirmTitle: "Confirm creation",
   m3ConfirmBody: "Open the link to confirm creation in Feishu.", m3Expires: "Link validity (seconds)",
   m3Confirm: "Confirm creation", m3Cancel: "Cancel", m3Created: "Created", m3CreatedBody: "The bot has been created.",
   m3Failed: "Creation needs attention", m3FailedBody: "Check the operation status before trying again.",
-  m3ConfirmationClosed: "Confirmation closed; creation result requires reconciliation.",
-  m3ApplicationCreated: "Application Created", m3IdentityPending: "Application created; awaiting identity verification.",
+  m3SetupUnavailable: "Providers, models, or working directories are unavailable. Check the host configuration and try again.",
+  m3Submitted: "Request received. Preparing the confirmation link.", m3ConfirmationClosed: "Confirmation closed; creation result requires reconciliation.",
+  m3ApplicationCreated: "Application Created", m3CreatorBound: "Application created; creator recorded as owner.",
   inbound: "Untrusted text from a Feishu user:",
   unavailable: "Agent unavailable.", replyFailed: "Failed to fetch reply. Check Paseo.",
   interrupted: "Turn interrupted without a reply.",
@@ -229,8 +232,8 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   groupStatusNever: "None",
   groupStatusSampledAt: "Sampled at: {{value}}",
   // M4 管理
-  botStatusTitle: "Bot status", botStatusEmpty: "No bots", botOnline: "Online", botDisabled: "Disabled", botError: "Error", botRepair: "Needs review", botDisable: "Disable", botRefresh: "Refresh", botDisableQuestion: "Disable {{name}}?", botDisableImpact: "Active work may be interrupted. The bot connection will be stopped.",
+  botStatusTitle: "Bot status", botStatusEmpty: "No bots", botOnline: "Online", botDisabled: "Disabled", botError: "Error", botRepair: "Needs review", botDisable: "Disable", botRefresh: "Refresh", botDisableQuestion: "Disable {{name}}?", botDisableImpact: "The bot connection will be stopped.", botDisableTasks: "There are {{count}} tasks in progress; disabling will stop them first.",
 } as const;
 
 // M4 管理
-export const managementEn = { title: "My bots", empty: "No bots", online: "Online", disabled: "Disabled", error: "Error", repair: "Needs review", disable: "Disable", enable: "Enable", delete: "Delete local record", previous: "Previous", next: "Next", confirm: "Confirm", cancel: "Cancel", confirmation: "Confirm action", disableImpact: "Active work may be interrupted.", deleteImpact: "Only the local record and credentials are removed; the remote app, workspace and agent remain." } as const;
+export const managementEn = { title: "My bots", empty: "No bots", online: "Online", disabled: "Disabled", error: "Error", repair: "Needs review", disable: "Disable", enable: "Enable", delete: "Delete local record", previous: "Previous", next: "Next", confirm: "Confirm", cancel: "Cancel", confirmation: "Confirm action", disableImpact: "Active work may be interrupted.", deleteImpact: "Only the local record and credentials are removed; the remote app, workspace and agent remain.", tasksImpact: "There are {{count}} tasks in progress; disabling will stop them first.", loading: "Loading bots…", unavailable: "Action unavailable. Refresh and try again.", done: "Done", doneRefresh: "Done. Reopen the list to refresh.", enabled: "Enabled", enabledRefresh: "Enabled. Reopen the list to refresh.", confirmNewCard: "Confirm in the new card" } as const;

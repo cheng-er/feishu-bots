@@ -68,7 +68,8 @@ async function renameWithRetry(temporary: string, destination: string, fence?: S
     beforePublish?.();
     fence?.beforeRename(temporary);
     try {
-      // Guarded writes publish in the same turn as the authorization check.
+      // Guarded writes commit in the same turn as authorization. An async
+      // rename could publish after the caller that authorized it is retired.
       if (beforePublish) renameSync(temporary, destination);
       else await rename(temporary, destination);
       return;

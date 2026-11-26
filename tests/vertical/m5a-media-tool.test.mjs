@@ -26,7 +26,7 @@ test("M5a-21b plugin hook exposes approved media for a background role", async t
   Reflect.set(globalThis, key, fake);
   const modules = {
     "./server/bots/coordinator.ts": 'export const createBotCoordinator=()=>globalThis[Symbol.for("m5a.test.hook")].bots',
-    "./server/rpc/register.ts": 'export const registerAgents=()=>()=>{}, registerCredentials=()=>()=>{}, registerF6=()=>()=>{}, registerPairing=()=>()=>{}, registerStatus=()=>()=>{}',
+    "./server/rpc/register.ts": 'export const registerAgents=()=>()=>{}, registerBotStatus=()=>()=>{}, registerCredentials=()=>()=>{}, registerF6=()=>()=>{}, registerPairing=()=>()=>{}, registerStatus=()=>()=>{}',
     "./server/f7/agent-tool.ts": 'export const createF7AgentTool=()=>({approved:()=>false,stop(){}})',
     "./server/transfer/tool.ts": 'export const createTransferTool=()=>({current:()=>undefined,stop(){}})',
     "./server/notices/tool.ts": 'export const createNoticeAgentTool=()=>({approved:()=>false})',

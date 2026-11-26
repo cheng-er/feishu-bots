@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -57,7 +57,7 @@ async function fixture(t, verify = async () => {}) {
   }, createRuntime);
   t.after(() => coordinator.dispose());
   await coordinator.start();
-  return { coordinator, feishu, host };
+  return { coordinator, feishu, host, root };
 }
 
 test("M2a-01 one app reconnects and stops independently; bad credentials await repair", async t => {
@@ -199,4 +199,31 @@ test("M5a-R1-03 isolated fixture starts while another process holds its fake app
   const [data] = await once(child.stdout, "data"); assert.match(String(data), /READY/);
   const { host } = await fixture(t);
   assert.equal(host.size, 2);
+});
+
+test('C4-16 尚未完成身份核对的连接显示待核对', async t => {
+  const {coordinator} = await fixture(t);
+  assert.equal(coordinator.status(tId).mode, 'verification');
+  const rows = await (await coordinator.management()).listLocal();
+  assert.equal(rows.find(row => row.appId === tId).status, 'repair');
+});
+
+test('C4-20 cleanup 有界返回但挂起连接期间保留根租约', async t => {
+  const {coordinator, feishu, root} = await fixture(t);
+  const closing = Promise.withResolvers(); feishu.get(tId).closeResult = closing.promise;
+  try {
+    const started = performance.now();
+    const result = await Promise.race([coordinator.dispose().then(() => 'done'), setTimeout(2500).then(() => 'timeout')]);
+    assert.equal(result, 'done', 'cleanup must not wait indefinitely');
+    assert.ok(performance.now() - started < 1900, 'cleanup must return within its host budget');
+    const {claimBotLease} = await coordinatorModule();
+    const canonical = await realpath(root);
+    const key = 'root:' + (process.platform === 'win32' ? canonical.toLowerCase() : canonical);
+    await assert.rejects(claimBotLease(key));
+    closing.resolve();
+    let release;
+    for (let i=0;i<100;i++) { try { release=await claimBotLease(key); break; } catch { await setTimeout(20); } }
+    assert.ok(release, 'root lease released after the retiring socket closed');
+    await release();
+  } finally { closing.resolve(); }
 });

@@ -12,18 +12,27 @@ async function fixture(t: TestContext, count = 1) {
   const root = await mkdtemp(join(tmpdir(), "c1-"));
   const catalog = new BotCatalogStore({ root }); const legacy = new StateStore({ root }); const operations = new BotOperationsStore({ root });
   await catalog.load(); await legacy.load(); await operations.load();
-  await catalog.update(d => { for (let i = 0; i < count; i++) { const appId = `cli_${i}`; d.apps[appId] = { appId, name: `bot${i}`, description: "", origin: "import", enabled: true, managedBy: { appId: "cli_manager", openId: "owner" }, target: { agentId: `agent${i}`, cwd: `/work/${i}`, profileId: "p", ownerOpenId: "owner", boundAt: `gen${i}` } }; } });
+  await catalog.update(d => { for (let i = 0; i < count; i++) { const appId = `cli_${i}`; d.apps[appId] = { appId, name: `bot${i}`, description: "", origin: "import", enabled: true, managedBy: { appId: "cli_manager", openId: "owner" }, target: { agentId: `agent${i}`, cwd: `/work/${i}`, ownerOpenId: "owner", boundAt: `gen${i}` } }; } });
   const ownership = new AgentOwnership({ catalog, legacy, operations });
   const runtime = { authorize: async (c: typeof ctx) => c.ownerOpenId === "owner" && c.managerAppId === "cli_manager" && c.privateChat,
-    status: async () => "online" as const, profileName: async () => "Pro", hasInFlight: async () => false,
-    validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {},
-    withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn() };
+    status: async () => "online" as const, modelName: async (_agentId: string) => "Pro", hasInFlight: async () => false,
+    validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {}, forget: async () => {},
+    withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn(),
+    inFlightTasks: async (_appId: string): Promise<string[]> => [], stopInFlight: async (_appId: string, _tasks: string[]) => {} };
+  runtime.inFlightTasks = async appId => await runtime.hasInFlight(appId) ? ['legacy-fixture'] : [];
   t.after(async () => { await catalog.close(); await legacy.close(); await operations.close(); await rm(root, { recursive: true, force: true }); });
   const module = await import("../../server/bots/management.ts");
   const service = new module.ManagementService({ root, catalog, ownership, runtime });
   await service.load();
   return { root, catalog, legacy, operations, ownership, runtime, service };
 }
+
+test("B6-14 management list looks up the bound agent model by agent ID", async t => {
+  const f = await fixture(t); const seen: unknown[] = [];
+  f.runtime.modelName = async (agentId: string) => { seen.push(agentId); return "codex/model"; };
+  const result = await f.service.list(ctx);
+  assert.deepEqual(seen, ["agent0"]); assert.equal(result.rows[0]!.model, "codex/model");
+});
 
 test("C1-04 列表仅展示认证主人所属机器人并限制旧页与越权访问", async t => {
   const { service, catalog } = await fixture(t, 7);
@@ -127,7 +136,7 @@ test("C1-10 改名只改本地，换绑在途和已占用目标被拒绝", async
   assert.equal(f.catalog.get().apps.cli_0!.target!.agentId, "agent0");
   await assert.rejects(f.service.rename(ctx, "cli_0", generation, "stale"));
   generation = (await f.service.list(ctx)).rows[0]!.generation;
-  const target = { agentId: "agent1", cwd: "/new", profileId: "p", ownerOpenId: "owner" };
+  const target = { agentId: "agent1", cwd: "/new", ownerOpenId: "owner" };
   f.runtime.hasInFlight = async () => true;
   await assert.rejects(f.service.rebind(ctx, "cli_0", generation, target), /in.flight/i);
   f.runtime.hasInFlight = async () => false;
@@ -139,7 +148,7 @@ test("C1-11 合法换绑经占用协调器并更新绑定代次", async t => {
   const f = await fixture(t); assert.equal(typeof f.service.rebind, "function");
   const old = f.catalog.get().apps.cli_0!.target!.boundAt;
   const generation = (await f.service.list(ctx)).rows[0]!.generation;
-  await f.service.rebind(ctx, "cli_0", generation, { agentId: "free", cwd: "/new", profileId: "p", ownerOpenId: "owner" });
+  await f.service.rebind(ctx, "cli_0", generation, { agentId: "free", cwd: "/new", ownerOpenId: "owner" });
   const target = f.catalog.get().apps.cli_0!.target!;
   assert.equal(target.agentId, "free"); assert.notEqual(target.boundAt, old);
   await assert.rejects(f.ownership.assignRole("cli_0", { ...target, agentId: "free" }, { ...f.catalog.get().apps.cli_0!, name: "outdated" }));
@@ -311,4 +320,96 @@ test("C1-返工1-R4 容量全被有效确认占用时明确拒绝，不丢失操
     assert.equal(JSON.parse(await readFile(path, "utf8")).operations.length, 10000);
     await resumed.bindConfirmation(ctx, journal.operations[0].token, "still-valid");
   } finally { await resumed.close(); }
+});
+
+test("C4-03 确认显示准确数量并先停止任务；失败时保持连接及启用状态", async t => {
+  const f = await fixture(t);
+  const calls: string[] = [];
+  Object.assign(f.runtime, { inFlightTasks: async () => ['j1', 'j2'], stopInFlight: async () => { calls.push('tasks'); throw new Error('cancel uncertain'); } });
+  f.runtime.stop = async () => { calls.push('disconnect'); };
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const op = await f.service.prepare(ctx, 'disable', 'cli_0', generation);
+  assert.equal(op.inFlightCount, 2);
+  await f.service.bindConfirmation(ctx, op.token, 'confirm-card');
+  await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirm-card' }, op.token), /cancel uncertain/);
+  assert.deepEqual(calls, ['tasks']);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
+});
+
+test("C4-04 确认后出现新任务则旧确认永久失效，不断连", async t => {
+  const f = await fixture(t); let tasks = ['old']; let stopped = false;
+  f.runtime.inFlightTasks = async () => tasks;
+  f.runtime.stopInFlight = async () => { stopped = true; };
+  const op = await f.service.prepare(ctx, 'disable', 'cli_0', (await f.service.list(ctx)).rows[0]!.generation);
+  await f.service.bindConfirmation(ctx, op.token, 'confirmation');
+  tasks = ['old', 'new'];
+  await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirmation' }, op.token), /new confirmation/);
+  tasks = ['old'];
+  await assert.rejects(f.service.confirm({ ...ctx, messageId:'confirmation' }, op.token), /cancelled/);
+  assert.equal(stopped, false); assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
+});
+
+test("C4-05 本机列表和停用同一目录并核对代次和任务快照", async t => {
+  const f = await fixture(t, 2); const calls: string[] = [];
+  f.runtime.inFlightTasks = async id => id === 'cli_0' ? ['j1', 'j2'] : [];
+  f.runtime.stopInFlight = async (id, jobs) => { calls.push(`tasks:${id}:${jobs.length}`); };
+  f.runtime.stop = async id => { calls.push(`stop:${id}`); };
+  const rows = await f.service.listLocal();
+  const row = rows.find(x => x.appId === 'cli_0')!;
+  assert.equal(row.inFlightCount, 2);
+  await assert.rejects(f.service.disableLocal('cli_0', 'stale', row.inFlightGeneration));
+  await f.service.disableLocal('cli_0', row.generation, row.inFlightGeneration);
+  assert.deepEqual(calls, ['tasks:cli_0:2', 'stop:cli_0']);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+  assert.equal(f.catalog.get().apps.cli_1!.enabled, true);
+});
+
+test('C4-11 本机停用断连中断后重启恢复，不恢复旧代次', async t => {
+  const f = await fixture(t); const row = (await f.service.listLocal())[0]!; let attempts = 0;
+  f.runtime.stop = async () => { if (++attempts === 1) throw new Error('connection close interrupted'); };
+  await assert.rejects(f.service.disableLocal('cli_0', row.generation, row.inFlightGeneration), /interrupted/);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+  await f.service.close();
+  const {ManagementService} = await import('../../server/bots/management.ts');
+  const service = new ManagementService({root:f.root,catalog:f.catalog,ownership:f.ownership,runtime:f.runtime});
+  try { await service.load(); await service.recover(); assert.equal(attempts, 2);
+    await assert.rejects(service.disableLocal('cli_0', row.generation, row.inFlightGeneration));
+  } finally { await service.close(); }
+});
+
+test('C4-18 删除目录后终态写入中断可重试完成清理', async t => {
+  const f=await fixture(t); let attempts=0;
+  f.runtime.forget=async()=>{if(++attempts===1)throw new Error('forget interrupted');};
+  const generation=(await f.service.list(ctx)).rows[0]!.generation;
+  const op=await f.service.prepare(ctx,'delete','cli_0',generation); await f.service.bindConfirmation(ctx,op.token,'confirmation');
+  await assert.rejects(f.service.confirm({...ctx,messageId:'confirmation'},op.token),/interrupted/);
+  assert.equal(f.catalog.get().apps.cli_0,undefined);
+  await f.service.confirm({...ctx,messageId:'confirmation'},op.token);
+  assert.equal(attempts,2);
+});
+
+test('C4-19 关闭后迟到的任务清单不能创建新的确认', async t => {
+  const f = await fixture(t); const entered=Promise.withResolvers<void>(), gate=Promise.withResolvers<void>();
+  f.runtime.inFlightTasks=async()=>{entered.resolve();await gate.promise;return [];};
+  const generation=(await f.service.list(ctx)).rows[0]!.generation;
+  const preparing=f.service.prepare(ctx,'disable','cli_0',generation);
+  await entered.promise; const closing=f.service.close(); gate.resolve();
+  await assert.rejects(preparing,/closed|stopped/i); await closing;
+  assert.equal(f.catalog.get().apps.cli_0!.enabled,true);
+});
+
+test('C4-21 关闭时在途停止迟到，不再修改目录或断连', async t => {
+  const f=await fixture(t); const entered=Promise.withResolvers<void>(), gate=Promise.withResolvers<void>(); let disconnected=false;
+  f.runtime.stopInFlight=async()=>{entered.resolve();await gate.promise;}; f.runtime.stop=async()=>{disconnected=true;};
+  const generation=(await f.service.list(ctx)).rows[0]!.generation;
+  const op=await f.service.prepare(ctx,'disable','cli_0',generation); await f.service.bindConfirmation(ctx,op.token,'confirmation');
+  const confirming=f.service.confirm({...ctx,messageId:'confirmation'},op.token); await entered.promise;
+  const closing=f.service.close(); gate.resolve();
+  await assert.rejects(confirming,/stopped/i); await closing;
+  assert.equal(f.catalog.get().apps.cli_0!.enabled,true); assert.equal(disconnected,false);
+  const {ManagementService}=await import('../../server/bots/management.ts');
+  f.runtime.stopInFlight=async()=>{};
+  const resumed=new ManagementService({root:f.root,catalog:f.catalog,ownership:f.ownership,runtime:f.runtime});
+  try {await resumed.load();await resumed.recover();assert.equal(f.catalog.get().apps.cli_0!.enabled,false);}
+  finally {await resumed.close();}
 });

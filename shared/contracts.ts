@@ -208,6 +208,7 @@ export const BotStatusRowSchema = z.object({
   appId: AppIdSchema, name: z.string().min(1),
   status: z.enum(["online", "disabled", "error", "repair"]),
   profile: z.string(), cwd: z.string(), generation: z.string().min(1).max(128),
+  inFlightCount: z.number().int().nonnegative().optional(), inFlightGeneration: z.string().min(1).max(128).optional(),
 }).strict();
 export type BotStatusRow = z.infer<typeof BotStatusRowSchema>;
 export const botsList = defineRpc({
@@ -215,6 +216,6 @@ export const botsList = defineRpc({
   output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true), bots: z.array(BotStatusRowSchema).max(500) }).strict(), failure]),
 });
 export const botsDisable = defineRpc({
-  name: "bots.disable", input: BotStatusRowSchema.pick({ appId: true, generation: true }).extend({ confirmed: z.literal(true) }).strict(),
+  name: "bots.disable", input: BotStatusRowSchema.pick({ appId: true, generation: true, inFlightGeneration: true }).extend({ confirmed: z.literal(true) }).strict(),
   output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true) }).strict(), failure]),
 });

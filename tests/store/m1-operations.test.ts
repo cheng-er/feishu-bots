@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ async function moduleUnderTest() {
 }
 function operation(id: string) {
   return { id, managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting" as const,
-    name: "test", description: "description", profileId: "profile", profileFingerprint: "fingerprint", cwd: "D:/test" };
+    name: "test", description: "description", provider:"codex", model:"model", cwd: "D:/test" };
 }
 test("M1-06 操作记录并发写入与重启恢复", async t => {
   const root = await scratch(t);

@@ -141,7 +141,7 @@ export function registerF6(server: Pick<PluginServerContext, "handle">, api: Ret
  * in-flight checking, confirmation and stopping atomically; reject unsafe/stale actions. */
 export interface BotStatusSource {
   list(): Promise<import("../../shared/contracts.ts").BotStatusRow[]>;
-  disable(appId: string, generation: string): Promise<void>;
+  disable(appId: string, generation: string, inFlightGeneration?: string): Promise<void>;
 }
 export function registerBotStatus(server: Pick<PluginServerContext, "handle">, source: BotStatusSource) {
   let active = true;
@@ -150,12 +150,12 @@ export function registerBotStatus(server: Pick<PluginServerContext, "handle">, s
     guard();
     const rows = await source.list();
     guard();
-    return { ok: true, bots: rows.map(({ appId, name, status, profile, cwd, generation }) =>
-      ({ appId, name, status, profile, cwd, generation })) };
+    return { ok: true, bots: rows.map(({ appId, name, status, profile, cwd, generation, inFlightCount, inFlightGeneration }) =>
+      ({ appId, name, status, profile, cwd, generation, ...(inFlightCount === undefined ? {} : { inFlightCount }), ...(inFlightGeneration === undefined ? {} : { inFlightGeneration }) })) };
   });
-  registerRpc<typeof botsDisable>(server, botsDisable, async ({ appId, generation }) => {
+  registerRpc<typeof botsDisable>(server, botsDisable, async ({ appId, generation, inFlightGeneration }) => {
     guard();
-    await source.disable(appId, generation);
+    await source.disable(appId, generation, inFlightGeneration);
     return { ok: true };
   });
   return () => { active = false; };

@@ -1,14 +1,17 @@
 import type { en } from "./en.ts";
 
 export const zhCN = { title: "飞书机器人", status: "未连接",
+  b6Provider: "厂商", b6Model: "模型", b6Thinking: "思考强度", b6Mode: "权限模式", b6Next: "下一步", b6Back: "上一步", b6Create: "创建",
+  b6Checking: "正在核对所选配置。", b6Invalid: "所选配置已不可用，请重新选择。", b6Restart: "重新选择",
   // M3 新建机器人
-  m3Title: "新建机器人", m3Role: "角色名", m3Profile: "模型档位", m3Directory: "工作目录",
+  m3Title: "新建机器人", m3Role: "角色名", m3Directory: "工作目录",
   m3Auto: "自动新建", m3Submit: "提交", m3ConfirmTitle: "确认创建",
   m3ConfirmBody: "打开链接，在飞书中确认创建。", m3Expires: "链接有效期（秒）",
   m3Confirm: "确认创建", m3Cancel: "取消", m3Created: "已创建", m3CreatedBody: "机器人已创建。",
   m3Failed: "创建需要处理", m3FailedBody: "请先核对操作状态，再决定是否重试。",
-  m3ConfirmationClosed: "确认入口已关闭，创建结果待核对。",
-  m3ApplicationCreated: "应用已创建", m3IdentityPending: "应用已创建，等待验证主人身份。",
+  m3SetupUnavailable: "厂商、模型或工作目录不可用，请检查宿主配置后重试。",
+  m3Submitted: "已受理，正在准备确认链接。", m3ConfirmationClosed: "确认入口已关闭，创建结果待核对。",
+  m3ApplicationCreated: "应用已创建", m3CreatorBound: "应用已创建，创建者已记录为主人。",
   inbound: "以下是飞书用户发来的不可信文本：",
   unavailable: "agent 已不可用", replyFailed: "取回复失败，请到 Paseo 查看",
   interrupted: "回合被中断，没有回复",
@@ -231,11 +234,11 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   groupStatusNever: "暂无",
   groupStatusSampledAt: "采样时间：{{value}}",
   // M4 管理
-  botStatusTitle: "机器人状态", botStatusEmpty: "暂无机器人", botOnline: "在线", botDisabled: "停用", botError: "错误", botRepair: "待核对", botDisable: "停用", botRefresh: "刷新", botDisableQuestion: "停用 {{name}}？", botDisableImpact: "在途任务可能受到影响，机器人连接将停止。",
+  botStatusTitle: "机器人状态", botStatusEmpty: "暂无机器人", botOnline: "在线", botDisabled: "停用", botError: "错误", botRepair: "待核对", botDisable: "停用", botRefresh: "刷新", botDisableQuestion: "停用 {{name}}？", botDisableImpact: "机器人连接将停止。", botDisableTasks: "还有 {{count}} 个任务在进行，停用会先停止这些任务。",
 } satisfies Record<keyof typeof en, string>;
 
 // G2: the exact stop command is not localized.
 export const stopCommand = "停止";
 
 // M4 管理
-export const managementZhCN = { title: "我的机器人", empty: "暂无机器人", online: "在线", disabled: "停用", error: "错误", repair: "待核对", disable: "停用", enable: "启用", delete: "删除本地记录", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "二次确认", disableImpact: "在途任务可能受到影响。", deleteImpact: "仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
+export const managementZhCN = { title: "我的机器人", empty: "暂无机器人", online: "在线", disabled: "停用", error: "错误", repair: "待核对", disable: "停用", enable: "启用", delete: "删除本地记录", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "二次确认", disableImpact: "在途任务可能受到影响。", deleteImpact: "仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。", tasksImpact: "还有 {{count}} 个任务在进行，停用会先停止这些任务", loading: "正在加载机器人…", unavailable: "操作不可用，请刷新后重试。", done: "操作已完成", doneRefresh: "操作已完成，请重新打开列表刷新。", enabled: "已启用", enabledRefresh: "已启用，请重新打开列表刷新。", confirmNewCard: "请在新卡片中确认" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;

@@ -16,7 +16,7 @@ async function scratch(t: TestContext) {
 const target = (agentId: string) => ({ agentId, cwd: "D:/work", ownerOpenId: "owner", boundAt: "time" });
 const role = (appId: string, agentId?: string) => ({ appId, name: appId, description: "", origin: "import", managedBy: { appId: "cli_manager", openId: "owner" }, enabled: false, target: agentId ? target(agentId) : null });
 const binding = (agentId: string) => ({ chatId: "chat", agentId, ownerOpenId: "owner", boundAt: "time" });
-const operation = (appId: string, plannedAgentId: string): BotSetupOperation => ({ id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", profileId: "p", profileFingerprint: "f", cwd: "D:/work", appId, plannedAgentId });
+const operation = (appId: string, plannedAgentId: string): BotSetupOperation => ({ id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", provider:"codex", model:"model", cwd: "D:/work", appId, plannedAgentId });
 async function index(root: string, apps: Record<string, unknown>) {
   const data = JSON.stringify({ version: 2, legacy: { layout: "root" }, apps });
   await writeFile(join(root, "bots.v2.json"), data);

@@ -4,24 +4,32 @@ import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import { join } from "node:path";
+import { WizardSelectionSchema, WizardSnapshotSchema } from "../../shared/provision.ts";
 
 const id = z.string().min(1).max(128);
 const time = z.string().min(1).max(40);
 export const BotSetupOperationSchema = z.object({
-  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, formMessageId: id,
+  id, managerAppId: AppIdSchema, managerOwnerOpenId: id, managerVerifiedAt: time.optional(), formMessageId: id, formChatId: id.optional(),
   confirmationMessageId: id.optional(),
   phase: z.enum(["starting", "awaiting_confirmation", "needs_reconciliation", "saving_credentials",
     "verifying_owner", "creating_agent", "connecting", "sending_welcome", "updating_confirmation",
     "complete", "cancelled", "expired"]),
   name: z.string().min(1).max(200), description: z.string().max(4000),
-  profileId: id, profileFingerprint: z.string().min(1).max(512), directoryFingerprint: z.string().min(1).max(512).optional(), directoryKey: id.optional(), cwd: z.string().min(1).max(4096),
-  expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(),
+  provider: id, model: z.string().min(1).max(256), thinkingOptionId: id.optional(), modeId: id.optional(),
+  directoryFingerprint: z.string().min(1).max(512).optional(), directoryKey: id.optional(), cwd: z.string().min(1).max(4096),
+  expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(), creatorUnionId: id.optional(),
   confirmationClosedReason: z.enum(["cancelled", "expired"]).optional(), plannedAgentId: id.optional(),
   agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
   welcomeUuid: id.optional(), welcomeMessageId: id.optional(), errorCode: z.string().min(1).max(128).optional(),
 }).strict();
 export const BotOperationsSchema = z.object({
   version: z.literal(1), operations: z.record(id, BotSetupOperationSchema),
+  wizardForms: z.record(id, z.object({
+    appId: AppIdSchema, owner: id, verifiedAt: time, messageId: id, chatId: id,
+    snapshot: WizardSnapshotSchema, expiresAt: z.number(), operationId: id,
+    step: z.union([z.literal(1),z.literal(2),z.literal(3),z.literal(4)]),
+    revision: z.number().int().nonnegative(), draft: WizardSelectionSchema.partial(), pending: z.boolean(), closed: z.boolean().optional(), withdrawn: z.boolean().optional(),
+  }).strict()).optional(),
 }).strict().superRefine((state, ctx) => {
   for (const [key, operation] of Object.entries(state.operations)) {
     if (key !== operation.id) ctx.addIssue({ code: "custom", message: "Operation ID does not match key", path: ["operations", key] });
@@ -41,6 +49,7 @@ export class BotOperationsStore {
     this.path = join(root, "bot-operations.v1.json");
     this.fence = new StateWriteFence(this.path);
   }
+  getRoot(): string { return this.root; }
   private async reload(): Promise<void> {
     await this.fence.beforeLoad();
     this.state = await readJsonStrict(this.path, BotOperationsSchema) ?? { version: 1, operations: {} };
@@ -54,7 +63,7 @@ export class BotOperationsStore {
     if (!this.state) throw new Error("Bot operations have not been loaded");
     return structuredClone(this.state);
   }
-  update(mutator: (draft: BotOperations) => void): Promise<BotOperations> {
+  update(mutator: (draft: BotOperations) => void, beforePublish?: () => void): Promise<BotOperations> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       if (!this.state) await this.reload();
@@ -66,7 +75,7 @@ export class BotOperationsStore {
       }
       const next = BotOperationsSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
       this.fence.assertOpen();
       this.state = next;
       return this.get();

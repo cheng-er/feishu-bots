@@ -36,6 +36,7 @@ import {
 import type { Binding } from "../../shared/state.ts";
 import type { SendResult } from "../core/types.ts";
 import { backoff } from "../core/backoff.ts";
+import { UserFacingError } from "../core/errors.ts";
 import { renderReply } from "../core/render.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { adoptClaimedFile, ensureEventInbox, claimEventFile, hasRetryClaim, listClaimedFiles, listEventFiles, NoticeStore,
@@ -241,6 +242,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   let declared: GCapabilitiesV1 | null = null;
   let loadPromise: Promise<void> | null = null;
   let resumed = false;
+  let resumeGeneration = 0;
   let suspended = true;
   let closed = false;
   let broken = false;
@@ -343,6 +345,8 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
 
   async function migrateLegacyEventKeys(): Promise<boolean> {
     if (!store) return false;
+    const generation = resumeGeneration;
+    const current = () => generation === resumeGeneration && !closed && !suspended;
     let snapshot: GNoticeData;
     try {
       snapshot = store.get();
@@ -353,6 +357,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
     if (!snapshot.events.some(entry => eventKeyDigest(entry.key) !== entry.key)) return true;
     try {
       await store.update(draft => {
+        if (!current()) throw new UserFacingError("STOPPED");
         const migrated = new Map(draft.events.filter(entry => eventKeyDigest(entry.key) === entry.key)
           .map(entry => [entry.key, entry]));
         for (const entry of draft.events) {
@@ -362,18 +367,19 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         draft.events = [...migrated.values()];
       });
     } catch {
-      logDiagnostic("INTERNAL", { operation: "notices.migrate" });
+      if (current()) logDiagnostic("INTERNAL", { operation: "notices.migrate" });
     }
-    return true;
+    return current();
   }
 
-  async function recover() {
+  async function recover(current: () => boolean) {
     if (!store) return;
     const data = store.get();
     const sending = data.items.filter(item => item.status === "sending");
     if (sending.length === 0) return;
     let recovered = 0;
     await store.update(draft => {
+      if (!current()) throw new UserFacingError("STOPPED");
       const lost = draft.items.filter(item => item.status === "sending");
       recovered = lost.length;
       draft.items = draft.items.filter(item => item.status !== "sending");
@@ -386,7 +392,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
         request.retryAfterMs = null;
       }
     });
-    logDiagnostic("SEND_UNCERTAIN", { operation: "notices.recover", count: recovered });
+    if (current()) logDiagnostic("SEND_UNCERTAIN", { operation: "notices.recover", count: recovered });
   }
 
   function eventTargetDeclared(current: GCapabilitiesV1, item: GNoticeQueueItem): boolean {
@@ -1088,32 +1094,39 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
 
   async function resume() {
     if (closed) return;
+    const generation = ++resumeGeneration;
+    const current = () => generation === resumeGeneration && !closed;
     await ensureDeclaration();
-    if (closed) return;
+    if (!current()) return;
     if (!store) store = new NoticeStore({ root: deps.root });
     try {
       await store.load();
     } catch {
+      if (!current()) return;
       logDiagnostic("STORE_CORRUPT", { operation: "notices.store" });
       store = null;
       broken = true;
       return;
     }
+    if (!current()) return;
     broken = false;
     suspended = false;
     resumed = true;
     await migrateLegacyEventKeys();
+    if (!current()) return;
     try {
-      await recover();
+      await recover(current);
     } catch {
-      logDiagnostic("INTERNAL", { operation: "notices.recover" });
+      if (current()) logDiagnostic("INTERNAL", { operation: "notices.recover" });
     }
+    if (!current()) return;
     if (declaration()) {
       try {
         await ensureEventInbox(deps.root);
       } catch {
-        logDiagnostic("INTERNAL", { operation: "notices.inbox" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "notices.inbox" });
       }
+      if (!current()) return;
       schedulePoll();
     }
     if (store && store.get().items.some(item => item.status === "pending")) kick();
@@ -1133,6 +1146,7 @@ export function createNoticeManager(deps: NoticeManagerDeps): NoticeManager {
   }
 
   async function suspend() {
+    resumeGeneration++;
     if (suspended) return;
     suspended = true;
     clearPoll();

@@ -33,13 +33,13 @@ function isReadFailure(error: unknown): boolean {
 
 // Read each role separately without rewriting any unrecognized or damaged entry.
 // Management remains read-only until the complete index can be safely edited.
-export async function loadStartup(root: string, now = Date.now) {
+export async function loadStartup(root: string, now = Date.now, { deferCatalogMigration = false } = {}) {
   const legacy = assembleStorage(root);
-  try { return await loadStartupWithLegacy(root, legacy, now); }
+  try { return await loadStartupWithLegacy(root, legacy, now, deferCatalogMigration); }
   catch (error) { await legacy.close(); throw error; }
 }
 
-async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof assembleStorage>, now: () => number) {
+async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof assembleStorage>, now: () => number, deferCatalogMigration: boolean) {
   await legacy.state.load();
   const ready: BotCatalog["apps"] = Object.create(null);
   const repair: Record<string, string> = Object.create(null);
@@ -51,9 +51,11 @@ async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof ass
     throw error;
   }
   if (!raw) {
-    const catalog = new BotCatalogStore({ root });
-    await catalog.load();
-    await catalog.close();
+    if (!deferCatalogMigration) {
+      const catalog = new BotCatalogStore({ root });
+      try { await catalog.load(); }
+      finally { await catalog.close(); }
+    }
     return { legacy, ready, repair, managementAvailable: true };
   }
   let legacyAppId: string | null = null;
@@ -141,6 +143,7 @@ export class BotCatalogStore {
   private async reload() {
     await this.fence.beforeLoad();
     const existing = await readJsonStrict(this.path, BotCatalogSchema);
+    this.fence.assertOpen();
     if (existing) { this.catalog = existing; return; }
     const statePath = join(this.root, "state.json");
     const hasState = await exists(statePath);
@@ -149,7 +152,7 @@ export class BotCatalogStore {
     const next: BotCatalog = { version: 2, legacy: hasState || hasSecret ? { layout: "root" } : null, apps: {} };
     if (next.legacy) {
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => this.fence.assertOpen());
     }
     this.fence.assertOpen();
     this.catalog = next;
@@ -163,7 +166,7 @@ export class BotCatalogStore {
     if (!this.catalog) throw new Error("Catalog has not been loaded");
     return structuredClone(this.catalog);
   }
-  update(mutator: (draft: BotCatalog) => void): Promise<BotCatalog> {
+  update(mutator: (draft: BotCatalog) => void, beforePublish?: () => void): Promise<BotCatalog> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       if (!this.catalog) await this.reload();
@@ -175,7 +178,7 @@ export class BotCatalogStore {
       }
       const next = BotCatalogSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
       this.fence.assertOpen();
       this.catalog = next;
       return this.get();
@@ -186,6 +189,12 @@ export class BotCatalogStore {
 }
 
 const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations: BotOperationsStore }>();
+const legacyOperations = new WeakMap<StateStore, BotOperationsStore>();
+
+// The runtime must use the same loaded store that ownership checks consult.
+export function operationsForLegacy(legacy: StateStore): BotOperationsStore | undefined {
+  return legacyOperations.get(legacy);
+}
 
 export function legacyAgents(state: PluginState, now = Date.now()): Set<string> {
   const agents = new Set(state.bindings.map(binding => binding.agentId));
@@ -225,8 +234,11 @@ export class AgentOwnership {
     const existing = ownershipQueues.get(stores.catalog);
     if (existing && existing.legacy !== stores.legacy) throw new Error("Catalog already has a different legacy store");
     if (existing && existing.operations !== stores.operations) throw new Error("Catalog already has a different operations store");
+    const attached = legacyOperations.get(stores.legacy);
+    if (attached && attached !== stores.operations) throw new Error("Legacy already has a different operations store");
     const queue = existing ?? { chain: new WriteChain(), legacy: stores.legacy, operations: stores.operations };
     ownershipQueues.set(stores.catalog, queue);
+    legacyOperations.set(stores.legacy, stores.operations);
     this.chain = queue.chain;
     this.stores = stores;
     this.now = stores.now ?? Date.now;

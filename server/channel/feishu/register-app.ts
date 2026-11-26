@@ -1,12 +1,13 @@
 import { AppIdSchema } from "../../../shared/state.ts";
 import type { Locale } from "../../../shared/settings.ts";
+import { discardUnstartedProvision } from "../../bots/provision.ts";
 import { setupConfirmationCard, setupResultCard } from "../../bots/setup-cards.ts";
 import { messages } from "../../i18n.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
 import type { Credentials } from "../../store/secret-store.ts";
 
 type Card = ReturnType<typeof setupConfirmationCard> | ReturnType<typeof setupResultCard> | object;
-type RegisterResult = { client_id: string; client_secret: string; user_info?: { open_id?: string } };
+type RegisterResult = { client_id: string; client_secret: string; user_info?: { open_id?: string; union_id?: string } };
 export type RegisterApp = (options: { source: string; createOnly: true; appPreset: { name: string; desc: string };
   onQRCodeReady: (info: { url: string; expireIn: number }) => Promise<void> }) => Promise<RegisterResult>;
 export interface RegistrationPorts {
@@ -22,7 +23,7 @@ const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{
 function applicationCreatedCard(locale: Locale) {
   const card = setupResultCard({ locale, state: "created" });
   card.header.title.content = messages(locale).m3ApplicationCreated;
-  card.body.elements[0].content = messages(locale).m3IdentityPending;
+  card.body.elements[0].content = messages(locale).m3CreatorBound;
   return card;
 }
 
@@ -50,23 +51,38 @@ export class ProvisionRegistration {
     if (!op) throw new Error("Unknown setup operation");
     return op;
   }
-  private async change(id: string, mutate: (op: BotSetupOperation) => void): Promise<BotSetupOperation> {
+  private async change(id: string, mutate: (op: BotSetupOperation) => void, signal?: AbortSignal, beforePublish?: () => void): Promise<BotSetupOperation> {
     const state = await this.ports.store.update(draft => {
+      signal?.throwIfAborted();
+      beforePublish?.();
       const op = draft.operations[id]; if (!op) throw new Error("Unknown setup operation"); mutate(op);
-    });
+    }, beforePublish);
     return state.operations[id];
   }
-  start(id: string): Promise<BotSetupOperation> {
+  start(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
     const pending = this.running.get(id); if (pending) return pending;
-    const work = this.execute(id).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
+    const work = this.execute(id, isCurrent).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
     this.running.set(id, work); return work;
   }
-  private async execute(id: string): Promise<BotSetupOperation> {
-    const op = await this.change(id, current => {
-      if (current.phase !== "starting") throw new Error("Registration already started or requires reconciliation");
-      current.phase = "needs_reconciliation";
-      current.errorCode = "REGISTRATION_PENDING";
+  private async execute(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
+    const assertCurrent = isCurrent && (() => {
+      if (!isCurrent()) throw new Error("Setup expired or authorization changed before registration");
     });
+    let op: BotSetupOperation;
+    try {
+      op = await this.change(id, current => {
+        if (current.phase !== "starting") throw new Error("Registration already started or requires reconciliation");
+        current.phase = "needs_reconciliation";
+        current.errorCode = "REGISTRATION_PENDING";
+      }, undefined, assertCurrent);
+    } catch (error) {
+      if (isCurrent && !isCurrent()) await discardUnstartedProvision(this.ports.store, id, "starting");
+      throw error;
+    }
+    if (isCurrent && !isCurrent()) {
+      await discardUnstartedProvision(this.ports.store, id, "needs_reconciliation");
+      throw new Error("Setup expired or authorization changed before registration");
+    }
     let result: RegisterResult;
     let linkFailed = false;
     const links: Promise<void>[] = [];
@@ -101,6 +117,7 @@ export class ProvisionRegistration {
       }
       current.appId = appId; current.phase = "saving_credentials";
       if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
+      if (result.user_info?.union_id) current.creatorUnionId = result.user_info.union_id;
     });
     const vault = this.ports.secrets(appId);
     const existing = await vault.read();
@@ -118,7 +135,8 @@ export class ProvisionRegistration {
     await this.change(id, current => {
       if (current.confirmationClosedReason) {
         current.phase = "needs_reconciliation";
-      } else { current.phase = "verifying_owner"; if (current.errorCode !== "CONFIRMATION_DELIVERY_UNKNOWN") delete current.errorCode; }
+      } else if (!current.creatorOpenId) { current.phase = "needs_reconciliation"; current.errorCode = "CREATOR_ID_MISSING";
+      } else { current.agentOwnerOpenId = current.creatorOpenId; current.phase = "verifying_owner"; if (current.errorCode !== "CONFIRMATION_DELIVERY_UNKNOWN") delete current.errorCode; }
     });
     await Promise.all(links);
     if (linkFailed) throw new Error("Confirmation processing failed; check operation state");
@@ -155,18 +173,18 @@ export class ProvisionRegistration {
     }
   }
   // Invoke only after the old runtime has stopped; never restart a pending SDK call.
-  async recover(id: string): Promise<BotSetupOperation> {
+  async recover(id: string, signal?: AbortSignal): Promise<BotSetupOperation> {
     if (this.running.has(id)) throw new Error("Registration is still running");
     const op = this.get(id);
     if (op.phase === "awaiting_confirmation") {
-      return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; });
+      return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; }, signal);
     }
     if ((op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "CREDENTIAL_SAVE_UNKNOWN")) && op.appId) {
       return this.change(id, current => {
         // A pre-existing secret for this app might differ from the lost SDK result.
         // Its presence alone cannot prove this operation saved the right credential.
         current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN";
-      });
+      }, signal);
     }
     return op;
   }
