@@ -144,8 +144,8 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
     }
     assert.ok(await condition(), message);
   }
-  async function emit(id: string, text: string, chat = chatId, image = false) {
-    if (image) lark.resource(id, imageKey, "image", { kind: "bytes", chunks: [PNG], contentType: "image/png" });
+  async function emit(id: string, text: string, chat = chatId, image = false, invalid = false) {
+    if (image) lark.resource(id, imageKey, "image", { kind: "bytes", chunks: [invalid ? new Uint8Array() : PNG], contentType: "image/png" });
     await lark.invoke(wireEvent({ sender: { sender_id: { open_id: ownerOpenId }, sender_type: "user" }, message: {
       message_id: id, chat_id: chat, chat_type: "group", message_type: image ? "image" : "text",
       create_time: String(Date.parse(clock.now())), content: JSON.stringify(image ? { image_key: imageKey } : { text }),
@@ -533,4 +533,68 @@ test("H1-R1-M2 settling an interruption leaves both input jobs unchanged", () =>
   assert.deepEqual([previous, next], originals);
   assert.deepEqual(result.previous?.supersededBy, { id: "j2", at: previous.createdAt });
   assert.equal(result.next.interruptOf, undefined);
+});
+
+
+test("H2-01 card success suppresses the queued receipt and preserves the reply", async t => {
+  const f = await setup(t);
+  await f.emit("j1", "", chatId, true);
+  await sent(f, "j1");
+  await f.until(async () => (await f.job("j1"))?.card?.messageId != null, "status card sent");
+  f.finish("j1", "image answer");
+  await replied(f, "j1");
+  assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 0);
+});
+
+test("H2-02 card creation failures send the original receipt once after retries", async t => {
+  const f = await setup(t);
+  const original = f.lark.send!;
+  f.lark.send = req => req.data.uuid === "st:j1"
+    ? { body: { code: 99991663, msg: "fixture rejection" } }
+    : original(req);
+  await f.emit("j1", "", chatId, true);
+  await sent(f, "j1");
+  await f.until(async () => ((await f.job("j1"))?.card?.attempts ?? 0) >= 1, "first failure");
+  assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 0);
+  await f.advanceUntil(() => f.lark.sent.some(row => row.uuid === "media:j1:0"), "fallback receipt", 120);
+  assert.equal((await f.job("j1"))?.card?.attempts, 3);
+  assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 1);
+  assert.match(JSON.stringify(f.lark.sent.find(row => row.uuid === "media:j1:0")?.card), /Attachment queued/);
+});
+
+test("H2-03 completion before retry abandons card without receipt", async t => {
+  const f = await setup(t);
+  const original = f.lark.send!;
+  f.lark.send = req => req.data.uuid === "st:j1"
+    ? { body: { code: 99991663, msg: "fixture rejection" } }
+    : original(req);
+  await f.emit("j1", "", chatId, true);
+  await sent(f, "j1");
+  await f.until(async () => ((await f.job("j1"))?.card?.attempts ?? 0) >= 1, "first failure");
+  f.finish("j1", "completed quickly");
+  await replied(f, "j1");
+  await f.advanceUntil(async () => (await f.job("j1"))?.card?.closed === true, "abandoned card");
+  assert.equal((await f.job("j1"))?.card?.messageId, null);
+  assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 0);
+});
+
+test("H2-05 interrupted image has its continuation card without queued receipt", async t => {
+  const f = await setup(t, { zh: true });
+  await f.emit("j1", "", chatId, true);
+  await sent(f, "j1");
+  await f.until(async () => (await f.job("j1"))?.card?.messageId != null, "first card sent");
+  await interrupt(f);
+  f.finish("j2", "answer");
+  await replied(f, "j2");
+  await f.until(async () => (await f.job("j1"))?.card?.closed === true, "continuation card closed");
+  assert.ok(f.lark.patched.some(row => JSON.stringify(row.card).includes("\u5df2\u63a5\u7eed\u4e0b\u4e00\u6761")));
+  assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 0);
+});
+
+test("H2-06 invalid attachment still sends its failure reason", async t => {
+  const f = await setup(t);
+  await f.emit("j1", "", chatId, true, true);
+  await f.advanceUntil(() => f.replies().length > 0, "attachment failure reply");
+  assert.equal((await f.job("j1"))?.reply?.text, "Attachment type or content is unsupported.");
+  assert.match(JSON.stringify(f.replies()[0].card), /Attachment type or content is unsupported/);
 });

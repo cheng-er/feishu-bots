@@ -32,6 +32,7 @@ export interface StatusLaneDeps {
   previewOf?: (jobId: string) => string | null;
   isStopped?: (job: Job) => boolean;
   isStopInFlight?: (jobId: string) => boolean;
+  onCreateFailed?: (job: Job) => void;
 }
 
 interface JobContext {
@@ -41,7 +42,6 @@ interface JobContext {
 }
 
 type CollapseFailure = { cardId: string; nextCard: StatusCard; unknown: boolean };
-
 /** Independent serial lane that creates and patches best-effort Feishu status cards. */
 export function createStatusLane(deps: StatusLaneDeps) {
   const queue = new Set<string>();
@@ -203,6 +203,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (viewUnconfirmed) nextCard.shown = null;
     const wrote = await writeCard(jobId, nextCard, collapsed);
     if (!wrote || !active()) return;
+    if (nextCard.closed && nextCard.messageId === null &&
+        ((step === "create" && result?.kind !== "sent") ||
+         (step === "abandon" && !FINAL_KINDS.has(ctx.view.kind)))) {
+      deps.onCreateFailed?.(ctx.job);
+    }
     if (nextCard.closed) {
       if (nextCard.cardId !== null) {
         pendingEntityViews.delete(nextCard.cardId);

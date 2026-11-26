@@ -1399,7 +1399,7 @@ export function createRuntime(deps: Dependencies) {
         schedule(agent);
       }
       statusLane?.kick(m.messageId);
-      if (queuedMedia) {
+      if (queuedMedia && deps.statusCards === false) {
         whenLive(token, active => active.notify(message.chatId, texts().mediaQueued, "media:" + m.messageId));
       }
     }
@@ -1837,6 +1837,9 @@ export function createRuntime(deps: Dependencies) {
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
           isStopped,
           isStopInFlight: id => stopLatches.get(id) === "inFlight",
+          onCreateFailed: job => {
+            if (job.media) whenLive(token, active => active.notify(job.chatId, texts().mediaQueued, "media:" + job.id));
+          },
         });
         for (const job of store.get().jobs) {
           if (!job.card?.closed || core.shouldCollapsePreview(job)) statusLane.kick(job.id);
