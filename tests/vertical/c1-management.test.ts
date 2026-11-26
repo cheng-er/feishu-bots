@@ -144,3 +144,43 @@ test("C1-11 合法换绑经占用协调器并更新绑定代次", async t => {
   assert.equal(target.agentId, "free"); assert.notEqual(target.boundAt, old);
   await assert.rejects(f.ownership.assignRole("cli_0", { ...target, agentId: "free" }, { ...f.catalog.get().apps.cli_0!, name: "outdated" }));
 });
+
+test("C1-12 停用再启用后旧确认和旧列表动作不得复活", async t => {
+  const f = await fixture(t);
+  const original = (await f.service.list(ctx)).rows[0]!.generation;
+  const old = await f.service.prepare(ctx, "delete", "cli_0", original);
+  await f.service.bindConfirmation(ctx, old.token, "old-card");
+  const disable = await f.service.prepare(ctx, "disable", "cli_0", original);
+  await f.service.bindConfirmation(ctx, disable.token, "disable-card");
+  await f.service.confirm({ ...ctx, messageId: "disable-card" }, disable.token);
+  await f.service.enable(ctx, "cli_0", (await f.service.list(ctx)).rows[0]!.generation);
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "old-card" }, old.token));
+  await assert.rejects(f.service.prepare(ctx, "disable", "cli_0", original));
+  assert.ok(f.catalog.get().apps.cli_0);
+});
+
+test("C1-13 删除清理密钥后目录写入中断，重启恢复且不清理新纪录", async t => {
+  const f = await fixture(t);
+  const { appDataRoot } = await import("../../server/store/paths.ts");
+  const { writeAppSecret, readAppSecret } = await import("../../server/store/secret-store.ts");
+  await writeAppSecret(appDataRoot(f.root, "cli_0"), { appId: "cli_0", appSecret: "dummy" });
+  const op = await f.service.prepare(ctx, "delete", "cli_0", (await f.service.list(ctx)).rows[0]!.generation);
+  await f.service.bindConfirmation(ctx, op.token, "confirm-card");
+  const update = f.catalog.update.bind(f.catalog);
+  f.catalog.update = async mutator => {
+    const draft = f.catalog.get(); mutator(draft);
+    if (!draft.apps.cli_0) throw new Error("catalog write interrupted");
+    return update(mutator);
+  };
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "confirm-card" }, op.token), /interrupted/);
+  assert.equal(await readAppSecret(appDataRoot(f.root, "cli_0")), null);
+  f.catalog.update = update;
+  await f.service.close();
+  const { ManagementService } = await import("../../server/bots/management.ts");
+  const resumed = new ManagementService({ root: f.root, catalog: f.catalog, ownership: f.ownership, runtime: f.runtime });
+  await resumed.load(); assert.equal(typeof resumed.recover, "function"); await resumed.recover();
+  assert.equal(f.catalog.get().apps.cli_0, undefined);
+  await writeAppSecret(appDataRoot(f.root, "cli_0"), { appId: "cli_0", appSecret: "replacement" });
+  await resumed.recover(); assert.ok(await readAppSecret(appDataRoot(f.root, "cli_0")));
+  await resumed.close();
+});
