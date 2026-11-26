@@ -34,7 +34,7 @@ import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts";
 import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
-import { createRateLimiter } from "./cards/rate-gate.ts";
+import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
 import { createGroupStatus, groupStatusAuthorization, hasGroupStatusReply, isGroupStatusCommand,
   matchesGroupStatusScope, rememberGroupStatusReply, type GroupStatusRequest, type GroupStatusScope } from "./commands/status.ts";
@@ -56,6 +56,8 @@ import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
 import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
 import { createMediaCapabilities, type MediaCapabilitySource } from "./media/capabilities.ts";
+import { createMediaAgentTool } from "./media/agent-tool.ts";
+import type { Locale } from "../shared/settings.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
@@ -1831,7 +1833,7 @@ export function createRuntime(deps: Dependencies) {
         if (live && generation === token) scheduleMediaCleanup(token);
       });
       if (mediaRemaining && live && generation === token) scheduleMediaCleanup(token);
-      const limiter = deps.approvals === true ? createRateLimiter(clock) : undefined;
+      const limiter = deps.cardLimiter ?? (deps.approvals === true ? createRateLimiter(clock) : undefined);
       noteSender = createNoteSender(source, limiter);
       if (deps.statusCards !== false) {
         const reader = deps.streaming === true ? createPreviewReader({
@@ -1866,7 +1868,7 @@ export function createRuntime(deps: Dependencies) {
           if (!job.card?.closed || core.shouldCollapsePreview(job)) statusLane.kick(job.id);
         }
       }
-      if (limiter) {
+      if (limiter && deps.approvals === true) {
         const rawGate = limiter.gate();
         approvalLane = createApprovalLane({
           store,
@@ -2216,14 +2218,16 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
 
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
-  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"],
+  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale, cardLimiter?: RateLimiter,
 ) {
   let worker: Promise<void> | undefined;
+  let replyPoll: AbortController | undefined;
+  let retryWait: AbortController | undefined;
   const stopIntents = new Map(pending.map(entry => [entry.jobId, entry]));
   const stopWork = new Set<Promise<void>>();
   const now = () => new Date().toISOString();
@@ -2242,13 +2246,36 @@ function createRoleQueue(
     const data = store.get();
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
+  const working = (job: Job) => allowed(job) && !stopIntents.has(job.id) &&
+    store.get().jobs.some(row => row.id === job.id && !row.stoppedAt && !row.supersededBy);
   const clock = { ...systemClock, now };
+  const texts = () => messages(locale());
+  const notices = createNotices(source, clock, () => !signal.aborted, texts);
   const mediaFiles = new MediaFileStore({ root: sidecarRoot });
+  let mediaCleanupTimer: unknown;
+  let mediaCleanup: Promise<void> | undefined;
+  function scheduleMediaCleanup() {
+    if (signal.aborted) return;
+    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+    mediaCleanupTimer = clock.setTimeout(() => {
+      mediaCleanupTimer = undefined;
+      if (signal.aborted) return;
+      scheduleMediaCleanup();
+      mediaCleanup = mediaFiles.cleanup(now()).then(() => {}).catch(() => {
+        if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.media.cleanup" });
+      });
+    }, MEDIA_CLEANUP_INTERVAL_MS);
+  }
+  const unsubscribeMedia = onMediaSaved(sidecarRoot, scheduleMediaCleanup);
+  mediaCleanup = mediaFiles.cleanupDetailed(now()).then(result => {
+    if (result.remaining) scheduleMediaCleanup();
+  }).catch(() => { if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.media.cleanup" }); });
   const mediaAttempts = new Map<string, number>();
-  const mediaCurrent = (job: Job) => !!job.media && allowed(job) &&
+  const mediaCurrent = (job: Job) => !!job.media && job.media.appId === appId && working(job) &&
     bindingStillMatches(job.media, store.get().bindings) &&
     mediaCapabilities.approve(job.media.binding, appId, "receive_media") !== null;
-  const limiter = createRateLimiter(clock);
+  const limiter = cardLimiter ?? createRateLimiter(clock);
+  const progress = new Map<string, AgentProgress>();
   const approvalCurrent = (approval: Approval) => {
     const job = store.get().jobs.find(row => row.id === approval.jobId);
     return !!job && job.reply === null && job.turnEnded === undefined && !job.stoppedAt && !stopIntents.has(job.id) && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
@@ -2276,9 +2303,18 @@ function createRoleQueue(
         : Promise.resolve({ kind: "gone" });
     } },
     logic: {
-      render: approval => core.renderApprovalCard(approval, en),
+      render: approval => core.renderApprovalCard(approval, texts()),
       markSent: core.markApprovalSent, markAnswering: core.markAnswering, applyRespond: core.applyRespond,
-      reconcile: core.reconcileApprovals, staleText: () => en.approvalStale,
+      reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale,
+    },
+    onDropped: approval => {
+      void (async () => {
+        const job = store.get().jobs.find(row => row.id === approval.jobId);
+        if (!job || !approvalCurrent(approval) || !working(job)) return;
+        await update(core.queueReply(job, texts().attention, now(), "error"));
+        kickStatus(job.id);
+        kick();
+      })().catch(() => { if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.approval.fallback" }); });
     },
   });
   const statusLane = createStatusLane({
@@ -2299,23 +2335,38 @@ function createRoleQueue(
       uploadImage: (bytes, name) => source.uploadImage(bytes, name),
     },
     clock, limiter,
-    texts: () => en,
-    progressOf: () => null,
+    texts,
+    progressOf: id => progress.get(id) ?? null,
     isActive: () => !signal.aborted,
     isStopped: job => !!job.stoppedAt,
     isStopInFlight: id => stopIntents.has(id),
     onCreateFailed: job => {
       const current = store.get().jobs.find(row => row.id === job.id);
       if (!current?.media || current.reply !== null || current.turnEnded !== undefined || !mediaCurrent(current)) return;
-      void source.sendCard(current.chatId, core.renderReply(en.mediaQueued)[0], core.cardUuid("media:" + current.id, 0),
-        { guard: "reply", beforePost: () => mediaCurrent(current) && !stopIntents.has(current.id) });
+      notices.notify(current.chatId, texts().mediaQueued, "media:" + current.id,
+        () => {
+          const fresh = store.get().jobs.find(row => row.id === current.id);
+          return !!fresh && fresh.reply === null && fresh.turnEnded === undefined && mediaCurrent(fresh);
+        });
     },
   });
-  const nextJob = () => stopIntents.size ? undefined : core.resumable(store.get()).find(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
+  const kickStatus = (id: string) => { if (statusCardsEnabled) statusLane.kick(id); };
+  const resumableRoleJobs = () => core.resumable(store.get()).filter(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
+  const nextJob = () => stopIntents.size ? undefined : resumableRoleJobs().find(job => job.interruptOf) ?? resumableRoleJobs()[0];
   const update = (job: Job) => store.update(draft => {
     if (signal.aborted) return;
     const index = draft.jobs.findIndex(entry => entry.id === job.id);
-    if (index >= 0) draft.jobs[index] = { ...job, card: draft.jobs[index].card };
+    if (index >= 0 && !draft.jobs[index].stoppedAt && !draft.jobs[index].supersededBy && !stopIntents.has(job.id)) {
+      const current = draft.jobs[index];
+      const next = { ...job, card: current.card };
+      if (next.dispatch === "sent" && next.interruptOf) {
+        const previousIndex = draft.jobs.findIndex(row => row.id === next.interruptOf);
+        const previous = previousIndex >= 0 ? draft.jobs[previousIndex] : undefined;
+        const settled = settleInterrupt(previous && !previous.stoppedAt ? previous : undefined, next, now());
+        draft.jobs[index] = settled.next;
+        if (previousIndex >= 0 && settled.previous) draft.jobs[previousIndex] = settled.previous;
+      } else draft.jobs[index] = next;
+    }
   });
 
   async function step(job: Job): Promise<number> {
@@ -2325,35 +2376,47 @@ function createRoleQueue(
       return 0;
     }
     const time = now();
+    let mediaReceiptChecked = false;
+    if (job.media && job.dispatch === "sending" && job.sendStartedAt && job.after && job.requestKey) {
+      const receipt = await agent.submitted(job.agentId, job.after, job.requestKey, signal);
+      if (!working(job)) return 0;
+      if (receipt === "found") { await update(core.markSent(job)); return 0; }
+      if (!job.interruptOf) {
+        await update(core.queueReply(core.markDispatchFailed(job), texts().mediaInboundUncertain, now(), "error"));
+        return 0;
+      }
+      if (receipt === "unknown") return 1000;
+      mediaReceiptChecked = true;
+    }
     if (job.media && (job.dispatch === "pending" || job.dispatch === "sending")) {
       const media = job.media;
       const fail = async (text: string) => { await update(core.queueReply(core.markDispatchFailed(job), text, now(), "error")); return 0; };
-      if (!mediaCurrent(job)) return fail(en.mediaRejected);
-      if (mediaExpired(media, time)) return fail(en.mediaExpired);
+      if (!mediaCurrent(job)) return fail(texts().mediaRejected);
+      if (mediaExpired(media, time)) return fail(texts().mediaExpired);
       if (media.stage === "queued") {
         const acquired = await acquireInbound(media, job.id, source, mediaFiles, clock, signal, () => mediaCurrent(job));
         if (acquired.kind === "cancelled") return 0;
         if (acquired.kind === "retry") {
           const count = (mediaAttempts.get(job.id) ?? 0) + 1; mediaAttempts.set(job.id, count);
-          return count >= MEDIA_MAX_ATTEMPTS ? fail(en.mediaRejected) : (acquired.retryAfterMs ?? 2000);
+          return count >= MEDIA_MAX_ATTEMPTS ? fail(texts().mediaRejected) : (acquired.retryAfterMs ?? 2000);
         }
-        if (acquired.kind === "rejected") return fail(acquired.reason === "too_large" ? en.mediaTooLarge :
-          acquired.reason === "invalid_type" || acquired.reason === "empty" ? en.mediaInvalidType :
-          acquired.reason === "save_failed" ? en.mediaSaveFailed : en.mediaRejected);
+        if (acquired.kind === "rejected") return fail(acquired.reason === "too_large" ? texts().mediaTooLarge :
+          acquired.reason === "invalid_type" || acquired.reason === "empty" ? texts().mediaInvalidType :
+          acquired.reason === "save_failed" ? texts().mediaSaveFailed : texts().mediaRejected);
         await update({ ...job, media: { ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
           mimeType: acquired.mimeType, fileName: acquired.fileName } });
         return 0;
       }
       if (media.stage === "saved") {
-        if (!uploadFile) return fail(en.mediaRejected);
+        if (!uploadFile) return fail(texts().mediaRejected);
         const uploaded = await uploadInbound(media, job.id, { uploadFile: input => uploadFile({ ...input, requestId: job.requestKey }) }, mediaFiles, clock, signal, () => mediaCurrent(job));
         if (uploaded.kind === "cancelled") return 0;
         if (uploaded.kind === "retry") {
           const count = (mediaAttempts.get(job.id) ?? 0) + 1; mediaAttempts.set(job.id, count);
-          return count >= MEDIA_MAX_ATTEMPTS ? fail(en.mediaRejected) : 2000;
+          return count >= MEDIA_MAX_ATTEMPTS ? fail(texts().mediaRejected) : 2000;
         }
-        if (uploaded.kind === "expired") return fail(en.mediaExpired);
-        if (uploaded.kind === "rejected") return fail(en.mediaRejected);
+        if (uploaded.kind === "expired") return fail(texts().mediaExpired);
+        if (uploaded.kind === "rejected") return fail(texts().mediaRejected);
         await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
         return 0;
       }
@@ -2364,9 +2427,9 @@ function createRoleQueue(
       const cards = core.renderReply(job.reply.text);
       const index = job.reply.cardsSent;
       const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-        guard: "reply", beforePost: () => allowed(job) && !stopIntents.has(job.id),
+        guard: "reply", beforePost: () => working(job),
       });
-      if (allowed(job) && !stopIntents.has(job.id)) await update(core.applyCardResult(job, index, cards.length, result, now()));
+      if (working(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
       return 0;
     }
     if (job.dispatch === "pending") {
@@ -2376,7 +2439,14 @@ function createRoleQueue(
         await update(core.queueReply(core.markDispatchFailed(job), en.gone, time, "error"));
         return 0;
       }
-      if (snapshot.busy) return 1000;
+      if (snapshot.busy && !job.interruptOf) return 1000;
+      if (job.interruptOf && !snapshot.busy) {
+        const previous = store.get().jobs.find(row => row.id === job.interruptOf);
+        if (previous && previous.reply === null && !previous.stoppedAt && !previous.supersededBy) {
+          await update({ ...clearInterrupt(job), dispatch: "pending", after: null, sendStartedAt: undefined });
+          return 0;
+        }
+      }
       const cursor = await agent.tail(job.agentId, signal);
       if (allowed(job)) await update(core.markSending(job, cursor));
       return 0;
@@ -2385,60 +2455,99 @@ function createRoleQueue(
     const cursor = job.after;
     if (!cursor) throw new UserFacingError("STORE_CORRUPT");
     if (job.dispatch === "sending") {
-      if (job.sendStartedAt) {
+      if (job.sendStartedAt && !mediaReceiptChecked) {
         const receipt = await agent.submitted(job.agentId, cursor, key, signal);
         if (receipt === "found") {
           await update(core.markSent(job));
           return 0;
         }
-        if (job.media) {
-          await update(core.queueReply(core.markDispatchFailed(job), en.mediaInboundUncertain, now(), "error"));
-          return 0;
-        }
         if (receipt === "unknown") return 1000;
       }
-      const prepared = { ...job, sendStartedAt: time };
+      if (job.interruptOf && (job.interruptAttempts ?? 0) >= MAX_INTERRUPT_ATTEMPTS) {
+        await update(core.queueReply(core.markDispatchFailed(clearInterrupt(job)), texts().interruptSubmitFailed, now(), "error"));
+        return 0;
+      }
+      if (job.interruptOf) {
+        const previous = store.get().jobs.find(row => row.id === job.interruptOf);
+        if (!previous || !working(previous) || previous.reply !== null || previous.turnEnded !== undefined) {
+          await update({ ...clearInterrupt(job), dispatch: "pending", after: null, sendStartedAt: undefined });
+          return 0;
+        }
+        if (!previous.after || !previous.requestKey || !agent.stopSnapshot || !agent.turnOf) return 1000;
+        const turn = await agent.turnOf(previous.agentId, previous.after, previous.requestKey, signal);
+        const live = await agent.stopSnapshot(previous.agentId, signal);
+        if (!working(previous) || !working(job) || !turn || !live?.busy || live.activeTurnId !== turn) return 1000;
+      }
+      const prepared = { ...job, sendStartedAt: time,
+        ...(job.interruptOf ? { interruptRequested: true, interruptAttempts: (job.interruptAttempts ?? 0) + 1 } : {}) };
       await update(prepared);
-      if (!allowed(job)) return 0;
+      if (!working(job)) return 0;
+      if (job.interruptOf) {
+        const predecessor = store.get().jobs.find(row => row.id === job.interruptOf);
+        if (!predecessor || !working(predecessor) || predecessor.reply !== null || predecessor.turnEnded !== undefined) return 0;
+      }
       if (job.media && !mediaCurrent(job)) return 0;
       const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, signal,
-        job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined, "queue");
+        job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined, job.interruptOf ? "interrupt" : "queue");
       if (result === "accepted") await update(core.markSent(prepared));
       return result === "accepted" ? 0 : 1000;
     }
-    const result = await agent.finalReply(job.agentId, cursor, key, 1000, signal);
-    if (!allowed(job) || stopIntents.has(job.id)) return 0;
+    const poll = new AbortController();
+    replyPoll = poll;
+    let result: Awaited<ReturnType<RoleAgent["finalReply"]>>;
+    try { result = await agent.finalReply(job.agentId, cursor, key, 1000, AbortSignal.any([signal, poll.signal])); }
+    catch (error) { if (poll.signal.aborted) return 0; throw error; }
+    finally { if (replyPoll === poll) replyPoll = undefined; }
+    if (poll.signal.aborted) return 0;
+    if (!working(job)) return 0;
     if (result.kind === "pending") {
       if (store.get().approvals.some(row => row.agentId === job.agentId && ACTIVE_APPROVAL_STATES.has(row.state))) {
         const requests = await agent.permissions(job.agentId, signal);
-        if (allowed(job)) await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
+        if (allowed(job)) {
+          await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
+          if (!requests.length) { progress.delete(job.id); kickStatus(job.id); }
+        }
       }
       return 1000;
     }
     if (result.kind === "attention" && result.reason === "permission") {
+      progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true });
+      kickStatus(job.id);
       const requests = await agent.permissions(job.agentId, signal);
       if (!allowed(job)) return 0;
       const created: string[] = [];
+      let fallback = false;
+      const pendingIds = new Set(requests.map(request => request.requestId));
       await store.update(draft => {
         if (!allowed(job)) return;
+        if (draft.approvals.some(row => row.jobId === job.id && row.state === "dropped" && pendingIds.has(row.requestId))) {
+          fallback = true;
+          return;
+        }
         for (const request of requests) {
           if (draft.approvals.some(row => row.agentId === job.agentId && row.requestId === request.requestId)) continue;
-          if (draft.approvals.length >= 200) break;
-          const approval = core.newApproval(job, request, en, now(), () => randomUUID().replaceAll("-", ""));
+          if (draft.approvals.length >= 200) {
+            const evict = oldestTerminalApprovalIndex(draft.approvals, job.agentId, pendingIds);
+            if (evict < 0) { fallback = true; break; }
+            draft.approvals.splice(evict, 1);
+          }
+          const approval = core.newApproval(job, request, texts(), now(), () => randomUUID().replaceAll("-", ""));
           approval.appId = appId; approval.boundAt = job.boundAt; approval.ownerOpenId = job.ownerOpenId;
           draft.approvals.push(approval); created.push(approval.id);
         }
       });
+      if (fallback) { await update(core.queueReply(job, texts().attention, now(), "error")); return 0; }
       await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
       for (const id of created) approvalLane.kick(id);
       return 1000;
     }
+    progress.delete(job.id);
     await approvalLane.reconcile(job.agentId, []);
-    if (!allowed(job) || stopIntents.has(job.id)) return 0;
+    if (!working(job)) return 0;
     const text = result.kind === "reply" ? core.stripLeadingDivider(result.text) : "";
     const outcome = result.kind === "reply" ? "reply" : result.reason === "interrupted" ? "interrupted" : "error";
-    const fallback = outcome === "reply" ? en.empty : outcome === "interrupted" ? en.interrupted :
-      result.kind === "attention" && result.reason === "unmatched" ? en.unmatched : en.attention;
+    const fallback = outcome === "reply" ? texts().empty : outcome === "interrupted" ? texts().interrupted :
+      result.kind === "attention" && result.reason === "unmatched" ? texts().unmatched : texts().attention;
     await update(core.queueReply({ ...job, turnEnded: outcome === "reply" ? "completed" : "failed" },
       isBlank(text) ? fallback : text, now(), outcome));
     return 0;
@@ -2446,22 +2555,43 @@ function createRoleQueue(
 
   async function run() {
     while (!signal.aborted) {
-      const job = nextJob();
+      let job = nextJob();
       if (!job) return;
       let retry = 0;
-      try { retry = await step(job); statusLane.kick(job.id); }
+      try {
+        const [head, next] = resumableRoleJobs();
+        if (!job.interruptOf && head && next && canInterrupt(head, next) && working(head) && working(next)) {
+          const snapshot = await agent.snapshot(head.agentId, signal);
+          if (snapshot?.busy && !snapshot.archived && working(head) && working(next)) {
+            await store.update(draft => {
+              const first = draft.jobs.find(row => row.id === head.id);
+              const second = draft.jobs.find(row => row.id === next.id);
+              if (first && second && canInterrupt(first, second) && working(first) && working(second)) second.interruptOf = first.id;
+            });
+            job = nextJob() ?? job;
+          }
+        }
+        retry = await step(job); kickStatus(job.id);
+        if (job.interruptOf) kickStatus(job.interruptOf);
+      }
       catch (error) {
         if (signal.aborted) return;
         const code = error instanceof UserFacingError ? error.code : isConnectionError(error) ? "PASEO_UNAVAILABLE" : "INTERNAL";
         logDiagnostic(code, { operation: "role.job" });
         retry = 2000;
       }
-      if (retry && !signal.aborted) await wait(retry, signal).catch(error => { if (!signal.aborted) throw error; });
+      if (retry && !signal.aborted) {
+        const pause = retryWait = new AbortController();
+        try { await wait(retry, AbortSignal.any([signal, pause.signal])); }
+        catch (error) { if (!signal.aborted && !pause.signal.aborted) throw error; }
+        finally { if (retryWait === pause) retryWait = undefined; }
+      }
     }
   }
 
   function kick() {
-    if (signal.aborted || worker) return;
+    if (signal.aborted) return;
+    if (worker) { retryWait?.abort(); return; }
     worker = run().finally(() => {
       worker = undefined;
       if (!signal.aborted && nextJob()) kick();
@@ -2502,7 +2632,12 @@ function createRoleQueue(
       });
     });
     const created = store.get().jobs.find(job => job.id === message.messageId);
-    if (created && allowed(created)) statusLane.kick(created.id);
+    if (created && allowed(created)) {
+      kickStatus(created.id);
+      if (created.media && !statusCardsEnabled) notices.notify(created.chatId, texts().mediaQueued, "media:" + created.id, () => mediaCurrent(created));
+    }
+    const [head, next] = resumableRoleJobs();
+    if (head && next && canInterrupt(head, next) && working(head) && working(next)) replyPoll?.abort();
     kick();
   }
 
@@ -2520,7 +2655,10 @@ function createRoleQueue(
     const stillCurrent = () => !signal.aborted && authorized(store.get()) && generation !== null &&
       bindingGeneration(store.get(), message.chatId) === generation;
     const jobs = store.get().jobs.filter(job => job.chatId === message.chatId && allowed(job));
-    if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent || stopIntents.size) return;
+    if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent || stopIntents.size) {
+      notices.notify(message.chatId, jobs.length ? texts().stopChanged : texts().stopIdle, "stop:" + message.messageId, stillCurrent);
+      return;
+    }
     const requestKey = (id: string) => jobs.find(job => job.id === id)?.requestKey ?? id;
     let cancelInvoked = false;
     const port: StopAgent = {
@@ -2546,27 +2684,38 @@ function createRoleQueue(
           try { await savePendingStop(sidecarRoot, intent); }
           catch { stopIntents.delete(job.id); return "stopRecordFailed"; }
         }
-        await settleRoleStop(intent);
+        if (!await settleRoleStop(intent)) return "stopChanged";
       },
-    }).then(async () => {
+    }).then(async result => {
       if (intent && stopIntents.has(intent.jobId)) {
         if (cancelInvoked) recoverRoleStop(intent);
         else { await clearPendingStop(sidecarRoot, intent.jobId); stopIntents.delete(intent.jobId); kick(); }
       }
+      if (stillCurrent()) notices.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent);
     }).catch(() => { if (intent) recoverRoleStop(intent); });
     stopWork.add(work);
     void work.finally(() => stopWork.delete(work));
   }
 
   async function settleRoleStop(entry: PendingStop) {
+    let settled = false;
     await store.update(draft => {
       const job = draft.jobs.find(row => row.id === entry.jobId);
-      if (job && allowed(job) && job.reply?.state !== "sent") job.stoppedAt ??= now();
+      if (!job || !stopEntryMatches(entry, job) || !allowed(job)) return;
+      if (job.reply?.state !== "sent") job.stoppedAt ??= now();
+      settled = true;
     });
+    if (!settled) return false;
     await clearPendingStop(sidecarRoot, entry.jobId);
     stopIntents.delete(entry.jobId);
-    statusLane.kick(entry.jobId);
+    kickStatus(entry.jobId);
     kick();
+    return true;
+  }
+
+  function stopEntryMatches(entry: PendingStop, job: Job) {
+    return entry.binding.chatId === job.chatId && entry.binding.agentId === target.agentId &&
+      entry.binding.ownerOpenId === target.ownerOpenId && entry.binding.boundAt === target.boundAt;
   }
 
   function recoverRoleStop(entry: PendingStop) {
@@ -2577,7 +2726,10 @@ function createRoleQueue(
           await clearPendingStop(sidecarRoot, entry.jobId);
           stopIntents.delete(entry.jobId); kick(); return;
         }
-        if (!allowed(job)) return;
+        if (!stopEntryMatches(entry, job) || !allowed(job)) {
+          logDiagnostic("INTERNAL", { operation: "role.stop.journalBindingChanged" });
+          return;
+        }
         try {
           const snapshot = entry.turnId && await agent.stopSnapshot?.(job.agentId, signal);
           if (!entry.turnId || (snapshot && turnHasStopped(snapshot, entry.turnId))) {
@@ -2612,16 +2764,22 @@ function createRoleQueue(
     const binding = { chatId: action.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
     const verdict = core.judgeAction({ ...data, bindings: [binding] }, action);
     if (verdict.kind === "ignore") return {};
-    if (verdict.kind === "forbidden") return { toast: { type: "error", content: en.approvalForbidden } };
-    if (verdict.kind === "stale" || !approvalCurrent(verdict.approval)) return { toast: { type: "error", content: en.approvalStale } };
-    if (verdict.kind === "settled") return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, en) } };
+    if (verdict.kind === "forbidden") return { toast: { type: "error", content: texts().approvalForbidden } };
+    if (verdict.kind === "stale" || !approvalCurrent(verdict.approval)) return { toast: { type: "error", content: texts().approvalStale } };
+    if (verdict.kind === "settled") return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
     return approvalLane.accept(verdict.approval.id, verdict.choice.id);
   }
 
-  for (const job of store.get().jobs) if (allowed(job)) statusLane.kick(job.id);
+  for (const job of store.get().jobs) if (allowed(job)) kickStatus(job.id);
   approvalLane.resume();
   for (const entry of pending) recoverRoleStop(entry);
-  return { receive, membership, cardAction, kick, drain: async () => { await Promise.all([statusLane.stop(), approvalLane.stop()]); await worker; await Promise.allSettled(stopWork); } };
+  return { receive, membership, cardAction, kick, drain: async () => {
+    unsubscribeMedia();
+    if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+    await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
+    await worker;
+    await Promise.allSettled(stopWork);
+  } };
 }
 
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent; uploadFile?: Port["uploadFile"] };
@@ -2632,6 +2790,9 @@ export type RoleRuntimeDependencies = {
   connectRole?: (home: string, options: { clientId: string; signal: AbortSignal }) => Promise<RoleHost>;
   onVerification?: (appId: string, message: NormalizedMessage, signal: AbortSignal) => Promise<void>;
   mediaCapabilitiesForApp?: (appId: string) => Promise<MediaCapabilitySource>;
+  mediaLocale?: () => Locale;
+  statusCards?: boolean;
+  cardLimiter?: RateLimiter;
 };
 
 export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembleStorage>, deps: RoleRuntimeDependencies) {
@@ -2639,6 +2800,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let state: ConnectionState | "stopped" | "not_configured" = "stopped";
   let code: ErrorCode | null = null;
   let generation: AbortController | undefined;
+  let generationNumber = 0;
   let connecting: Promise<void> | undefined;
   let channel: FeishuChannel | undefined;
   let host: RoleHost | undefined;
@@ -2648,6 +2810,27 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
+  let mediaTool: ReturnType<typeof createMediaAgentTool> | undefined;
+
+  function readRoleMediaSession(): MediaSessionSnapshot {
+    if (signalStopped()) return { kind: "stopped" };
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (state !== "ready" || !channel || !host?.agent || !role.target || !verified) return { kind: "unavailable" };
+    const active = host.agent;
+    const target = role.target;
+    return {
+      kind: "ready", appId, generation: generationNumber, source: channel,
+      bindings: storage.state.get().bindings.filter(binding => binding.agentId === target.agentId &&
+        binding.ownerOpenId === target.ownerOpenId && storage.state.get().roleSessions?.find(session => session.chatId === binding.chatId)?.active !== false),
+      snapshot: async (agentId, activeSignal) => {
+        if (agentId !== target.agentId) return null;
+        if (typeof active.agentInfo === "function") return active.agentInfo(agentId, activeSignal);
+        const snapshot = await active.snapshot(agentId, activeSignal);
+        return snapshot ? { archived: snapshot.archived, cwd: null } : null;
+      },
+    };
+  }
+  function signalStopped() { return !generation || generation.signal.aborted || state === "stopped"; }
 
   async function open(signal: AbortSignal) {
     let failure: ErrorCode = "INTERNAL";
@@ -2692,8 +2875,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       if (target && host.agent) {
         const capabilities = await (deps.mediaCapabilitiesForApp?.(appId) ?? Promise.resolve(createMediaCapabilities(storage.sidecarRoot)));
         await capabilities.load();
+        mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString());
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
-          await loadPendingStops(storage.sidecarRoot), capabilities, host.uploadFile);
+          await loadPendingStops(storage.sidecarRoot), capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), deps.cardLimiter);
       }
       await channel.start(async message => {
         if (signal.aborted || state !== "ready") return;
@@ -2721,6 +2905,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
 
   async function close() {
+    await mediaTool?.stop();
+    mediaTool = undefined;
     await Promise.all([channel?.stop(), host?.close()]);
     channel = undefined;
     host = undefined;
@@ -2738,6 +2924,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     if (connecting) return stop().then(start);
     state = "connecting";
     code = null;
+    generationNumber++;
     generation = new AbortController();
     return connecting = open(generation.signal);
   }
@@ -2756,6 +2943,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
 
   return {
+    mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     start, stop,
     async dispose() { await stop(); await storage.close(); await storage.drain(); },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
@@ -2781,6 +2969,7 @@ interface Dependencies {
   eventConsumers?: readonly GEventConsumer[];
   slotResolver?: GSlotBindingResolver;
   cardBudget?: SharedCardBudget;
+  cardLimiter?: RateLimiter;
   noticePollMs?: number;
   mediaCapabilities?: MediaCapabilitySource;
 }

@@ -9,6 +9,8 @@ import { BotOperationsStore } from "../store/bot-operations.ts";
 import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
+import { createRateLimiter } from "../cards/rate-gate.ts";
+import { systemClock } from "../paseo/deadline.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
@@ -34,6 +36,7 @@ export async function claimBotLease(key: string): Promise<Release> {
 }
 
 export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof createRuntime) {
+  const cardLimiter = deps.cardLimiter ?? createRateLimiter(deps.clock ?? { ...systemClock, now: () => new Date().toISOString() });
   const claimApplication = deps.claimApplication ?? (appId => claimBotLease("app:" + appId.toLowerCase()));
   const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
@@ -76,13 +79,13 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (disposed) return result;
     for (const role of Object.values(result.ready)) {
       const storage = assembleStorage(deps.root, role.appId);
-      roles.set(role.appId, { connection: createRoleRuntime(role, storage, { ...deps, claimApplication }), actions: new WriteChain() });
+      roles.set(role.appId, { connection: createRoleRuntime(role, storage, { ...deps, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() }), actions: new WriteChain() });
     }
     return result;
   }
 
   const prepare = () => preparation ??= initialize();
-  const legacy = buildLegacy({ ...deps, prepareStorage: async () => (await prepare()).legacy, claimApplication });
+  const legacy = buildLegacy({ ...deps, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication });
 
   let starting: Promise<void> | undefined;
   async function startAll() {
@@ -132,6 +135,13 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     })().catch(error => { disposal = undefined; throw error; });
   }
 
-  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose,
+  function mediaToolsFor(agentId: string) {
+    return [...roles.values()].flatMap(({ connection }) => {
+      const tool = connection.mediaToolFor(agentId);
+      return tool ? [tool] : [];
+    });
+  }
+
+  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor,
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

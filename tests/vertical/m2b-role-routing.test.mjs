@@ -15,7 +15,8 @@ const apps = ["cli_0000000000000111", "cli_0000000000000222"];
 const now = "2026-01-01T00:00:00.000Z";
 const ids = ["ou_t", "ou_t2"];
 const statusCards = lark => lark.sent.filter(card => card.uuid.startsWith("st:"));
-const replies = lark => lark.sent.filter(card => !card.uuid.startsWith("st:"));
+const replies = lark => lark.sent.filter(card => !["st:", "ap:", "stop:", "media:"].some(prefix => card.uuid.startsWith(prefix)));
+const stopNotices = lark => lark.sent.filter(card => card.uuid.startsWith("stop:"));
 const sentKeys = cards => cards.map(card => [card.uuid, card.chatId]);
 const mention = (openId, key) => ({ key, id: { open_id: openId } });
 const event = (i, id, options = {}) => {
@@ -29,8 +30,8 @@ const event = (i, id, options = {}) => {
   return { ...raw, header: { ...raw.header, app_id: apps[i] } };
 };
 
-async function until(condition) {
-  const deadline = performance.now() + 3500;
+async function until(condition, timeout = 3500) {
+  const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
     if (await condition()) return;
     await delay(10);
@@ -38,7 +39,7 @@ async function until(condition) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -47,8 +48,10 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   });
   const clientApps = apps.map(() => []);
   const resourceReads = apps.map(() => []);
+  const outboundUploads = apps.map(() => []);
+  const outboundPosts = apps.map(() => []);
   const hosts = apps.map(() => ({
-    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false, uploads: [], unknownReceipt: false,
+    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false, uploads: [], unknownReceipt: false, interruptEnabled: false,
     connected: () => true, async close() {},
   }));
   const compat = new FakePaseo(new FakeClock());
@@ -88,13 +91,22 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   await writeFile(join(root, "bots.v2.json"), JSON.stringify({ version: 2,
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
-    root, home: root, feishu: larks[0].deps, connect: async () => compat,
-    mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && id === apps[0] && appId === id && capability === "receive_media" && binding.chatId === "group" && binding.boundAt === now ? {} : null }),
+    root, home: root, feishu: larks[0].deps, connect: async () => compat, ...(noCards ? { statusCards: false } : {}),
+    mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && id === apps[0] && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
     feishuForApp: async id => {
       const n = apps.indexOf(id), deps = larks[n].deps;
       return { ...deps, createClient: (credentials, ...args) => {
         clientApps[n].push(credentials.appId);
         const client = deps.createClient(credentials, ...args);
+        const originalCreate = client.im.v1.message.create;
+        client.im.v1.message.create = async request => {
+          if (request.data.msg_type === "interactive") return originalCreate(request);
+          const guards = Object.getOwnPropertySymbols(request.data).map(symbol => request.data[symbol]).filter(value => typeof value === "function");
+          if (guards.some(guard => !guard())) throw new Error("guard rejected");
+          outboundPosts[n].push({ chatId: request.data.receive_id, uuid: request.data.uuid, appId: credentials.appId });
+          return { code: 0, data: { message_id: "fictional-outbound" } };
+        };
+        client.im.v1.file = { create: async ({ data }) => { outboundUploads[n].push({ name: data.file_name, appId: credentials.appId }); return { file_key: "fictional-upload-key" }; } };
         client.im.v1.messageResource = { get: async ({ path, params }) => {
           resourceReads[n].push({ path, params });
           return { headers: {}, getReadableStream: async function* () { yield Buffer.from("fictional test file"); } };
@@ -106,7 +118,8 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       const host = hosts[apps.indexOf(clientId.slice("feishu-bots:".length))];
       return { ...host, uploadFile: async input => { host.uploads.push(input); return { kind: "uploaded", file: { id: "up", fileName: input.fileName, mimeType: input.mimeType, size: input.bytes.length, path: "/fictional/upload" } }; }, agent: {
         receiptsSupported: async () => true,
-        snapshot: async () => ({ archived: false, busy: false }),
+        snapshot: async () => ({ archived: false, busy: host.interruptEnabled && host.activeTurn !== null }),
+        agentInfo: async () => ({ archived: false, cwd: root }),
         tail: async () => ({ epoch: "epoch", seq: host.sends.length }),
         submitted: async (_agent, _cursor, key) => {
           host.reconciled.push(key);
@@ -126,6 +139,8 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
           if (host.permissionMode) return { kind: "attention", reason: "permission" };
           if (hold) await Promise.race([host.gate.promise, new Promise(resolve =>
             signal.addEventListener("abort", resolve, { once: true }))]);
+          if (signal.aborted) return { kind: "pending" };
+          if (host.activeTurn === key) host.activeTurn = null;
           return { kind: "reply", text: "reply:" + key };
         },
       } };
@@ -133,7 +148,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   }, createRuntime);
   await coordinator.start();
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
-  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads };
+  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads, outboundUploads, outboundPosts };
 }
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {
@@ -353,6 +368,14 @@ test("M5a-05 stop only cancels a turn from the same application and chat", async
   await until(() => hosts[0].cancels === 1);
   await until(async () => !!(await persisted(0)).jobs[0].stoppedAt);
   assert.deepEqual(hosts.map(host => host.cancels), [1, 0]);
+  await until(() => stopNotices(larks[0]).length === 2);
+  assert.deepEqual(sentKeys(stopNotices(larks[0])), [["stop:wrong-stop:0", "group"], ["stop:right-stop:0", "private-0"]]);
+  await stop("right-stop", { type: "p2p", chatId: "private-0", text: "\u505c\u6b62" });
+  assert.equal(stopNotices(larks[0]).length, 2);
+  hosts[0].gate.resolve();
+  await delay(150);
+  assert.equal(replies(larks[0]).length, 0);
+  assert.ok((await persisted(0)).jobs[0].stoppedAt);
 });
 
 
@@ -377,7 +400,7 @@ test("M5a-06 a stop with an unknown receipt is reconciled after restart", async 
 
 
 test("M5a-07 media requires an app-scoped group binding and capability", async t => {
-  const { larks, hosts, resourceReads } = await fixture(t, { media: true, hold: true });
+  const { larks, hosts, resourceReads, persisted, root } = await fixture(t, { media: true, hold: true });
   const fileEvent = (i, id, chatId = "group", chatType = "group") => {
     const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner" + i } },
       message: { message_type: "file", message_id: id, chat_id: chatId, chat_type: chatType,
@@ -393,6 +416,12 @@ test("M5a-07 media requires an app-scoped group binding and capability", async t
   assert.equal(resourceReads[0][0].path.message_id, "allowed-file");
   assert.deepEqual(hosts.map(host => host.uploads.length), [1, 0]);
   assert.equal(hosts[0].sends[0].attachments[0].id, "up");
+  const saved = (await persisted(0)).jobs[0].media;
+  assert.match(saved.path, /^media\//);
+  assert.equal(await readFile(join(root, "apps", apps[0], saved.path), "utf8"), "fictional test file");
+  await assert.rejects(readFile(join(root, "apps", apps[1], saved.path)));
+  await until(() => statusCards(larks[0]).length === 1);
+  assert.equal(larks[0].sent.filter(row => row.uuid === "media:allowed-file:0").length, 0);
 });
 
 
@@ -424,4 +453,199 @@ test("M5a-09 removing a bot retires the old media grant", async t => {
   assert.deepEqual(resourceReads.map(rows => rows.length), [0, 0]);
   assert.deepEqual(hosts.map(host => host.uploads.length), [0, 0]);
   assert.deepEqual(hosts.map(host => host.sends.length), [0, 0]);
+});
+
+
+test("M5a-10 a later message interrupts only the same role conversation", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].interruptEnabled = true;
+  await larks[0].emit(event(0, "h1-first", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 1);
+  await larks[0].emit(event(0, "h1-next", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 2);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "interrupt"]);
+  await until(async () => !!(await persisted(0)).jobs[0].supersededBy);
+  hosts[0].gate.resolve();
+  await until(() => replies(larks[0]).length === 1);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["h1-next:0", "private-0"]]);
+});
+
+
+test("M5a-11 text supersedes media only in the same authorized group", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { media: true, hold: true });
+  hosts[0].interruptEnabled = true;
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "h1-file", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await until(() => hosts[0].sends.length === 1);
+  await larks[0].emit(event(0, "h1-text", { mentions: [mention(ids[0], "@_t")] }));
+  await until(() => hosts[0].sends.length === 2);
+  await until(async () => !!(await persisted(0)).jobs[0].supersededBy);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "interrupt"]);
+  assert.equal(hosts[0].uploads.length, 1);
+  hosts[0].gate.resolve();
+  await until(() => replies(larks[0]).length === 1);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["h1-text:0", "group"]]);
+});
+
+
+test("M5a-12 media queue acknowledgement waits for status card failure", async t => {
+  const { larks, hosts } = await fixture(t, { media: true, hold: true });
+  larks[0].onSend = row => row.uuid === "st:fallback-file" ? { code: 99991672, msg: "permission denied" } : undefined;
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "fallback-file", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await until(() => hosts[0].sends.length === 1);
+  assert.equal(larks[0].sent.filter(row => row.uuid === "media:fallback-file:0").length, 0);
+  await until(() => larks[0].sent.filter(row => row.uuid === "media:fallback-file:0").length === 1, 10000);
+  assert.deepEqual(sentKeys(larks[0].sent.filter(row => row.uuid === "media:fallback-file:0")), [["media:fallback-file:0", "group"]]);
+  assert.deepEqual(larks[1].sent, []);
+});
+
+
+test("M5a-13 outbound file tool is scoped to the approved application and revoked on removal", async t => {
+  const { coordinator, larks, root, outboundUploads, outboundPosts } = await fixture(t, { media: true, hold: true });
+  assert.equal(typeof coordinator.mediaToolsFor, "function");
+  await until(() => coordinator.mediaToolsFor("agent0").length === 1);
+  const tool = coordinator.mediaToolsFor("agent0")[0];
+  assert.equal(coordinator.mediaToolsFor("agent1").length, 0);
+  await writeFile(join(root, "fictional.txt"), "fictional contents");
+  const input = tool.input.parse({ requestId: "12345678-9abc-4def-8abc-123456789abc", relativePath: "fictional.txt" });
+  const context = { agent: { id: "agent0" }, signal: new AbortController().signal };
+  const first = await tool.execute(input, context);
+  const duplicate = await tool.execute(input, context);
+  assert.equal(first.structuredContent.status, "confirmed");
+  assert.equal(duplicate.structuredContent.status, "confirmed");
+  assert.deepEqual(outboundUploads.map(rows => rows.length), [1, 0]);
+  assert.deepEqual(outboundPosts.map(rows => rows.map(row => [row.chatId, row.appId])), [[["group", apps[0]]], []]);
+  const membership = (kind, id) => { const raw = wireEvent({ chat_id: "group" }, kind); return larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0], event_id: id } }); };
+  await membership("im.chat.member.bot.deleted_v1", "remove-outbound");
+  await membership("im.chat.member.bot.added_v1", "rejoin-outbound");
+  assert.equal(coordinator.mediaToolsFor("agent0").length, 0);
+  const result = await tool.execute(input, context);
+  assert.equal(result.structuredContent.status, "rejected");
+  assert.equal(result.structuredContent.code, "G_NOT_AUTHORIZED");
+  assert.deepEqual(outboundUploads.map(rows => rows.length), [1, 0]);
+  assert.deepEqual(outboundPosts.map(rows => rows.length), [1, 0]);
+});
+
+
+test("M5a-14 media immediately acknowledges when status cards are disabled", async t => {
+  const { larks, hosts } = await fixture(t, { media: true, hold: true, noCards: true });
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "no-card-file", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await until(() => larks[0].sent.some(row => row.uuid === "media:no-card-file:0"));
+  assert.deepEqual(sentKeys(larks[0].sent), [["media:no-card-file:0", "group"]]);
+  await until(() => hosts[0].sends.length === 1);
+  assert.equal(larks[1].sent.length, 0);
+});
+
+test("M5a-15 a rate-limited application does not delay the other application's card", async t => {
+  const { larks, hosts } = await fixture(t, { hold: true });
+  larks[0].sendResults.push({ code: 99991400, msg: "rate limited" });
+  await Promise.all([0, 1].map(i => larks[i].emit(event(i, "rate-" + i, { type: "p2p", chatId: "private-" + i }))));
+  await until(() => hosts.every(host => host.sends.length === 1));
+  await until(() => statusCards(larks[1]).length === 1);
+  assert.deepEqual(sentKeys(statusCards(larks[1])), [["st:rate-1", "private-1"]]);
+  hosts[1].gate.resolve();
+  await until(() => replies(larks[1]).length === 1);
+  assert.deepEqual(sentKeys(replies(larks[1])), [["rate-1:0", "private-1"]]);
+  await until(() => statusCards(larks[0]).length === 2, 10000);
+  assert.deepEqual(sentKeys(statusCards(larks[0])), [["st:rate-0", "private-0"], ["st:rate-0", "private-0"]]);
+});
+
+test("M5a-16 another conversation queues without interrupting the active turn", async t => {
+  const { larks, hosts } = await fixture(t, { hold: true });
+  hosts[0].interruptEnabled = true;
+  await larks[0].emit(event(0, "cross-first", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 1);
+  await larks[0].emit(event(0, "cross-next", { mentions: [mention(ids[0], "@_t")] }));
+  await delay(150);
+  assert.equal(hosts[0].sends.length, 1);
+  hosts[0].gate.resolve();
+  await until(() => hosts[0].sends.length === 2);
+  await until(() => replies(larks[0]).length === 2);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "queue"]);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["cross-first:0", "private-0"], ["cross-next:0", "group"]]);
+});
+
+test("M5a-17 a lost interrupt receipt is reconciled by its app key after restart", async t => {
+  const { coordinator, larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].interruptEnabled = true;
+  await larks[0].emit(event(0, "resume-first", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 1);
+  await until(async () => (await persisted(0)).jobs[0]?.dispatch === "sent");
+  hosts[0].dropReceipt = true;
+  await larks[0].emit(event(0, "resume-next", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 2);
+  await until(async () => !!(await persisted(0)).jobs[1]?.sendStartedAt);
+  await coordinator.setEnabled(apps[0], false);
+  await coordinator.setEnabled(apps[0], true);
+  await until(async () => !!(await persisted(0)).jobs[0]?.supersededBy);
+  assert.equal(hosts[0].sends.length, 2);
+  assert.equal(hosts[0].sends[1].behavior, "interrupt");
+  assert.equal(hosts[0].reconciled.includes(hosts[0].sends[1].key), true);
+  hosts[0].gate.resolve();
+  await until(() => replies(larks[0]).length === 1);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["resume-next:0", "private-0"]]);
+});
+
+
+test("M5a-18 superseded media never emits a late queue acknowledgement", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { media: true, hold: true });
+  hosts[0].interruptEnabled = true;
+  larks[0].onSend = row => row.uuid === "st:abandoned-file" ? { code: 99991672, msg: "permission denied" } : undefined;
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "abandoned-file", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await until(() => hosts[0].sends.length === 1 && statusCards(larks[0]).some(row => row.uuid === "st:abandoned-file"));
+  await larks[0].emit(event(0, "replacement", { mentions: [mention(ids[0], "@_t")] }));
+  await until(async () => !!(await persisted(0)).jobs[0]?.supersededBy);
+  await until(async () => !!(await persisted(0)).jobs[0]?.card?.closed, 10000);
+  assert.equal(larks[0].sent.filter(row => row.uuid === "media:abandoned-file:0").length, 0);
+});
+
+test("M5a-19 a failed approval card falls back only in its original conversation", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].permissionMode = true;
+  larks[0].onSend = row => row.uuid.startsWith("ap:") ? { code: 99991672, msg: "permission denied" } : undefined;
+  await larks[0].emit(event(0, "approval-fallback", { type: "p2p", chatId: "private-0" }));
+  await until(async () => (await persisted(0)).approvals.some(row => row.state === "dropped"), 12000);
+  await until(() => replies(larks[0]).length === 1, 12000);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["approval-fallback:0", "private-0"]]);
+  assert.equal(hosts[0].responds.length, 0);
+  assert.equal(larks[1].sent.length, 0);
+});
+
+test("M5a-20 reconciles an accepted media send before checking expiry after restart", async t => {
+  const { coordinator, larks, hosts, persisted, root } = await fixture(t, { media: true, hold: true });
+  hosts[0].dropReceipt = true;
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "expired-receipt", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await until(() => hosts[0].sends.length === 1);
+  await coordinator.setEnabled(apps[0], false);
+  const path = join(root, "apps", apps[0], "state.json");
+  const data = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(data.jobs[0].dispatch, "sending");
+  data.jobs[0].media.savedAt = "2020-01-01T00:00:00.000Z";
+  await writeFile(path, JSON.stringify(data));
+  await coordinator.setEnabled(apps[0], true);
+  await until(async () => (await persisted(0)).jobs[0]?.dispatch === "sent");
+  assert.equal(hosts[0].sends.length, 1);
+  assert.equal(hosts[0].reconciled.includes(hosts[0].sends[0].key), true);
+  hosts[0].gate.resolve();
+  await until(() => replies(larks[0]).length === 1);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["expired-receipt:0", "group"]]);
 });

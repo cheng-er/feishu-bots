@@ -50,7 +50,8 @@ export default function contribute(server: PluginServerContext) {
       const transferTool = transfer.current(request.agentId);
       if (transferTool) tools.push(transferTool);
       if (g6.approved(request.agentId)) tools.push(g6.tool);
-      if (media.approved(request.agentId)) tools.push(media.tool);
+      const approvedMedia = [ ...(media.approved(request.agentId) ? [media.tool] : []), ...bots.mediaToolsFor(request.agentId) ];
+      if (approvedMedia.length === 1) tools.push(approvedMedia[0]);
       return tools.length === request.tools.length ? undefined : { ...request, tools };
     });
   } catch {
