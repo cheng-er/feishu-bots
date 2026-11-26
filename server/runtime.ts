@@ -398,6 +398,7 @@ export function createRuntime(deps: Dependencies) {
     const previous = draft.jobs.find(row => row.id === next.interruptOf);
     if (previous && isStopped(previous)) {
       delete next.interruptOf;
+      delete next.interruptRequested;
       return;
     }
     if (settleInterrupt(previous, next, clock.now())) return previous?.id;
@@ -710,6 +711,7 @@ export function createRuntime(deps: Dependencies) {
       const row = draft.jobs.find(entry => entry.id === job.id);
       if (!row || row.interruptOf !== job.interruptOf) return;
       delete row.interruptOf;
+      delete row.interruptRequested;
       delete row.sendStartedAt;
       row.dispatch = "pending";
       row.after = null;
@@ -785,7 +787,10 @@ export function createRuntime(deps: Dependencies) {
             card: current.card,
           };
           if (settled.dispatch === "sent") replacedId = settleSuccessor(draft, settled);
-          if (settled.dispatch === "failed") delete settled.interruptOf;
+          if (settled.dispatch === "failed") {
+            delete settled.interruptOf;
+            delete settled.interruptRequested;
+          }
         }
       });
       if (generation === token) {
@@ -967,9 +972,16 @@ export function createRuntime(deps: Dependencies) {
         if (stopInProgress(predecessor())) return core.backoff(0);
         // Persist the send intent immediately before the host call so a follow
         // can distinguish an in-flight row from one that never started.
-        await store.update(draft => {
+        const prepared = await store.update(draft => {
           const row = draft.jobs.find(entry => entry.id === job.id);
-          if (row) row.sendStartedAt = clock.now();
+          if (!row) return;
+          if (row.interruptOf && row.interruptRequested === undefined) {
+            const previous = draft.jobs.find(entry => entry.id === row.interruptOf);
+            // The host binds the request key to the behavior as well as the prompt.
+            row.interruptRequested = previous !== undefined && !isTerminal(previous) &&
+              previous.reply === null && previous.turnEnded === undefined && interruptBindingCurrent(previous, draft);
+          }
+          row.sendStartedAt = clock.now();
         });
         if (generation !== token || !live || signal.aborted) return 0;
         if (!jobBindingCurrent(job)) {
@@ -982,8 +994,11 @@ export function createRuntime(deps: Dependencies) {
         const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
         const previous = predecessor();
         if (stopInProgress(previous)) return core.backoff(0);
-        const interrupt = previous !== undefined && !isTerminal(previous) && previous.reply === null &&
-          previous.turnEnded === undefined && interruptBindingCurrent(previous);
+        const interrupt = prepared.jobs.find(row => row.id === job.id)?.interruptRequested === true;
+        if (interrupt && previous && (!interruptBindingCurrent(previous) ||
+            (snapshot.busy && (isTerminal(previous) || previous.turnEnded !== undefined)))) {
+          return core.backoff(0);
+        }
         // Legacy media uses a one-shot permit. Interrupted submits reconcile by request ID.
         if (media) mediaFirstSend.delete(job.id);
         result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments,
@@ -994,8 +1009,8 @@ export function createRuntime(deps: Dependencies) {
           return 0;
         }
       }
+      if (job.interruptOf && result !== "accepted") return retry(false);
       if (result === "uncertain") {
-        if (job.interruptOf) return retry(false);
         if (!media) return retry(false);
         if (!mediaBindingGuard(media, token, signal)()) return failMedia(texts().mediaRejected);
         let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;

@@ -124,6 +124,7 @@ export const JobSchema = z
     stoppedAt: isoTime.optional(),
     // H1: successor intent, predecessor terminal marker and positive host turn evidence.
     interruptOf: id.optional(),
+    interruptRequested: z.boolean().optional(),
     supersededBy: z.object({ id, at: isoTime }).strict().optional(),
     turnEnded: z.enum(["completed", "canceled", "failed"]).optional(),
     // G2c: true after the status card's streamed preview was removed following a delivered normal reply.

@@ -311,6 +311,7 @@ for (const phase of ["before send intent", "before host accept", "after host acc
     f.finish("j2", "second complete");
     await replied(f, ...(phase === "after host accept" ? ["j2"] : ["j1", "j2"]));
     assert.deepEqual(f.keys(), phase === "before host accept" ? ["j1", "j2", "j2"] : ["j1", "j2"]);
+    if (phase === "before host accept") assert.deepEqual(f.calls.slice(1).map(call => call.behavior), ["interrupt", "interrupt"]);
     assert.doesNotMatch(JSON.stringify(f.replies()), /unfinished fragment/);
   });
 }

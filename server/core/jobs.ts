@@ -127,6 +127,7 @@ export function canInterrupt(previous: Job, next: Job): boolean {
 
 export function settleInterrupt(previous: Job | undefined, next: Job, now: string): boolean {
   delete next.interruptOf;
+  delete next.interruptRequested;
   if (!previous || previous.supersededBy || previous.reply !== null ||
       previous.stoppedAt !== undefined || previous.turnEnded === "completed") {
     return false;
