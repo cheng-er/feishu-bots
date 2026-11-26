@@ -380,3 +380,29 @@ test('C4-18 删除目录后终态写入中断可重试完成清理', async t => 
   await f.service.confirm({...ctx,messageId:'confirmation'},op.token);
   assert.equal(attempts,2);
 });
+
+test('C4-19 关闭后迟到的任务清单不能创建新的确认', async t => {
+  const f = await fixture(t); const entered=Promise.withResolvers<void>(), gate=Promise.withResolvers<void>();
+  f.runtime.inFlightTasks=async()=>{entered.resolve();await gate.promise;return [];};
+  const generation=(await f.service.list(ctx)).rows[0]!.generation;
+  const preparing=f.service.prepare(ctx,'disable','cli_0',generation);
+  await entered.promise; const closing=f.service.close(); gate.resolve();
+  await assert.rejects(preparing,/closed|stopped/i); await closing;
+  assert.equal(f.catalog.get().apps.cli_0!.enabled,true);
+});
+
+test('C4-21 关闭时在途停止迟到，不再修改目录或断连', async t => {
+  const f=await fixture(t); const entered=Promise.withResolvers<void>(), gate=Promise.withResolvers<void>(); let disconnected=false;
+  f.runtime.stopInFlight=async()=>{entered.resolve();await gate.promise;}; f.runtime.stop=async()=>{disconnected=true;};
+  const generation=(await f.service.list(ctx)).rows[0]!.generation;
+  const op=await f.service.prepare(ctx,'disable','cli_0',generation); await f.service.bindConfirmation(ctx,op.token,'confirmation');
+  const confirming=f.service.confirm({...ctx,messageId:'confirmation'},op.token); await entered.promise;
+  const closing=f.service.close(); gate.resolve();
+  await assert.rejects(confirming,/stopped/i); await closing;
+  assert.equal(f.catalog.get().apps.cli_0!.enabled,true); assert.equal(disconnected,false);
+  const {ManagementService}=await import('../../server/bots/management.ts');
+  f.runtime.stopInFlight=async()=>{};
+  const resumed=new ManagementService({root:f.root,catalog:f.catalog,ownership:f.ownership,runtime:f.runtime});
+  try {await resumed.load();await resumed.recover();assert.equal(f.catalog.get().apps.cli_0!.enabled,false);}
+  finally {await resumed.close();}
+});

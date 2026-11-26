@@ -11,6 +11,7 @@ import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { ManagementService, type ManagementRuntime } from "./management.ts";
 import { wait } from "../paseo/deadline.ts";
+import { logDiagnostic } from "../diag/log.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
@@ -48,6 +49,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   let preparation: Promise<Awaited<ReturnType<typeof loadStartup>>> | undefined;
   let disposed = false;
   let disposal: Promise<void> | undefined;
+  let retirement: Promise<void> | undefined;
 
   async function initialize() {
     await ensureDir(deps.root);
@@ -169,10 +171,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
   function dispose() {
     disposed = true;
-    return disposal ??= (async () => {
+    if (disposal) return disposal;
+    const completing = retirement ??= (async () => {
       await preparation?.catch(() => {});
-      await managementService?.close();
-      await Promise.all([legacy.dispose(), ...[...roles.values()].map(async app => {
+      await Promise.all([managementService?.close(), legacy.dispose(), ...[...roles.values()].map(async app => {
         await app.connection.stop();
         await app.actions.drain();
         await app.connection.dispose();
@@ -180,6 +182,16 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       await Promise.all([catalog.drain(), operations.drain(), legacyStorage?.drain()]);
       await Promise.all([catalog.close(), operations.close(), legacyStorage?.close()]);
       await releaseRoot?.();
+    })().catch(error => { retirement = undefined; disposal = undefined; logDiagnostic("INTERNAL", { operation: "bots.retire" }); throw error; });
+    // Keep the root/application leases until every old writer and socket has
+    // actually retired, even when the host's cleanup deadline has elapsed.
+    const timeout = Symbol("cleanup-timeout");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const budget = new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), 1700); });
+    return disposal = (async () => {
+      try {
+        if (await Promise.race([completing, budget]) === timeout) logDiagnostic("INTERNAL", { operation: "bots.disposeTimeout" });
+      } finally { if (timer) clearTimeout(timer); }
     })().catch(error => { disposal = undefined; throw error; });
   }
 

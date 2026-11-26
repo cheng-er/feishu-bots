@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BotCatalog } from "../../shared/bots.ts";
 import { RoleTargetSchema } from "../../shared/bots.ts";
 import type { BotCatalogStore, AgentOwnership } from "../store/bot-catalog.ts";
-import { atomicWrite, readJsonStrict } from "../store/files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence } from "../store/files.ts";
 import { ensureDir } from "../store/paths.ts";
 import { appDataRoot } from "../store/paths.ts";
 import { deleteAppSecret } from "../store/secret-store.ts";
@@ -44,21 +44,30 @@ const active = new WeakMap<BotCatalogStore, object>();
 export class ManagementService {
   private readonly options: Options;
   private readonly chain = new WriteChain();
+  private readonly fence: StateWriteFence;
+  private accepting = false;
+  private closing: Promise<void> | undefined;
   private journal: Journal | undefined;
   private readonly pages = new Map<string, { context: ManagementContext; version: string; offset: number; expires: number }>();
-  constructor(options: Options) { this.options = options; }
+  constructor(options: Options) { this.options = options; this.fence = new StateWriteFence(join(options.root, "management.v1.json")); }
   async load() {
     if (this.journal || active.has(this.options.catalog)) throw new Error("Management service already active");
     active.set(this.options.catalog, this);
-    try { this.journal = await readJsonStrict(join(this.options.root, "management.v1.json"), journalSchema) ?? { version: 1, operations: [] }; }
+    try { await this.fence.beforeLoad(); this.journal = await readJsonStrict(join(this.options.root, "management.v1.json"), journalSchema) ?? { version: 1, operations: [] }; this.fence.assertOpen(); this.accepting = true; }
     catch (error) { if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); throw error; }
   }
-  async close() { await this.chain.drain(); this.journal = undefined; if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); }
+  close() {
+    this.accepting = false;
+    return this.closing ??= (async () => { await this.fence.close(); await this.chain.drain(); this.journal = undefined; if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); })().catch(error => { this.closing = undefined; throw error; });
+  }
+  private assertActive() { if (!this.accepting) throw new Error("Management service stopped"); }
   private getJournal(): Journal { if (!this.journal) throw new Error("Management service not loaded"); return this.journal; }
   private async save(journal: Journal) {
+    this.assertActive();
     const next = journalSchema.parse(journal);
     await ensureDir(this.options.root);
-    await atomicWrite(join(this.options.root, "management.v1.json"), JSON.stringify(next));
+    await atomicWrite(join(this.options.root, "management.v1.json"), JSON.stringify(next), this.fence);
+    this.assertActive();
     this.journal = next;
   }
   private role(context: ManagementContext, appId: string): Role {
@@ -148,6 +157,7 @@ export class ManagementService {
     await this.options.runtime.withQuiesced(op.appId, () => this.finishQuiesced(token));
   }
   private async finishQuiesced(token: string) {
+      this.assertActive();
       let op = this.operation(token);
       if (op.state === "running") {
           const role = this.options.catalog.get().apps[op.appId];
@@ -161,15 +171,19 @@ export class ManagementService {
             throw new Error("In-flight work changed; new confirmation required");
           }
           await this.options.runtime.stopInFlight(op.appId, tasks);
+          this.assertActive();
           await this.options.catalog.update(draft => {
             const role = draft.apps[op.appId];
             if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
             role.enabled = false;
             role.managementRevision = op.disabledRevision;
           });
+          this.assertActive();
           await this.options.runtime.stop(op.appId);
+          this.assertActive();
           if (op.action === "delete") {
             await this.options.runtime.retire(op.appId);
+            this.assertActive();
             await deleteAppSecret(appDataRoot(this.options.root, op.appId));
           }
         if (op.action === "delete") {
@@ -178,6 +192,7 @@ export class ManagementService {
         }
       }
       if (op.action === "delete" && op.state === "cleaned") {
+        this.assertActive();
         await this.options.catalog.update(draft => {
           const role = draft.apps[op.appId];
           if (role && roleGeneration(role) !== op.disabledGeneration) throw new Error("Stale application");
@@ -196,12 +211,13 @@ export class ManagementService {
       if (role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
       await this.options.runtime.withQuiesced(appId, async () => {
         await this.options.runtime.validateEnable(appId);
+        this.assertActive();
         await this.options.catalog.update(draft => {
           const current = draft.apps[appId];
           if (!current || roleGeneration(current) !== generation) throw new Error("Stale application");
           current.enabled = true;
         });
-        try { await this.options.runtime.start(appId); }
+        try { this.assertActive(); await this.options.runtime.start(appId); this.assertActive(); }
         catch (error) {
           const failures: unknown[] = [error];
           try { await this.options.runtime.stop(appId); } catch (stopError) { failures.push(stopError); }
@@ -248,9 +264,12 @@ export class ManagementService {
     });
   }
   private async authorize(context: ManagementContext) {
+    this.assertActive();
     if (!context.privateChat || !await this.options.runtime.authorize(context)) throw new Error("Unauthorized management request");
+    this.assertActive();
   }
   async listLocal() {
+    this.assertActive();
     let catalog = this.options.catalog.get();
     if (Object.values(catalog.apps).some(role => !role.managementRevision)) {
       catalog = await this.options.catalog.update(draft => {
@@ -269,6 +288,7 @@ export class ManagementService {
   }
   async disableLocal(appId: string, generation: string, inFlightGeneration: string) {
     return this.chain.run(async () => {
+      this.assertActive();
       this.assertIdle(appId);
       await this.options.runtime.withQuiesced(appId, async () => {
         const role = this.options.catalog.get().apps[appId];
