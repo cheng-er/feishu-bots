@@ -11,12 +11,12 @@ ID `TEST-01` · 类别 测试 · 场景 为卡片回调增加字段或修改 SDK
 两个上游测试分别覆盖真实分发与网络边界。插件的 FakeLark 保留 SDK dispatcher，只替换网络和客户端。用嵌套 context 的 wire envelope 从注册入口触发，既断言传给 runtime 的身份，也断言平台拿到的回执。
 
 ```ts
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { FakeLark, wireCardAction } from "./tests/fakes/fake-lark.ts";
 import { FeishuChannel } from "./server/channel/feishu/feishu-channel.ts";
 
-test("按钮点击携带原消息身份并返回回执", async t => {
+export async function handlesCardClick(t: TestContext) {
   const fake = new FakeLark();
   const channel = new FeishuChannel({ appId: "cli_0000000000000001", appSecret: "fixture" }, fake.deps);
   t.after(() => channel.stop());
@@ -26,7 +26,9 @@ test("按钮点击携带原消息身份并返回回执", async t => {
   });
   const response = await fake.invoke(wireCardAction({ action: "demo" }, { messageId: "om_demo" }));
   assert.deepEqual(response, { toast: { type: "info", content: "accepted" } });
-});
+}
+
+test("按钮点击携带原消息身份并返回回执", handlesCardClick);
 ```
 
 **媒体测试的边界。** `tests/fakes/fake-lark.ts:34` 的 `im.v1` 仅提供部分客户端方法；`server/channel/feishu/feishu-channel.ts:103` 和 `:121` 需要的 `im.v1.messageResource.get` 和 `im.v1.file.create` 尚无替身。直接用它测下载或普通文件上传会在运行时访问 undefined，严格检查该 fake 也会报缺字段。测 MEDIA-01 时，在被测的窄客户端端口注入资源替身，断言消息 ID、key 和 type，每次请求返回新的 `Readable.from([...])`，记录流是否被二次取得或在超限时销毁。测 MEDIA-02 时给 file.create 注入捕获 data 的替身，分别返回 `{ file_key }`、`{ data: { file_key } }` 和缺键结果。需要整条 FeishuChannel 链路时，应先单独补齐共享 fake，再做集成测试。不要用类型断言掩盖缺项。
@@ -47,7 +49,8 @@ test("按钮回执", async () => {
 });
 ```
 
-该测试自己构造已经归一化的对象，再调用自己声明的 handler。事件名拼错、context 字段移动甚至 channel 没有注册回调，它仍会通过。
+- 该测试自己构造已经归一化的对象，再调用自己声明的 handler。
+- 事件名拼错、context 字段移动甚至 channel 没有注册回调，它仍会通过。
 
 ## 要点清单
 
