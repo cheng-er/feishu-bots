@@ -745,6 +745,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       let id: unknown;
       try {
         const info = fields(await this.#client.request({ method: "GET", url: "/open-apis/bot/v3/info" }));
+        if (this.#session !== session || this.#requests.signal.aborted) return;
         if (info.code === 0) {
           id = fields(info.bot).open_id;
           this.#name = botName(info);
@@ -752,7 +753,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       } catch {
         // The connection can receive messages even when bot info is unavailable.
       }
-      if (this.#session !== session) return;
+      if (this.#session !== session || this.#requests.signal.aborted) return;
       this.#openId = typeof id === "string" && id ? id : null;
       if (!this.#openId) logDiagnostic("FEISHU_UNAVAILABLE");
       await this.#connect();
@@ -788,7 +789,18 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     session.onConnection?.("connecting");
     const dispatcher = this.#deps.createDispatcher();
     session.register(dispatcher, current);
-    await socket.start({ eventDispatcher: dispatcher });
+    try {
+      await socket.start({ eventDispatcher: dispatcher });
+    } finally {
+      if (this.#session !== session || session.socket !== socket || this.#requests.signal.aborted) {
+        // The stop or retry close may have run before this SDK start finished.
+        try {
+          await session.closing;
+        } finally {
+          await (this.#awaitClose ? socket.close({ force: true }) : closeSocket(socket));
+        }
+      }
+    }
   }
 
   #retry() {
