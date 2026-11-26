@@ -38,7 +38,7 @@ async function until(condition) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -46,8 +46,9 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     return fake;
   });
   const clientApps = apps.map(() => []);
+  const resourceReads = apps.map(() => []);
   const hosts = apps.map(() => ({
-    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false,
+    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false, uploads: [], unknownReceipt: false,
     connected: () => true, async close() {},
   }));
   const compat = new FakePaseo(new FakeClock());
@@ -76,6 +77,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       await store.state.update(state => {
         state.f6AppId = appId;
         state.verifiedFeishuIdentity = { appId, openId: "owner" + n, verifiedAt: now };
+        if (media) state.bindings.push({ chatId: "group", ownerOpenId: "owner" + n, agentId: "agent" + n, boundAt: now });
       });
       rows[appId] = { appId, name: "Role " + n, description: "", enabled: true, origin: "import",
         managedBy: { appId: "cli_0000000000000333", openId: "manager" },
@@ -87,25 +89,31 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
     root, home: root, feishu: larks[0].deps, connect: async () => compat,
+    mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && id === apps[0] && appId === id && capability === "receive_media" && binding.chatId === "group" && binding.boundAt === now ? {} : null }),
     feishuForApp: async id => {
       const n = apps.indexOf(id), deps = larks[n].deps;
       return { ...deps, createClient: (credentials, ...args) => {
         clientApps[n].push(credentials.appId);
-        return deps.createClient(credentials, ...args);
+        const client = deps.createClient(credentials, ...args);
+        client.im.v1.messageResource = { get: async ({ path, params }) => {
+          resourceReads[n].push({ path, params });
+          return { headers: {}, getReadableStream: async function* () { yield Buffer.from("fictional test file"); } };
+        } };
+        return client;
       } };
     },
     connectRole: async (_home, { clientId }) => {
       const host = hosts[apps.indexOf(clientId.slice("feishu-bots:".length))];
-      return { ...host, agent: {
+      return { ...host, uploadFile: async input => { host.uploads.push(input); return { kind: "uploaded", file: { id: "up", fileName: input.fileName, mimeType: input.mimeType, size: input.bytes.length, path: "/fictional/upload" } }; }, agent: {
         receiptsSupported: async () => true,
         snapshot: async () => ({ archived: false, busy: false }),
         tail: async () => ({ epoch: "epoch", seq: host.sends.length }),
         submitted: async (_agent, _cursor, key) => {
           host.reconciled.push(key);
-          return host.sends.some(send => send.key === key) ? "found" : "absent";
+          return host.unknownReceipt ? "unknown" : host.sends.some(send => send.key === key) ? "found" : "absent";
         },
         send: async (agent, text, key, _signal, _attachments, behavior) => {
-          host.sends.push({ agent, text, key, behavior });
+          host.sends.push({ agent, text, key, behavior, attachments: _attachments });
           host.activeTurn = key;
           return host.dropReceipt ? "uncertain" : "accepted";
         },
@@ -125,7 +133,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   }, createRuntime);
   await coordinator.start();
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
-  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root };
+  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root, resourceReads };
 }
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {
@@ -357,4 +365,55 @@ test("M5a-06 a stop with an unknown receipt is reconciled after restart", async 
   await until(async () => (await readdir(join(root, "apps", apps[0], "pending-stops"))).length === 0);
   assert.equal(hosts[0].cancels, 1);
   assert.equal(replies(larks[0]).length, 0);
+});
+
+
+test("M5a-07 media requires an app-scoped group binding and capability", async t => {
+  const { larks, hosts, resourceReads } = await fixture(t, { media: true, hold: true });
+  const fileEvent = (i, id, chatId = "group", chatType = "group") => {
+    const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner" + i } },
+      message: { message_type: "file", message_id: id, chat_id: chatId, chat_type: chatType,
+        content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }), mentions: [mention(ids[i], "@_bot")], create_time: String(Date.now()) } });
+    return { ...raw, header: { ...raw.header, app_id: apps[i] } };
+  };
+  await larks[1].emit(fileEvent(1, "denied-file"));
+  await larks[0].emit(fileEvent(0, "private-file", "private-0", "p2p"));
+  await larks[0].emit(fileEvent(0, "allowed-file"));
+  await until(() => hosts[0].uploads.length === 1);
+  await until(() => hosts[0].sends.length === 1);
+  assert.deepEqual(resourceReads.map(rows => rows.length), [1, 0]);
+  assert.equal(resourceReads[0][0].path.message_id, "allowed-file");
+  assert.deepEqual(hosts.map(host => host.uploads.length), [1, 0]);
+  assert.equal(hosts[0].sends[0].attachments[0].id, "up");
+});
+
+
+test("M5a-08 uncertain media receipt is not sent twice", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { media: true, hold: true });
+  hosts[0].dropReceipt = true; hosts[0].unknownReceipt = true;
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "uncertain-file", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await until(async () => (await persisted(0)).jobs[0]?.reply?.state === "sent");
+  assert.equal(hosts[0].sends.length, 1);
+  assert.equal(hosts[0].uploads.length, 1);
+  assert.equal((await persisted(0)).jobs[0].reply.text, "Attachment delivery is unconfirmed. Check the agent before sending again.");
+});
+
+test("M5a-09 removing a bot retires the old media grant", async t => {
+  const { larks, hosts, resourceReads } = await fixture(t, { media: true, hold: true });
+  const membership = (kind, id) => { const raw = wireEvent({ chat_id: "group" }, kind); return larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0], event_id: id } }); };
+  await membership("im.chat.member.bot.deleted_v1", "remove-media");
+  await membership("im.chat.member.bot.added_v1", "rejoin-media");
+  const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: { message_type: "file", message_id: "retired-file", chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
+  await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  await delay(150);
+  assert.deepEqual(resourceReads.map(rows => rows.length), [0, 0]);
+  assert.deepEqual(hosts.map(host => host.uploads.length), [0, 0]);
+  assert.deepEqual(hosts.map(host => host.sends.length), [0, 0]);
 });

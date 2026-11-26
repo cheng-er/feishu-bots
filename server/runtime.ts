@@ -55,7 +55,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import { credentialsTest } from "../shared/contracts.ts";
 import { en } from "../shared/i18n/en.ts";
 import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
-import type { MediaCapabilitySource } from "./media/capabilities.ts";
+import { createMediaCapabilities, type MediaCapabilitySource } from "./media/capabilities.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
@@ -2221,6 +2221,7 @@ type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "su
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
+  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"],
 ) {
   let worker: Promise<void> | undefined;
   const stopIntents = new Map(pending.map(entry => [entry.jobId, entry]));
@@ -2242,6 +2243,11 @@ function createRoleQueue(
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
   const clock = { ...systemClock, now };
+  const mediaFiles = new MediaFileStore({ root: sidecarRoot });
+  const mediaAttempts = new Map<string, number>();
+  const mediaCurrent = (job: Job) => !!job.media && allowed(job) &&
+    bindingStillMatches(job.media, store.get().bindings) &&
+    mediaCapabilities.approve(job.media.binding, appId, "receive_media") !== null;
   const limiter = createRateLimiter(clock);
   const approvalCurrent = (approval: Approval) => {
     const job = store.get().jobs.find(row => row.id === approval.jobId);
@@ -2298,6 +2304,12 @@ function createRoleQueue(
     isActive: () => !signal.aborted,
     isStopped: job => !!job.stoppedAt,
     isStopInFlight: id => stopIntents.has(id),
+    onCreateFailed: job => {
+      const current = store.get().jobs.find(row => row.id === job.id);
+      if (!current?.media || current.reply !== null || current.turnEnded !== undefined || !mediaCurrent(current)) return;
+      void source.sendCard(current.chatId, core.renderReply(en.mediaQueued)[0], core.cardUuid("media:" + current.id, 0),
+        { guard: "reply", beforePost: () => mediaCurrent(current) && !stopIntents.has(current.id) });
+    },
   });
   const nextJob = () => stopIntents.size ? undefined : core.resumable(store.get()).find(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
   const update = (job: Job) => store.update(draft => {
@@ -2313,6 +2325,39 @@ function createRoleQueue(
       return 0;
     }
     const time = now();
+    if (job.media && (job.dispatch === "pending" || job.dispatch === "sending")) {
+      const media = job.media;
+      const fail = async (text: string) => { await update(core.queueReply(core.markDispatchFailed(job), text, now(), "error")); return 0; };
+      if (!mediaCurrent(job)) return fail(en.mediaRejected);
+      if (mediaExpired(media, time)) return fail(en.mediaExpired);
+      if (media.stage === "queued") {
+        const acquired = await acquireInbound(media, job.id, source, mediaFiles, clock, signal, () => mediaCurrent(job));
+        if (acquired.kind === "cancelled") return 0;
+        if (acquired.kind === "retry") {
+          const count = (mediaAttempts.get(job.id) ?? 0) + 1; mediaAttempts.set(job.id, count);
+          return count >= MEDIA_MAX_ATTEMPTS ? fail(en.mediaRejected) : (acquired.retryAfterMs ?? 2000);
+        }
+        if (acquired.kind === "rejected") return fail(acquired.reason === "too_large" ? en.mediaTooLarge :
+          acquired.reason === "invalid_type" || acquired.reason === "empty" ? en.mediaInvalidType :
+          acquired.reason === "save_failed" ? en.mediaSaveFailed : en.mediaRejected);
+        await update({ ...job, media: { ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
+          mimeType: acquired.mimeType, fileName: acquired.fileName } });
+        return 0;
+      }
+      if (media.stage === "saved") {
+        if (!uploadFile) return fail(en.mediaRejected);
+        const uploaded = await uploadInbound(media, job.id, { uploadFile: input => uploadFile({ ...input, requestId: job.requestKey }) }, mediaFiles, clock, signal, () => mediaCurrent(job));
+        if (uploaded.kind === "cancelled") return 0;
+        if (uploaded.kind === "retry") {
+          const count = (mediaAttempts.get(job.id) ?? 0) + 1; mediaAttempts.set(job.id, count);
+          return count >= MEDIA_MAX_ATTEMPTS ? fail(en.mediaRejected) : 2000;
+        }
+        if (uploaded.kind === "expired") return fail(en.mediaExpired);
+        if (uploaded.kind === "rejected") return fail(en.mediaRejected);
+        await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
+        return 0;
+      }
+    }
     if (job.reply) {
       const delay = Date.parse(job.reply.nextAt) - Date.parse(time);
       if (delay > 0) return delay;
@@ -2346,12 +2391,18 @@ function createRoleQueue(
           await update(core.markSent(job));
           return 0;
         }
+        if (job.media) {
+          await update(core.queueReply(core.markDispatchFailed(job), en.mediaInboundUncertain, now(), "error"));
+          return 0;
+        }
         if (receipt === "unknown") return 1000;
       }
       const prepared = { ...job, sendStartedAt: time };
       await update(prepared);
       if (!allowed(job)) return 0;
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, signal, undefined, "queue");
+      if (job.media && !mediaCurrent(job)) return 0;
+      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, signal,
+        job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined, "queue");
       if (result === "accepted") await update(core.markSent(prepared));
       return result === "accepted" ? 0 : 1000;
     }
@@ -2418,7 +2469,7 @@ function createRoleQueue(
   }
 
   async function receive(message: NormalizedMessage) {
-    const text = roleText(message, target.ownerOpenId, source.botOpenId());
+    const text = roleText(message.media ? { ...message, media: null, text: "media" } : message, target.ownerOpenId, source.botOpenId());
     if (text === null || isGroupStatusCommand(text)) return;
     if (isStopCommand(text)) {
       await stop(message);
@@ -2435,6 +2486,8 @@ function createRoleQueue(
       }
       const boundAt = bindingGeneration(draft, message.chatId);
       if (boundAt === null) return;
+      const binding = draft.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
+      if (message.media && (message.chatType !== "group" || !binding || !mediaCapabilities.approve(binding, appId, "receive_media"))) return;
       if (draft.jobs.length === 200) {
         const evict = draft.jobs.findIndex(job => !job.legacyResult && (job.reply?.state === "sent" ||
           (job.reply?.state === "failed" && job.reply.code !== "SEND_UNCERTAIN") || (job.dispatch === "failed" && !job.reply)));
@@ -2445,6 +2498,7 @@ function createRoleQueue(
       draft.jobs.push({
         ...core.createJob({ ...message, text }, target.agentId, now()),
         appId, ownerOpenId: target.ownerOpenId, boundAt, requestKey: "fb-role:" + hash([appId, message.messageId]),
+        ...(message.media && binding ? { media: newInboundMedia(message.media, appId, binding) } : {}),
       });
     });
     const created = store.get().jobs.find(job => job.id === message.messageId);
@@ -2547,6 +2601,8 @@ function createRoleQueue(
       const next = { chatId: event.chatId, generation: randomUUID(), active: event.kind === "bot_added" };
       if (session) Object.assign(session, next);
       else sessions.push(next);
+      const binding = draft.bindings.find(row => row.chatId === event.chatId);
+      if (binding && event.kind === "bot_removed") binding.boundAt = nextBindingGeneration(binding.boundAt, now());
     });
     kick();
   }
@@ -2568,13 +2624,14 @@ function createRoleQueue(
   return { receive, membership, cardAction, kick, drain: async () => { await Promise.all([statusLane.stop(), approvalLane.stop()]); await worker; await Promise.allSettled(stopWork); } };
 }
 
-type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent };
+type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent; uploadFile?: Port["uploadFile"] };
 export type RoleRuntimeDependencies = {
   home: string;
   claimApplication: (appId: string) => Promise<Release>;
   feishuForApp?: (appId: string) => Promise<FeishuDeps>;
   connectRole?: (home: string, options: { clientId: string; signal: AbortSignal }) => Promise<RoleHost>;
   onVerification?: (appId: string, message: NormalizedMessage, signal: AbortSignal) => Promise<void>;
+  mediaCapabilitiesForApp?: (appId: string) => Promise<MediaCapabilitySource>;
 };
 
 export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembleStorage>, deps: RoleRuntimeDependencies) {
@@ -2632,7 +2689,12 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       signal.throwIfAborted();
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
-      if (target && host.agent) queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot, await loadPendingStops(storage.sidecarRoot));
+      if (target && host.agent) {
+        const capabilities = await (deps.mediaCapabilitiesForApp?.(appId) ?? Promise.resolve(createMediaCapabilities(storage.sidecarRoot)));
+        await capabilities.load();
+        queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
+          await loadPendingStops(storage.sidecarRoot), capabilities, host.uploadFile);
+      }
       await channel.start(async message => {
         if (signal.aborted || state !== "ready") return;
         if (queue) return queue.receive(message);
