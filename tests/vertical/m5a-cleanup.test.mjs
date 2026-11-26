@@ -7,6 +7,7 @@ import test from "node:test";
 import { createRoleRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeLark } from "../fakes/fake-lark.ts";
+import { claimBotLease } from "../../server/bots/coordinator.ts";
 
 test("M5a-25 role stop respects the deadline and retains the lease until old work closes", { timeout: 8000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "m5a-cleanup-"));
@@ -46,7 +47,7 @@ test("M5a-26 failed close retains lease and blocks restart until stop retries", 
   let closes = 0, claims = 0, releases = 0;
   const runtime = createRoleRuntime({ appId, name: "fixture", description: "", origin: "import", enabled: true,
     managedBy: { appId, openId: owner }, target: { agentId: "agent", ownerOpenId: owner, boundAt, cwd: root } }, storage, {
-    home: root, claimApplication: async () => { claims++; return async () => { releases++; }; },
+    home: root, claimApplication: async () => { claims++; const release = await claimBotLease("app:" + appId); return async () => { await release(); releases++; }; },
     feishuForApp: async () => lark.deps,
     connectRole: async () => ({ connected: () => true, close: async () => { if (++closes === 1) throw new Error("close failed"); },
       agent: { receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }) } }),
@@ -57,10 +58,15 @@ test("M5a-26 failed close retains lease and blocks restart until stop retries", 
   await runtime.start();
   await assert.rejects(runtime.stop(), /close failed/);
   assert.equal(releases, 0);
+  await assert.rejects(claimBotLease("app:" + appId), { code: "EADDRINUSE" });
   await assert.rejects(runtime.start(), /close failed/);
   assert.equal(claims, 1, "failed cleanup must prevent a new claim");
   await runtime.stop();
   assert.equal(releases, 1);
+  const takeover = await claimBotLease("app:" + appId);
+  await runtime.stop();
+  await assert.rejects(claimBotLease("app:" + appId), { code: "EADDRINUSE" });
+  await takeover();
   await runtime.start();
   assert.equal(claims, 2);
 });
