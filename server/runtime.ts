@@ -2723,6 +2723,7 @@ function createRoleQueue(
     await clearPendingStop(sidecarRoot, entry.jobId);
     stopIntents.delete(entry.jobId);
     kickStatus(entry.jobId);
+    replyPoll?.abort();
     kick();
     return true;
   }

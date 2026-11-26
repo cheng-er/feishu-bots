@@ -649,3 +649,19 @@ test("M5a-20 reconciles an accepted media send before checking expiry after rest
   await until(() => replies(larks[0]).length === 1);
   assert.deepEqual(sentKeys(replies(larks[0])), [["expired-receipt:0", "group"]]);
 });
+
+test("M5a-22 a confirmed stop releases the next conversation without waiting for the old poll", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].interruptEnabled = true;
+  await larks[0].emit(event(0, "stop-head", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 1);
+  await larks[0].emit(event(0, "stop-next", { mentions: [mention(ids[0], "@_t")] }));
+  const raw = event(0, "stop-release", { type: "p2p", chatId: "private-0", text: "\u505c\u6b62" });
+  raw.event.message.create_time = String(Date.now());
+  await larks[0].emit(raw);
+  await until(async () => !!(await persisted(0)).jobs[0]?.stoppedAt);
+  await until(() => hosts[0].sends.length === 2);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "queue"]);
+  assert.equal(hosts[0].cancels, 1);
+  assert.equal(replies(larks[0]).length, 0);
+});
