@@ -1,6 +1,7 @@
 import { AppIdSchema } from "../../../shared/state.ts";
 import type { Locale } from "../../../shared/settings.ts";
 import { setupConfirmationCard, setupResultCard } from "../../bots/setup-cards.ts";
+import { messages } from "../../i18n.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
 import type { Credentials } from "../../store/secret-store.ts";
 
@@ -17,11 +18,11 @@ export interface RegistrationPorts {
   now?: () => Date;
 }
 const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{ tag: "markdown", content:
-  locale === "zh-CN" ? "确认入口已关闭，创建结果待核对。" : "Confirmation closed; creation result requires reconciliation." }] } });
+  messages(locale).m3ConfirmationClosed }] } });
 function applicationCreatedCard(locale: Locale) {
   const card = setupResultCard({ locale, state: "created" });
-  card.header.title.content = locale === "zh-CN" ? "应用已创建" : "Application Created";
-  card.body.elements[0].content = locale === "zh-CN" ? "应用已创建，等待验证主人身份。" : "Application created; awaiting identity verification.";
+  card.header.title.content = messages(locale).m3ApplicationCreated;
+  card.body.elements[0].content = messages(locale).m3IdentityPending;
   return card;
 }
 
