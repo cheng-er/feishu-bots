@@ -114,8 +114,14 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
         },
         stop: appId => role(appId).connection.stop(),
-        retire: async appId => { const entry = role(appId); await entry.connection.dispose(); roles.delete(appId); },
-        withQuiesced: (appId, work) => { const entry = role(appId); return entry.actions.run(() => entry.connection.withQuiesced(work)); },
+        retire: async appId => { await role(appId).connection.dispose(); },
+        forget: async appId => { roles.delete(appId); },
+        withQuiesced: (appId, work) => {
+          const entry = roles.get(appId);
+          if (!entry && !catalog.get().apps[appId]) return work();
+          if (!entry) throw new Error("Role unavailable");
+          return entry.actions.run(() => entry.connection.withQuiesced(work));
+        },
       };
       managementService = new ManagementService({ root: deps.root, catalog, ownership, runtime: adapter });
       await managementService.load();

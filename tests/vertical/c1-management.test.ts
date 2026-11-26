@@ -16,7 +16,7 @@ async function fixture(t: TestContext, count = 1) {
   const ownership = new AgentOwnership({ catalog, legacy, operations });
   const runtime = { authorize: async (c: typeof ctx) => c.ownerOpenId === "owner" && c.managerAppId === "cli_manager" && c.privateChat,
     status: async () => "online" as const, profileName: async () => "Pro", hasInFlight: async () => false,
-    validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {},
+    validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {}, forget: async () => {},
     withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn(),
     inFlightTasks: async (_appId: string): Promise<string[]> => [], stopInFlight: async (_appId: string, _tasks: string[]) => {} };
   runtime.inFlightTasks = async appId => await runtime.hasInFlight(appId) ? ['legacy-fixture'] : [];
@@ -368,4 +368,15 @@ test('C4-11 本机停用断连中断后重启恢复，不恢复旧代次', async
   try { await service.load(); await service.recover(); assert.equal(attempts, 2);
     await assert.rejects(service.disableLocal('cli_0', row.generation, row.inFlightGeneration));
   } finally { await service.close(); }
+});
+
+test('C4-18 删除目录后终态写入中断可重试完成清理', async t => {
+  const f=await fixture(t); let attempts=0;
+  f.runtime.forget=async()=>{if(++attempts===1)throw new Error('forget interrupted');};
+  const generation=(await f.service.list(ctx)).rows[0]!.generation;
+  const op=await f.service.prepare(ctx,'delete','cli_0',generation); await f.service.bindConfirmation(ctx,op.token,'confirmation');
+  await assert.rejects(f.service.confirm({...ctx,messageId:'confirmation'},op.token),/interrupted/);
+  assert.equal(f.catalog.get().apps.cli_0,undefined);
+  await f.service.confirm({...ctx,messageId:'confirmation'},op.token);
+  assert.equal(attempts,2);
 });

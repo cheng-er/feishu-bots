@@ -23,6 +23,7 @@ export interface ManagementRuntime {
   start(appId: string): Promise<void>;
   stop(appId: string): Promise<void>;
   retire(appId: string): Promise<void>;
+  forget(appId: string): Promise<void>;
   withQuiesced<T>(appId: string, work: () => Promise<T>): Promise<T>;
 }
 type Options = { root: string; catalog: BotCatalogStore; ownership: AgentOwnership; runtime: ManagementRuntime };
@@ -182,6 +183,7 @@ export class ManagementService {
           if (role && roleGeneration(role) !== op.disabledGeneration) throw new Error("Stale application");
           if (role) delete draft.apps[op.appId];
         });
+        await this.options.runtime.forget(op.appId);
       }
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "done"; await this.save(next);
   }

@@ -1,5 +1,5 @@
 ﻿import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -37,9 +37,10 @@ test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async
   const host = new FakePaseo(new FakeClock());
   let coordinator;
   t.after(async()=>{await coordinator?.dispose();await rm(root,{recursive:true,force:true});});
-  coordinator=createBotCoordinator({root,home:root,feishu,connect:async()=>host,managementAvailable:()=>coordinator.managementAvailable(),
+  const options={root,home:root,feishu,connect:async()=>host,managementAvailable:()=>coordinator.managementAvailable(),
     feishuForApp:async()=>roleLark.deps,connectRole:async()=>({connected:()=>true,close:async()=>{},agent:{receiptsSupported:async()=>true,snapshot:async()=>({archived:false,busy:false})}}),
-    setupRegisterApp:async()=>{throw new Error('unexpected');}},createRuntime);
+    setupRegisterApp:async()=>{throw new Error('unexpected');}};
+  coordinator=createBotCoordinator(options,createRuntime);
   await coordinator.start();
   const menu=wireEvent({event_key:'list_bots',operator:{operator_id:{open_id:'owner'}}},'application.bot.menu_v6'); menu.header.app_id=managerId;
   await managerLark.invoke(menu);
@@ -59,4 +60,12 @@ test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async
   assert.equal((await click(findButton(sent[2],'confirm'),'msg3')).toast.type,'info');
   assert.equal((await (await coordinator.management()).listLocal()).length,0);
   assert.equal(roleLark.closed,2);
+  // Simulate a crash after catalog removal but before the terminal journal write.
+  await coordinator.dispose();
+  const path=join(root,'management.v1.json'); const journal=JSON.parse(await readFile(path,'utf8'));
+  const deletion=journal.operations.find(op=>op.action==='delete'); deletion.state='cleaned';
+  await writeFile(path,JSON.stringify(journal));
+  coordinator=createBotCoordinator(options,createRuntime); await coordinator.start();
+  assert.equal((await (await coordinator.management()).listLocal()).length,0);
+  assert.equal(JSON.parse(await readFile(path,'utf8')).operations.find(op=>op.action==='delete').state,'done');
 });
