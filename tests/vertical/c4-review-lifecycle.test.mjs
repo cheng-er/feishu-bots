@@ -12,7 +12,7 @@ import { FakePaseo } from '../fakes/fake-paseo.ts';
 
 test('C4-返工1 stopped startup does not query target after late receipt check', async t => {
   const root=await mkdtemp(join(tmpdir(),'c4-receipts-'));
-  const appId='cli_0000000000000191', now='2026-01-01T00:00:00.000Z';
+  const appId='cli_0000000000000e91', now='2026-01-01T00:00:00.000Z';
   const storage=assembleStorage(root,appId);
   await storage.secrets.write({appId,appSecret:'fixture'});
   await storage.state.update(s=>{s.f6AppId=appId;s.verifiedFeishuIdentity={appId,openId:'owner',verifiedAt:now};});
@@ -33,7 +33,7 @@ test('C4-返工1 stopped startup does not query target after late receipt check'
 
 test('C4-返工1-RV-C4-01 corrupt management journal does not stop readable v1 manager', async t => {
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
-  const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
+  const managerId = 'cli_0000000000000e11', roleId = 'cli_0000000000000e12', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
   await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
   const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
@@ -66,7 +66,7 @@ test('C4-返工1-RV-C4-01 corrupt management journal does not stop readable v1 m
 
 test('C4-返工1-RV-C4-02 late enable failure must permit close retry and lease handoff', async t => {
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
-  const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
+  const managerId = 'cli_0000000000000e11', roleId = 'cli_0000000000000e12', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
   await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
   const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
@@ -120,7 +120,7 @@ test('C4-返工1-RV-C4-02 late enable failure must permit close retry and lease 
 
 test("C4-返工1-RV-C4-07 late connect success during enable can be retired", async t=>{
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
-  const managerId = 'cli_0000000000000101', roleId = 'cli_00000000000001c1', now = '2026-01-01T00:00:00.000Z';
+  const managerId = 'cli_0000000000000e11', roleId = 'cli_0000000000000ec1', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
   await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
   const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});
@@ -165,7 +165,7 @@ test("C4-返工1-RV-C4-07 late connect success during enable can be retired", as
 
 test("C4-返工1-RV-C4-07 late connect rejection during enable can be retired", async t=>{
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
-  const managerId = 'cli_0000000000000101', roleId = 'cli_00000000000001c2', now = '2026-01-01T00:00:00.000Z';
+  const managerId = 'cli_0000000000000e11', roleId = 'cli_0000000000000ec2', now = '2026-01-01T00:00:00.000Z';
   const manager = assembleStorage(root); await manager.secrets.write({appId:managerId,appSecret:'dummy'});
   await manager.state.update(s => { s.f6AppId=managerId; s.verifiedFeishuIdentity={appId:managerId,openId:'owner',verifiedAt:now}; }); await manager.close();
   const role = assembleStorage(root,roleId); await role.secrets.write({appId:roleId,appSecret:'dummy'});

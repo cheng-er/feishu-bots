@@ -14,8 +14,8 @@ import { legacyAgents } from "../../server/store/bot-catalog.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 
-const tId = "cli_0000000000000001";
-const t2Id = "cli_0000000000000002";
+const tId = "cli_0000000000000e01";
+const t2Id = "cli_0000000000000e02";
 const apps = [tId, t2Id];
 
 async function coordinatorModule() {
