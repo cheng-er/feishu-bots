@@ -24,10 +24,19 @@ export function applicationConflicts(legacyAppId: string | null, appIds: string[
   return new Set(appIds.filter(id => counts.get(id.toLowerCase())! > 1 || id.toLowerCase() === legacyAppId?.toLowerCase()));
 }
 
+function isReadFailure(error: unknown): boolean {
+  return error instanceof StoreCorruptError || (error instanceof Error && "code" in error && typeof error.code === "string");
+}
+
 // Read each role separately without rewriting any unrecognized or damaged entry.
 // Management remains read-only until the complete index can be safely edited.
 export async function loadStartup(root: string) {
   const legacy = assembleStorage(root);
+  try { return await loadStartupWithLegacy(root, legacy); }
+  catch (error) { await legacy.close(); throw error; }
+}
+
+async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof assembleStorage>) {
   await legacy.state.load();
   const ready: BotCatalog["apps"] = Object.create(null);
   const repair: Record<string, string> = Object.create(null);
@@ -35,7 +44,7 @@ export async function loadStartup(root: string) {
   try {
     raw = await readJsonStrict(join(root, "bots.v2.json"), catalogEnvelope);
   } catch (error) {
-    if (error instanceof StoreCorruptError) return { legacy, ready, repair, managementAvailable: false };
+    if (isReadFailure(error)) return { legacy, ready, repair, managementAvailable: false };
     throw error;
   }
   if (!raw) {
@@ -51,36 +60,28 @@ export async function loadStartup(root: string) {
     if (credentials && !AppIdSchema.safeParse(credentials.appId).success) legacyUnknown = true;
     else legacyAppId = credentials?.appId ?? null;
   } catch (error) {
-    if (!(error instanceof StoreCorruptError)) throw error;
+    if (!isReadFailure(error)) throw error;
     legacyUnknown = true;
   }
-  const conflicts = applicationConflicts(legacyAppId, Object.keys(raw.apps));
+  const validRoles = new Map<string, BotCatalog["apps"][string]>();
+  for (const [key, value] of Object.entries(raw.apps)) {
+    const role = RoleBotSchema.safeParse(value);
+    if (AppIdSchema.safeParse(key).success && role.success && role.data.appId === key) validRoles.set(key, role.data);
+  }
+  const conflicts = applicationConflicts(legacyAppId, [...validRoles.keys()]);
   const operations = new BotOperationsStore({ root });
   let reservations: BotOperations;
   try { await operations.load(); reservations = operations.get(); }
   catch (error) {
-    if (!(error instanceof StoreCorruptError)) throw error;
+    if (!isReadFailure(error)) throw error;
     for (const key of Object.keys(raw.apps)) repair[key] = "operations";
     return { legacy, ready, repair, managementAvailable: false };
   } finally { await operations.close(); }
-  const legacyOccupied = legacyAgents(legacy.state.get());
-  const targetCounts = new Map<string, number>();
-  for (const value of Object.values(raw.apps)) {
-    const role = RoleBotSchema.safeParse(value);
-    if (role.success && role.data.target) {
-      const agent = role.data.target.agentId;
-      targetCounts.set(agent, (targetCounts.get(agent) ?? 0) + 1);
-    }
-  }
-  for (const [key, value] of Object.entries(raw.apps)) {
-    const parsed = RoleBotSchema.safeParse(value);
-    if (!AppIdSchema.safeParse(key).success || !parsed.success || parsed.data.appId !== key || conflicts.has(key) || legacyUnknown) {
+  const candidates = new Map<string, BotCatalog["apps"][string]>();
+  for (const key of Object.keys(raw.apps)) {
+    const role = validRoles.get(key);
+    if (!role || conflicts.has(key) || legacyUnknown) {
       repair[key] = "identity";
-      continue;
-    }
-    const agent = parsed.data.target?.agentId;
-    if (agent && (legacyOccupied.has(agent) || (targetCounts.get(agent) ?? 0) > 1 || Object.values(reservations.operations).some(op => op.plannedAgentId === agent && op.appId !== key))) {
-      repair[key] = "agent";
       continue;
     }
     const roleRoot = appDataRoot(root, key);
@@ -92,13 +93,30 @@ export async function loadStartup(root: string) {
         continue;
       }
       await state.load();
-      ready[key] = parsed.data;
+      candidates.set(key, role);
     } catch (error) {
-      if (!(error instanceof StoreCorruptError)) throw error;
+      if (!isReadFailure(error)) throw error;
       repair[key] = "storage";
     } finally {
       await state.close();
     }
+  }
+  const legacyOccupied = legacyAgents(legacy.state.get());
+  const targetCounts = new Map<string, number>();
+  for (const role of candidates.values()) {
+    if (role.target) targetCounts.set(role.target.agentId, (targetCounts.get(role.target.agentId) ?? 0) + 1);
+  }
+  for (const [key, role] of candidates) {
+    const targetAgent = role.target?.agentId;
+    const claims = new Set([targetAgent, ...Object.values(reservations.operations)
+      .filter(op => op.appId === key).map(op => op.plannedAgentId)].filter((agent): agent is string => agent !== undefined));
+    if ([...claims].some(agent => legacyOccupied.has(agent) ||
+      (targetCounts.get(agent) ?? 0) > (agent === targetAgent ? 1 : 0) ||
+      Object.values(reservations.operations).some(op => op.plannedAgentId === agent && op.appId !== key))) {
+      repair[key] = "agent";
+      continue;
+    }
+    ready[key] = role;
   }
   return { legacy, ready, repair, managementAvailable: Object.keys(repair).length === 0 };
 }
