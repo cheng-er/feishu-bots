@@ -1,7 +1,7 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  agentsList, bindingsList, bindingsRemove, pairingCreate, pairingCancel,
+  agentsList, bindingsList, bindingsRemove, pairingCreate, pairingCancel, botsList, botsDisable,
   credentialsClear, credentialsGet, credentialsTest, credentialsSave, connectionRestart, status,
   f6Get, f6StartIdentity, f6CreateChat, f6Retry, f6Abandon,
 } from "../../shared/contracts.ts";
@@ -135,4 +135,28 @@ export function registerF6(server: Pick<PluginServerContext, "handle">, api: Ret
     return { ok: true, ...await api.abandon(input) };
   });
   return () => lifetime.abort();
+}
+
+/** Runtime adapter shared with management. disable must validate generation and perform
+ * in-flight checking, confirmation and stopping atomically; reject unsafe/stale actions. */
+export interface BotStatusSource {
+  list(): Promise<import("../../shared/contracts.ts").BotStatusRow[]>;
+  disable(appId: string, generation: string): Promise<void>;
+}
+export function registerBotStatus(server: Pick<PluginServerContext, "handle">, source: BotStatusSource) {
+  let active = true;
+  function guard() { if (!active) throw new UserFacingError("STOPPED"); }
+  registerRpc<typeof botsList>(server, botsList, async () => {
+    guard();
+    const rows = await source.list();
+    guard();
+    return { ok: true, bots: rows.map(({ appId, name, status, profile, cwd, generation }) =>
+      ({ appId, name, status, profile, cwd, generation })) };
+  });
+  registerRpc<typeof botsDisable>(server, botsDisable, async ({ appId, generation }) => {
+    guard();
+    await source.disable(appId, generation);
+    return { ok: true };
+  });
+  return () => { active = false; };
 }

@@ -202,3 +202,19 @@ export type F6RetryInput = F6Action;
 export type F6RetryOutput = F6OperationResult;
 export type F6AbandonInput = F6Action;
 export type F6AbandonOutput = F6OperationResult;
+
+// M4: role status is supplied by the runtime adapter, without credentials.
+export const BotStatusRowSchema = z.object({
+  appId: AppIdSchema, name: z.string().min(1),
+  status: z.enum(["online", "disabled", "error", "repair"]),
+  profile: z.string(), cwd: z.string(), generation: z.string().min(1).max(128),
+}).strict();
+export type BotStatusRow = z.infer<typeof BotStatusRowSchema>;
+export const botsList = defineRpc({
+  name: "bots.list", input: z.object({}).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true), bots: z.array(BotStatusRowSchema).max(500) }).strict(), failure]),
+});
+export const botsDisable = defineRpc({
+  name: "bots.disable", input: BotStatusRowSchema.pick({ appId: true, generation: true }).extend({ confirmed: z.literal(true) }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true) }).strict(), failure]),
+});

@@ -8,16 +8,21 @@ import { WriteChain } from "./chain.ts";
 const credentials = z.object({ appId: z.string().min(1), appSecret: z.string().min(1) }).strict();
 export type Credentials = z.infer<typeof credentials>;
 
+export function parseAppCredentials(value: unknown): Credentials {
+  const parsed = credentials.safeParse(value);
+  if (!parsed.success) throw new Error("Invalid app credentials");
+  return parsed.data;
+}
+
 export function readAppSecret(root: string): Promise<Credentials | null> {
   return readJsonStrict(join(root, "secrets", "app.json"), credentials);
 }
 
 export async function writeAppSecret(root: string, value: Credentials): Promise<void> {
-  const parsed = credentials.safeParse(value);
-  if (!parsed.success) throw new Error("Invalid app credentials");
+  const parsed = parseAppCredentials(value);
   const folder = join(root, "secrets");
   await ensureDir(folder);
-  await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed.data));
+  await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed));
 }
 
 export function secretHint(value: Credentials | null) {
@@ -52,11 +57,10 @@ export class SecretStore {
   write(value: Credentials): Promise<void> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
-      const parsed = credentials.safeParse(value);
-      if (!parsed.success) throw new Error("Invalid app credentials");
+      const parsed = parseAppCredentials(value);
       const folder = join(this.root, "secrets");
       await ensureDir(folder);
-      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed.data), this.fence);
+      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed), this.fence);
       this.fence.assertOpen();
     });
   }
