@@ -28,13 +28,14 @@ export function createMediaAgentTool(
   readSession: () => MediaSessionSnapshot,
   locale: () => Locale,
   now: () => string,
+  signal?: AbortSignal,
 ) {
   let requests: MediaRequestStore | undefined;
   let outbound: ReturnType<typeof createMediaOutbound> | undefined;
   void (async () => {
-    requests = new MediaRequestStore({ root });
+    requests = new MediaRequestStore({ root, signal });
     await requests.load();
-    outbound = createMediaOutbound({ readSession, capabilities, requests, now });
+    outbound = createMediaOutbound({ readSession, capabilities, requests, now, signal });
   })().catch(() => {
     logDiagnostic("INTERNAL", { operation: "media.requests" });
   });

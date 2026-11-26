@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { roleText } from "./core/route.ts";
 import type { BotCatalog } from "../shared/bots.ts";
+import { join } from "node:path";
+import { readJsonStrict } from "./store/files.ts";
 import { StateStore } from "./store/state-store.ts";
 import type { assembleStorage } from "./store/paths.ts";
 import { ACTIVE_APPROVAL_STATES } from "./store/bot-catalog.ts";
@@ -16,7 +18,7 @@ import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import { MAX_INTERRUPT_ATTEMPTS, type Approval, type Binding, type Job, type PluginState } from "../shared/state.ts";
+import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type PluginState } from "../shared/state.ts";
 import {
   executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
   type StopAgent, type StopResult,
@@ -2230,6 +2232,7 @@ function createRoleQueue(
   let retryWait: AbortController | undefined;
   const stopIntents = new Map(pending.map(entry => [entry.jobId, entry]));
   const stopWork = new Set<Promise<void>>();
+  const unissuedStops = new Set<string>();
   const now = () => new Date().toISOString();
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
@@ -2253,6 +2256,17 @@ function createRoleQueue(
   const texts = () => messages(locale());
   const notices = createNotices(source, clock, () => !signal.aborted, texts);
   const mediaFiles = new MediaFileStore({ root: sidecarRoot });
+  let uncommittedMedia: { jobId: string; path: string } | undefined;
+  async function settleSavedMedia() {
+    if (!uncommittedMedia) return;
+    const { jobId, path } = uncommittedMedia;
+    if (!store.get().jobs.some(row => row.id === jobId && row.media?.path === path)) {
+      // A state rename can finish as its fence closes, before the cache updates.
+      const persisted = await readJsonStrict(join(sidecarRoot, "state.json"), PluginStateSchema);
+      if (!persisted?.jobs.some(row => row.id === jobId && row.media?.path === path)) await mediaFiles.remove(path);
+    }
+    uncommittedMedia = undefined;
+  }
   let mediaCleanupTimer: unknown;
   let mediaCleanup: Promise<void> | undefined;
   function scheduleMediaCleanup() {
@@ -2366,11 +2380,9 @@ function createRoleQueue(
   const kickStatus = (id: string) => { if (statusCardsEnabled) statusLane.kick(id); };
   const resumableRoleJobs = () => core.resumable(store.get()).filter(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
   const nextJob = () => {
-    const runnable = resumableRoleJobs().filter(job => !stopIntents.has(job.id) &&
-      ![...stopIntents.values()].some(entry => {
-        const stopped = store.get().jobs.find(row => row.id === entry.jobId);
-        return stopped?.chatId === job.chatId && stopped.boundAt === job.boundAt;
-      }));
+    const jobs = resumableRoleJobs();
+    const runnable = stopIntents.size ? jobs.filter(job => !stopIntents.has(job.id) &&
+      !hasStopInGeneration(job.chatId, job.boundAt)) : jobs;
     return runnable.find(job => job.interruptOf) ?? runnable[0];
   };
   function retireJobApprovals(draft: PluginState, job: Job, changed: string[]) {
@@ -2405,6 +2417,7 @@ function createRoleQueue(
   };
 
   async function step(job: Job): Promise<number> {
+    if (uncommittedMedia) await settleSavedMedia();
     if (!allowed(job)) {
       const legacyResult = job.dispatch === "sent" ? "accepted" : job.sendStartedAt ? "uncertain" : undefined;
       await update(legacyResult ? { ...job, legacyResult } : { ...job, dispatch: "failed" });
@@ -2429,7 +2442,15 @@ function createRoleQueue(
       if (!mediaCurrent(job)) return fail(texts().mediaRejected);
       if (mediaExpired(media, time)) return fail(texts().mediaExpired);
       if (media.stage === "queued") {
-        const acquired = await acquireInbound(media, job.id, source, mediaFiles, clock, signal, () => mediaCurrent(job));
+        const acquired = await acquireInbound(media, job.id, source, mediaFiles, clock, signal, () => mediaCurrent(job), async saved => {
+          uncommittedMedia = { jobId: job.id, path: saved.path };
+          try {
+            if (mediaCurrent(job)) await update({ ...job, media: { ...media, stage: "saved", path: saved.path,
+              savedAt: saved.savedAt, mimeType: saved.mimeType, fileName: saved.fileName } });
+          } finally {
+            await settleSavedMedia();
+          }
+        });
         if (acquired.kind === "cancelled") return 0;
         if (acquired.kind === "retry") {
           const count = (mediaAttempts.get(job.id) ?? 0) + 1; mediaAttempts.set(job.id, count);
@@ -2438,8 +2459,6 @@ function createRoleQueue(
         if (acquired.kind === "rejected") return fail(acquired.reason === "too_large" ? texts().mediaTooLarge :
           acquired.reason === "invalid_type" || acquired.reason === "empty" ? texts().mediaInvalidType :
           acquired.reason === "save_failed" ? texts().mediaSaveFailed : texts().mediaRejected);
-        await update({ ...job, media: { ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
-          mimeType: acquired.mimeType, fileName: acquired.fileName } });
         return 0;
       }
       if (media.stage === "saved") {
@@ -2678,57 +2697,75 @@ function createRoleQueue(
 
   async function stop(message: NormalizedMessage) {
     let accepted = false;
-    await store.update(draft => {
+    const acceptedState = await store.update(draft => {
       if (signal.aborted || !authorized(draft) || isStopEventExpired(message.createdAt, now()) ||
           hasStopRequest(draft.stopRequests ?? [], appId, message.messageId, now())) return;
       draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, message.messageId, now());
       accepted = true;
     });
     if (!accepted) return;
-    const generation = bindingGeneration(store.get(), message.chatId);
+    const generation = bindingGeneration(acceptedState, message.chatId);
+    if (generation === null) return;
     const binding: Binding = { chatId: message.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
-    const stillCurrent = () => !signal.aborted && authorized(store.get()) && generation !== null &&
-      bindingGeneration(store.get(), message.chatId) === generation;
+    const stillCurrent = () => {
+      if (signal.aborted) return false;
+      const data = store.get();
+      return authorized(data) && bindingGeneration(data, message.chatId) === generation;
+    };
+    if (!stillCurrent()) return;
     const jobs = store.get().jobs.filter(job => job.chatId === message.chatId && allowed(job));
     if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent ||
-        [...stopIntents.values()].some(entry => entry.binding.chatId === message.chatId)) {
+        hasStopInGeneration(message.chatId, generation)) {
       notices.notify(message.chatId, jobs.length ? texts().stopChanged : texts().stopIdle, "stop:" + message.messageId, stillCurrent);
       return;
     }
     const requestKey = (id: string) => jobs.find(job => job.id === id)?.requestKey ?? id;
-    let cancelInvoked = false;
+    const beforePublish = () => { if (!stillCurrent()) throw new UserFacingError("STOPPED"); };
+    let intent: PendingStop | undefined;
     const port: StopAgent = {
       stopSnapshot: (id, active) => agent.stopSnapshot!(id, active),
       turnOf: (id, after, key, active) => agent.turnOf!(id, after, requestKey(key), active),
       ...(agent.turnOrigin ? { turnOrigin: (id: string, after: { epoch: string; seq: number }, key: string, active?: AbortSignal) => agent.turnOrigin!(id, after, requestKey(key), active) } : {}),
-      cancelAgent: (id, active) => { cancelInvoked = true; return agent.cancelAgent!(id, active); },
+      cancelAgent: (id, active) => {
+        if (intent) unissuedStops.delete(intent.jobId);
+        return agent.cancelAgent!(id, active);
+      },
     };
-    let intent: PendingStop | undefined;
     const work = executeStop({ binding, jobs, agent: port, clock, signal, stillCurrent,
       prepareCancel: async (job, turnId) => {
-        if (!stillCurrent() || [...stopIntents.values()].some(entry => entry.binding.chatId === message.chatId) || !allowed(job)) return "stopChanged";
-        intent = { jobId: job.id, binding, turnId };
+        if (!stillCurrent() || hasStopInGeneration(job.chatId, generation) || !allowed(job)) return "stopChanged";
+        intent = { jobId: job.id, binding, turnId, generation };
         stopIntents.set(job.id, intent);
-        try { await savePendingStop(sidecarRoot, intent); return null; }
-        catch { stopIntents.delete(job.id); intent = undefined; kick(); return "stopRecordFailed"; }
+        unissuedStops.add(job.id);
+        try { await savePendingStop(sidecarRoot, intent, beforePublish); return null; }
+        catch {
+          unissuedStops.delete(job.id);
+          stopIntents.delete(job.id); intent = undefined; kick(); return "stopRecordFailed";
+        }
       },
       checkCancel: job => allowed(job) && store.get().jobs.find(row => row.id === job.id)?.reply?.state !== "sent" ? null : "stopChanged",
       onStopped: async job => {
         if (!intent) {
-          intent = { jobId: job.id, binding };
+          if (hasStopInGeneration(job.chatId, generation)) return "stopChanged";
+          intent = { jobId: job.id, binding, generation };
           stopIntents.set(job.id, intent);
-          try { await savePendingStop(sidecarRoot, intent); }
+          try { await savePendingStop(sidecarRoot, intent, beforePublish); }
           catch { stopIntents.delete(job.id); kick(); return "stopRecordFailed"; }
         }
+        unissuedStops.delete(job.id); // The host already confirmed this turn ended.
         if (!await settleRoleStop(intent)) return "stopChanged";
       },
     }).then(async result => {
       if (intent && stopIntents.has(intent.jobId)) {
-        if (cancelInvoked) recoverRoleStop(intent);
-        else await releaseRoleStop(intent);
+        if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
+        else recoverRoleStop(intent);
       }
       if (stillCurrent()) notices.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent);
-    }).catch(() => { if (intent) recoverRoleStop(intent); });
+    }).catch(async () => {
+      if (!intent) return;
+      if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
+      else recoverRoleStop(intent);
+    });
     stopWork.add(work);
     void work.finally(() => stopWork.delete(work));
   }
@@ -2737,6 +2774,7 @@ function createRoleQueue(
     while (!signal.aborted && stopIntents.has(entry.jobId)) {
       try {
         await clearPendingStop(sidecarRoot, entry.jobId);
+        unissuedStops.delete(entry.jobId);
         stopIntents.delete(entry.jobId); kick(); return;
       } catch {
         if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop.journalClear" });
@@ -2766,8 +2804,20 @@ function createRoleQueue(
   }
 
   function stopEntryMatches(entry: PendingStop, job: Job) {
-    return entry.binding.chatId === job.chatId && entry.binding.agentId === target.agentId &&
-      entry.binding.ownerOpenId === target.ownerOpenId && entry.binding.boundAt === target.boundAt;
+    return job.appId === appId && entry.binding.chatId === job.chatId &&
+      entry.binding.agentId === target.agentId && job.agentId === target.agentId &&
+      entry.binding.ownerOpenId === target.ownerOpenId && job.ownerOpenId === target.ownerOpenId &&
+      entry.binding.boundAt === target.boundAt &&
+      (entry.generation === undefined || entry.generation === job.boundAt);
+  }
+
+  function hasStopInGeneration(chatId: string, generation: Job["boundAt"]) {
+    const jobs = store.get().jobs;
+    return [...stopIntents.values()].some(entry => {
+      const job = jobs.find(row => row.id === entry.jobId);
+      // Older journals used the role binding time; their job retains the conversation generation.
+      return !!job && job.chatId === chatId && job.boundAt === generation && stopEntryMatches(entry, job);
+    });
   }
 
   function recoverRoleStop(entry: PendingStop) {
@@ -2844,7 +2894,13 @@ function createRoleQueue(
     if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
     await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
     await worker;
+    await settleSavedMedia();
     await Promise.allSettled(stopWork);
+    for (const jobId of unissuedStops) {
+      await clearPendingStop(sidecarRoot, jobId);
+      unissuedStops.delete(jobId);
+      stopIntents.delete(jobId);
+    }
   } };
 }
 
@@ -2877,7 +2933,6 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let cleanupFailure: unknown;
   let cleanupFailed = false;
   let fenced = false;
-  let fencing: Promise<void> | undefined;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2948,9 +3003,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       if (target && host.agent) {
         const capabilities = await (deps.mediaCapabilitiesForApp?.(appId) ?? Promise.resolve(createMediaCapabilities(storage.sidecarRoot)));
         await capabilities.load();
-        mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString());
+        const pending = await loadPendingStops(storage.sidecarRoot);
+        signal.throwIfAborted();
+        mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
-          await loadPendingStops(storage.sidecarRoot), capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), deps.cardLimiter);
+          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), deps.cardLimiter);
       }
       await channel.start(async message => {
         if (signal.aborted || state !== "ready") return;
@@ -3002,7 +3059,6 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     await Promise.allSettled(verificationWork);
     queue = undefined;
     await storage.drain();
-    await fencing;
     await release?.();
     release = undefined;
   }
@@ -3010,11 +3066,10 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   function start(): Promise<void> {
     if (stopping) return stopping.then(start);
     if (cleanupFailed) return Promise.reject(cleanupFailure);
-    if (fenced) return Promise.resolve(fencing).then(() => {
-      if (stopping) return stopping.then(start);
-      if (fenced) { storage.state.reopen(); fenced = false; fencing = undefined; }
-      return start();
-    });
+    if (fenced) {
+      storage.state.reopen();
+      fenced = false;
+    }
     if (connecting && state !== "failed" && state !== "not_configured") return connecting;
     if (connecting) return stop().then(start);
     state = "connecting";
@@ -3053,8 +3108,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           logDiagnostic("INTERNAL", { operation: "role.stop.timeout" });
           void cleanup.catch(() => logDiagnostic("INTERNAL", { operation: "role.stop.late" }));
           fenced = true;
-          fencing = storage.state.close();
-          await fencing;
+          // Revocation only touches the old rename's unique temporary path.
+          // The lease stays held until the old write chain itself settles.
+          void storage.state.close().catch(() => logDiagnostic("INTERNAL", { operation: "role.stop.revoke" }));
         }
       } finally { clearTimeout(timer); }
     })();

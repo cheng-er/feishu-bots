@@ -30,8 +30,10 @@ export function newInboundMedia(attachment: MediaAttachment, appId: string, bind
 
 export type InboundRejectionReason = "too_large" | "invalid_type" | "empty" | "save_failed" | "source_rejected";
 
+type SavedInbound = { kind: "saved"; path: string; savedAt: string; mimeType: string; fileName: string };
+
 export type AcquireInboundResult =
-  | { kind: "saved"; path: string; savedAt: string; mimeType: string; fileName: string }
+  | SavedInbound
   | { kind: "rejected"; reason: InboundRejectionReason }
   | { kind: "cancelled" }
   | { kind: "retry"; retryAfterMs?: number | null };
@@ -44,6 +46,7 @@ export async function acquireInbound(
   clock: TimerClock & { now(): string },
   signal?: AbortSignal,
   isCurrent?: () => boolean,
+  commitSaved?: (saved: SavedInbound) => Promise<void>,
 ): Promise<AcquireInboundResult> {
   const cancelled = () => signal?.aborted || isCurrent?.() === false;
   if (cancelled()) return { kind: "cancelled" };
@@ -88,15 +91,20 @@ export async function acquireInbound(
     fileName = safeUploadName(media.fileName, extension);
   }
 
+  let result: SavedInbound;
   try {
     const saved = await files.save({
       binding: media.binding, jobId, extension, bytes: read.bytes, now: clock.now(),
-    });
-    if (cancelled()) return { kind: "cancelled" };
-    return { kind: "saved", ...saved, mimeType, fileName };
+    }, commitSaved && (() => {
+      if (cancelled()) throw new Error("Inbound attachment is no longer current");
+    }));
+    result = { kind: "saved", ...saved, mimeType, fileName };
   } catch {
-    return { kind: "rejected", reason: "save_failed" };
+    return commitSaved && cancelled() ? { kind: "cancelled" } : { kind: "rejected", reason: "save_failed" };
   }
+  // A role must account for a published file even if it retired just after save.
+  if (commitSaved) await commitSaved(result);
+  return cancelled() ? { kind: "cancelled" } : result;
 }
 
 export type UploadInboundResult =

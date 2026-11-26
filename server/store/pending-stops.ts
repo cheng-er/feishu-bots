@@ -10,6 +10,7 @@ const entrySchema = z.object({
   jobId: z.string().min(1).max(128), binding: BindingSchema,
   // Entries without a turn ID were written only after confirmation.
   turnId: z.string().min(1).optional(),
+  generation: z.string().min(1).max(40).optional(),
 }).strict();
 export type PendingStop = z.infer<typeof entrySchema>;
 const directory = (root: string) => join(root, "pending-stops");
@@ -25,12 +26,14 @@ function writeInOrder(path: string, operation: () => Promise<void>): Promise<voi
   });
 }
 
-export async function savePendingStop(root: string, entry: PendingStop): Promise<void> {
+export async function savePendingStop(root: string, entry: PendingStop, beforePublish?: () => void): Promise<void> {
   const checked = entrySchema.parse(entry);
   const path = join(directory(root), name(entry.jobId));
   await writeInOrder(path, async () => {
+    beforePublish?.();
     await ensureDir(directory(root));
-    await atomicWrite(path, JSON.stringify(checked));
+    beforePublish?.();
+    await atomicWrite(path, JSON.stringify(checked), undefined, beforePublish);
   });
 }
 

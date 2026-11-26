@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync, renameSync } from "node:fs";
 import { lstat, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
@@ -111,7 +111,7 @@ export class MediaFileStore {
     extension: string;
     bytes: Uint8Array;
     now: string;
-  }): Promise<SavedMedia> {
+  }, beforePublish?: () => void): Promise<SavedMedia> {
     const directory = join(this.mediaRoot, mediaBindingDir(input.binding));
     const fileName = sha256(input.jobId).slice(0, 32) + "." + input.extension;
     const destination = join(directory, fileName);
@@ -126,6 +126,7 @@ export class MediaFileStore {
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
       }
+      beforePublish?.();
       const temporary = join(directory, "." + fileName + "." + randomUUID() + ".tmp");
       let primary: unknown;
       let failed = false;
@@ -152,8 +153,13 @@ export class MediaFileStore {
       }
       if (!failed) {
         try {
-          await this.io.rm(destination, { force: true });
-          await this.io.rename(temporary, destination);
+          if (beforePublish) {
+            beforePublish();
+            renameSync(temporary, destination);
+          } else {
+            await this.io.rm(destination, { force: true });
+            await this.io.rename(temporary, destination);
+          }
         } catch (error) {
           failed = true;
           primary = error;
@@ -212,7 +218,7 @@ export class MediaFileStore {
   async remove(path: string): Promise<void> {
     const target = this.resolveInside(path);
     if (!target) return;
-    await this.io.rm(target, { force: true }).catch(() => {});
+    await this.io.rm(target, { force: true });
   }
 
   async exists(path: string): Promise<boolean> {
@@ -360,12 +366,14 @@ export class MediaRequestStore {
   private readonly now: () => string;
   private readonly maxRecords: number;
   private readonly ttlMs: number;
+  private readonly signal?: AbortSignal;
 
-  constructor({ root, now, maxRecords = MEDIA_REQUEST_MAX_RECORDS, ttlMs = MEDIA_REQUEST_TTL_MS }: {
+  constructor({ root, now, maxRecords = MEDIA_REQUEST_MAX_RECORDS, ttlMs = MEDIA_REQUEST_TTL_MS, signal }: {
     root: string;
     now?: () => string;
     maxRecords?: number;
     ttlMs?: number;
+    signal?: AbortSignal;
   }) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     this.key = realpathSync.native(root);
@@ -380,6 +388,7 @@ export class MediaRequestStore {
     this.now = now ?? (() => new Date().toISOString());
     this.maxRecords = maxRecords;
     this.ttlMs = ttlMs;
+    this.signal = signal;
   }
 
   private get chain(): WriteChain {
@@ -396,6 +405,7 @@ export class MediaRequestStore {
 
   private async reload(): Promise<void> {
     const stored = await readJsonStrict(this.path, StoredRequestsSchema);
+    this.signal?.throwIfAborted();
     this.records = stored?.records ?? [];
   }
 
@@ -422,7 +432,10 @@ export class MediaRequestStore {
 
   private async persist(records: StoredRecord[]): Promise<void> {
     await ensureDir(join(this.key, MEDIA_ROOT_NAME));
-    await atomicWrite(this.path, JSON.stringify({ version: 2, records }));
+    const signal = this.signal;
+    signal?.throwIfAborted();
+    await atomicWrite(this.path, JSON.stringify({ version: 2, records }), undefined,
+      signal && (() => signal.throwIfAborted()));
     this.records = records;
   }
 
@@ -430,16 +443,24 @@ export class MediaRequestStore {
     return records.find(entry => gRequestKey(entry.scope) === key);
   }
 
+  private run<T>(operation: () => Promise<T>): Promise<T> {
+    return this.chain.run(() => {
+      this.signal?.throwIfAborted();
+      return operation();
+    });
+  }
+
   load(): Promise<void> {
-    return this.chain.run(() => this.ensure().then(() => {}));
+    // A role may be reacquiring its lease after another process wrote the ledger.
+    return this.run(() => this.signal ? this.reload() : this.ensure().then(() => {}));
   }
 
   lookup(scope: GRequestScope): Promise<MediaStoredStage | undefined> {
-    return this.chain.run(async () => this.find(await this.ensure(), gRequestKey(scope))?.state);
+    return this.run(async () => this.find(await this.ensure(), gRequestKey(scope))?.state);
   }
 
   admit(scope: GRequestScope, fingerprint: string): Promise<MediaAdmission> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       const current = this.prune(await this.ensure());
       const key = gRequestKey(scope);
       const record = this.find(current, key);
@@ -462,7 +483,7 @@ export class MediaRequestStore {
   }
 
   markUploaded(scope: GRequestScope, fingerprint: string, key: string): Promise<MediaStoredStage> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       const records = this.prune(await this.ensure());
       const index = records.findIndex(entry => gRequestKey(entry.scope) === gRequestKey(scope));
       if (index < 0) throw new UserFacingError("G_REQUEST_CONFLICT");
@@ -479,7 +500,7 @@ export class MediaRequestStore {
   }
 
   markSending(scope: GRequestScope, fingerprint: string, key: string, uuid: string): Promise<{ state: MediaStoredStage; claimed: boolean }> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       const records = this.prune(await this.ensure());
       const index = records.findIndex(entry => gRequestKey(entry.scope) === gRequestKey(scope));
       if (index < 0) throw new UserFacingError("G_REQUEST_CONFLICT");
@@ -496,7 +517,7 @@ export class MediaRequestStore {
   }
 
   settle(scope: GRequestScope, fingerprint: string, result: GOperationResult): Promise<MediaStoredStage> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       const records = this.prune(await this.ensure());
       const index = records.findIndex(entry => gRequestKey(entry.scope) === gRequestKey(scope));
       if (index < 0) {

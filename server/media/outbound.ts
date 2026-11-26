@@ -51,6 +51,7 @@ export interface MediaOutboundDeps {
   capabilities: MediaCapabilitySource;
   requests: MediaRequestStore;
   now(): string;
+  signal?: AbortSignal;
 }
 
 type RejectionCode = Extract<GOperationResult, { status: "rejected" }>["code"];
@@ -148,6 +149,7 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
   }
 
   async function settle(scope: GRequestScope, fingerprint: string, result: MediaSendResult): Promise<MediaSendResult> {
+    if (deps.signal?.aborted) return result;
     try {
       const stored = await deps.requests.settle(scope, fingerprint, persistable(result));
       const terminal = terminalResult(stored);
@@ -221,6 +223,7 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
         } catch {
           upload = { kind: "unknown" as const };
         }
+        if (deps.signal?.aborted) return rejected("STOPPED");
         if (call.signal?.aborted) return settle(scope, fingerprint, rejected("STOPPED"));
         if (upload.kind === "rejected") {
           return settle(scope, fingerprint, rejected("FEISHU_REJECTED", null, "host_failed"));
@@ -317,10 +320,10 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
     }
   }
 
-  const inFlight = sharedInFlight;
+  const inFlight: typeof sharedInFlight = deps.signal ? new Map() : sharedInFlight;
 
   async function send(call: MediaSendCall): Promise<MediaSendResult> {
-    if (call.signal?.aborted) return rejected("STOPPED");
+    if (deps.signal?.aborted || call.signal?.aborted) return rejected("STOPPED");
     const parsed = GSendFileInputSchema.safeParse(call.input);
     if (!parsed.success) return rejected("G_INVALID_DATA");
     const input = parsed.data;

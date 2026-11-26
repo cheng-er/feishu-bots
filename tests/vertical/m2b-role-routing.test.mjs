@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { createBotCoordinator } from "../../server/bots/coordinator.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
@@ -130,7 +135,11 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
           host.activeTurn = key;
           return host.dropReceipt ? "uncertain" : "accepted";
         },
-        stopSnapshot: async () => { if (host.stopReadFailure) throw new Error("snapshot unavailable"); return { archived: false, busy: host.activeTurn !== null, activeTurnId: host.activeTurn }; },
+        stopSnapshot: async () => {
+          if (host.beforeStopSnapshot) await host.beforeStopSnapshot();
+          if (host.stopReadFailure) throw new Error("snapshot unavailable");
+          return { archived: false, busy: host.activeTurn !== null, activeTurnId: host.activeTurn };
+        },
         turnOf: async (_agent, _cursor, key) => host.sends.some(send => send.key === key) ? key : null,
         cancelAgent: async () => { host.cancels++; host.activeTurn = null; if (host.cancelFailure) { host.stopReadFailure = true; throw new Error("lost receipt"); } },
         permissions: async () => host.permissionMode ? [{ requestId: "permission-1", kind: "tool", name: "tool", title: "Test", description: null, detail: null, planText: null, actions: [], questions: [] }] : [],
@@ -759,4 +768,263 @@ test("M5a-R1-01 stale stop journal cannot block a different conversation", async
   await larks[0].emit(event(0, "private-after-restarts", { type: "p2p", chatId: "private-0" }));
   await until(async () => (await persisted(0)).jobs.find(job => job.id === "private-after-restarts")?.reply?.state === "sent");
   assert.equal(hosts[0].cancels, 1);
+});
+
+test("M5a-R2-02 stale group intent does not block a stop of a new generation in the same chat", async t => {
+  const { coordinator, larks, hosts, persisted, root } = await fixture(t, { hold: true });
+  const tagged = { mentions: [mention(ids[0], "@_t")] };
+  async function stop(id) {
+    const raw = event(0, id, { ...tagged, text: "@_t \u505c\u6b62" });
+    raw.event.message.create_time = String(Date.now());
+    await larks[0].emit(raw);
+  }
+  hosts[0].cancelFailure = true;
+  await larks[0].emit(event(0, "old-generation-turn", tagged));
+  await until(() => hosts[0].sends.length === 1);
+  await stop("old-generation-stop");
+  await until(() => hosts[0].cancels === 1);
+  const journal = join(root, "apps", apps[0], "pending-stops");
+  assert.equal((await readdir(journal)).length, 1);
+  for (const [kind, id] of [["im.chat.member.bot.deleted_v1","r1-del"],["im.chat.member.bot.added_v1","r1-add"]]) {
+    const raw = wireEvent({ chat_id: "group" }, kind);
+    await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0], event_id: id } });
+  }
+  await coordinator.setEnabled(apps[0], false);
+  const oldRecovery = Promise.withResolvers(), recovering = Promise.withResolvers();
+  hosts[0].beforeStopSnapshot = () => {
+    hosts[0].beforeStopSnapshot = undefined;
+    recovering.resolve();
+    return oldRecovery.promise;
+  };
+  try {
+    await coordinator.setEnabled(apps[0], true);
+    await recovering.promise;
+    await larks[0].emit(event(0, "new-generation-turn", tagged));
+    await until(() => hosts[0].sends.length === 2);
+    hosts[0].cancelFailure = false;
+    hosts[0].stopReadFailure = false;
+    const beforeStop = await persisted(0);
+    assert.notEqual(beforeStop.jobs[0].boundAt, beforeStop.jobs[1].boundAt);
+    await stop("new-generation-stop");
+    await until(() => stopNotices(larks[0]).some(row => row.uuid === "stop:new-generation-stop:0"));
+    const nowState = await persisted(0);
+    console.log("new generation stop", { cancels: hosts[0].cancels, jobs: nowState.jobs.map(({id,stoppedAt}) => [id, !!stoppedAt]),
+      activeIsNew: hosts[0].activeTurn === hosts[0].sends[1].key });
+    assert.equal(hosts[0].cancels, 2, "the stale same-chat journal must not block the first cancel for a new generation");
+    assert.ok(nowState.jobs.find(job => job.id === "new-generation-turn").stoppedAt);
+    assert.equal(hosts[0].activeTurn, null);
+    assert.equal(nowState.jobs.find(job => job.id === "old-generation-turn").stoppedAt, undefined);
+    assert.equal((await readdir(journal)).length, 1, "old recovery was still paused when the new turn stopped");
+  } finally {
+    oldRecovery.resolve();
+  }
+});
+
+// Pause after writing the temporary file, immediately before the publisher can rename it.
+function pauseTemporaryClose(t, matches) {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const original = fsPromises.open;
+  fsPromises.open = async (path, ...args) => {
+    const handle = await original(path, ...args);
+    if (typeof path === "string" && matches(path) && path.endsWith(".tmp")) {
+      const close = handle.close;
+      handle.close = async () => {
+        await close.call(handle);
+        entered.resolve();
+        await gate.promise;
+      };
+    }
+    return handle;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    gate.resolve();
+    fsPromises.open = original;
+    syncBuiltinESMExports();
+  });
+  return { entered: entered.promise, resume: gate.resolve };
+}
+
+test("M5a-R2-03a late journal publish leaves a false in-flight stop on restart", async t => {
+  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { hold: true });
+  const privateChat = { type: "p2p", chatId: "private-0" };
+  const journal = join(root, "apps", apps[0], "pending-stops");
+  const publish = pauseTemporaryClose(t, path => dirname(path) === journal);
+  const stop = async id => {
+    const raw = event(0, id, { ...privateChat, text: "\u505c\u6b62" });
+    raw.event.message.create_time = String(Date.now()); await larks[0].emit(raw);
+  };
+  await larks[0].emit(event(0, "journal-target", privateChat));
+  await until(() => hosts[0].sends.length === 1);
+  await stop("journal-pending");
+  await publish.entered;
+  await coordinator.setEnabled(apps[0], false);
+  assert.deepEqual((await readdir(journal)).filter(name => name.endsWith(".json")), []);
+  assert.equal(hosts[0].cancels, 0);
+  publish.resume();
+  await until(async () => (await readdir(journal)).every(name => !name.endsWith(".tmp")));
+  assert.deepEqual(await readdir(journal), [], "the retired journal must never publish");
+  await coordinator.setEnabled(apps[0], true);
+  await larks[0].emit(event(0, "journal-next", privateChat));
+  await stop("journal-stop-after-restart");
+  await until(() => stopNotices(larks[0]).some(row => row.uuid === "stop:journal-stop-after-restart:0"));
+  const target = (await persisted(0)).jobs.find(job => job.id === "journal-target");
+  assert.equal(hosts[0].cancels,1,"a journal for an unissued cancellation must not block an authorized stop after restart");
+  assert.ok(target.stoppedAt);
+  assert.deepEqual(await readdir(journal), []);
+});
+
+test("M5a-R2-03c shutdown drops an already published stop intent before cancel was invoked", async t => {
+  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { hold: true });
+  const host = hosts[0];
+  const journal = join(root, "apps", apps[0], "pending-stops");
+  const privateChat = { type: "p2p", chatId: "private-0" };
+  const stop = async id => {
+    const raw = event(0, id, { ...privateChat, text: "\u505c\u6b62" });
+    raw.event.message.create_time = String(Date.now());
+    await larks[0].emit(raw);
+  };
+  await larks[0].emit(event(0, "prepared-target", privateChat));
+  await until(() => host.sends.length === 1);
+  const refresh = Promise.withResolvers(), refreshing = Promise.withResolvers();
+  let snapshots = 0;
+  host.beforeStopSnapshot = async () => {
+    if (++snapshots !== 2) return;
+    refreshing.resolve();
+    await refresh.promise;
+  };
+  try {
+    await stop("prepared-stop");
+    await refreshing.promise;
+    assert.equal((await readdir(journal)).length, 1);
+    await stop("same-generation-stop");
+    await until(() => stopNotices(larks[0]).some(row => row.uuid === "stop:same-generation-stop:0"));
+    assert.equal(snapshots, 2, "the same generation must not begin another stop");
+    assert.equal(host.cancels, 0);
+    await coordinator.setEnabled(apps[0], false);
+  } finally {
+    refresh.resolve();
+  }
+  await coordinator.setEnabled(apps[0], true);
+  assert.deepEqual(await readdir(journal), []);
+  await stop("prepared-retry");
+  await until(() => stopNotices(larks[0]).some(row => row.uuid === "stop:prepared-retry:0"));
+  assert.equal(host.cancels, 1);
+  assert.ok((await persisted(0)).jobs.find(job => job.id === "prepared-target").stoppedAt);
+});
+
+async function emitFixtureFile(lark, id) {
+  const raw = wireEvent({
+    sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
+    message: {
+      message_type: "file", message_id: id, chat_id: "group", chat_type: "group",
+      content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
+      mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()),
+    },
+  });
+  await lark.emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+}
+
+test("M5a-R2-03b late inbound file publishes after state fence", async t => {
+  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { media: true, hold: true });
+  const mediaDir = join(root, "apps", apps[0], "media");
+  const publish = pauseTemporaryClose(t, path => path.startsWith(mediaDir));
+  await emitFixtureFile(larks[0], "late-file");
+  await publish.entered;
+  await coordinator.setEnabled(apps[0], false);
+  const [bindingDir] = await readdir(mediaDir);
+  const directory = join(mediaDir, bindingDir);
+  assert.deepEqual((await readdir(directory)).filter(name => name.endsWith(".txt")), []);
+  publish.resume();
+  await until(async () => (await readdir(directory)).every(name => !name.endsWith(".tmp")));
+  const state = (await persisted(0)).jobs.find(job => job.id === "late-file");
+  assert.deepEqual(await readdir(directory), [], "old inbound bytes must not publish after stop");
+  assert.equal(state.media.stage, "queued");
+  assert.equal(state.media.path, null);
+  assert.deepEqual(hosts[0].uploads, []);
+});
+
+test("M5a-R2-03d shutdown removes saved bytes if their state reference never commits", async t => {
+  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { media: true, hold: true });
+  const roleRoot = join(root, "apps", apps[0]);
+  const mediaDir = join(roleRoot, "media");
+  const entered = Promise.withResolvers(), publish = Promise.withResolvers();
+  const original = fsPromises.rename;
+  fsPromises.rename = async (from, to) => {
+    if (to === join(roleRoot, "state.json")) {
+      const state = JSON.parse(await readFile(from, "utf8"));
+      if (state.jobs.some(job => job.id === "file-without-reference" && job.media?.stage === "saved")) {
+        entered.resolve(from);
+        await publish.promise;
+      }
+    }
+    return original(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await emitFixtureFile(larks[0], "file-without-reference");
+    const temporary = await entered.promise;
+    const [bindingDir] = await readdir(mediaDir);
+    const directory = join(mediaDir, bindingDir);
+    assert.equal((await readdir(directory)).length, 1);
+    await coordinator.setEnabled(apps[0], false);
+    await until(async () => !(await readdir(roleRoot)).includes(basename(temporary)));
+    publish.resolve();
+    await until(async () => (await readdir(directory)).length === 0);
+    const job = (await persisted(0)).jobs.find(row => row.id === "file-without-reference");
+    assert.equal(job.media.path, null);
+    assert.deepEqual(hosts[0].uploads, []);
+  } finally {
+    publish.resolve();
+    fsPromises.rename = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test("M5a-R2-01 old outbound upload completion can overwrite a new process ledger", async t => {
+  const { coordinator, root, outboundPosts } = await fixture(t, { media: true, hold: true });
+  const roleRoot = join(root, "apps", apps[0]);
+  const ledger = join(roleRoot, "media", "outbound.json");
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  const patch = t.mock.method(FeishuChannel.prototype, "uploadMedia", async () => {
+    entered.resolve();
+    await gate.promise;
+    return { kind: "uploaded", key: "fictional-late-upload" };
+  });
+  await until(() => coordinator.mediaToolsFor("agent0").length === 1);
+  const tool = coordinator.mediaToolsFor("agent0")[0];
+  await writeFile(join(root,"late-outbound.txt"),"fictional late file");
+  const oldCall = tool.execute(tool.input.parse({requestId:"12345678-9abc-4def-8abc-123456789abc",relativePath:"late-outbound.txt"}),
+    {agent:{id:"agent0"},signal:new AbortController().signal});
+  await entered.promise;
+  await coordinator.setEnabled(apps[0], false);
+  const writer = `
+    import {claimBotLease} from "./server/bots/coordinator.ts";
+    import {MediaRequestStore} from "./server/store/media-files.ts";
+    const lease = await claimBotLease("app:" + ${JSON.stringify(apps[0])});
+    const store = new MediaRequestStore({root:${JSON.stringify(roleRoot)}});
+    const scope = {appId:${JSON.stringify(apps[0])},agentId:"agent0",chatId:"group",boundAt:${JSON.stringify(now)},operation:"send_file",requestId:"32345678-9abc-4def-8abc-123456789abc"};
+    await store.admit(scope, "b".repeat(64)); console.log("READY");
+    process.stdin.resume(); await new Promise(resolve=>process.stdin.once("end",resolve)); await lease();
+  `;
+  const child = spawn(process.execPath,["--input-type=module","-e",writer],{stdio:["pipe","pipe","pipe"]});
+  try {
+    const began = await Promise.race([once(child.stdout,"data").then(([data])=>String(data)),once(child,"exit").then(([code])=>"EXIT "+code)]);
+    assert.match(began,/READY/);
+    const before = JSON.parse(await readFile(ledger, "utf8")).records;
+    assert.equal(before.length, 2);
+    gate.resolve();
+    const result = await oldCall;
+    const records = JSON.parse(await readFile(ledger,"utf8")).records;
+    console.log("late outbound", { postCalls:outboundPosts[0].length, finalStatus:result.structuredContent.status, records:records.map(r=>[r.scope.requestId,r.state.status]) });
+    assert.deepEqual(records, before, "retired media tool must preserve both original and successor records");
+    assert.equal(result.structuredContent.code, "STOPPED");
+    assert.equal(outboundPosts[0].length, 0);
+  } finally {
+    gate.resolve();
+    patch.mock.restore();
+    child.stdin.end();
+    if (child.exitCode === null) await once(child, "exit");
+  }
 });
