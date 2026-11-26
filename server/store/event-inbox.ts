@@ -446,7 +446,9 @@ export class NoticeStore {
       mutator(draft);
       const next = GNoticeDataSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      // Publish in the same synchronous turn as the final fence check. An
+      // asynchronous rename could otherwise complete after the role stops.
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => this.fence.assertOpen());
       this.fence.assertOpen();
       this.data = next;
       return this.get();
