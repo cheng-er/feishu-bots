@@ -21,3 +21,14 @@ test("B1-01 directory config reader rejects malformed or unsafe definitions", ()
   }
   assert.throws(() => read(JSON.stringify({ version: 1, directories: [{ key: "__auto__", name: "Work", path: "/work" }] })));
 });
+
+test("B1-08 injected config reader uses the fixed filename and propagates failures", async () => {
+  const read = (provision as Record<string, any>).readBotDirsConfig;
+  assert.equal(typeof read, "function");
+  const calls: string[] = [];
+  const config = await read({ readText: async (name: string) => { calls.push(name); return '{"version":1,"directories":[]}'; } });
+  assert.deepEqual(calls, ["bot-dirs.v1.json"]);
+  assert.deepEqual(config, { version: 1, directories: [] });
+  await assert.rejects(read({ readText: async () => { throw new Error("unreadable"); } }), /unreadable/);
+  await assert.rejects(read({ readText: async () => "{" }));
+});

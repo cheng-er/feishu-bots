@@ -26,6 +26,11 @@ export type BotDirsConfig = z.infer<typeof BotDirsConfigSchema>;
 export function parseBotDirsConfig(text: string): BotDirsConfig {
   return BotDirsConfigSchema.parse(JSON.parse(text));
 }
+export const BOT_DIRS_FILENAME = "bot-dirs.v1.json";
+export interface BotDirsReader { readText(filename: string): Promise<string> }
+export async function readBotDirsConfig(reader: BotDirsReader): Promise<BotDirsConfig> {
+  return parseBotDirsConfig(await reader.readText(BOT_DIRS_FILENAME));
+}
 
 const profileSchema = z.object({
   id: z.string().min(1).max(128), name: z.string().min(1).max(200), config: z.json(),
