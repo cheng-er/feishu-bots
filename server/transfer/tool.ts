@@ -20,6 +20,7 @@ export interface TransferToolDeps {
   store: TransferStore;
   agent: TransferPort;
   slots?: RoleSlotSource;
+  roleOwned?: (agentId: string) => boolean;
   locale(): Locale;
 }
 
@@ -37,6 +38,7 @@ export function createTransferTool(deps: TransferToolDeps) {
 
   const controller = createTransferController({
     store: deps.store,
+    roleOwned: deps.roleOwned,
     readSession: deps.readSession,
     getDeclaration: () => declaration,
     agent: deps.agent,

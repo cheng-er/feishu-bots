@@ -65,6 +65,7 @@ export class MemoryStore implements TransferStore {
   failValue: unknown;
   hasFailValue = false;
   readError?: Error;
+  beforePublish?: () => void;
 
   constructor(seed: Partial<PluginState> = {}) {
     this.state = { ...emptyState(), ...seed };
@@ -75,13 +76,15 @@ export class MemoryStore implements TransferStore {
     return structuredClone(this.state);
   }
 
-  async update(mutator: (draft: PluginState) => void): Promise<PluginState> {
+  async update(mutator: (draft: PluginState) => void, guard?: () => void): Promise<PluginState> {
     this.updateCount++;
     if (this.failAt === this.updateCount) {
       throw this.hasFailValue ? this.failValue : new Error("fixture store failure");
     }
     const draft = structuredClone(this.state);
     mutator(draft);
+    this.beforePublish?.();
+    guard?.();
     this.state = draft;
     this.updates.push(structuredClone(draft));
     return this.get();

@@ -42,7 +42,7 @@ export type SummaryDelivery = (record: RoleFollowSummary, text: string) => Promi
 
 export interface FollowStore {
   get(): PluginState;
-  update(mutator: (draft: PluginState) => void): Promise<PluginState>;
+  update(mutator: (draft: PluginState) => void, beforePublish?: () => void): Promise<PluginState>;
 }
 
 export interface FollowControllerDeps {
@@ -55,6 +55,7 @@ export interface FollowControllerDeps {
   texts: () => { bindingFollowed: string; bindingFollowBlocked: string };
   declaration: () => GCapabilitiesV1 | null;
   session: () => FollowSession | null;
+  roleOwned?: (agentId: string) => boolean;
   inspect: (agentId: string) => Promise<{ archived: boolean } | null>;
   notify: (chatId: string, text: string, key: string) => void;
   notifyBlocked?: (chatId: string, text: string, key: string) => void;
@@ -161,6 +162,8 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }
     if (first.kind !== "apply") return settle(first);
 
+    if (deps.roleOwned?.(first.plan.newAgentId)) return rejected("G_NOT_AUTHORIZED", "target");
+
     try {
       const target = await deps.inspect(first.plan.newAgentId);
       if (!target || target.archived) {
@@ -172,6 +175,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
       return rejected("PASEO_UNAVAILABLE", "unavailable");
     }
 
+    if (deps.roleOwned?.(first.plan.newAgentId)) return rejected("G_NOT_AUTHORIZED", "target");
     const afterInspect = sessionFailure(session);
     if (afterInspect) return rejected(afterInspect, "session");
     if (store() !== activeStore) return rejected("STOPPED", "session");
@@ -194,6 +198,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
           concurrent = fresh;
           throw ABORT;
         }
+        if (deps.roleOwned?.(fresh.plan.newAgentId)) { aborted = "G_NOT_AUTHORIZED"; throw ABORT; }
         applyFollowPlan(draft, fresh.plan, deps.clock.now());
         for (const moved of fresh.plan.bindings) {
           const binding = bindingFor(draft, moved.chatId);
@@ -202,6 +207,12 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
           }
         }
         applied = fresh.plan;
+      }, () => {
+        const failure = sessionFailure(session);
+        if (failure || deps.roleOwned?.(first.plan.newAgentId)) {
+          aborted = failure ?? "G_NOT_AUTHORIZED";
+          throw ABORT;
+        }
       });
     } catch (error) {
       if (error === ABORT) {

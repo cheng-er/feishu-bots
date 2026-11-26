@@ -12,7 +12,7 @@ export type TransferSession =
 
 export interface TransferStore {
   get(): PluginState;
-  update(mutator: (draft: PluginState) => void): Promise<PluginState>;
+  update(mutator: (draft: PluginState) => void, beforePublish?: () => void): Promise<PluginState>;
 }
 
 // Only the two Paseo operations a transfer needs. The runtime adapter forwards them to

@@ -272,7 +272,7 @@ export function createRuntime(deps: Dependencies) {
   // current store and connection across a restart.
   const transferStore: TransferStore = {
     get: () => store.get(),
-    update: mutator => store.update(mutator),
+    update: (mutator, beforePublish) => store.update(mutator, beforePublish),
   };
   const transferAgent: TransferPort = {
     snapshot: (agentId, signal) => {
@@ -2140,6 +2140,7 @@ export function createRuntime(deps: Dependencies) {
     store: () => store,
     clock,
     texts,
+    roleOwned: deps.roleOwned,
     declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
     session: () => {
       if (!live || !accepting || state !== "running" || !channelAppId) return null;
@@ -2316,7 +2317,7 @@ export function createRuntime(deps: Dependencies) {
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
       readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
-      agent: transferAgent, locale: prefs.locale, slots: { resolve: follow.resolveSlot },
+      agent: transferAgent, roleOwned: deps.roleOwned, locale: prefs.locale, slots: { resolve: follow.resolveSlot },
     },
     gCards: {
       deliver: (event: GCardDataEvent): Promise<GCardEventOutcome> =>
@@ -3551,6 +3552,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
 type ProbeInput = RpcInput<typeof credentialsTest>;
 interface Dependencies {
+  roleOwned?: (agentId: string) => boolean;
   managementAvailable?: () => boolean;
   managementService?: () => ManagementService | undefined;
   setupRegisterApp?: RegisterApp;
