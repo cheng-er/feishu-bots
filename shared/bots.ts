@@ -9,6 +9,7 @@ export const RoleTargetSchema = z.object({
 export const RoleBotSchema = z.object({
   appId: AppIdSchema, name: z.string().min(1), description: z.string(),
   origin: z.enum(["register", "import"]),
+  importHandoff: z.literal(true).optional(),
   managementRevision: z.string().regex(/^[a-f0-9]{48}$/).optional(),
   managedBy: z.object({ appId: AppIdSchema, openId: id }).strict(),
   enabled: z.boolean(), target: RoleTargetSchema.nullable(),

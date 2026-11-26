@@ -17,6 +17,8 @@ export interface ManagementRuntime {
   isActive?(): boolean;
   authorize(context: ManagementContext): Promise<boolean>;
   canEnable?(appId: string, context: ManagementContext): boolean;
+  assertAction?(appId: string, action: "delete" | "rebind"): void;
+  removeCredentials?(appId: string): Promise<unknown>;
   status(appId: string): Promise<ManagementStatus>;
   modelName(agentId: string): Promise<string>;
   inFlightTasks(appId: string): Promise<string[]>;
@@ -89,6 +91,7 @@ export class ManagementService {
   async prepare(context: ManagementContext, action: "disable" | "delete", appId: string, generation: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
+      if (action === "delete") this.options.runtime.assertAction?.(appId, action);
       this.assertIdle(appId);
       const role = this.role(context, appId);
       if (roleGeneration(role) !== generation) throw new Error("Stale application");
@@ -132,6 +135,7 @@ export class ManagementService {
       if (!op.context || !op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
       if (op.state === "cancelled") throw new Error("Confirmation cancelled");
       if (op.state === "done") return;
+      if (op.action === "delete") this.options.runtime.assertAction?.(op.appId, op.action);
       if (op.state === "pending") {
         if (op.expires <= Date.now() || roleGeneration(this.role(context, op.appId)) !== op.generation) throw new Error("Stale confirmation");
         this.assertIdle(op.appId);
@@ -193,7 +197,8 @@ export class ManagementService {
           if (op.action === "delete") {
             await this.options.runtime.retire(op.appId);
             if (op.context) await this.authorize(op.context); else this.assertActive();
-            await deleteAppSecret(appDataRoot(this.options.root, op.appId));
+            if (this.options.runtime.removeCredentials) await this.options.runtime.removeCredentials(op.appId);
+            else await deleteAppSecret(appDataRoot(this.options.root, op.appId));
             if (op.context) await this.authorize(op.context); else this.assertActive();
           }
         if (op.action === "delete") {
@@ -267,6 +272,7 @@ export class ManagementService {
   async rebind(context: ManagementContext, appId: string, generation: string, target: Omit<NonNullable<Role["target"]>, "boundAt">) {
     return this.chain.run(async () => {
       await this.authorize(context);
+      this.options.runtime.assertAction?.(appId, "rebind");
       this.assertIdle(appId);
       await this.options.runtime.withQuiesced(appId, async () => {
         const role = this.role(context, appId);

@@ -10,7 +10,8 @@ import { createRoleRuntime, type createRuntime, type RoleRuntimeDependencies } f
 import { AgentOwnership, BotCatalogStore, loadStartup } from "../store/bot-catalog.ts";
 import { BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 import { WriteChain } from "../store/chain.ts";
-import { assembleStorage, ensureDir } from "../store/paths.ts";
+import { appDataRoot, assembleStorage, ensureDir } from "../store/paths.ts";
+import { deleteAppSecret } from "../store/secret-store.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
@@ -19,11 +20,20 @@ import { setupResultCard, setupWelcomeCard, setupWelcomeFailureCard } from "./se
 import { ManagementService, type ManagementContext, type ManagementRuntime } from "./management.ts";
 import { systemClock, wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
+import { ImportAppService, type ImportDraft, type ImportAgentTarget, type ImportHandoffRuntime, type ImportVerifier } from "./import-app.ts";
+import { createFeishuDeps, validateAppId } from "../channel/feishu/feishu-channel.ts";
+import { loadLark } from "../channel/feishu/runtime-loader.ts";
+import { probe } from "../channel/feishu/probe.ts";
+import { connectLocalDaemon } from "../paseo/daemon.ts";
+import { createAgentPort } from "../paseo/agents.ts";
+import type { NormalizedMessage } from "../core/types.ts";
+import { remember, cardUuid } from "../core/index.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
 type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication"> & {
   provisionAgentHost?: typeof connectProvisionAgent;
+  importExternal?: Pick<ImportHandoffRuntime, "confirmExternalStopped" | "collectForwardUnconfirmed" | "restoreExternal">;
 };
 type Role = BotCatalog["apps"][string];
 type RoleEntry = { record: Role; connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage; pendingDisables: number };
@@ -57,8 +67,21 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const catalog = new BotCatalogStore({ root: deps.root });
   const operations = new BotOperationsStore({ root: deps.root });
   const roles = new Map<string, RoleEntry>();
+  const appStorage = new Map<string, Storage>();
+  const identityWrites = new WriteChain();
   const lifetime = new AbortController();
+  const withIdentityLock = <T>(work: () => Promise<T>) => identityWrites.run(async () => {
+    lifetime.signal.throwIfAborted();
+    return work();
+  });
+  function storageFor(appId: string) {
+    const key = appId.toLowerCase();
+    let storage = appStorage.get(key);
+    if (!storage) { storage = assembleStorage(deps.root, appId); appStorage.set(key, storage); }
+    return storage;
+  }
   let ownership: AgentOwnership;
+  let importService: ImportAppService | undefined;
   const provisioning = new WriteChain();
   let provisioningTimer: ReturnType<typeof setInterval> | undefined;
   let releaseRoot: Release | undefined;
@@ -114,9 +137,24 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     ownership = new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
       () => result.managementAvailable ? catalog.get().apps : result.ready,
       () => operationsLoaded ? operations.get() : { version: 1, operations: {} });
+    if (result.managementAvailable) {
+      const imports = new ImportAppService({ root: deps.root, catalog, secretFor: id => storageFor(id).secrets,
+        assertCurrent: () => lifetime.signal.throwIfAborted(),
+        withIdentityLock, legacyAppId, assertAvailable: async id => {
+          if (registrationUses(id)) throw new Error("Duplicate application ID");
+        },
+        probe: async credentials => {
+          validateAppId(credentials.appId);
+          const adapter = await (deps.feishuForApp?.(credentials.appId) ?? loadLark().then(createFeishuDeps));
+          return probe(credentials, adapter, deps.clock ?? systemClock, lifetime.signal, true);
+        },
+      });
+      try { await imports.load(); importService = imports; }
+      catch { logDiagnostic("STORE_CORRUPT", { operation: "bots.importLoad" }); }
+    }
     if (disposed) return result;
     for (const role of Object.values(result.ready)) {
-      const storage = assembleStorage(deps.root, role.appId);
+      const storage = storageFor(role.appId);
       addRole(role, storage);
     }
     if (result.managementAvailable) {
@@ -133,7 +171,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const adapter: ManagementRuntime = {
         isActive: () => !disposed,
         authorize: async context => authorized(context),
-        canEnable: (appId, context) => authorized(context) && !role(appId).pendingDisables && !hasPendingOwner(appId),
+        canEnable: (appId, context) => authorized(context) && !role(appId).pendingDisables && !hasPendingOwner(appId) && allowsRoleStart(appId),
+        assertAction: appId => { if (isImport(appId)) throw new Error("Import requires maintenance"); },
+        removeCredentials: appId => withIdentityLock(() => deleteAppSecret(appDataRoot(deps.root, appId))),
         status: async appId => {
           const connection = status(appId);
           if (connection && "repair" in connection && connection.repair) return "repair";
@@ -145,25 +185,24 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         stopInFlight: (appId, tasks) => role(appId).connection.stopInFlight(tasks),
         validateEnable: async appId => {
           const item = catalog.get().apps[appId];
-          if (!item || !item.target || result.repair[appId]) throw new Error("Role requires repair");
+          if (!item || !item.target || result.repair[appId] || !allowsRoleStart(appId)) throw new Error("Role requires repair");
           await role(appId).connection.validateEnable();
         },
         start: async (appId, mayStart) => {
-          const connection = role(appId).connection;
-          await connection.start(mayStart);
-          const deadline = Date.now() + 30_000;
-          while (connection.status().connection === "connecting" && Date.now() < deadline && mayStart()) await wait(100);
-          if (!mayStart()) throw new UserFacingError("STOPPED");
-          if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
+          await confirmImportStopped(appId);
+          await startReady(role(appId).connection, () => mayStart() && allowsRoleStart(appId));
         },
         stop: appId => role(appId).connection.stop(),
         retire: async appId => { await role(appId).connection.dispose(); },
-        forget: async appId => { roles.delete(appId); },
+        forget: async appId => { roles.delete(appId); appStorage.delete(appId.toLowerCase()); },
         withQuiesced: (appId, work) => {
           const entry = roles.get(appId);
           if (!entry && !catalog.get().apps[appId]) return work();
           if (!entry) throw new Error("Role unavailable");
-          return entry.actions.run(() => entry.connection.withQuiesced(work));
+          return entry.actions.run(() => {
+            if (isImport(appId) && importService?.connectionPolicy(appId) !== "active") throw new Error("Import requires maintenance");
+            return entry.connection.withQuiesced(work);
+          });
         },
       };
       managementService = new ManagementService({ root: deps.root, catalog, ownership, runtime: adapter });
@@ -182,8 +221,25 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   const prepare = () => preparation ??= initialize();
+  const legacyAppId = async () => (await legacyStorage!.secrets.read())?.appId ?? null;
+  const registrationUses = (appId: string) => Object.values(operations.get().operations)
+    .some(op => op.appId?.toLowerCase() === appId.toLowerCase());
+  const catalogUses = (appId: string) => Object.keys(catalog.get().apps).some(id => id.toLowerCase() === appId.toLowerCase());
+  const assertAvailable = (appId: string) => {
+    if (!startupResult?.managementAvailable || !importService) throw new Error("Application identities unavailable");
+    if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
+  };
   const legacy = buildLegacy({ ...deps, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication,
-    managementService: () => managementService });
+    managementService: () => managementService, withIdentityLock,
+    assertLegacyApp: async appId => {
+      if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
+    },
+    assertRegistrationApp: async appId => {
+      assertAvailable(appId);
+      if (appId.toLowerCase() === (await legacyAppId())?.toLowerCase()) throw new Error("Duplicate application ID");
+    },
+    provisionSecrets: appId => storageFor(appId).secrets,
+  });
 
   function managerIdentity() {
     if (!legacyStorage || legacy.status().state !== "running" || legacy.connectionStatus()?.connection !== "ready") return null;
@@ -192,12 +248,212 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   function roleConnection(role: Role, storage: Storage) {
-    return createRoleRuntime(role, storage, { ...deps, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
+    const importHooks = isImport(role.appId, role) ? {
+      importPolicy: () => {
+        const policy = importService?.connectionPolicy(role.appId) ?? "blocked";
+        return policy === "active" && !enabledNow(role.appId) ? "blocked" : policy;
+      },
+      importVerificationEvent: () => importService?.verificationEvent(role.appId),
+      onImportVerification: (message: NormalizedMessage, signal: AbortSignal) => {
+        const app = roles.get(role.appId);
+        if (app) void app.actions.run(() => verifyImport(app, message, signal))
+          .catch(() => logDiagnostic("INTERNAL", { operation: "bots.importVerification" }));
+      },
+    } : {};
+    return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
   }
 
   function addRole(role: Role, storage: Storage) {
     roles.set(role.appId, { record: role, connection: roleConnection(role, storage), storage, actions: new WriteChain(), pendingDisables: 0 });
   }
+
+  function isImport(appId: string, role = roles.get(appId)?.record) {
+    return role?.importHandoff === true || importService?.has(appId) === true || (!importService && role?.origin === "import");
+  }
+
+  function allowsRoleStart(appId: string) {
+    return !isImport(appId) || importService?.connectionPolicy(appId) === "active";
+  }
+
+  function external() {
+    if (!deps.importExternal) throw new Error("Import listener requires confirmation");
+    return deps.importExternal;
+  }
+
+  async function confirmImportStopped(appId: string) {
+    if (isImport(appId)) await external().confirmExternalStopped(appId);
+    lifetime.signal.throwIfAborted();
+  }
+
+  async function startReady(connection: RoleEntry["connection"], mayStart: () => boolean) {
+    await connection.start(mayStart);
+    const deadline = Date.now() + 30_000;
+    while (connection.status().connection === "connecting" && Date.now() < deadline && mayStart()) await wait(100);
+    if (!mayStart()) throw new UserFacingError("STOPPED");
+    if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
+  }
+
+  async function useImports() {
+    await prepare();
+    if (disposed || !startupResult?.managementAvailable || !importService) throw new Error("Import maintenance unavailable");
+    return importService;
+  }
+
+  async function withImport<T>(appId: string, work: (service: ImportAppService, app: RoleEntry) => Promise<T>) {
+    const service = await useImports();
+    if (!service.has(appId)) throw new Error("Unknown import");
+    let app = roles.get(appId);
+    if (!app) {
+      const role = catalog.get().apps[appId];
+      if (!role || startupResult?.repair[appId]) throw new Error("Import requires repair");
+      addRole(role, storageFor(appId));
+      app = roles.get(appId)!;
+    }
+    const entry = app;
+    return entry.actions.run(() => {
+      lifetime.signal.throwIfAborted();
+      return work(service, entry);
+    });
+  }
+
+  function beginImport(appId: string) {
+    return withImport(appId, startImportVerification);
+  }
+
+  function startImportVerification(service: ImportAppService, app: RoleEntry) {
+    const appId = app.record.appId;
+    return service.beginHandoff(appId, {
+      ...external(),
+      startVerification: () => startReady(app.connection, () => !disposed && service.connectionPolicy(appId) === "verification-only"),
+    });
+  }
+
+  async function verifyImport(app: RoleEntry, message: Pick<NormalizedMessage, "chatType" | "senderType" | "senderOpenId" | "senderUnionId" | "messageId">,
+                              signal: AbortSignal, recovering = false) {
+    const appId = app.record.appId;
+    const service = await useImports();
+    if (signal.aborted || (!recovering && service.connectionPolicy(appId) !== "verification-only")) return;
+    const verifier: ImportVerifier = {
+      verify: ({ role, expected }) => withIdentityLock(async () => {
+        const owner = managerIdentity();
+        if (!owner?.verifiedAt || owner.appId !== role.managedBy.appId || owner.openId !== role.managedBy.openId ||
+            !owner.unionId || owner.unionId !== message.senderUnionId || message.chatType !== "p2p" ||
+            message.senderType !== "user" || signal.aborted) return null;
+        const verificationId = message.messageId;
+        const managerVerifiedAt = owner.verifiedAt;
+        if (expected && (expected.verificationId !== verificationId || expected.managerVerifiedAt !== managerVerifiedAt)) return null;
+        const generation = legacy.provisionGeneration?.();
+        const assertCurrent = () => {
+          const current = managerIdentity();
+          if (disposed || generation !== legacy.provisionGeneration?.() || current?.appId !== owner.appId ||
+              current.openId !== owner.openId || current.unionId !== owner.unionId || current.verifiedAt !== managerVerifiedAt)
+            throw new Error("Manager identity changed");
+        };
+        const ownerOpenId = message.senderOpenId;
+        await app.storage.state.update(draft => {
+          assertCurrent();
+          signal.throwIfAborted();
+          const current = draft.verifiedFeishuIdentity;
+          if (current && (current.appId !== appId || current.openId !== ownerOpenId ||
+              (current.unionId && current.unionId !== owner.unionId))) throw new Error("Import identity conflict");
+          draft.f6AppId = appId;
+          draft.verifiedFeishuIdentity = { appId, openId: ownerOpenId, unionId: owner.unionId,
+            verifiedAt: current?.verifiedAt ?? new Date(now()).toISOString() };
+          draft.seen = remember(draft.seen, verificationId);
+        }, assertCurrent);
+        return { appId, ownerOpenId, verificationId, managerVerifiedAt, assertCurrent };
+      }),
+    };
+    await service.completeHandoff(appId, { appId }, {
+      verifier, ownership: { assignRole: (...args) => withIdentityLock(() => ownership.assignRole(...args)) },
+      agent: { ensure: async ({ agent, ownerOpenId }) => {
+        if (!agent) throw new Error("Import requires a fixed agent");
+        const boundAt = app.storage.state.get().verifiedFeishuIdentity?.verifiedAt;
+        if (!boundAt) throw new Error("Import owner unavailable");
+        const host = deps.connectRole
+          ? await deps.connectRole(deps.home, { clientId: "feishu-import:" + appId, signal: lifetime.signal })
+          : await connectLocalDaemon(deps.home, { clientId: "feishu-import:" + appId, signal: lifetime.signal })
+            .then(connection => ({ ...connection, agent: createAgentPort(connection) }));
+        try {
+          const info = await host.agent?.agentInfo(agent.agentId, lifetime.signal);
+          if (!info || info.archived || info.cwd !== agent.cwd) throw new Error("Import agent or working directory unavailable");
+          return { ...agent, ownerOpenId, boundAt };
+        } finally { await host.close(); }
+      } },
+      runtime: { activate: async (_id, next, assertCurrent) => {
+        await app.connection.stopAndConfirm();
+        await confirmImportStopped(appId);
+        assertCurrent();
+        app.connection.setProvisionTarget(next);
+        try {
+          await startReady(app.connection, () => {
+            try { assertCurrent(); return !app.pendingDisables; }
+            catch { return false; }
+          });
+        } catch (error) {
+          await app.connection.stopAndConfirm();
+          throw error;
+        }
+      } },
+    });
+    app.connection.kick();
+    if (await service.claimWelcome(appId)) {
+      const target = catalog.get().apps[appId]?.target;
+      const current = () => enabledNow(appId) && service.connectionPolicy(appId) === "active";
+      if (target && current()) {
+        const receipt = await app.connection.sendProvisionWelcome(target.ownerOpenId, setupWelcomeCard(legacy.locale()),
+          cardUuid("import:" + app.record.managementRevision, 0), current);
+        if (receipt?.kind === "dispatched" && receipt.result.kind === "sent" && current())
+          await service.recordWelcome(appId, receipt.result.messageId);
+        else
+          logDiagnostic("INTERNAL", { operation: "bots.importWelcomeUnconfirmed" });
+      }
+    }
+  }
+
+  const imports = {
+    async createDraft(input: ImportDraft & { agent: ImportAgentTarget }) {
+      if (!input.agent) throw new Error("Import requires a fixed agent");
+      await (await useImports()).createDraft(input);
+      const appId = input.credentials.appId;
+      if (!disposed && !roles.has(appId)) addRole(catalog.get().apps[appId], storageFor(appId));
+    },
+    async probeDraft(appId: string) { return (await useImports()).probeDraft(appId); },
+    beginHandoff: beginImport,
+    resumeHandoff: (appId: string) => withImport(appId, async (service, app) => {
+      const proof = service.recoveryProof(appId);
+      if (!proof) throw new Error("Import has no verified event to resume");
+      await app.storage.state.load();
+      const state = app.storage.state.get();
+      const owner = state.verifiedFeishuIdentity;
+      if (owner?.appId !== appId || owner.openId !== proof.ownerOpenId || !owner.unionId ||
+          !state.seen.includes(proof.verificationId)) throw new Error("Import proof requires reconciliation");
+      await verifyImport(app, { messageId: proof.verificationId, senderOpenId: owner.openId, senderUnionId: owner.unionId,
+        chatType: "p2p", senderType: "user" }, lifetime.signal, true);
+    }),
+    async recordUnconfirmed(appId: string, events: Parameters<ImportAppService["recordUnconfirmed"]>[1]) {
+      return (await useImports()).recordUnconfirmed(appId, events);
+    },
+    async unconfirmed(appId: string) { return (await useImports()).unconfirmed(appId); },
+    rollback: (appId: string) => withImport(appId, (service, app) => service.rollback(appId, {
+      restoreExternal: id => external().restoreExternal(id),
+      stopAndConfirm: () => app.connection.stopAndConfirm(),
+      collectUnconfirmed: () => app.connection.unconfirmed(),
+    })),
+    async withdraw(appId: string) {
+      const service = await useImports();
+      const app = roles.get(appId);
+      const withdraw = async () => {
+        await service.withdraw(appId, { stopAndConfirm: async () => { await app?.connection.stopAndConfirm(); } });
+        await app?.connection.dispose();
+        await appStorage.get(appId.toLowerCase())?.close();
+        roles.delete(appId);
+        appStorage.delete(appId.toLowerCase());
+      };
+      if (app) await app.actions.run(withdraw);
+      else await withdraw();
+    },
+  };
 
   function enabledNow(appId: string) {
     if (disposed || roles.get(appId)?.pendingDisables) return false;
@@ -211,7 +467,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   }
 
   function mayStartExistingRole(appId: string) {
-    return enabledNow(appId) && !hasPendingOwner(appId) && (!startupResult?.managementAvailable ||
+    return enabledNow(appId) && allowsRoleStart(appId) && !hasPendingOwner(appId) && (!startupResult?.managementAvailable ||
       !Object.values(operations.get().operations).some(op => op.appId === appId && activationPhases.has(op.phase)));
   }
 
@@ -438,7 +694,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
             role.managedBy.openId !== op.managerOwnerOpenId) throw new Error("Provision catalog ownership mismatch");
         let app = roles.get(op.appId);
         if (!app) {
-          const storage = legacy.takeProvisionStorage(op.appId) ?? assembleStorage(deps.root, op.appId);
+          const storage = legacy.takeProvisionStorage(op.appId) ?? storageFor(op.appId);
           addRole(role, storage);
           app = roles.get(op.appId)!;
         }
@@ -452,7 +708,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
             currentRole.managedBy.appId === op.managerAppId && currentRole.managedBy.openId === op.managerOwnerOpenId &&
             op.agentOwnerOpenId === op.creatorOpenId;
         };
-        await bindProvisionOwner(operations, app.storage.state, op.id, deps.clock ? deps.clock.now() : new Date().toISOString(), authorized, () => disposed);
+        await withIdentityLock(() => bindProvisionOwner(operations, app.storage.state, op.id,
+          deps.clock ? deps.clock.now() : new Date().toISOString(), authorized, () => disposed));
         if (disposed) return;
         await app.actions.run(async () => {
           if (!authorized()) return;
@@ -476,7 +733,19 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (disposed) throw new UserFacingError("STOPPED");
     const startup = legacy.start();
     const startingRoles = prepare().then(() => Promise.all([...roles].map(([appId, app]) =>
-      app.actions.run(() => app.connection.start(() => mayStartExistingRole(appId))))));
+      app.actions.run(async () => {
+        if (isImport(appId) && importService?.connectionPolicy(appId) === "verification-only" && deps.importExternal) {
+          try { await startImportVerification(importService, app); }
+          catch { logDiagnostic("INTERNAL", { operation: "bots.importStopUnconfirmed" }); }
+          return;
+        }
+        if (!mayStartExistingRole(appId)) return;
+        if (isImport(appId)) {
+          try { await confirmImportStopped(appId); }
+          catch { logDiagnostic("INTERNAL", { operation: "bots.importStopUnconfirmed" }); return; }
+        }
+        await app.connection.start(() => mayStartExistingRole(appId));
+      }))));
     await Promise.all([startup, startingRoles]);
     if (disposed) return;
     try { await refreshProvisioning(); }
@@ -498,6 +767,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (disposed) throw new UserFacingError("STOPPED");
     const startup = await prepare();
     const app = roles.get(appId);
+    if (isImport(appId) && !allowsRoleStart(appId)) throw new Error("Import requires maintenance");
     if (disposed || !app || !startup.managementAvailable) throw new UserFacingError("STOPPED");
     // A disable queued behind startup must still prevent that startup opening a socket.
     if (!enabled) app.pendingDisables++;
@@ -505,13 +775,31 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       try {
         const checkActive = () => {
           if (disposed) throw new UserFacingError("STOPPED");
+          if (!allowsRoleStart(appId)) throw new Error("Import requires maintenance");
         };
+        if (enabled) await confirmImportStopped(appId);
+        if (enabled && isImport(appId)) {
+          try {
+            await startReady(app.connection, () => !disposed && !app.pendingDisables && allowsRoleStart(appId));
+            await catalog.update(draft => {
+              checkActive();
+              if (app.pendingDisables) throw new UserFacingError("STOPPED");
+              draft.apps[appId].enabled = true;
+            }, checkActive);
+          } catch (error) {
+            await app.connection.stopAndConfirm();
+            throw error;
+          }
+          app.connection.kick();
+          return;
+        }
         await catalog.update(draft => {
           checkActive();
           draft.apps[appId].enabled = enabled;
         }, checkActive);
         if (disposed) return;
         if (enabled && mayStartExistingRole(appId)) await app.connection.start(() => mayStartExistingRole(appId));
+        else if (isImport(appId)) await app.connection.stopAndConfirm();
         else await app.connection.stop();
       } finally {
         if (!enabled) app.pendingDisables--;
@@ -531,12 +819,14 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const prepared = Promise.resolve(preparation).catch(() => {});
       // Fence writers before waiting for preparation, startup or provisioning.
       const branches = [catalog.close(), provisioning.drain(),
-        ...[...roles.values()].map(app => app.storage.state.close()),
+        ...[...appStorage.values()].map(storage => storage.state.close()),
         ...[...roles.values()].map(async app => {
           await app.connection.stop();
           await app.actions.drain();
           await app.connection.dispose();
         }),
+        prepared.then(() => importService?.close()),
+        prepared.then(() => identityWrites.drain()),
         prepared.then(() => managementService?.close()),
         prepared.then(() => legacy.dispose())];
       const settlement = Promise.allSettled(branches).then(results => {
@@ -548,7 +838,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       await settlement;
       if (previousCleanup === settlement) previousCleanup = undefined;
       await Promise.all([catalog.drain(), operations.drain(), legacyStorage?.drain()]);
-      await Promise.all([operations.close(), legacyStorage?.close()]);
+      await Promise.all([operations.close(), legacyStorage?.close(), ...[...appStorage.values()].map(storage => storage.close())]);
       await releaseRoot?.();
     })().catch(error => { retirement = undefined; disposal = undefined; logDiagnostic("INTERNAL", { operation: "bots.retire" }); throw error; });
     // Keep the root/application leases until every old writer and socket has
@@ -570,7 +860,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     });
   }
 
-  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, refreshProvisioning,
+  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, refreshProvisioning, imports,
     async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

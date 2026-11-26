@@ -1290,14 +1290,22 @@ export function createRuntime(deps: Dependencies) {
     let queuedMedia = false;
     let stopRequest: StopRequest | null = null;
     let evictedStop: string | undefined;
-    await store.update(draft => {
+    const captureOwner = (draft: PluginState) => {
+      const owner = draft.verifiedFeishuIdentity;
+      if (deps.withIdentityLock && owner?.appId === appId && owner.openId === m.senderOpenId &&
+          !owner.unionId && m.chatType === "p2p" && m.senderType === "user" && m.senderUnionId) owner.unionId = m.senderUnionId;
+    };
+    const receiveUpdate = () => store.update(draft => {
+      if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
         row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
       if (!bypassSeen && core.isSeen(draft.seen, m.messageId)) return;
       if (stopCommand && hasStopRequest(draft.stopRequests ?? [], appId, m.messageId, now)) return;
       draft.seen = core.remember(draft.seen, m.messageId);
-      if (f6.handleInboundIdentity(draft, appId, m, now)) return;
+      const verified = f6.handleInboundIdentity(draft, appId, m, now);
+      captureOwner(draft);
+      if (verified) return;
       const result = core.attemptPairing(draft, {
         chatId: message.chatId, senderOpenId: message.senderOpenId, senderType: message.senderType, candidateHash,
       }, now);
@@ -1317,6 +1325,7 @@ export function createRuntime(deps: Dependencies) {
         }
         authorizeBindingStatus(draft, appId, paired.chatId);
         f6.onF1Paired(draft, appId, message.senderOpenId, now);
+        captureOwner(draft);
       }
       if (outcome.kind !== "pass") {
         hint = wantsHint && !draft.bindings.some(b => b.chatId === message.chatId)
@@ -1403,6 +1412,8 @@ export function createRuntime(deps: Dependencies) {
       job.ownerOpenId = binding?.ownerOpenId;
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
     });
+    const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
+    await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
     if (stopRequest !== null) {
       if (!live) {
         if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
@@ -1747,7 +1758,8 @@ export function createRuntime(deps: Dependencies) {
       if (!current()) return;
       if (cred) await syncStatusApp(cred.appId, current);
       if (!current()) return;
-      await f6.onSessionStart(token, store, cred?.appId ?? null, current);
+      const startIdentity = () => f6.onSessionStart(token, store, cred?.appId ?? null, current);
+      await (deps.withIdentityLock ? deps.withIdentityLock(startIdentity) : startIdentity());
       if (!current()) return;
       if (!cred) { state = "not_configured"; return; }
       if (deps.claimApplication) {
@@ -1833,7 +1845,10 @@ export function createRuntime(deps: Dependencies) {
             send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
             update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
             registerApp,
+            withIdentityLock: deps.withIdentityLock,
+            assertAppAvailable: deps.assertRegistrationApp,
             secrets: appId => {
+              if (deps.provisionSecrets) return deps.provisionSecrets(appId);
               let app = setupStorage.get(appId);
               if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
               return app.secrets;
@@ -2264,7 +2279,9 @@ export function createRuntime(deps: Dependencies) {
         throw error;
       });
       const { cred, name } = await verify(input);
-      await restart(async () => {
+      const save = async () => {
+        active();
+        await deps.assertLegacyApp?.(cred.appId);
         if (previous?.appId !== cred.appId) {
           await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
         }
@@ -2274,19 +2291,22 @@ export function createRuntime(deps: Dependencies) {
         await f6.onCredentialsChanged(deps.root, cred.appId, owned?.state);
         credentialVersion++;
         bot = name;
-      });
+      };
+      await restart(() => deps.withIdentityLock ? deps.withIdentityLock(save) : save());
       return { botName: name };
     }),
     clear: () => enqueue(async () => {
       let removed = false;
-      await restart(async () => {
+      const clear = async () => {
+        active();
         await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
         const owned = await storage?.();
         removed = owned ? await owned.secrets.delete() : await deleteAppSecret(deps.root);
         await f6.onCredentialsChanged(deps.root, null, owned?.state);
         credentialVersion++;
         bot = null;
-      });
+      };
+      await restart(() => deps.withIdentityLock ? deps.withIdentityLock(clear) : clear());
       return { removed };
     }),
     restart: () => enqueue(() => restart()),
@@ -2341,6 +2361,7 @@ function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
   mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale, initiallyPaused: boolean, cardLimiter?: RateLimiter,
+  canDispatch: () => boolean = () => true,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2369,7 +2390,7 @@ function createRoleQueue(
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
     const identity = data.verifiedFeishuIdentity;
-    return identity?.appId === appId && identity.openId === target.ownerOpenId;
+    return canDispatch() && identity?.appId === appId && identity.openId === target.ownerOpenId;
   };
   const bindingGeneration = (data: PluginState, chatId: string) => roleBindingGeneration(data, target.boundAt, chatId);
   const ownsJob = (job: Job) => {
@@ -2800,6 +2821,7 @@ function createRoleQueue(
   }
 
   async function receive(message: NormalizedMessage) {
+    if (!canDispatch()) return;
     const text = message.media
       ? message.chatType === "group" && message.senderType === "user" && message.senderOpenId === target.ownerOpenId ? "media" : null
       : roleText(message, target.ownerOpenId, source.botOpenId());
@@ -3014,8 +3036,10 @@ function createRoleQueue(
   }
 
   async function membership(event: MembershipEvent) {
+    if (!canDispatch()) return;
     const key = "membership:" + hash([event.eventId]);
     await admit(draft => {
+      if (!canDispatch()) return;
       if (core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
       const sessions = draft.roleSessions ??= [];
@@ -3086,6 +3110,9 @@ export type RoleRuntimeDependencies = {
   feishuForApp?: (appId: string) => Promise<FeishuDeps>;
   connectRole?: (home: string, options: { clientId: string; signal: AbortSignal }) => Promise<RoleHost>;
   onVerification?: (appId: string, message: NormalizedMessage, signal: AbortSignal) => Promise<void>;
+  importPolicy?: () => "blocked" | "verification-only" | "active";
+  importVerificationEvent?: () => string | undefined;
+  onImportVerification?: (message: NormalizedMessage, signal: AbortSignal) => void;
   mediaCapabilitiesForApp?: (appId: string) => Promise<MediaCapabilitySource>;
   mediaLocale?: () => Locale;
   statusCards?: boolean;
@@ -3119,7 +3146,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   function readRoleMediaSession(): MediaSessionSnapshot {
     if (signalStopped()) return { kind: "stopped" };
     if (state === "not_configured") return { kind: "not_configured" };
-    if (state !== "ready" || !channel || !host?.agent || !role.target || !verified) return { kind: "unavailable" };
+    if (state !== "ready" || !channel || !host?.agent || !role.target || !verified || !canDispatch()) return { kind: "unavailable" };
     const identity = storage.state.get().verifiedFeishuIdentity;
     if (identity?.appId !== appId || identity.openId !== role.target.ownerOpenId) return { kind: "unavailable" };
     const active = host.agent;
@@ -3137,6 +3164,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     };
   }
   function signalStopped() { return !generation || generation.signal.aborted || state === "stopped"; }
+  const canDispatch = () => !deps.importPolicy || deps.importPolicy() === "active";
 
   async function open(signal: AbortSignal, mayStart: () => boolean) {
     let started = false;
@@ -3196,11 +3224,19 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         checkCurrent();
         mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
-          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter);
+          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter, canDispatch);
       }
       await channel.start(async message => {
         if (!current() || state !== "ready") return;
-        if (queue) return queue.receive(message);
+        if (queue) {
+          if (canDispatch() && deps.importVerificationEvent?.() !== message.messageId) return queue.receive(message);
+          return;
+        }
+        if (deps.onImportVerification) {
+          if (deps.importPolicy?.() === "verification-only" && message.chatType === "p2p" && message.senderType === "user")
+            deps.onImportVerification(message, signal);
+          return;
+        }
         if (!verified &&
             message.chatType === "p2p" && message.senderType === "user" && !message.media && message.text.trim()) {
           const verify = deps.onVerification?.(appId, message, signal);
@@ -3208,12 +3244,12 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           verificationWork.add(verify);
           try { await verify; } finally { verificationWork.delete(verify); }
         }
-      }, queue?.membership, next => {
+      }, queue && (async event => { if (canDispatch()) await queue?.membership(event); }), next => {
         if (!current()) return;
         state = next;
         if (next === "ready") queue?.kick();
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
-      }, queue?.cardAction, appId, undefined, undefined, current);
+      }, queue && (action => canDispatch() ? queue?.cardAction(action) ?? Promise.resolve({}) : Promise.resolve({})), appId, undefined, undefined, current);
       checkCurrent();
       started = true;
     } catch (error) {
@@ -3361,6 +3397,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     start, stop,
+    async stopAndConfirm() { await stop(); await stopping; },
+    kick: () => queue?.resume(),
+    async unconfirmed() {
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      const data = storage.state.get();
+      const tasks = new Set(roleInFlightTasks(data, appId));
+      return data.jobs.filter(job => tasks.has(job.id))
+        .map(job => ({ eventId: job.id, observedAt: job.createdAt }));
+    },
     async inFlightTasks() {
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
       return roleInFlightTasks(storage.state.get(), appId);
@@ -3421,6 +3466,10 @@ interface Dependencies {
   managementService?: () => ManagementService | undefined;
   setupRegisterApp?: RegisterApp;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
+  withIdentityLock?<T>(work: () => Promise<T>): Promise<T>;
+  assertLegacyApp?(appId: string): Promise<void>;
+  assertRegistrationApp?(appId: string): Promise<void>;
+  provisionSecrets?: (appId: string) => ReturnType<typeof assembleStorage>["secrets"];
   claimApplication?: (appId: string) => Promise<() => Promise<void>>;
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
   channel?: (cred: Credentials) => FeishuChannel;

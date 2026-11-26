@@ -14,6 +14,8 @@ export interface RegistrationPorts {
   store: BotOperationsStore;
   registerApp: RegisterApp;
   secrets: (appId: string) => { read(): Promise<Credentials | null>; write(value: Credentials): Promise<void> };
+  withIdentityLock?<T>(work: () => Promise<T>): Promise<T>;
+  assertAppAvailable?(appId: string): Promise<void>;
   cards: { send(ownerOpenId: string, card: Card): Promise<string>; update(messageId: string, card: Card): Promise<void> };
   locale: Locale;
   now?: () => Date;
@@ -116,24 +118,34 @@ export class ProvisionRegistration {
     const appId = AppIdSchema.parse(result.client_id);
     if (typeof result.client_secret !== "string" || !result.client_secret) throw new Error("Registration returned invalid credentials");
     const completedAt = (this.ports.now?.() ?? new Date()).getTime();
-    await this.change(id, current => {
-      if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
-        current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
+    const save = async () => {
+      try { await this.ports.assertAppAvailable?.(appId); }
+      catch {
+        await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
+        return false;
       }
-      current.appId = appId; current.phase = "saving_credentials";
-      if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
-      if (result.user_info?.union_id) current.creatorUnionId = result.user_info.union_id;
-    });
-    const vault = this.ports.secrets(appId);
-    const existing = await vault.read();
-    if (existing && (existing.appId !== appId || existing.appSecret !== result.client_secret)) {
-      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
-      await withdrawClosed();
-      return this.get(id);
-    }
-    try { if (!existing) await vault.write({ appId, appSecret: result.client_secret }); }
-    catch {
-      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; });
+      await this.change(id, current => {
+        if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
+          current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
+        }
+        current.appId = appId; current.phase = "saving_credentials";
+        if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
+        if (result.user_info?.union_id) current.creatorUnionId = result.user_info.union_id;
+      });
+      const vault = this.ports.secrets(appId);
+      const existing = await vault.read();
+      if (existing && (existing.appId !== appId || existing.appSecret !== result.client_secret)) {
+        await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
+        return false;
+      }
+      try { if (!existing) await vault.write({ appId, appSecret: result.client_secret }); }
+      catch {
+        await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; });
+        return false;
+      }
+      return true;
+    };
+    if (!await (this.ports.withIdentityLock ? this.ports.withIdentityLock(save) : save())) {
       await withdrawClosed();
       return this.get(id);
     }

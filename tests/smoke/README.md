@@ -120,3 +120,13 @@ Invoke-F8Smoke -InjectFailure
 
 - 若快回合未能产生 CardKit 预览更新，判据 4（`F8d-04`）会显式失败；可通过 `--model one-minute-stream` 调长合成流式窗口后复跑。
 - 每趟保留脱敏后的 `<run-root>/evidence/summary.json` 及截图（`01-unconfigured.png` 至 `05-unbound.png`）；日志与摘要均不包含合成 App Secret、配对码、本地认证凭据、tenant token 或 WS ticket 原文。
+
+## M5d 原应用交接预演
+
+使用任务目录 `impl/M5d-接线/evidence/live.mjs`，从任务目录执行，使用 Node 24。脚本沿用 B7 的隔离 daemon、配置 2 和脱敏录屏。先用 `tools/feishu-lock.mjs acquire M5d` 取得实测锁。关闭本趟浏览器、daemon 和测试 WS，再释放实测锁。
+
+- T2 担任测试管家并保持同一条 WS。由已验身的主人先在 T2 私聊发消息，为现有身份记录补记 Union ID。凭据由脚本读取指定的测试密钥文件。
+- T 全程使用原 App ID、原私聊和「多机器人测试群」。临时监听基于 M0b 的事件结构和真实 FeishuChannel 与协调器共用同一应用租约。先发送普通测试消息，另留一条真实事件作待对账样本。
+- `coordinator.imports.createDraft` 保存停用草稿，`probeDraft` 仅用 HTTP。停止临时监听并确认关闭后调用 `beginHandoff`。在 T 私聊发送任意消息，核对应用作用域、Union ID 匹配、原事件未派发、欢迎回执及固定 agent。私聊和群 @ 各发一条，按消息 ID 和回复目的地核对。
+- `rollback` 等插件 WS 和写链退出、保存待对账事件，再调用临时监听恢复。用私聊和群 @ 核对原会话；`withdraw` 删除本地目录项和凭据。晚发现的未确认事件通过 `recordUnconfirmed` 补记，无自动补发。
+- 维护操作由宿主侧调用协调器，连接交接由 `importExternal` 提供退出证明、旧方事件快照及恢复方法。重启后要重新证明旧方退出。验身后的中断可调用 `resumeHandoff` 核对原事件。隔离验证脚本只操作 T、T2 和测试群。

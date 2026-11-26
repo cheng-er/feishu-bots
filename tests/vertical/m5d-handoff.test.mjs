@@ -28,7 +28,7 @@ async function fixture(t) {
     restoreExternal: async () => { calls.push('external-restored'); },
     activate: async () => { calls.push('active'); },
   };
-  const verifier = { consume: async ({ event }) => event.valid && event.private === true && !event.expired ? { appId, ownerOpenId: 'new-app-owner', verificationId: 'original-event', expiresAt: '2099-01-01T00:00:00.000Z' } : null };
+  const verifier = { verify: async ({ event }) => event.valid && event.private === true && !event.wrongUnion ? { appId, ownerOpenId: 'new-app-owner', verificationId: 'original-event', managerVerifiedAt: '2026-11-26T00:00:00.000Z', assertCurrent() {} } : null };
   const agent = { ensure: async ({ ownerOpenId }) => ({ agentId: 'agent-1', cwd: '/agent', ownerOpenId, boundAt: '2026-11-26T00:00:00Z' }) };
   const ownership = { assignRole: async (id, target, expected) => catalog.update(draft => { assert.deepEqual(draft.apps[id], expected); draft.apps[id].target = target; }) };
   return { service, catalog, appId, calls, runtime, verifier, agent, ownership, root, secretFor };
@@ -45,12 +45,12 @@ test('M5d-09 handoff refuses unknown old connection and starts verification only
   assert.equal(catalog.get().apps[appId].enabled, false);
 });
 
-test('M5d-10 wrong app and expired challenges do not bind or activate; verified owner binds fixed agent', async t => {
+test('M5d-10 wrong app, union and non-private events cannot bind; verified owner binds fixed agent', async t => {
   const { service, appId, calls, runtime, verifier, agent, ownership, catalog } = await fixture(t);
   await service.beginHandoff(appId, runtime);
   const dependencies = { runtime, verifier, agent, ownership };
   await assert.rejects(service.completeHandoff(appId, { appId: 'cli_wrong', valid: true, private: true }, dependencies));
-  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, expired: true, private: true }, dependencies));
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, wrongUnion: true, private: true }, dependencies));
   await assert.rejects(service.completeHandoff(appId, { appId, valid: true, private: false }, dependencies));
   assert.equal(catalog.get().apps[appId].target, null);
   assert.ok(!calls.includes('active'));

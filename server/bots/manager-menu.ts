@@ -241,6 +241,8 @@ type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   management?: ManagementService;
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
+  withIdentityLock?: RegistrationPorts["withIdentityLock"];
+  assertAppAvailable?: RegistrationPorts["assertAppAvailable"];
   update(messageId: string, card: object): Promise<void>;
   sweepIntervalMs?: number;
 };
@@ -257,6 +259,7 @@ export async function createSetupService(ports: SetupServicePorts) {
   };
   const registration = new ProvisionRegistration({ store: ports.store, locale: ports.locale,
     registerApp: ports.registerApp, secrets: ports.secrets,
+    withIdentityLock: ports.withIdentityLock, assertAppAvailable: ports.assertAppAvailable,
     cards: { send: async (owner, card) => {
       const operation = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && op.phase === "awaiting_confirmation");
       const identity = ports.identity();

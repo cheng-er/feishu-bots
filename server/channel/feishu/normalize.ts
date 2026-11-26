@@ -42,7 +42,7 @@ export function normalizeMembership(raw: unknown): MembershipEvent | null {
 
 const receive = z.object({
   sender: z.object({
-    sender_id: z.object({ open_id: z.string().min(1) }),
+    sender_id: z.object({ open_id: z.string().min(1), union_id: z.string().min(1).max(128).optional().catch(undefined) }),
     sender_type: z.string().optional(),
   }),
   message: z.object({
@@ -151,6 +151,7 @@ export function normalizeEvent(raw: unknown, botOpenId: string | null): Normaliz
   return {
     messageId: message.message_id, chatId: message.chat_id, chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,
+    ...(sender.sender_id.union_id ? { senderUnionId: sender.sender_id.union_id } : {}),
     senderType: sender.sender_type === "user" || sender.sender_type === "app" ? sender.sender_type : "unknown",
     text, mentions: (message.mentions ?? []).flatMap(normalizeMention), createdAt: message.create_time,
     ...(media ? { media } : {}),

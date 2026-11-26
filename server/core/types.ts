@@ -13,6 +13,7 @@ export type NormalizedMessage = {
   chatId: string;
   chatType: "p2p" | "group";
   senderOpenId: string;
+  senderUnionId?: string;
   senderType: "user" | "app" | "unknown";
   text: string;
   mentions: Mention[];
