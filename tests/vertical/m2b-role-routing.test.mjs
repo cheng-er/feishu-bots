@@ -45,7 +45,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false, pinFailure = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -120,13 +120,13 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     if (g4) {
       const directory = join(root, "apps", appId, "extensions");
       await mkdir(directory, { recursive: true });
-      const template = structuredClone(g4Declaration.cards[g4 === "interactive" ? 0 : 2]);
+      const template = structuredClone(g4Declaration.cards[g4 === "interactive" || g4 === "both" ? 0 : 2]);
       template.appId = appId;
       template.binding = { agentId: "agent" + n, chatId: "group", boundAt: now };
       await writeFile(join(directory, "interactive-cards.v1.json"), JSON.stringify({version:1,cards:[template]}));
       await writeFile(join(directory, "capabilities.v1.json"), JSON.stringify({version:1,appId,
         bindings:[{bindingId:"shared",agentId:"agent"+n,chatId:"group",boundAt:now}],roleSlots:[],
-        capabilities:n===0?[{bindingId:"shared",capability:"interactive_cards"}]:[],routes:[],
+        capabilities:n===0 || g4 === "both" ? [{bindingId:"shared",capability:"interactive_cards"}]:[],routes:[],
         producers:[{producerId:"scheduler",destinations:[{destinationAlias:"card-sync",type:"card-data",target:{bindingId:"shared"}}]}]}));
     }
   }
@@ -143,7 +143,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         const client = deps.createClient(credentials, ...args);
         if (f7 || g4) client.im.v1.chat.get = async () => ({ code: 0, data: { chat_mode: "group" } });
         if (g4) client.im.v1.pin = {
-          list: async () => ({code:0,data:{items:[...pins[n]].map(message_id=>({message_id,operator_id:ids[n],operator_id_type:"open_id",create_time:"1767225600000"})),has_more:false}}),
+          list: async () => pinFailure && n === 0 ? {code:99991672} : ({code:0,data:{items:[...pins[n]].map(message_id=>({message_id,operator_id:ids[n],operator_id_type:"open_id",create_time:"1767225600000"})),has_more:false}}),
           create: async ({data}) => {pins[n].add(data.message_id);return {code:0};},
           delete: async ({path}) => {pins[n].delete(path.message_id);return {code:0};},
         };
@@ -1470,4 +1470,49 @@ test("集成ABC management stop cannot duplicate an issued role cancellation", {
   } finally {
     host.cancelGate.resolve();
   }
+});
+
+test("M5b-R1-04 simultaneous commands enter the card handler once", async t => {
+  const { root, larks, persisted } = await fixture(t, { media: "both", g4: "interactive" });
+  const directory = join(root, "apps", apps[0], "events");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "r1-concurrent.json"), JSON.stringify({
+    producerId: "scheduler", eventId: "r1-concurrent", type: "card-data", version: 1,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(), destinationAlias: "card-sync",
+    payload: roadmapEvent(1).payload,
+  }));
+  await until(async () => (await persisted(0)).gCardData?.length === 1, 9000);
+  const monotonic = performance.now.bind(performance);
+  let offset = 0;
+  t.mock.method(performance, "now", () => monotonic() + offset);
+  const push = larks[0].sent.push.bind(larks[0].sent);
+  larks[0].sent.push = (...items) => { const count = push(...items); offset += 60000; return count; };
+  const command = event(0, "r1-concurrent-command", {
+    mentions: [mention(ids[0], "@_t")], text: "@_t roadmap-detail",
+  });
+  await Promise.all([larks[0].emit(command), larks[0].emit(command)]);
+  const deadline = Date.now() + 5000;
+  while (larks[0].sent.length < 1 && Date.now() < deadline) await delay(10);
+  await delay(300);
+  assert.equal(larks[0].sent.length, 1, "the second transaction must not open another detail card");
+});
+
+test("M5b-R1-03 missing pin permission is visible only for the affected role", async t => {
+  const { root, coordinator, larks, persisted } = await fixture(t, { media: "both", g4: "both", pinFailure: true });
+  for (const appId of apps) {
+    const directory = join(root, "apps", appId, "events");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "r1-status.json"), JSON.stringify({
+      producerId: "scheduler", eventId: "r1-status", type: "card-data", version: 1,
+      expiresAt: new Date(Date.now() + 3600000).toISOString(), destinationAlias: "card-sync",
+      payload: roadmapEvent(1).payload,
+    }));
+  }
+  await until(async () => (await persisted(0)).gCardData?.length === 1 && (await persisted(1)).gCardData?.length === 1, 9000);
+  for (const i of [0, 1]) await larks[i].emit(event(i, `r1-status-${i}`, { mentions: [mention(ids[i], "@_t")], text: "@_t roadmap" }));
+  await until(async () => { const pin = (await persisted(0)).gCardInstances?.[0]?.pin; return pin !== undefined && pin !== "none"; }, 5000);
+  await until(async () => (await persisted(1)).gCardInstances?.[0]?.pin === "pinned", 5000);
+  assert.equal(coordinator.f6For(apps[0]).get().pinNeedsConfiguration, true);
+  assert.equal(coordinator.f6For(apps[1]).get().pinNeedsConfiguration, false);
+  assert.deepEqual(larks.map(lark => lark.sent.length), [1, 1]);
 });

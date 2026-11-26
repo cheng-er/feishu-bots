@@ -178,3 +178,41 @@ test("G4-09 keeps unbound chats, other people and stale apps out of the card sli
   assert.equal(f.feishu.sent.filter(card => card.uuid.startsWith("g4:")).length, 0);
   assert.equal((await f.state()).gCardInstances?.length ?? 0, 0);
 });
+
+test("M5b-R1-01 real pin list app_id confirms only its originating app", async t => {
+  const f = await setup(t);
+  f.feishu.pinOperatorId = appId;
+  f.feishu.pinOperatorType = "app_id";
+  assert.equal(await f.runtime.gCards.deliver(roadmapEvent(1)), "accepted");
+  await f.feishu.invokeMessage(messageEvent("r1-pin", "roadmap", binding.chatId, ownerOpenId, f.clock.now()));
+  await f.waitFor(async () => (await f.state()).gCardInstances?.[0]?.pin === "pinned", "app pin confirmed");
+  const state = await f.state();
+  assert.equal(state.gCardPins?.[0]?.operatorId, appId);
+  assert.equal(state.gCardPins?.[0]?.operatorIdType, "app_id");
+  assert.equal(state.gCardPins?.[0]?.messageId, "om_1");
+});
+
+test("M5b-R1-01b another app's pin is never adopted", async t => {
+  const f = await setup(t);
+  f.feishu.pinOperatorId = "cli_other_application";
+  f.feishu.pinOperatorType = "app_id";
+  assert.equal(await f.runtime.gCards.deliver(roadmapEvent(1)), "accepted");
+  await f.feishu.invokeMessage(messageEvent("r1-other-pin", "roadmap", binding.chatId, ownerOpenId, f.clock.now()));
+  await f.waitFor(async () => (await f.state()).gCardInstances?.[0]?.pin === "unconfirmed", "foreign pin is unconfirmed");
+  assert.notEqual((await f.state()).gCardPins?.[0]?.state, "confirmed");
+});
+
+test("M5b-R1-02 pin permission rejections are separate from unknown results", async t => {
+  for (const mode of ["list", "create", "timeout"] as const) {
+    await t.test(mode, async child => {
+      const f = await setup(child);
+      if (mode === "list") f.feishu.pinListCode = 99991672;
+      if (mode === "create") f.feishu.pinCreateCode = 99991672;
+      if (mode === "timeout") f.feishu.pinListTimeout = true;
+      assert.equal(await f.runtime.gCards.deliver(roadmapEvent(1)), "accepted");
+      await f.feishu.invokeMessage(messageEvent(`r1-${mode}`, "roadmap", binding.chatId, ownerOpenId, f.clock.now()));
+      await f.waitFor(async () => { const pin = (await f.state()).gCardInstances?.[0]?.pin; return pin !== undefined && pin !== "none"; }, "pin settled");
+      assert.equal((await f.state()).gCardInstances?.[0]?.pin, mode === "timeout" ? "unconfirmed" : "needs_configuration");
+    });
+  }
+});

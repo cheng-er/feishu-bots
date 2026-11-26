@@ -1069,7 +1069,8 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         const createTime = typeof row.create_time === "string" && row.create_time.length > 0
           ? row.create_time
           : null;
-        const own = this.#openId !== null && operatorId === this.#openId && operatorIdType === "open_id";
+        const own = (operatorIdType === "app_id" && operatorId === this.#cred.appId) ||
+          (operatorIdType === "open_id" && this.#openId !== null && operatorId === this.#openId);
         messageIds.push(messageId);
         items.push({ messageId, operatorId, operatorIdType, createTime, own });
       }

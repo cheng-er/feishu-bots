@@ -42,6 +42,7 @@ export function RoleGroupCreation({ appId, colors, compact }: {appId:string; col
   const latest=read?.operations.find(op=>op.currentApp && op.agentId===read.agentId);
   return <View style={{padding:14,gap:8}}>
     <Text style={{fontWeight:"600",color:colors.foreground}}>{t("f6CreateChat")}</Text>
+    {read?.pinNeedsConfiguration ? <Notice color={colors.statusWarning}>{t("g4PinNeedsConfiguration")}</Notice> : null}
     {!read && !error && <Notice color={colors.foregroundMuted}>{t("working")}</Notice>}
     {read?.identity && <Notice color={colors.foregroundMuted}>{t("f6IdentityVerified")}</Notice>}
     {challenge && <View style={{gap:4}}><Text selectable style={{color:colors.foreground,fontFamily:"monospace"}}>{challenge.codeText}</Text>

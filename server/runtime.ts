@@ -3494,7 +3494,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       return session.kind === "ready" && f7Tool?.approved(agentId, session) ? f7Tool.tool : undefined;
     },
     noticeToolFor: (agentId: string) => noticeTool?.approved(agentId) ? noticeTool.tool : undefined,
-    f6: { ...roleF6.api, get: () => ({ ...roleF6.api.get(), ...(role.target ? { agentId: role.target.agentId } : {}) }),
+    f6: { ...roleF6.api, get: () => ({ ...roleF6.api.get(), ...(role.target ? { agentId: role.target.agentId } : {}),
+      pinNeedsConfiguration: (storage.state.get().gCardInstances ?? []).some(card => card.appId === appId && card.pin === "needs_configuration") }),
       create: (...args: Parameters<typeof roleF6.api.create>) => {
       if (!role.target || args[0].agentId !== role.target.agentId) throw new UserFacingError("G_NOT_AUTHORIZED");
       return roleF6.api.create(...args);

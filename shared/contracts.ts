@@ -139,6 +139,7 @@ export const F6OperationViewSchema = z.object({
 
 const f6Read = z.object({
   agentId: groupCreation.agentId.optional(),
+  pinNeedsConfiguration: z.boolean().optional(),
   identity: VerifiedFeishuIdentitySchema.pick({ verifiedAt: true }).nullable(),
   challenge: FeishuIdentityChallengeSchema.pick({ id: true, expiresAt: true }).nullable(),
   operations: z.array(F6OperationViewSchema).max(50),

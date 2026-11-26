@@ -2755,3 +2755,22 @@ test("M5b-F6-06 settings select a role and call its own identity and creation AP
     assert.deepEqual(surface.rpcCalls.find(call=>call.name==="f6.create").input,{appId:"cli_Two",agentId:"agent-b",previousOperationId:null});
   } finally {surface.unmount();}
 });
+
+test("M5b-R1-05 settings show pin configuration only for the selected affected app", async () => {
+  const rows=[{appId:"cli_One",name:"Alpha",status:"online",profile:"P",cwd:"/alpha",generation:"a"},
+    {appId:"cli_Two",name:"Beta",status:"online",profile:"P",cwd:"/beta",generation:"b"}];
+  const surface=await createSurface({rpcHandlers:{
+    "bots.list":async()=>({ok:true,bots:rows}),
+    "f6.get":async({appId})=>({ok:true,agentId:"agent",identity:{verifiedAt:verifiedIso},challenge:null,operations:[],pinNeedsConfiguration:appId==="cli_One"}),
+  }});
+  const colors={foreground:"#111",foregroundMuted:"#666",surface1:"#fff",surface2:"#eee",border:"#ccc",accent:"#00f",accentForeground:"#fff",statusDanger:"#f00",statusWarning:"#fa0",statusSuccess:"#0a0",surface0:"#fff"};
+  try {
+    surface.render(surface.exports.BotStatusList,{colors,compact:false});await surface.flush();
+    const alpha=surface.collectNodes().find(n=>n.type==="SettingsRow" && n.props.label==="Alpha");
+    surface.findButton(en.f6CreateChat,alpha).props.onPress();await surface.flush();
+    assert.ok(surface.allTexts().includes(en.g4PinNeedsConfiguration));
+    const beta=surface.collectNodes().find(n=>n.type==="SettingsRow" && n.props.label==="Beta");
+    surface.findButton(en.f6CreateChat,beta).props.onPress();await surface.flush();
+    assert.ok(!surface.allTexts().includes(en.g4PinNeedsConfiguration));
+  } finally {surface.unmount();}
+});

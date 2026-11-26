@@ -330,7 +330,7 @@ export const GCardInstanceSchema = z
     terminal: z.boolean(),
     token: gToken,
     lastAction: z.object({ id: gAlias, at: isoTime }).strict().nullable(),
-    pin: z.enum(["none", "pinned", "unconfirmed"]),
+    pin: z.enum(["none", "pinned", "unconfirmed", "needs_configuration"]),
     manualUnpinVersion: z.number().int().min(0).nullable(),
     patch: z.enum(["ok", "rejected", "unconfirmed"]),
     notice: z.object({ reason: z.enum(["cardOutdated", "pinUncertain"]), version: z.number().int().min(0) }).strict().nullable(),

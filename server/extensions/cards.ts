@@ -698,7 +698,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     const list = await handle.ops.listPins(binding.chatId, guard);
     if (guard()) return;
     if (list.kind !== "ok") {
-      await markPinUncertain(template, binding, instance, guard);
+      await markPinFailure(template, binding, instance, guard, list);
       return;
     }
     const records = ownPins(current, template, binding);
@@ -767,7 +767,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       await deps.store().update(draft => {
         draft.gCardPins = (draft.gCardPins ?? []).filter(pin => pin.messageId !== instance.messageId);
       });
-      await markPinUncertain(template, binding, instance, guard);
+      await markPinFailure(template, binding, instance, guard, created);
       return;
     }
     if (guard()) return;
@@ -779,13 +779,24 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         const row = (draft.gCardPins ?? []).find(pin => pin.messageId === instance.messageId);
         if (row) row.state = "unknown";
       });
-      await markPinUncertain(template, binding, instance, guard);
+      await markPinFailure(template, binding, instance, guard, confirmed);
       return;
     }
     const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, item);
     if (!confirmedRecord || guard()) return;
     await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
     await cleanOwnPins(binding, instance.messageId, records, handle.ops, guard);
+  }
+
+  async function markPinFailure(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
+    guard: Guard, result: { kind: string; code?: string }): Promise<void> {
+    if (result.kind === "rejected" && (result.code === "FEISHU_99991672" || result.code === "FEISHU_99991663")) {
+      if (!guard()) await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
+        row.pin = "needs_configuration";
+      });
+      return;
+    }
+    await markPinUncertain(template, binding, instance, guard);
   }
 
   async function markPinUncertain(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,

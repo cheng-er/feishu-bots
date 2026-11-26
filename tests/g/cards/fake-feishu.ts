@@ -6,6 +6,11 @@ import type { FakeClock } from "../../fakes/fake-clock.ts";
 type Handler = (raw: unknown) => Promise<unknown>;
 
 export class FakeG4Feishu {
+  pinOperatorId = "bot";
+  pinOperatorType = "open_id";
+  pinListCode = 0;
+  pinCreateCode = 0;
+  pinListTimeout = false;
   readonly sent: { chatId: string; card: any; uuid: string }[] = [];
   readonly patched: { messageId: string; card: any }[] = [];
   readonly pinOps: ("list" | "create" | "delete")[] = [];
@@ -81,12 +86,14 @@ export class FakeG4Feishu {
           pin: {
             list: async () => {
               fake.pinOps.push("list");
+              if (fake.pinListTimeout) throw new Error("fixture timeout");
+              if (fake.pinListCode) return { code: fake.pinListCode };
               const ids = [...fake.chatPins(fake.currentChat)];
               return {
                 code: 0,
                 data: {
                   items: ids.map(message_id => ({
-                    message_id, operator_id: "bot", operator_id_type: "open_id",
+                    message_id, operator_id: fake.pinOperatorId, operator_id_type: fake.pinOperatorType,
                     create_time: "1767225600000",
                   })),
                   has_more: false,
@@ -95,6 +102,7 @@ export class FakeG4Feishu {
             },
             create: async ({ data }: { data: { message_id: string } }) => {
               fake.pinOps.push("create");
+              if (fake.pinCreateCode) return { code: fake.pinCreateCode };
               fake.chatPins(fake.currentChat).add(data.message_id);
               return { code: 0, data: {} };
             },
