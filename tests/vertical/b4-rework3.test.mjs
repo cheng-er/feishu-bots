@@ -114,7 +114,7 @@ test("B4-RV-06 late old-app setup cannot replace the active new-app service", as
     await operations.update(d => { d.operations.op = {
       id: "op", managerAppId: appA, managerOwnerOpenId: "owner", formMessageId: "form",
       confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot",
-      description: "", profileId: "p", profileFingerprint: "fp", cwd: root,
+      description: "", provider: "codex", model: "model", modeId: "auto", cwd: root,
     }; });
   } finally { await operations.close(); }
   const entered = Promise.withResolvers(); const gate = Promise.withResolvers();
@@ -165,7 +165,7 @@ test("B4-RV-07 stale recovery does not start another operation", async t => {
       d.operations[id] = {
         id, managerAppId: appA, managerOwnerOpenId: "owner", formMessageId: id,
         phase: "awaiting_confirmation", name: "Bot", description: "",
-        profileId: "p", profileFingerprint: "fp", cwd: root,
+        provider: "codex", model: "model", modeId: "auto", cwd: root,
       };
     }
   });
@@ -427,7 +427,7 @@ test("B4-RV-14 a recovery mutation queued before shutdown leaves the operation u
   await seed.update(d => { d.operations.op = {
     id: "op", managerAppId: appA, managerOwnerOpenId: "owner", formMessageId: "form",
     phase: "awaiting_confirmation", name: "Bot", description: "",
-    profileId: "p", profileFingerprint: "fp", cwd: root,
+    provider: "codex", model: "model", modeId: "auto", cwd: root,
   }; });
   await seed.close();
   const entered = Promise.withResolvers();

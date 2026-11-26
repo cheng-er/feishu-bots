@@ -148,7 +148,7 @@ test("B4-RV-04 stop during failed recovery never opens a stale websocket", async
   await operations.update(d => { d.operations.op = {
     id: "op", managerAppId: appId, managerOwnerOpenId: "owner", formMessageId: "form",
     confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot",
-    description: "", profileId: "p", profileFingerprint: "fp", cwd: root,
+    description: "", provider: "codex", model: "model", modeId: "auto", cwd: root,
   }; });
   const fake = new FakeLark();
   coordinator = createBotCoordinator({ root, home: root, feishu: fake.deps,
