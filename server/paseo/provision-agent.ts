@@ -31,7 +31,7 @@ export function mapProfile(input: unknown) {
 }
 
 import { randomUUID } from "node:crypto";
-import { BotDirsConfigSchema } from "../../shared/provision.ts";
+import { AUTO_DIRECTORY_KEY, BotDirsConfigSchema } from "../../shared/provision.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operations.ts";
 import type { AgentOwnership } from "../store/bot-catalog.ts";
 import { createAutoDirectory, planAutoDirectory, validatePresetDirectory } from "../store/provision-directory.ts";
@@ -82,13 +82,19 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
     config = mapProfile(profile.config);
     const dirs = BotDirsConfigSchema.parse(input.directories);
     if (!op.directoryFingerprint || op.directoryFingerprint !== directoryFingerprint(dirs)) throw new Error("Directory configuration changed");
-    const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-    const preset = dirs.directories.find(entry => samePath(entry.path, op.cwd));
+    // Legacy records lack a key. Only a unique path candidate may be checked;
+    // a case-fold collision cannot identify which entry the user selected.
+    const candidates = op.directoryKey ? [] : dirs.directories.filter(entry =>
+      process.platform === "win32" ? entry.path.toLowerCase() === op.cwd.toLowerCase() : entry.path === op.cwd);
+    if (candidates.length > 1) throw new Error("Ambiguous legacy directory");
+    const preset = op.directoryKey && op.directoryKey !== AUTO_DIRECTORY_KEY
+      ? dirs.directories.find(entry => entry.key === op.directoryKey)
+      : candidates[0];
     if (preset) {
       const configured = await validatePresetDirectory(preset.path);
-      if (!samePath(configured, op.cwd)) throw new Error("Directory configuration changed");
-      await validatePresetDirectory(op.cwd);
-    } else if (dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
+      const selected = await validatePresetDirectory(op.cwd);
+      if (configured !== selected) throw new Error("Directory configuration changed");
+    } else if ((!op.directoryKey || op.directoryKey === AUTO_DIRECTORY_KEY) && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
       await createAutoDirectory(dirs.autoCreateRoot, op.cwd, op.id, !!op.plannedAgentId);
     } else throw new Error("Directory configuration changed");
   } catch (error) {

@@ -1,6 +1,6 @@
 ﻿import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
-import { createSetupSnapshot, validateSetupForm } from "../../shared/provision.ts";
+import { AUTO_DIRECTORY_KEY, createSetupSnapshot, validateSetupForm } from "../../shared/provision.ts";
 import { directoryFingerprint, mapProfile, profileFingerprint } from "../paseo/provision-agent.ts";
 import { planAutoDirectory, validatePresetDirectory } from "../store/provision-directory.ts";
 
@@ -15,13 +15,14 @@ export async function prepareProvision(form: unknown, saved: unknown, profiles: 
   const cwd = validated.value.directory.kind === "preset"
     ? await validatePresetDirectory(validated.value.directory.path)
     : await planAutoDirectory(validated.value.directory.root, validated.value.role, operationId);
-  return { name: validated.value.role, profileId: profile.id, profileFingerprint: profileFingerprint(profile.config), directoryFingerprint: directoryFingerprint(directories), cwd };
+  const directoryKey = validated.value.directory.kind === "preset" ? validated.value.directory.key : AUTO_DIRECTORY_KEY;
+  return { name: validated.value.role, profileId: profile.id, profileFingerprint: profileFingerprint(profile.config), directoryFingerprint: directoryFingerprint(directories), directoryKey, cwd };
 }
 
 const InputSchema = BotSetupOperationSchema.pick({ id: true, managerAppId: true, managerOwnerOpenId: true,
-  formMessageId: true, name: true, description: true, profileId: true, profileFingerprint: true, directoryFingerprint: true, cwd: true }).strict();
+  formMessageId: true, name: true, description: true, profileId: true, profileFingerprint: true, directoryFingerprint: true, directoryKey: true, cwd: true }).strict();
 export type ProvisionInput = Pick<BotSetupOperation, "id" | "managerAppId" | "managerOwnerOpenId" | "formMessageId" |
-  "name" | "description" | "profileId" | "profileFingerprint" | "directoryFingerprint" | "cwd">;
+  "name" | "description" | "profileId" | "profileFingerprint" | "directoryFingerprint" | "directoryKey" | "cwd">;
 export type Acceptance = { kind: "accepted" | "duplicate" | "busy"; operation: BotSetupOperation };
 
 // Call only after authenticating the form, its owner and its trusted snapshot.
