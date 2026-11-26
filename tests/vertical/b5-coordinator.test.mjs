@@ -25,7 +25,7 @@ test("B5-08 pending operation never starts a catalog role that already has a dis
     managedBy: { appId: manager, openId: "manager" }, target: { agentId: "agent", cwd: root, ownerOpenId: "creator", boundAt: verifiedAt },
   } } }));
   const ops = new BotOperationsStore({ root }); await ops.load();
-  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", profileId: "p", profileFingerprint: "fp", cwd: root, appId: app }; }); await ops.close();
+  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", provider: "codex", model: "m", cwd: root, appId: app }; }); await ops.close();
   const fake = new FakeLark();
   const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }) };
   const coordinator = createBotCoordinator({ root, home: root, feishuForApp: async () => fake.deps,
@@ -44,7 +44,7 @@ for (const fail of [false, true]) test(`B5-stop pending provisioning ${fail ? "r
   await roleStorage.secrets.write({ appId: app, appSecret: "fixture-secret" });
   await legacyStorage.close(); await roleStorage.close();
   const ops = new BotOperationsStore({ root }); await ops.load();
-  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", profileId: "p", profileFingerprint: "fp", cwd: root, appId: app, creatorOpenId: "creator", agentOwnerOpenId: "creator" }; }); await ops.close();
+  await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", provider: "codex", model: "m", cwd: root, appId: app, creatorOpenId: "creator", agentOwnerOpenId: "creator" }; }); await ops.close();
   let enteredResolve, releaseResolve;
   const entered = new Promise(resolve => { enteredResolve = resolve; });
   const gate = new Promise(resolve => { releaseResolve = resolve; });
@@ -63,7 +63,7 @@ for (const fail of [false, true]) test(`B5-stop pending provisioning ${fail ? "r
 test('B5 coordinator binds creator and recovers owner after restart without a challenge', async t => {
  const root=await mkdtemp(join(tmpdir(),'b5-restart-')); const legacyStorage=assembleStorage(root), roleStorage=assembleStorage(root,app);
  await legacyStorage.state.load(); await legacyStorage.state.update(s=>{s.f6AppId=manager;s.verifiedFeishuIdentity={appId:manager,openId:'manager',verifiedAt};}); await roleStorage.secrets.write({appId:app,appSecret:'fixture-secret'}); await legacyStorage.close(); await roleStorage.close();
- const ops=new BotOperationsStore({root}); await ops.load(); await ops.update(d=>{d.operations[opId]={id:opId,managerAppId:manager,managerOwnerOpenId:'manager',managerVerifiedAt:verifiedAt,formMessageId:'form',phase:'verifying_owner',name:'test',description:'',profileId:'p',profileFingerprint:'fp',cwd:root,appId:app,creatorOpenId:'creator',agentOwnerOpenId:'creator'};}); await ops.close();
+ const ops=new BotOperationsStore({root}); await ops.load(); await ops.update(d=>{d.operations[opId]={id:opId,managerAppId:manager,managerOwnerOpenId:'manager',managerVerifiedAt:verifiedAt,formMessageId:'form',phase:'verifying_owner',name:'test',description:'',provider:'codex',model:'m',cwd:root,appId:app,creatorOpenId:'creator',agentOwnerOpenId:'creator'};}); await ops.close();
  const legacy={start:async()=>{},dispose:async()=>{},status:()=>({state:'running'}),connectionStatus:()=>({appId:manager,connection:'ready'}),takeProvisionStorage:()=>undefined};
  const make=()=>createBotCoordinator({root,home:root,feishuForApp:async()=>new FakeLark().deps,connectRole:async()=>({connected:()=>true,close:async()=>{}}),claimApplication:async()=>async()=>{}},()=>legacy);
  let coordinator=make(); t.after(async()=>{await coordinator.dispose();await rm(root,{recursive:true,force:true});});
@@ -90,7 +90,7 @@ const fixture = async t => {
   await ops.load();
   await ops.update(d => { d.operations[opId]={id:opId,managerAppId:manager,
     managerOwnerOpenId:"manager",managerVerifiedAt:verifiedAt,formMessageId:"form",
-    phase:"verifying_owner",name:"test",description:"",profileId:"p",profileFingerprint:"fp",
+    phase:"verifying_owner",name:"test",description:"",provider:"codex",model:"m",
     cwd:root,appId:app,creatorOpenId:"creator",agentOwnerOpenId:"creator"}; });
   await ops.close();
   const legacy = {start:async()=>{},dispose:async()=>{},status:()=>({state:"running"}),

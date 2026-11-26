@@ -1,27 +1,15 @@
 ﻿import assert from "node:assert/strict";
+import syncFs, { renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
+import { createManagerMenu, createSetupService } from "../../server/bots/manager-menu.ts";
+import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 
-const renameKey = Symbol.for("b6.rework2.rename");
-const hook = registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier === "node:fs/promises" && context.parentURL?.endsWith("/server/store/files.ts")) {
-      return {
-        url: "data:text/javascript,export * from 'node:fs/promises';export const rename=(...args)=>globalThis[Symbol.for('b6.rework2.rename')](...args);",
-        shortCircuit: true,
-      };
-    }
-    return next(specifier, context);
-  },
-});
-globalThis[renameKey] = fs.rename;
-const { createManagerMenu, createSetupService } = await import("../../server/bots/manager-menu.ts");
-const { BotOperationsStore } = await import("../../server/store/bot-operations.ts");
-hook.deregister();
+const replace = renameSync;
 
 const ttl = 30 * 60_000;
 
@@ -55,7 +43,6 @@ async function fixture(t, { realHandoff = false } = {}) {
     })
     : createManagerMenu(ports);
   t.after(async () => {
-    globalThis[renameKey] = fs.rename;
     await wizard.stop();
     await store.close();
     await fs.rm(root, { recursive: true, force: true });
@@ -71,14 +58,20 @@ async function fixture(t, { realHandoff = false } = {}) {
     await act(1, { model: "m" });
   }
   const onPublish = (phase, run) => {
-    globalThis[renameKey] = async (from, to) => {
-      if (to === dataFile && JSON.parse(await fs.readFile(from, "utf8")).operations.id2?.phase === phase) {
-        await run();
+    const mock = t.mock.method(syncFs, "renameSync", (from, to) => {
+      if (to === dataFile && JSON.parse(syncFs.readFileSync(from, "utf8")).operations.id2?.phase === phase) {
+        run(() => replace(from, to));
+      } else {
+        replace(from, to);
       }
-      return fs.rename(from, to);
-    };
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    });
   };
-  const readOperations = async () => JSON.parse(await fs.readFile(dataFile, "utf8")).operations;
+  const readOperations = () => JSON.parse(syncFs.readFileSync(dataFile, "utf8")).operations;
   return { wizard, state, starts, patches, store, open, act, selectModel, onPublish, readOperations };
 }
 
@@ -87,19 +80,23 @@ for (const [number, invalidation] of [["01", "expiry"], ["02", "verification gen
     const f = await fixture(t);
     await f.selectModel();
     f.state.now = ttl - 1;
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
-    f.onPublish("starting", () => { entered.resolve(); return release.promise; });
-    try {
-      assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
-      await entered.promise;
-      assert.deepEqual(await f.readOperations(), {});
-      if (invalidation === "expiry") f.state.now++;
-      else f.state.verifiedAt = "v2";
-    } finally { release.resolve(); }
+    const entered = Promise.withResolvers();
+    f.onPublish("starting", publish => {
+      const before = f.readOperations();
+      publish();
+      // Invalidate after the synchronous replacement, before the caller resumes.
+      queueMicrotask(() => {
+        if (invalidation === "expiry") f.state.now++;
+        else f.state.verifiedAt = "v2";
+        entered.resolve(before);
+      });
+    });
+    assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
+    assert.deepEqual(await entered.promise, {});
     await f.store.drain();
     await nextTurn();
     await f.wizard.stop();
-    assert.deepEqual({ starts: f.starts, operations: await f.readOperations() }, { starts: [], operations: {} });
+    assert.deepEqual({ starts: f.starts, operations: f.readOperations() }, { starts: [], operations: {} });
   });
 }
 
@@ -134,8 +131,8 @@ test("B6-返工2-04 an expired acceptance does not retry atomic replacement", as
   f.state.now = ttl - 1;
   const entered = Promise.withResolvers();
   let attempts = 0;
-  f.onPublish("starting", () => {
-    if (++attempts !== 1) return;
+  f.onPublish("starting", publish => {
+    if (++attempts !== 1) return publish();
     f.state.now++;
     entered.resolve();
     throw Object.assign(new Error("File busy"), { code: "EBUSY" });
@@ -145,7 +142,7 @@ test("B6-返工2-04 an expired acceptance does not retry atomic replacement", as
   await f.store.drain();
   await nextTurn();
   await f.wizard.stop();
-  assert.deepEqual({ attempts, starts: f.starts, operations: await f.readOperations() }, { attempts: 1, starts: [], operations: {} });
+  assert.deepEqual({ attempts, starts: f.starts, operations: f.readOperations() }, { attempts: 1, starts: [], operations: {} });
 });
 
 for (const [number, invalidation] of [["05", "expiry"], ["06", "verification generation"], ["07", "stop"]]) {
@@ -153,20 +150,23 @@ for (const [number, invalidation] of [["05", "expiry"], ["06", "verification gen
     const f = await fixture(t, { realHandoff: true });
     await f.selectModel();
     f.state.now = ttl - 1;
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const entered = Promise.withResolvers();
     let stopping;
-    f.onPublish("needs_reconciliation", () => { entered.resolve(); return release.promise; });
-    try {
-      assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
-      await entered.promise;
-      assert.equal((await f.readOperations()).id2?.phase, "starting");
-      if (invalidation === "expiry") f.state.now++;
-      else if (invalidation === "verification generation") f.state.verifiedAt = "v2";
-      else stopping = f.wizard.stop();
-    } finally { release.resolve(); }
+    f.onPublish("needs_reconciliation", publish => {
+      const before = f.readOperations();
+      publish();
+      queueMicrotask(() => {
+        if (invalidation === "expiry") f.state.now++;
+        else if (invalidation === "verification generation") f.state.verifiedAt = "v2";
+        else stopping = f.wizard.stop();
+        entered.resolve(before);
+      });
+    });
+    assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
+    assert.equal((await entered.promise).id2?.phase, "starting");
     await f.store.drain();
     await nextTurn();
     await (stopping ?? f.wizard.stop());
-    assert.deepEqual({ starts: f.starts, operations: await f.readOperations() }, { starts: [], operations: {} });
+    assert.deepEqual({ starts: f.starts, operations: f.readOperations() }, { starts: [], operations: {} });
   });
 }
