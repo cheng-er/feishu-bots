@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { WriteChain } from "../store/chain.ts";
 import type { StateStore } from "../store/state-store.ts";
 import type { NormalizedMessage } from "../core/types.ts";
-import { attemptProvisionIdentity, issueProvisionIdentity } from "../core/feishu-identity.ts";
+import { attemptProvisionIdentity, issueProvisionIdentity, recordVerifiedIdentity } from "../core/feishu-identity.ts";
 import { hashProvisionIdentity } from "../pairing/identity-code.ts";
 import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
@@ -74,7 +74,9 @@ export function createProvisionVerifier(ports: {
     issue: (id: string) => chain.run(async () => {
       const suffix = code();
       await ports.state.update(draft => {
-        const next = issueProvisionIdentity(draft, current(id), ports.identity(), suffix, now(), hashProvisionIdentity);
+        const op = current(id);
+        if (op.agentOwnerOpenId) throw new Error("Provision verification is already committed");
+        const next = issueProvisionIdentity(draft, op, ports.identity(), suffix, now(), hashProvisionIdentity);
         Object.assign(draft, next);
       });
       const op = current(id);
@@ -84,13 +86,47 @@ export function createProvisionVerifier(ports: {
       await ports.send(identity.openId, `F6-ID ${suffix}`);
     }),
     receive: (id: string, appId: string, message: Pick<NormalizedMessage, "text" | "chatType" | "senderType" | "senderOpenId">) => chain.run(async () => {
-      let accepted = false;
-      await ports.state.update(draft => {
-        const next = attemptProvisionIdentity(draft, current(id), ports.identity(), appId, message, now(), hashProvisionIdentity);
-        accepted = next !== draft && next.feishuIdentityChallenge === null && !!next.verifiedFeishuIdentity;
-        if (accepted) Object.assign(draft, next);
+      const before = ports.state.get();
+      const initial = attemptProvisionIdentity(before, current(id), ports.identity(), appId, message, now(), hashProvisionIdentity);
+      if (initial === before) return false;
+      let committedIdentity: ReturnType<typeof ports.identity> = null;
+      let committedAt = "";
+      await ports.operations.update(draft => {
+        const op = draft.operations[id];
+        const identity = ports.identity();
+        const at = now();
+        const snapshot = ports.state.get();
+        if (!op || op.plannedAgentId || (op.agentOwnerOpenId && op.agentOwnerOpenId !== message.senderOpenId) ||
+            attemptProvisionIdentity(snapshot, op, identity, appId, message, at, hashProvisionIdentity) === snapshot) throw new Error("Provision verification changed");
+        op.agentOwnerOpenId = message.senderOpenId;
+        committedIdentity = identity;
+        committedAt = at;
       });
-      return accepted;
+      await ports.state.update(draft => {
+        const op = current(id);
+        if (op.agentOwnerOpenId !== message.senderOpenId) throw new Error("Provision owner changed");
+        const next = attemptProvisionIdentity(draft, op, committedIdentity, appId, message, committedAt, hashProvisionIdentity);
+        if (next === draft) throw new Error("Provision challenge changed");
+        Object.assign(draft, next);
+      });
+      return true;
+    }),
+    recover: (id: string) => chain.run(async () => {
+      const op = current(id);
+      if (op.phase !== "verifying_owner" || !op.appId || !op.managerVerifiedAt || !op.agentOwnerOpenId || op.plannedAgentId ||
+          (op.creatorOpenId && op.creatorOpenId !== op.agentOwnerOpenId)) return false;
+      const owner = op.agentOwnerOpenId;
+      const appId = op.appId;
+      const snapshot = ports.state.get();
+      if (snapshot.verifiedFeishuIdentity?.appId === appId && snapshot.verifiedFeishuIdentity.openId === owner && !snapshot.feishuIdentityChallenge) return true;
+      if (snapshot.f6AppId !== appId || snapshot.feishuIdentityChallenge?.id !== id || snapshot.verifiedFeishuIdentity) throw new Error("Provision verification requires reconciliation");
+      await ports.state.update(draft => {
+        const latest = current(id);
+        if (latest.phase !== "verifying_owner" || latest.appId !== appId || latest.agentOwnerOpenId !== owner ||
+            draft.feishuIdentityChallenge?.id !== id || draft.verifiedFeishuIdentity) throw new Error("Provision recovery changed");
+        Object.assign(draft, recordVerifiedIdentity(draft, appId, owner, now()));
+      });
+      return true;
     }),
     drain: () => chain.drain(),
   };

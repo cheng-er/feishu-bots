@@ -143,8 +143,12 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (!role.enabled) continue;
         await app.actions.run(() => app!.connection.start());
         if (app.connection.status().connection !== "ready") continue;
+        if (op.agentOwnerOpenId) await verifiers.get(op.appId)!.recover(op.id);
         const saved = app.storage.state.get();
-        if (saved.verifiedFeishuIdentity?.appId === op.appId) continue;
+        if (saved.verifiedFeishuIdentity) {
+          if (saved.verifiedFeishuIdentity.appId !== op.appId || saved.verifiedFeishuIdentity.openId !== op.agentOwnerOpenId) throw new Error("Provision owner requires reconciliation");
+          continue;
+        }
         const challenge = saved.feishuIdentityChallenge;
         if (issued.has(op.id) && challenge && Date.parse(challenge.expiresAt) > now()) continue;
         await verifiers.get(op.appId)!.issue(op.id);

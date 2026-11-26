@@ -30,8 +30,28 @@ test("B5-03 persists and delivers a challenge to the authenticated manager, seri
     const result = await Promise.all([verifier.receive(id, appId, message), verifier.receive(id, appId, message)]);
     assert.deepEqual(result.sort(), [false, true]);
     assert.equal(state.get().verifiedFeishuIdentity.openId, "creator");
+    assert.equal(ops.get().operations[id].agentOwnerOpenId, "creator");
     assert.equal(state.get().feishuIdentityChallenge, null);
     await state.close(); state = new StateStore({ root: join(root, "app") }); await state.load();
     assert.equal(state.get().verifiedFeishuIdentity.openId, "creator");
+  } finally { await ops.close(); await state.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("B5-05 recovers an identity committed to the operation before the role state write", async () => {
+  assert.equal(typeof provision.createProvisionVerifier, "function");
+  const root = await mkdtemp(join(tmpdir(), "b5-recovery-"));
+  const ops = new BotOperationsStore({ root });
+  const state = new StateStore({ root: join(root, "app") });
+  try {
+    await ops.load(); await state.load(); await ops.update(d => { d.operations[id] = op; });
+    const verifier = provision.createProvisionVerifier({ operations: ops, state, identity: () => manager, now: () => now,
+      code: () => "0123456789abcdef01234567", send: async () => {} });
+    await verifier.issue(id);
+    await ops.update(d => { d.operations[id].agentOwnerOpenId = "creator"; });
+    assert.equal(state.get().verifiedFeishuIdentity, null);
+    await assert.rejects(verifier.issue(id), /already committed/);
+    assert.equal(await verifier.recover(id), true);
+    assert.equal(state.get().verifiedFeishuIdentity.openId, "creator");
+    assert.equal(state.get().feishuIdentityChallenge, null);
   } finally { await ops.close(); await state.close(); await rm(root, { recursive: true, force: true }); }
 });

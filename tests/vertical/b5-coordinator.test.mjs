@@ -20,8 +20,9 @@ test("B5-04 coordinator starts a pending role in verification mode and binds onl
   const ops = new BotOperationsStore({ root }); await ops.load();
   await ops.update(d => { d.operations[opId] = { id: opId, managerAppId: manager, managerOwnerOpenId: "manager", managerVerifiedAt: verifiedAt, formMessageId: "form", phase: "verifying_owner", name: "test", description: "", profileId: "p", profileFingerprint: "fp", cwd: root, appId: app, creatorOpenId: "creator" }; }); await ops.close();
   const fake = new FakeLark(), sent = [];
+  let setupLease = assembleStorage(root, app);
   const legacy = { start: async () => {}, dispose: async () => {}, status: () => ({ state: "running" }), connectionStatus: () => ({ appId: manager, connection: "ready" }),
-    takeProvisionStorage: () => undefined, sendProvisionChallenge: async (_op, text) => sent.push(text) };
+    takeProvisionStorage: () => { const lease = setupLease; setupLease = undefined; return lease; }, sendProvisionChallenge: async (_op, text) => sent.push(text) };
   const coordinator = createBotCoordinator({ root, home: root, feishuForApp: async () => fake.deps,
     connectRole: async () => ({ connected: () => true, close: async () => {} }), claimApplication: async () => async () => {} }, () => legacy);
   t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
