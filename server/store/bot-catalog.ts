@@ -234,10 +234,11 @@ export class AgentOwnership {
       this.writeLegacy(mutator, write, roles, reservations));
   }
 
-  assignRole(appId: string, target: import("../../shared/bots.ts").BotCatalog["apps"][string]["target"]): Promise<BotCatalog> {
+  assignRole(appId: string, target: import("../../shared/bots.ts").BotCatalog["apps"][string]["target"], expected?: BotCatalog["apps"][string]): Promise<BotCatalog> {
     return this.chain.run(() => this.stores.catalog.update(draft => {
       const bot = draft.apps[appId];
       if (!bot) throw new Error("Unknown application");
+      if (expected && JSON.stringify(bot) !== JSON.stringify(expected)) throw new Error("Stale application");
       if (target) {
         if (legacyAgents(this.stores.legacy.get(), this.now()).has(target.agentId)) throw new Error("Agent is occupied");
         if (Object.values(this.stores.operations.get().operations).some(op => op.plannedAgentId === target.agentId && op.appId !== appId)) throw new Error("Agent is occupied");

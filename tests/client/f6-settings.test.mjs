@@ -61,6 +61,7 @@ async function loadBundle() {
         contents: [
           'export * from "./client/GroupCreation.tsx";',
           'export { Bindings } from "./client/Bindings.tsx";',
+          'export { BotStatusList } from "./client/BotStatusList.tsx";',
           'export { useDashboard, useAction } from "./client/hooks.ts";',
           'export { bindingTime } from "./client/model.ts";',
         ].join("\n"),
@@ -2633,4 +2634,83 @@ test("F6e-28 actions stay disabled until initial credentials arrive then accept 
     });
     await surface.flush();
   }
+});
+
+test("C2-03 status list refreshes, confirms disable, retains other bot and shows failure", async () => {
+  const bots = [
+    { appId: "cli_One", name: "Alpha", status: "online", profile: "P", cwd: "/alpha", generation: "a" },
+    { appId: "cli_Two", name: "Beta", status: "online", profile: "P", cwd: "/beta", generation: "b" },
+    { appId: "cli_Three", name: "Gamma", status: "repair", profile: "P", cwd: "/gamma", generation: "c" },
+  ];
+  let reject = false;
+  const surface = await createSurface({ rpcHandlers: {
+    "bots.list": async () => ({ ok: true, bots: structuredClone(bots) }),
+    "bots.disable": async ({ appId }) => {
+      if (reject) return { ok: false, code: "STOPPED" };
+      bots.find(row => row.appId === appId).status = "disabled";
+      return { ok: true };
+    },
+  } });
+  const colors = { foreground: "#111", foregroundMuted: "#666", surface1: "#fff", surface2: "#eee", border: "#ccc", accent: "#00f", accentForeground: "#fff", statusDanger: "#f00", statusWarning: "#fa0", statusSuccess: "#0a0", surface0: "#fff" };
+  const props = { colors, compact: false };
+  surface.render(surface.exports.BotStatusList, props);
+  await surface.flush();
+  assert.ok(surface.allTexts().includes("Alpha"));
+  assert.ok(surface.allTexts().some(text => text.includes(en.botRepair)));
+  surface.findButton(en.botRefresh).props.onPress(); await surface.flush();
+  assert.equal(surface.rpcCalls.filter(call => call.name === "bots.list").length, 2);
+  surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+  assert.equal(surface.rpcCalls.filter(call => call.name === "bots.disable").length, 0);
+  const modal = surface.collectNodes().find(n => String(n.type) === "Modal");
+  surface.findButton(en.botDisable, modal).props.onPress(); await surface.flush();
+  assert.deepEqual(surface.rpcCalls.find(call => call.name === "bots.disable").input, { appId: "cli_One", generation: "a", confirmed: true });
+  assert.ok(surface.allTexts().some(text => text.includes(en.botDisabled)));
+  assert.ok(surface.allTexts().some(text => text.includes(en.botOnline)));
+  assert.equal(surface.collectNodes().find(n => n.type === "SettingsRow" && n.props.label === "Alpha")?.props.hint, `${en.botDisabled} · P · /alpha`);
+  assert.equal(surface.collectNodes().find(n => n.type === "SettingsRow" && n.props.label === "Beta")?.props.hint, `${en.botOnline} · P · /beta`);
+  reject = true;
+  surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+  surface.findButton(en.botDisable, surface.collectNodes().find(n => String(n.type) === "Modal")).props.onPress(); await surface.flush();
+  assert.ok(surface.allTexts().includes(en.errSTOPPED));
+  surface.unmount();
+  surface.render(surface.exports.BotStatusList, props); await surface.flush();
+  assert.ok(surface.allTexts().some(text => text.includes(en.botDisabled)));
+  assert.equal(surface.collectNodes().find(n => n.type === "SettingsRow" && n.props.label === "Alpha")?.props.hint, `${en.botDisabled} · P · /alpha`);
+  assert.equal(surface.collectNodes().find(n => n.type === "SettingsRow" && n.props.label === "Beta")?.props.hint, `${en.botOnline} · P · /beta`);
+  surface.unmount();
+});
+
+test("C2-返工1-R1 overlapping refresh cannot erase a disable failure and next action replaces it", async () => {
+  const bots = [{ appId: "cli_One", name: "Alpha", status: "online", profile: "P", cwd: "/alpha", generation: "a" }];
+  let reads = 0, reject = true, failRead = false, resolveRefresh, resolveSecond;
+  const delayed = new Promise(resolve => { resolveRefresh = resolve; });
+  const secondAction = new Promise(resolve => { resolveSecond = resolve; });
+  const surface = await createSurface({ rpcHandlers: {
+    "bots.list": async () => { if (++reads === 2) await delayed; return failRead ? { ok: false, code: "PASEO_UNAVAILABLE" } : { ok: true, bots: structuredClone(bots) }; },
+    "bots.disable": async () => { if (reject) return { ok: false, code: "STOPPED" }; await secondAction; return { ok: true }; },
+  } });
+  const colors = { foreground: "#111", foregroundMuted: "#666", surface1: "#fff", surface2: "#eee", border: "#ccc", accent: "#00f", accentForeground: "#fff", statusDanger: "#f00", statusWarning: "#fa0", statusSuccess: "#0a0", surface0: "#fff" };
+  try {
+    surface.render(surface.exports.BotStatusList, { colors, compact: false }); await surface.flush();
+    surface.findButton(en.botRefresh).props.onPress(); await surface.flush(); assert.equal(reads, 2);
+    surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+    surface.findButton(en.botDisable, surface.collectNodes().find(n => String(n.type) === "Modal")).props.onPress(); await surface.flush();
+    assert.ok(surface.allTexts().includes(en.errSTOPPED), "failure displayed before list settles");
+    resolveRefresh(); await surface.flush(); assert.equal(reads, 3);
+    assert.ok(surface.allTexts().includes(en.errSTOPPED), "failure remains after queued list succeeds");
+    surface.findButton(en.botRefresh).props.onPress(); await surface.flush();
+    assert.ok(surface.allTexts().includes(en.errSTOPPED), "manual refresh also retains action failure");
+    failRead = true; surface.findButton(en.botRefresh).props.onPress(); await surface.flush();
+    assert.ok(surface.allTexts().includes(en.errSTOPPED), "failed read retains action failure");
+    assert.ok(surface.allTexts().includes(en.errPASEO_UNAVAILABLE), "read failure is separately shown");
+    failRead = false; surface.findButton(en.botRefresh).props.onPress(); await surface.flush();
+    assert.ok(surface.allTexts().includes(en.errSTOPPED));
+    assert.ok(!surface.allTexts().includes(en.errPASEO_UNAVAILABLE), "successful read clears only read error");
+    reject = false;
+    surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+    surface.findButton(en.botDisable, surface.collectNodes().find(n => String(n.type) === "Modal")).props.onPress(); await surface.flush();
+    assert.ok(surface.allTexts().includes(en.errSTOPPED), "previous failure stays while next action is pending");
+    resolveSecond(); await surface.flush();
+    assert.ok(!surface.allTexts().includes(en.errSTOPPED), "next successful disable clears action failure");
+  } finally { resolveRefresh(); resolveSecond(); surface.unmount(); }
 });
