@@ -1,9 +1,51 @@
+import { randomUUID } from "node:crypto";
+import { connectLocalDaemon } from "../paseo/daemon.ts";
+import { within } from "../paseo/deadline.ts";
+import type { ProvisionAgentHost } from "../paseo/provision-agent.ts";
+import type { Locale } from "../../shared/settings.ts";
 import type { StateStore } from "../store/state-store.ts";
 import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
 import { AUTO_DIRECTORY_KEY, validateWizardSelection, type WizardSnapshot } from "../../shared/provision.ts";
 import { directoryFingerprint } from "../paseo/provision-agent.ts";
 import { planAutoDirectory, validatePresetDirectory } from "../store/provision-directory.ts";
+
+// Feishu deduplicates the UUID for one hour. Leave time for the last POST to arrive.
+const WELCOME_WINDOW_MS = 59 * 60_000;
+export function welcomeIntent(now: number, welcomeLocale: Locale) {
+  return { welcomeUuid: randomUUID(), welcomeStartedAt: new Date(now).toISOString(), welcomeLocale };
+}
+
+export function welcomeWindowOpen(op: BotSetupOperation, now: number) {
+  const started = Date.parse(op.welcomeStartedAt ?? "");
+  return now >= started && now < started + WELCOME_WINDOW_MS;
+}
+
+export async function connectProvisionAgent(home: string, signal: AbortSignal) {
+  const conn = await connectLocalDaemon(home, { clientId: "feishu-bots:provision", signal });
+  const host: ProvisionAgentHost = {
+    async read(id) {
+      const result = await within(conn.api.agents.ref(id).refresh(), 8000, signal);
+      if (!result) return { kind: "absent" };
+      const { agent } = result;
+      const { operationId, appId, ownerOpenId } = agent.metadata ?? {};
+      if (typeof operationId !== "string" || typeof appId !== "string" || typeof ownerOpenId !== "string") {
+        return { kind: "unknown" };
+      }
+      return { kind: "found", agent: {
+        id: agent.id, cwd: agent.cwd, background: agent.background === true, archived: !!agent.archivedAt,
+        operationId, appId, ownerOpenId,
+        config: { provider: agent.provider + "/" + agent.model,
+          ...(agent.currentModeId ? { modeId: agent.currentModeId } : {}),
+          ...(agent.thinkingOptionId ? { thinkingOptionId: agent.thinkingOptionId } : {}) },
+      } };
+    },
+    async create({ operationId, appId, ownerOpenId, ...request }) {
+      await within(conn.api.agents.create({ ...request, metadata: { operationId, appId, ownerOpenId } }), 30_000, signal);
+    },
+  };
+  return { host, close: () => conn.close() };
+}
 
 // Invoke before durable acceptance, using the authenticated server-side snapshot.
 export async function prepareWizardProvision(form: unknown, snapshot: WizardSnapshot, operationId: string) {

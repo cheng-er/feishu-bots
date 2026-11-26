@@ -1,23 +1,33 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { readBotDirsConfig } from "../../shared/provision.ts";
+import type { BotCatalog } from "../../shared/bots.ts";
 import { createServer } from "node:net";
 import { UserFacingError } from "../core/errors.ts";
 import { createRoleRuntime, type createRuntime, type RoleRuntimeDependencies } from "../runtime.ts";
 import { AgentOwnership, BotCatalogStore, loadStartup } from "../store/bot-catalog.ts";
-import { BotOperationsStore } from "../store/bot-operations.ts";
+import { BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
-import { bindProvisionOwner } from "./provision.ts";
+import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
+import { provisionAgent } from "../paseo/provision-agent.ts";
+import { setupResultCard, setupWelcomeCard } from "./setup-cards.ts";
 import { ManagementService, type ManagementContext, type ManagementRuntime } from "./management.ts";
 import { systemClock, wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
-type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication">;
+type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication"> & {
+  provisionAgentHost?: typeof connectProvisionAgent;
+};
+type Role = BotCatalog["apps"][string];
+type RoleEntry = { record: Role; connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage; pendingDisables: number };
+const activationPhases = new Set(["creating_agent", "connecting", "sending_welcome", "updating_confirmation"]);
 
 export async function claimBotLease(key: string): Promise<Release> {
   const hash = createHash("sha256").update(key).digest("hex");
@@ -44,7 +54,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
   const operations = new BotOperationsStore({ root: deps.root });
-  const roles = new Map<string, { connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage; pendingDisables: number }>();
+  const roles = new Map<string, RoleEntry>();
+  const lifetime = new AbortController();
+  let ownership: AgentOwnership;
   const provisioning = new WriteChain();
   let provisioningTimer: ReturnType<typeof setInterval> | undefined;
   let releaseRoot: Release | undefined;
@@ -97,7 +109,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         }
       }
     }
-    const ownership = new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
+    ownership = new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
       () => result.managementAvailable ? catalog.get().apps : result.ready,
       () => operationsLoaded ? operations.get() : { version: 1, operations: {} });
     if (disposed) return result;
@@ -177,9 +189,12 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     return identity?.appId === legacy.connectionStatus()?.appId ? identity : null;
   }
 
-  function addRole(role: Parameters<typeof createRoleRuntime>[0], storage: Storage) {
-    const connection = createRoleRuntime(role, storage, { ...deps, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
-    roles.set(role.appId, { connection, storage, actions: new WriteChain(), pendingDisables: 0 });
+  function roleConnection(role: Role, storage: Storage) {
+    return createRoleRuntime(role, storage, { ...deps, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
+  }
+
+  function addRole(role: Role, storage: Storage) {
+    roles.set(role.appId, { record: role, connection: roleConnection(role, storage), storage, actions: new WriteChain(), pendingDisables: 0 });
   }
 
   function enabledNow(appId: string) {
@@ -193,7 +208,147 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       Object.values(operations.get().operations).some(op => op.appId === appId && op.phase === "verifying_owner");
   }
 
-  function mayStartExistingRole(appId: string) { return enabledNow(appId) && !hasPendingOwner(appId); }
+  function mayStartExistingRole(appId: string) {
+    return enabledNow(appId) && !hasPendingOwner(appId) && (!startupResult?.managementAvailable ||
+      !Object.values(operations.get().operations).some(op => op.appId === appId && activationPhases.has(op.phase)));
+  }
+
+  async function activateProvision(initial: BotSetupOperation, app: RoleEntry, sourceCurrent: () => boolean) {
+    const appId = initial.appId!;
+    const ownerOpenId = initial.creatorOpenId!;
+    let op = initial;
+    const roleNow = () => catalog.get().apps[appId];
+    const identity = app.storage.state.get().verifiedFeishuIdentity;
+    if (identity?.appId !== appId || identity.openId !== ownerOpenId || !identity.verifiedAt ||
+        initial.agentOwnerOpenId !== ownerOpenId) return;
+    const targetFor = (agentId: string) => ({ agentId, cwd: initial.cwd, ownerOpenId, boundAt: identity.verifiedAt! });
+    const sameTarget = (target: Role["target"] | undefined, agentId: string) => {
+      const expected = targetFor(agentId);
+      return target?.agentId === expected.agentId && target.cwd === expected.cwd &&
+        target.ownerOpenId === expected.ownerOpenId && target.boundAt === expected.boundAt;
+    };
+    const current = () => {
+      if (!sourceCurrent() || !enabledNow(appId) || roles.get(appId) !== app) return false;
+      const role = roleNow();
+      const verified = app.storage.state.get().verifiedFeishuIdentity;
+      return role?.origin === "register" && role.managedBy.appId === initial.managerAppId &&
+        role.managedBy.openId === initial.managerOwnerOpenId && verified?.appId === appId &&
+        verified.openId === ownerOpenId && verified.verifiedAt === identity.verifiedAt;
+    };
+    const assertCurrent = () => { if (!current()) throw new UserFacingError("STOPPED"); };
+    const change = async (mutate: (row: BotSetupOperation) => void, canPublish = current) => {
+      const check = () => { if (!canPublish()) throw new UserFacingError("STOPPED"); };
+      const snapshot = await operations.update(draft => {
+        check();
+        const row = draft.operations[op.id];
+        if (JSON.stringify(row) !== JSON.stringify(op)) throw new Error("Provision operation changed");
+        mutate(row);
+      }, check);
+      op = snapshot.operations[op.id];
+    };
+
+    if (op.phase === "verifying_owner" || op.phase === "creating_agent") {
+      if (!roleNow()?.target) {
+        const expectedRole = roleNow();
+        const assertUnbound = () => {
+          assertCurrent();
+          if (roleNow()?.target) throw new Error("Provision target changed");
+        };
+        const directories = await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") });
+        assertUnbound();
+        const connection = await (deps.provisionAgentHost ?? connectProvisionAgent)(deps.home, lifetime.signal);
+        try {
+          assertUnbound();
+          const result = await provisionAgent({ operations, directories,
+            verified: { operationId: op.id, appId, ownerOpenId },
+            ownership: { updateOperations: mutate => ownership.updateOperations(mutate, assertUnbound) },
+            assertCurrent: assertUnbound,
+            host: {
+              read: async id => { assertUnbound(); return connection.host.read(id); },
+              create: async request => { assertUnbound(); await connection.host.create(request); },
+            },
+          });
+          if (result.kind !== "ready") return;
+        } finally {
+          await connection.close();
+        }
+        assertCurrent();
+        op = operations.get().operations[op.id];
+        await ownership.assignRole(appId, targetFor(op.plannedAgentId!), expectedRole, assertUnbound);
+      }
+      assertCurrent();
+      if (!op.plannedAgentId || !sameTarget(roleNow()?.target, op.plannedAgentId)) return;
+      await change(row => { row.phase = "connecting"; });
+    }
+
+    const agentId = op.plannedAgentId;
+    if (!agentId) return;
+    const mayRun = () => current() && sameTarget(roleNow()?.target, agentId);
+    if (!mayRun()) return;
+    if (!sameTarget(app.record.target, agentId)) {
+      await app.connection.stop();
+      if (!mayRun() || app.connection.status().connection !== "stopped") return;
+      app.record = roleNow();
+      app.connection.setProvisionTarget(app.record);
+    }
+
+    // Opening the WS and receiving its ready event are distinct. The existing
+    // refresh loop revisits the operation after the SDK publishes readiness.
+    await app.connection.start(mayRun);
+    const ready = () => mayRun() && app.connection.status().connection === "ready" &&
+      app.connection.status().mode === "verified";
+    if (op.phase === "connecting" || op.phase === "sending_welcome") {
+      if (!ready()) return;
+      if (op.welcomeMessageId) {
+        await change(row => { row.phase = "updating_confirmation"; }, mayRun);
+      } else {
+        if (op.phase === "connecting" && !op.welcomeUuid) {
+          await change(row => { Object.assign(row, welcomeIntent(now(), legacy.locale())); row.phase = "sending_welcome"; }, ready);
+        }
+        if (!op.welcomeUuid || !welcomeWindowOpen(op, now())) {
+          if (op.errorCode !== "WELCOME_RECEIPT_UNKNOWN") {
+            await change(row => { row.errorCode = "WELCOME_RECEIPT_UNKNOWN"; }, mayRun);
+          }
+          return;
+        }
+        if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
+        const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale()), op.welcomeUuid,
+          () => ready() && welcomeWindowOpen(op, now()));
+        if (result?.kind !== "dispatched" || !mayRun()) return;
+        const receipt = result.result;
+        if (receipt.kind !== "sent") {
+          await change(row => {
+            if (receipt.kind === "unknown" || row.errorCode === "WELCOME_RECEIPT_UNKNOWN") {
+              row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
+            } else {
+              row.errorCode = "WELCOME_SEND_FAILED";
+            }
+            row.welcomeNextAt = new Date(now() + Math.max(5000, receipt.kind === "rate_limited" ? receipt.retryAfterMs ?? 0 : 0)).toISOString();
+          }, mayRun);
+          return;
+        }
+        await change(row => {
+          row.welcomeMessageId = receipt.messageId;
+          row.phase = "updating_confirmation";
+          delete row.welcomeNextAt;
+          delete row.errorCode;
+        }, mayRun);
+      }
+    }
+
+    if (op.phase !== "updating_confirmation" || !op.welcomeMessageId || !op.confirmationMessageId ||
+        !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
+    const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId,
+      setupResultCard({ locale: legacy.locale(), state: "created" }), mayRun);
+    if (result?.kind !== "dispatched" || !mayRun()) return;
+    if (result.result.kind !== "sent") {
+      if (op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
+        await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
+      }
+      return;
+    }
+    await change(row => { row.phase = "complete"; delete row.errorCode; }, mayRun);
+  }
 
   function refreshProvisioning() {
     return provisioning.run(async () => {
@@ -202,8 +357,31 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const manager = managerIdentity();
       if (!manager) return;
       for (const op of Object.values(operations.get().operations)) {
-        if (op.phase !== "verifying_owner" || !op.appId || !op.managerVerifiedAt || op.managerAppId !== manager.appId ||
+        if (!op.appId || !op.managerVerifiedAt || op.managerAppId !== manager.appId ||
             op.managerOwnerOpenId !== manager.openId || op.managerVerifiedAt !== manager.verifiedAt) continue;
+        const appId = op.appId;
+        const managerGeneration = legacy.provisionGeneration?.();
+        const sameSource = () => {
+          const identity = managerIdentity();
+          const row = operations.get().operations[op.id];
+          return !disposed && legacy.provisionGeneration?.() === managerGeneration &&
+            identity?.appId === op.managerAppId && identity.openId === op.managerOwnerOpenId &&
+            identity.verifiedAt === op.managerVerifiedAt && row?.appId === appId &&
+            row.managerAppId === op.managerAppId && row.managerOwnerOpenId === op.managerOwnerOpenId &&
+            row.managerVerifiedAt === op.managerVerifiedAt && row.creatorOpenId === op.creatorOpenId &&
+            row.agentOwnerOpenId === op.agentOwnerOpenId && row.confirmationMessageId === op.confirmationMessageId &&
+            !row.confirmationClosedReason;
+        };
+        if (activationPhases.has(op.phase)) {
+          const app = roles.get(appId);
+          if (!app || startup.repair[appId] || !op.creatorOpenId || !op.confirmationMessageId || !sameSource()) continue;
+          await app.actions.run(async () => {
+            await app.storage.state.load();
+            if (sameSource()) await activateProvision(op, app, sameSource);
+          });
+          continue;
+        }
+        if (op.phase !== "verifying_owner") continue;
         const sourceCurrent = () => {
           if (disposed) return false;
           const identity = managerIdentity();
@@ -262,6 +440,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (disposed) return;
         await app.actions.run(async () => {
           if (!authorized()) return;
+          if (op.confirmationMessageId) {
+            if (sameSource() && !legacy.provisionRegistrationPending?.(op.id)) await activateProvision(op, app!, sameSource);
+            return;
+          }
           if (app!.connection.status().mode === "verification" && app!.connection.status().connection === "ready") {
             await app!.connection.stop();
             if (!authorized()) return;
@@ -324,6 +506,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
   function dispose() {
     disposed = true;
+    lifetime.abort();
     if (provisioningTimer) clearInterval(provisioningTimer);
     if (disposal) return disposal;
     const completing = retirement ??= (async () => {

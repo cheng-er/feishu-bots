@@ -895,6 +895,19 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     return { messageId: data.message_id, chatId: data.chat_id };
   }
 
+  async sendGuardedPrivateCard(
+    ownerOpenId: string, card: object, uuid: string, beforePost: () => boolean,
+  ): Promise<GuardedWrite<SendResult>> {
+    return this.#guardedWrite("bot.welcome", beforePost, async client => {
+      const result = await client.im.v1.message.create({
+        params: { receive_id_type: "open_id" },
+        data: { receive_id: ownerOpenId, msg_type: "interactive", content: JSON.stringify(card), uuid,
+          [F7_REQUEST_GUARD]: beforePost },
+      });
+      return classify(result, false, this.#deps.now ?? Date.now);
+    }, classifyFailure);
+  }
+
   async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,
     beforePost?: () => boolean): Promise<SendResult> {
     const data = {

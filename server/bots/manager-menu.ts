@@ -11,7 +11,7 @@ import { readWizardCatalog } from "../paseo/daemon.ts";
 import { dirname } from "node:path";
 import { within } from "../paseo/deadline.ts";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
-import { ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
+import { isPendingRegistration, ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
 import { createManagementHandler } from "./management-handler.ts";
 import type { ManagementService } from "./management.ts";
 
@@ -299,7 +299,7 @@ export async function createSetupService(ports: SetupServicePorts) {
     if (stopped) return;
     void manager.expireForms().catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
-      if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
+      if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
         void track(registration.expire(op.id)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireRegistration" }));
       }
@@ -317,6 +317,7 @@ export async function createSetupService(ports: SetupServicePorts) {
   return {
     menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(event.eventKey === "list_bots" && management ? management.menu(event) : manager.menu(event)),
     action: (action: CardAction) => stopped ? Promise.resolve({}) : track(management?.owns(action.messageId) ? management.action(action) : manager.action(action)),
+    registrationPending: (id: string) => registration.pending(id),
     ownsManagementCard: (messageId: string) => management?.owns(messageId) === true,
     async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size) await Promise.allSettled([...tasks]); },
   };

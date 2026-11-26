@@ -246,8 +246,9 @@ export class AgentOwnership {
       this.writeLegacy(mutator, write, roles, reservations));
   }
 
-  assignRole(appId: string, target: import("../../shared/bots.ts").BotCatalog["apps"][string]["target"], expected?: BotCatalog["apps"][string]): Promise<BotCatalog> {
+  assignRole(appId: string, target: import("../../shared/bots.ts").BotCatalog["apps"][string]["target"], expected?: BotCatalog["apps"][string], assertCurrent?: () => void): Promise<BotCatalog> {
     return this.chain.run(() => this.stores.catalog.update(draft => {
+      assertCurrent?.();
       const bot = draft.apps[appId];
       if (!bot) throw new Error("Unknown application");
       if (expected && JSON.stringify(bot) !== JSON.stringify(expected)) throw new Error("Stale application");
@@ -259,7 +260,7 @@ export class AgentOwnership {
         }
       }
       bot.target = target;
-    }));
+    }, assertCurrent));
   }
 
   updateLegacy(mutator: (draft: PluginState) => void): Promise<PluginState> {
@@ -292,9 +293,10 @@ export class AgentOwnership {
     }));
   }
 
-  updateOperations(mutator: (draft: BotOperations) => void): Promise<BotOperations> {
+  updateOperations(mutator: (draft: BotOperations) => void, assertCurrent?: () => void): Promise<BotOperations> {
     const operations = this.stores.operations;
     return this.chain.run(() => operations.update(draft => {
+      assertCurrent?.();
       const result: unknown = mutator(draft);
       if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
         void Promise.resolve(result).catch(() => {});
@@ -309,6 +311,6 @@ export class AgentOwnership {
         if (seen.has(agent) || legacy.has(agent) || Object.entries(roles).some(([id, role]) => id !== operation.appId && role.target?.agentId === agent)) throw new Error("Agent is occupied");
         seen.add(agent);
       }
-    }));
+    }, assertCurrent));
   }
 }

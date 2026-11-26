@@ -18,6 +18,10 @@ export interface RegistrationPorts {
   locale: Locale;
   now?: () => Date;
 }
+export const isPendingRegistration = (op: BotSetupOperation) =>
+  (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
+  !op.plannedAgentId && op.errorCode !== "AGENT_DIRECTORY_KEY_MISSING";
+
 const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{ tag: "markdown", content:
   messages(locale).m3ConfirmationClosed }] } });
 function applicationCreatedCard(locale: Locale) {
@@ -59,6 +63,7 @@ export class ProvisionRegistration {
     }, beforePublish);
     return state.operations[id];
   }
+  pending(id: string): boolean { return this.running.has(id); }
   start(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
     const pending = this.running.get(id); if (pending) return pending;
     const work = this.execute(id, isCurrent).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
@@ -191,7 +196,7 @@ export class ProvisionRegistration {
   async cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<BotSetupOperation> {
     const op = await this.change(input.operationId, current => {
       if (!input.messageId || current.managerAppId !== input.managerAppId || current.managerOwnerOpenId !== input.ownerOpenId || current.confirmationMessageId !== input.messageId) throw new Error("Invalid cancellation source");
-      if ((current.phase !== "awaiting_confirmation" && current.phase !== "needs_reconciliation") || current.confirmationClosedReason) throw new Error("Confirmation is no longer active");
+      if (!isPendingRegistration(current) || current.confirmationClosedReason) throw new Error("Confirmation is no longer active");
       if (current.phase === "awaiting_confirmation") current.errorCode = "CANCELLED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "cancelled";
     });
@@ -199,7 +204,7 @@ export class ProvisionRegistration {
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
     const op = await this.change(id, current => {
-      if ((current.phase !== "awaiting_confirmation" && current.phase !== "needs_reconciliation") || current.confirmationClosedReason || !current.expiresAt || now.getTime() < Date.parse(current.expiresAt)) throw new Error("Confirmation has not expired");
+      if (!isPendingRegistration(current) || current.confirmationClosedReason || !current.expiresAt || now.getTime() < Date.parse(current.expiresAt)) throw new Error("Confirmation has not expired");
       if (current.phase === "awaiting_confirmation") current.errorCode = "EXPIRED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "expired";
     });

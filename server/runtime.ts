@@ -2302,6 +2302,15 @@ export function createRuntime(deps: Dependencies) {
   }
   return {
     status, setupStatus: () => setupState, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    provisionGeneration: () => generation,
+    provisionRegistrationPending: (id: string) => setupService?.registrationPending(id) === true,
+    finishProvisionCard(appId: string, messageId: string, card: object, current: () => boolean) {
+      const source = channel;
+      const token = generation;
+      return source?.patchGuardedCard(messageId, card, () =>
+        channel === source && generation === token && live && accepting &&
+        channelAppId === appId && connectionState === "ready" && current());
+    },
     takeProvisionStorage: (appId: string) => {
       const owned = setupStorage.get(appId);
       if (owned) setupStorage.delete(appId);
@@ -3389,6 +3398,17 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       await stopping;
       await storage.close();
       await storage.drain();
+    },
+    setProvisionTarget(next: Role) {
+      if (signalStopped() && state === "stopped" && next.appId === appId) role = next;
+      else throw new Error("Role is still running");
+    },
+    sendProvisionWelcome(ownerOpenId: string, card: object, uuid: string, current: () => boolean) {
+      const source = channel;
+      const token = generation;
+      return source?.sendGuardedPrivateCard(ownerOpenId, card, uuid, () =>
+        channel === source && generation === token && !signalStopped() && state === "ready" &&
+        !!queue && !quiescing && role.target?.ownerOpenId === ownerOpenId && current());
     },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),
