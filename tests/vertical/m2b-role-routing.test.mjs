@@ -682,3 +682,20 @@ test("M5a-23 stopping a waiting turn retires its approval card", async t => {
   await larks[0].invoke({ ...click, header: { ...click.header, app_id: apps[0] } });
   assert.equal(hosts[0].responds.length, 0);
 });
+
+test("M5a-24 interrupting a waiting turn retires the old approval", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].permissionMode = true; hosts[0].interruptEnabled = true;
+  await larks[0].emit(event(0, "interrupt-approval", { type: "p2p", chatId: "private-0" }));
+  await until(async () => (await persisted(0)).approvals.some(row => row.state === "open"));
+  const approval = (await persisted(0)).approvals[0];
+  await larks[0].emit(event(0, "interrupt-after-approval", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 2);
+  await until(async () => !!(await persisted(0)).jobs[0]?.supersededBy);
+  await until(async () => (await persisted(0)).approvals[0]?.state === "elsewhere");
+  const raw = wireCardAction({ fb: 1, a: approval.id, n: approval.nonce, c: "allow" },
+    { openId: "owner0", chatId: "private-0", messageId: approval.messageId });
+  await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  assert.equal(hosts[0].responds.length, 0);
+  assert.equal(hosts[0].sends[1].behavior, "interrupt");
+});

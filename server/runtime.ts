@@ -2284,7 +2284,7 @@ function createRoleQueue(
   };
   const approvalCurrent = (approval: Approval) => {
     const job = store.get().jobs.find(row => row.id === approval.jobId);
-    return !!job && job.reply === null && job.turnEnded === undefined && !job.stoppedAt &&
+    return !!job && job.reply === null && job.turnEnded === undefined && !job.stoppedAt && !job.supersededBy &&
       !stopIntents.has(job.id) && approvalBelongs(approval);
   };
   const approvalLane = createApprovalLane({
@@ -2366,7 +2366,17 @@ function createRoleQueue(
   const kickStatus = (id: string) => { if (statusCardsEnabled) statusLane.kick(id); };
   const resumableRoleJobs = () => core.resumable(store.get()).filter(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
   const nextJob = () => stopIntents.size ? undefined : resumableRoleJobs().find(job => job.interruptOf) ?? resumableRoleJobs()[0];
-  const update = (job: Job) => store.update(draft => {
+  function retireJobApprovals(draft: PluginState, job: Job, changed: string[]) {
+    draft.approvals = draft.approvals.map(approval => {
+      if (approval.jobId !== job.id) return approval;
+      const next = core.reconcileApprovals([approval], job.agentId, [])[0];
+      if (next.state !== approval.state) changed.push(approval.id);
+      return next;
+    });
+  }
+  const update = async (job: Job) => {
+    const changed: string[] = [];
+    await store.update(draft => {
     if (signal.aborted) return;
     const index = draft.jobs.findIndex(entry => entry.id === job.id);
     if (index >= 0 && !draft.jobs[index].stoppedAt && !draft.jobs[index].supersededBy && !stopIntents.has(job.id)) {
@@ -2377,10 +2387,15 @@ function createRoleQueue(
         const previous = previousIndex >= 0 ? draft.jobs[previousIndex] : undefined;
         const settled = settleInterrupt(previous && !previous.stoppedAt ? previous : undefined, next, now());
         draft.jobs[index] = settled.next;
-        if (previousIndex >= 0 && settled.previous) draft.jobs[previousIndex] = settled.previous;
+        if (previousIndex >= 0 && settled.previous) {
+          draft.jobs[previousIndex] = settled.previous;
+          if (settled.previous.supersededBy?.id === next.id) retireJobApprovals(draft, settled.previous, changed);
+        }
       } else draft.jobs[index] = next;
     }
-  });
+    });
+    for (const id of changed) approvalLane.kick(id);
+  };
 
   async function step(job: Job): Promise<number> {
     if (!allowed(job)) {
@@ -2729,12 +2744,7 @@ function createRoleQueue(
       const job = draft.jobs.find(row => row.id === entry.jobId);
       if (!job || !stopEntryMatches(entry, job) || !allowed(job)) return;
       if (job.reply?.state !== "sent") job.stoppedAt ??= now();
-      draft.approvals = draft.approvals.map(approval => {
-        if (approval.jobId !== job.id) return approval;
-        const next = core.reconcileApprovals([approval], job.agentId, [])[0];
-        if (next.state !== approval.state) changedApprovals.push(approval.id);
-        return next;
-      });
+      retireJobApprovals(draft, job, changedApprovals);
       settled = true;
     });
     if (!settled) return false;
