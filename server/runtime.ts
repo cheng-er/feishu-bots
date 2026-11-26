@@ -2216,13 +2216,15 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission">;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
 
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
-  source: FeishuChannel, signal: AbortSignal,
+  source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
 ) {
   let worker: Promise<void> | undefined;
+  const stopIntents = new Map(pending.map(entry => [entry.jobId, entry]));
+  const stopWork = new Set<Promise<void>>();
   const now = () => new Date().toISOString();
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
@@ -2243,7 +2245,7 @@ function createRoleQueue(
   const limiter = createRateLimiter(clock);
   const approvalCurrent = (approval: Approval) => {
     const job = store.get().jobs.find(row => row.id === approval.jobId);
-    return !!job && job.reply === null && job.turnEnded === undefined && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
+    return !!job && job.reply === null && job.turnEnded === undefined && !job.stoppedAt && !stopIntents.has(job.id) && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
       approval.agentId === job.agentId && approval.ownerOpenId === job.ownerOpenId && approval.boundAt === job.boundAt;
   };
   const approvalLane = createApprovalLane({
@@ -2294,8 +2296,10 @@ function createRoleQueue(
     texts: () => en,
     progressOf: () => null,
     isActive: () => !signal.aborted,
+    isStopped: job => !!job.stoppedAt,
+    isStopInFlight: id => stopIntents.has(id),
   });
-  const nextJob = () => core.resumable(store.get()).find(job => job.requestKey && !job.legacyResult);
+  const nextJob = () => stopIntents.size ? undefined : core.resumable(store.get()).find(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
   const update = (job: Job) => store.update(draft => {
     if (signal.aborted) return;
     const index = draft.jobs.findIndex(entry => entry.id === job.id);
@@ -2315,9 +2319,9 @@ function createRoleQueue(
       const cards = core.renderReply(job.reply.text);
       const index = job.reply.cardsSent;
       const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-        guard: "reply", beforePost: () => allowed(job),
+        guard: "reply", beforePost: () => allowed(job) && !stopIntents.has(job.id),
       });
-      if (allowed(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
+      if (allowed(job) && !stopIntents.has(job.id)) await update(core.applyCardResult(job, index, cards.length, result, now()));
       return 0;
     }
     if (job.dispatch === "pending") {
@@ -2352,7 +2356,7 @@ function createRoleQueue(
       return result === "accepted" ? 0 : 1000;
     }
     const result = await agent.finalReply(job.agentId, cursor, key, 1000, signal);
-    if (!allowed(job)) return 0;
+    if (!allowed(job) || stopIntents.has(job.id)) return 0;
     if (result.kind === "pending") {
       if (store.get().approvals.some(row => row.agentId === job.agentId && ACTIVE_APPROVAL_STATES.has(row.state))) {
         const requests = await agent.permissions(job.agentId, signal);
@@ -2379,7 +2383,7 @@ function createRoleQueue(
       return 1000;
     }
     await approvalLane.reconcile(job.agentId, []);
-    if (!allowed(job)) return 0;
+    if (!allowed(job) || stopIntents.has(job.id)) return 0;
     const text = result.kind === "reply" ? core.stripLeadingDivider(result.text) : "";
     const outcome = result.kind === "reply" ? "reply" : result.reason === "interrupted" ? "interrupted" : "error";
     const fallback = outcome === "reply" ? en.empty : outcome === "interrupted" ? en.interrupted :
@@ -2415,8 +2419,11 @@ function createRoleQueue(
 
   async function receive(message: NormalizedMessage) {
     const text = roleText(message, target.ownerOpenId, source.botOpenId());
-    // Role commands are handled by the M5a per-session capability layer.
-    if (text === null || isStopCommand(text) || isGroupStatusCommand(text)) return;
+    if (text === null || isGroupStatusCommand(text)) return;
+    if (isStopCommand(text)) {
+      await stop(message);
+      return;
+    }
     await store.update(draft => {
       if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
@@ -2443,6 +2450,91 @@ function createRoleQueue(
     const created = store.get().jobs.find(job => job.id === message.messageId);
     if (created && allowed(created)) statusLane.kick(created.id);
     kick();
+  }
+
+  async function stop(message: NormalizedMessage) {
+    let accepted = false;
+    await store.update(draft => {
+      if (signal.aborted || !authorized(draft) || isStopEventExpired(message.createdAt, now()) ||
+          hasStopRequest(draft.stopRequests ?? [], appId, message.messageId, now())) return;
+      draft.stopRequests = rememberStopRequest(draft.stopRequests ?? [], appId, message.messageId, now());
+      accepted = true;
+    });
+    if (!accepted) return;
+    const generation = bindingGeneration(store.get(), message.chatId);
+    const binding: Binding = { chatId: message.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
+    const stillCurrent = () => !signal.aborted && authorized(store.get()) && generation !== null &&
+      bindingGeneration(store.get(), message.chatId) === generation;
+    const jobs = store.get().jobs.filter(job => job.chatId === message.chatId && allowed(job));
+    if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent || stopIntents.size) return;
+    const requestKey = (id: string) => jobs.find(job => job.id === id)?.requestKey ?? id;
+    let cancelInvoked = false;
+    const port: StopAgent = {
+      stopSnapshot: (id, active) => agent.stopSnapshot!(id, active),
+      turnOf: (id, after, key, active) => agent.turnOf!(id, after, requestKey(key), active),
+      ...(agent.turnOrigin ? { turnOrigin: (id: string, after: { epoch: string; seq: number }, key: string, active?: AbortSignal) => agent.turnOrigin!(id, after, requestKey(key), active) } : {}),
+      cancelAgent: (id, active) => { cancelInvoked = true; return agent.cancelAgent!(id, active); },
+    };
+    let intent: PendingStop | undefined;
+    const work = executeStop({ binding, jobs, agent: port, clock, signal, stillCurrent,
+      prepareCancel: async (job, turnId) => {
+        if (!stillCurrent() || stopIntents.size || !allowed(job)) return "stopChanged";
+        intent = { jobId: job.id, binding, turnId };
+        stopIntents.set(job.id, intent);
+        try { await savePendingStop(sidecarRoot, intent); return null; }
+        catch { stopIntents.delete(job.id); intent = undefined; return "stopRecordFailed"; }
+      },
+      checkCancel: job => allowed(job) && store.get().jobs.find(row => row.id === job.id)?.reply?.state !== "sent" ? null : "stopChanged",
+      onStopped: async job => {
+        if (!intent) {
+          intent = { jobId: job.id, binding };
+          stopIntents.set(job.id, intent);
+          try { await savePendingStop(sidecarRoot, intent); }
+          catch { stopIntents.delete(job.id); return "stopRecordFailed"; }
+        }
+        await settleRoleStop(intent);
+      },
+    }).then(async () => {
+      if (intent && stopIntents.has(intent.jobId)) {
+        if (cancelInvoked) recoverRoleStop(intent);
+        else { await clearPendingStop(sidecarRoot, intent.jobId); stopIntents.delete(intent.jobId); kick(); }
+      }
+    }).catch(() => { if (intent) recoverRoleStop(intent); });
+    stopWork.add(work);
+    void work.finally(() => stopWork.delete(work));
+  }
+
+  async function settleRoleStop(entry: PendingStop) {
+    await store.update(draft => {
+      const job = draft.jobs.find(row => row.id === entry.jobId);
+      if (job && allowed(job) && job.reply?.state !== "sent") job.stoppedAt ??= now();
+    });
+    await clearPendingStop(sidecarRoot, entry.jobId);
+    stopIntents.delete(entry.jobId);
+    statusLane.kick(entry.jobId);
+    kick();
+  }
+
+  function recoverRoleStop(entry: PendingStop) {
+    const work = (async () => {
+      while (!signal.aborted && stopIntents.has(entry.jobId)) {
+        const job = store.get().jobs.find(row => row.id === entry.jobId);
+        if (!job || job.stoppedAt || job.reply?.state === "sent") {
+          await clearPendingStop(sidecarRoot, entry.jobId);
+          stopIntents.delete(entry.jobId); kick(); return;
+        }
+        if (!allowed(job)) return;
+        try {
+          const snapshot = entry.turnId && await agent.stopSnapshot?.(job.agentId, signal);
+          if (!entry.turnId || (snapshot && turnHasStopped(snapshot, entry.turnId))) {
+            await settleRoleStop(entry); return;
+          }
+        } catch { if (signal.aborted) return; }
+        await wait(2000, signal).catch(() => {});
+      }
+    })();
+    stopWork.add(work);
+    void work.finally(() => stopWork.delete(work));
   }
 
   async function membership(event: MembershipEvent) {
@@ -2472,7 +2564,8 @@ function createRoleQueue(
 
   for (const job of store.get().jobs) if (allowed(job)) statusLane.kick(job.id);
   approvalLane.resume();
-  return { receive, membership, cardAction, kick, drain: async () => { await Promise.all([statusLane.stop(), approvalLane.stop()]); await worker; } };
+  for (const entry of pending) recoverRoleStop(entry);
+  return { receive, membership, cardAction, kick, drain: async () => { await Promise.all([statusLane.stop(), approvalLane.stop()]); await worker; await Promise.allSettled(stopWork); } };
 }
 
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent };
@@ -2539,7 +2632,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       signal.throwIfAborted();
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
-      if (target && host.agent) queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal);
+      if (target && host.agent) queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot, await loadPendingStops(storage.sidecarRoot));
       await channel.start(async message => {
         if (signal.aborted || state !== "ready") return;
         if (queue) return queue.receive(message);

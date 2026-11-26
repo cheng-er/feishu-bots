@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -47,7 +47,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   });
   const clientApps = apps.map(() => []);
   const hosts = apps.map(() => ({
-    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [],
+    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [], activeTurn: null, cancels: 0, cancelFailure: false, stopReadFailure: false,
     connected: () => true, async close() {},
   }));
   const compat = new FakePaseo(new FakeClock());
@@ -106,8 +106,12 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         },
         send: async (agent, text, key, _signal, _attachments, behavior) => {
           host.sends.push({ agent, text, key, behavior });
+          host.activeTurn = key;
           return host.dropReceipt ? "uncertain" : "accepted";
         },
+        stopSnapshot: async () => { if (host.stopReadFailure) throw new Error("snapshot unavailable"); return { archived: false, busy: host.activeTurn !== null, activeTurnId: host.activeTurn }; },
+        turnOf: async (_agent, _cursor, key) => host.sends.some(send => send.key === key) ? key : null,
+        cancelAgent: async () => { host.cancels++; host.activeTurn = null; if (host.cancelFailure) { host.stopReadFailure = true; throw new Error("lost receipt"); } },
         permissions: async () => host.permissionMode ? [{ requestId: "permission-1", kind: "tool", name: "tool", title: "Test", description: null, detail: null, planText: null, actions: [], questions: [] }] : [],
         respondPermission: async (agent, requestId, reply) => { host.responds.push({ agent, requestId, reply }); host.permissionMode = false; return { kind: "resolved" }; },
         finalReply: async (_agent, _after, key, _timeout, signal) => {
@@ -121,7 +125,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   }, createRuntime);
   await coordinator.start();
   const persisted = async n => JSON.parse(await readFile(join(root, "apps", apps[n], "state.json"), "utf8"));
-  return { coordinator, larks, hosts, compatSends, persisted, clientApps };
+  return { coordinator, larks, hosts, compatSends, persisted, clientApps, root };
 }
 
 test("M2b-01 group mention requires this bot ID and its authorized user", async t => {
@@ -314,4 +318,43 @@ test("M5a-04 approval from a retired group generation cannot be accepted", async
   const result = await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0] } });
   assert.equal(result.toast.type, "error");
   assert.deepEqual(hosts.map(host => host.responds.length), [0, 0]);
+});
+
+
+test("M5a-05 stop only cancels a turn from the same application and chat", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  await larks[0].emit(event(0, "stop-target", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 1);
+  const stop = (id, options) => {
+    const raw = event(0, id, options);
+    raw.event.message.create_time = String(Date.now());
+    return larks[0].emit(raw);
+  };
+  await stop("wrong-stop", { mentions: [mention(ids[0], "@_t")], text: "@_t \u505c\u6b62" });
+  await delay(150);
+  assert.deepEqual(hosts.map(host => host.cancels), [0, 0]);
+  await stop("right-stop", { type: "p2p", chatId: "private-0", text: "\u505c\u6b62" });
+  await until(() => hosts[0].cancels === 1);
+  await until(async () => !!(await persisted(0)).jobs[0].stoppedAt);
+  assert.deepEqual(hosts.map(host => host.cancels), [1, 0]);
+});
+
+
+test("M5a-06 a stop with an unknown receipt is reconciled after restart", async t => {
+  const { coordinator, larks, hosts, persisted, root } = await fixture(t, { hold: true });
+  hosts[0].cancelFailure = true;
+  await larks[0].emit(event(0, "recover-target", { type: "p2p", chatId: "private-0" }));
+  await until(() => hosts[0].sends.length === 1);
+  const raw = event(0, "recover-stop", { type: "p2p", chatId: "private-0", text: "\u505c\u6b62" });
+  raw.event.message.create_time = String(Date.now());
+  await larks[0].emit(raw);
+  await until(() => hosts[0].cancels === 1);
+  assert.equal((await readdir(join(root, "apps", apps[0], "pending-stops"))).length, 1);
+  await coordinator.setEnabled(apps[0], false);
+  hosts[0].stopReadFailure = false;
+  await coordinator.setEnabled(apps[0], true);
+  await until(async () => !!(await persisted(0)).jobs[0].stoppedAt);
+  await until(async () => (await readdir(join(root, "apps", apps[0], "pending-stops"))).length === 0);
+  assert.equal(hosts[0].cancels, 1);
+  assert.equal(replies(larks[0]).length, 0);
 });
