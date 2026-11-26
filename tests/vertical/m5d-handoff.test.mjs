@@ -13,7 +13,7 @@ async function fixture(t) {
   const catalog = new BotCatalogStore({ root }); await catalog.load();
   const stores = new Map();
   const secretFor = id => { if (!stores.has(id)) stores.set(id, new SecretStore(appDataRoot(root, id))); return stores.get(id); };
-  const service = new ImportAppService({ root, catalog, secretFor, legacyAppId: async () => null, probe: async () => 'bot' });
+  const service = new ImportAppService({ root, catalog, secretFor, withIdentityLock: async work => work(), legacyAppId: async () => null, probe: async () => 'bot' });
   await service.load();
   t.after(async () => { await service.close(); for (const store of stores.values()) await store.close(); await catalog.close(); await rm(root, { recursive: true, force: true }); });
   const appId = 'cli_Handoff';
@@ -103,7 +103,24 @@ test('M5d-13 corrupted journal cannot claim verified phase without owner', async
   journal.entries[appId].phase = 'verified';
   await writeFile(path, JSON.stringify(journal));
   const anotherCatalog = new BotCatalogStore({ root }); await anotherCatalog.load();
-  const other = new ImportAppService({ root, catalog: anotherCatalog, secretFor: () => { throw new Error('not used'); }, legacyAppId: async () => null, probe: async () => 'bot' });
+  const other = new ImportAppService({ root, catalog: anotherCatalog, secretFor: () => { throw new Error('not used'); }, withIdentityLock: async work => work(), legacyAppId: async () => null, probe: async () => 'bot' });
   await assert.rejects(other.load());
   await anotherCatalog.close();
+});
+
+test('M5d-15 connection policy fails closed during draft, verification, uncertain activation and rollback', async t => {
+  const { service, appId, runtime, verifier, agent, ownership } = await fixture(t);
+  assert.equal(typeof service.connectionPolicy, 'function');
+  assert.equal(service.connectionPolicy(appId), 'blocked');
+  await service.beginHandoff(appId, runtime);
+  assert.equal(service.connectionPolicy(appId), 'verification-only');
+  const deps = { runtime: { ...runtime, activate: async () => { throw new Error('uncertain'); } }, verifier, agent, ownership };
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true }, deps), /uncertain/);
+  assert.equal(service.connectionPolicy(appId), 'blocked');
+  await service.completeHandoff(appId, { appId, valid: true }, { ...deps, runtime });
+  assert.equal(service.connectionPolicy(appId), 'active');
+  await assert.rejects(service.rollback(appId, { ...runtime, stopAndConfirm: async () => { throw new Error('uncertain'); } }), /uncertain/);
+  assert.equal(service.connectionPolicy(appId), 'blocked');
+  await service.rollback(appId, runtime);
+  assert.equal(service.connectionPolicy(appId), 'blocked');
 });

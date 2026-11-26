@@ -14,7 +14,7 @@ async function fixture(t, extra = {}) {
   const stores = new Map();
   const secretFor = id => { if (!stores.has(id)) stores.set(id, new SecretStore(appDataRoot(root, id))); return stores.get(id); };
   const calls = [];
-  const opts = { root, catalog, secretFor, legacyAppId: async () => 'cli_legacy', probe: async () => { calls.push('probe'); return 'Bot'; }, ...extra };
+  const opts = { root, catalog, secretFor, withIdentityLock: async work => work(), legacyAppId: async () => 'cli_legacy', probe: async () => { calls.push('probe'); return 'Bot'; }, ...extra };
   assert.equal(typeof imports.ImportAppService, 'function', 'draft service must exist');
   const service = new imports.ImportAppService(opts); await service.load();
   t.after(async () => { await service.close(); for (const store of stores.values()) await store.close(); await catalog.close(); await rm(root, { recursive: true, force: true }); });
@@ -94,3 +94,32 @@ test('M5d-08 withdrawal failure retains data and can resume', async t => {
   assert.equal(catalog.get().apps[creds.appId], undefined);
 });
 
+
+test('M5d-14 legacy identity lock spans preflight and publication', async t => {
+  let held = false, entered = 0;
+  const { service, catalog } = await fixture(t, {
+    withIdentityLock: async work => { entered++; assert.equal(held, false); held = true; try { return await work(); } finally { held = false; } },
+    legacyAppId: async () => { assert.equal(held, true); return null; },
+    probe: async () => { assert.equal(held, true); return 'bot'; },
+  });
+  const update = catalog.update.bind(catalog);
+  catalog.update = async fn => { assert.equal(held, true); return update(fn); };
+  await service.createDraft(input);
+  assert.equal(entered, 1);
+});
+
+test('M5d-16 closing drains accepted work and rejects later mutations', async t => {
+  let release;
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const { service, catalog } = await fixture(t, { probe: async () => { entered(); await gate; return 'bot'; } });
+  const creating = service.createDraft(input);
+  await started;
+  const closing = service.close();
+  const late = assert.rejects(service.createDraft({ ...input, credentials: { appId: 'cli_late', appSecret: 'secret' } }), /closed|stopped/i);
+  release();
+  await creating; await closing;
+  await late;
+  assert.equal(catalog.get().apps.cli_late, undefined);
+});

@@ -36,7 +36,8 @@ export interface ImportAppOptions {
   root: string;
   catalog: BotCatalogStore;
   secretFor(appId: string): Pick<SecretStore, 'read' | 'write' | 'delete'>;
-  /** Must be read while the coordinator holds exclusive control of compatibility identity. */
+  /** Shared with every writer of the compatibility App ID. */
+  withIdentityLock<T>(work: () => Promise<T>): Promise<T>;
   legacyAppId(): Promise<string | null>;
   probe(credentials: Credentials): Promise<string>;
 }
@@ -69,6 +70,7 @@ export class ImportAppService {
   private readonly fence: StateWriteFence;
   private readonly path: string;
   private journal?: Journal;
+  private closing?: Promise<void>;
   private readonly options: ImportAppOptions;
   constructor(options: ImportAppOptions) {
     this.options = options;
@@ -76,18 +78,24 @@ export class ImportAppService {
     this.fence = new StateWriteFence(this.path);
   }
   async load() {
-    if (this.journal || active.has(this.options.catalog)) throw new Error('Import service already active');
+    if (this.closing || this.journal || active.has(this.options.catalog)) throw new Error('Import service already active');
     active.set(this.options.catalog, this);
     try {
       await this.fence.beforeLoad();
       this.journal = await readJsonStrict(this.path, journalSchema) ?? { version: 1, entries: {} };
     } catch (error) { active.delete(this.options.catalog); throw error; }
   }
-  async close() {
-    await this.chain.drain();
-    await this.fence.close();
-    this.journal = undefined;
-    if (active.get(this.options.catalog) === this) active.delete(this.options.catalog);
+  close(): Promise<void> {
+    return this.closing ??= (async () => {
+      await this.chain.drain();
+      await this.fence.close();
+      this.journal = undefined;
+      if (active.get(this.options.catalog) === this) active.delete(this.options.catalog);
+    })();
+  }
+  private run<T>(work: () => Promise<T>): Promise<T> {
+    if (this.closing) return Promise.reject(new Error('Import service closed'));
+    return this.chain.run(work);
   }
   private current(): Journal {
     if (!this.journal) throw new Error('Import service not loaded');
@@ -100,7 +108,7 @@ export class ImportAppService {
     this.journal = next;
   }
   createDraft(input: DraftInput): Promise<void> {
-    return this.chain.run(async () => {
+    return this.run(() => this.options.withIdentityLock(async () => {
       const { credentials } = input;
       const journal = this.current();
       const previous = journal.entries[credentials.appId];
@@ -126,10 +134,10 @@ export class ImportAppService {
       const next = this.current();
       next.entries[credentials.appId].phase = 'draft';
       await this.save(next);
-    });
+    }));
   }
   beginHandoff(appId: string, runtime: Pick<ImportHandoffRuntime, 'confirmExternalStopped' | 'startVerification'>): Promise<void> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       const journal = this.current();
       const entry = journal.entries[appId];
       if (!entry || !['draft', 'verifying'].includes(entry.phase)) throw new Error('Import is not a draft');
@@ -141,7 +149,7 @@ export class ImportAppService {
   }
 
   completeHandoff(appId: string, event: Record<string, unknown>, deps: { runtime: Pick<ImportHandoffRuntime, 'activate'>; verifier: ImportVerifier; agent: ImportAgent; ownership: ImportOwnership }): Promise<void> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       let journal = this.current();
       let entry = journal.entries[appId];
       if (!entry || !['verifying', 'verified', 'binding', 'activating', 'active'].includes(entry.phase)) throw new Error('Import is not verifying');
@@ -190,6 +198,19 @@ export class ImportAppService {
     });
   }
 
+  /** Coordinator must consult this before startup, management enable, or routing.
+   * A verification-only restart must call beginHandoff to confirm the old listener again. */
+  connectionPolicy(appId: string): 'blocked' | 'verification-only' | 'active' {
+    const entry = this.current().entries[appId];
+    if (!entry) return 'blocked';
+    if (entry.phase === 'verifying') return 'verification-only';
+    if (entry.phase === 'active') {
+      const current = this.options.catalog.get().apps[appId];
+      if (JSON.stringify(current) === JSON.stringify(entry.role)) return 'active';
+    }
+    return 'blocked';
+  }
+
   unconfirmed(appId: string): Array<{ eventId: string; observedAt: string }> {
     const entry = this.current().entries[appId];
     if (!entry) throw new Error('Unknown import');
@@ -197,7 +218,7 @@ export class ImportAppService {
   }
 
   rollback(appId: string, runtime: Pick<ImportHandoffRuntime, 'stopAndConfirm' | 'collectUnconfirmed' | 'restoreExternal'>): Promise<void> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       let journal = this.current();
       let entry = journal.entries[appId];
       if (!entry || !['verifying', 'verified', 'binding', 'activating', 'active', 'rolling_back', 'rolled_back'].includes(entry.phase)) throw new Error('Import is not in handoff');
@@ -231,7 +252,7 @@ export class ImportAppService {
   }
 
   withdraw(appId: string, runtime: { stopAndConfirm(appId: string): Promise<void> }): Promise<void> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       let journal = this.current();
       const entry = journal.entries[appId];
       if (!entry) throw new Error('Unknown import');
@@ -257,7 +278,7 @@ export class ImportAppService {
     });
   }
   probeDraft(appId: string): Promise<string> {
-    return this.chain.run(async () => {
+    return this.run(async () => {
       const entry = this.current().entries[appId];
       const role = this.options.catalog.get().apps[appId];
       if (!entry || entry.phase !== 'draft' || !role || role.enabled) throw new Error('Unknown disabled draft');
