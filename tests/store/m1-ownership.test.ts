@@ -96,3 +96,38 @@ test("M1-14 两个应用使用相同消息键及独立凭据后重载", async t 
     await store.close();
   }
 });
+
+test("M1-22 planned agents reserve ownership and compete through the shared coordinator", async t => {
+  const root = await scratch(t);
+  const { AgentOwnership } = await import("../../server/store/bot-catalog.ts");
+  const { BotOperationsStore } = await import("../../server/store/bot-operations.ts");
+  const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root}); const operations = new BotOperationsStore({root});
+  await Promise.all([catalog.load(), legacy.load(), operations.load()]); await catalog.update(addRoles);
+  const owners = new AgentOwnership({catalog, legacy, operations} as never) as any;
+  assert.equal(typeof owners.updateOperations, "function");
+  const op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", profileId: "p", profileFingerprint: "f", cwd: "D:/work", plannedAgentId: "agent" };
+  const outcomes = await Promise.allSettled([
+    owners.assignRole("cli_a", target("agent")),
+    owners.updateOperations((draft: any) => { draft.operations.op = op; }),
+  ]);
+  assert.equal(outcomes.filter(r => r.status === "fulfilled").length, 1);
+  await Promise.all([catalog.close(), legacy.close(), operations.close()]);
+});
+
+test("M1-24 persisted reservation blocks another role and legacy binding after restart", async t => {
+  const root = await scratch(t);
+  const { AgentOwnership } = await import("../../server/store/bot-catalog.ts");
+  const { BotOperationsStore } = await import("../../server/store/bot-operations.ts");
+  const catalog = new BotCatalogStore({root}); const legacy = new StateStore({root}); const operations = new BotOperationsStore({root});
+  await Promise.all([catalog.load(), legacy.load(), operations.load()]); await catalog.update(addRoles);
+  const owners = new AgentOwnership({catalog, legacy, operations});
+  await owners.updateOperations(d => { d.operations.op = { id: "op", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form", phase: "starting", name: "n", description: "", profileId: "p", profileFingerprint: "f", cwd: "D:/work", appId: "cli_a", plannedAgentId: "agent" }; });
+  await owners.assignRole("cli_a", target("agent"));
+  await Promise.all([catalog.close(), legacy.close(), operations.close()]);
+  const c = new BotCatalogStore({root}); const s = new StateStore({root}); const o = new BotOperationsStore({root});
+  await Promise.all([c.load(), s.load(), o.load()]);
+  const next = new AgentOwnership({catalog: c, legacy: s, operations: o});
+  await assert.rejects(next.assignRole("cli_b", target("agent")));
+  await assert.rejects(next.updateLegacy(d => { d.bindings.push({chatId:"chat", agentId:"agent", ownerOpenId:"owner", boundAt:"time"}); }));
+  await Promise.all([c.close(), s.close(), o.close()]);
+});
