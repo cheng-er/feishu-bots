@@ -1,0 +1,40 @@
+﻿import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BotOperationsStore } from "../../server/store/bot-operations.ts";
+
+const api = await import("../../server/bots/manager-menu.ts").catch(() => ({})) as Record<string, any>;
+
+test("B4-01 authenticated menu and form accept once while registration blocks", async () => {
+  assert.equal(typeof api.createManagerMenu, "function");
+  const root = await mkdtemp(join(tmpdir(), "b4-menu-"));
+  const store = new BotOperationsStore({ root }); await store.load();
+  try {
+    const profiles = [{ id: "p", name: "Profile", config: { provider: "codex", model: "model" } }];
+    const directories = { version: 1, directories: [{ key: "work", name: "Work", path: root }] };
+    let form: any; let calls = 0; let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store,
+      identity: () => ({ appId: "cli_manager", openId: "owner" }),
+      config: async () => ({ profiles, directories }),
+      send: async (_owner: string, card: any) => { form = card; return "msg"; },
+      privateChat: async (chat: string, owner: string) => chat === "private" && owner === "owner",
+      start: async () => { calls++; await pending; }, randomId: () => "id" });
+    await menu.menu({ eventKey: "new_bot", operatorOpenId: "other" });
+    assert.equal(form, undefined);
+    await menu.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+    const formId = form.body.elements[0].elements[3].behaviors[0].value.formId;
+    const action = { operatorOpenId: "owner", chatId: "private", messageId: "msg", value: { action: "new_bot_submit", formId }, formValue: { role: "Bot", profile: "p", cwd: "work" } };
+    assert.equal((await menu.action({ ...action, chatId: "group" })).toast.type, "error");
+    assert.equal((await menu.action({ ...action, operatorOpenId: "other" })).toast.type, "error");
+    assert.equal((await menu.action({ ...action, messageId: "old" })).toast.type, "error");
+    assert.equal((await menu.action({ ...action, formValue: { ...action.formValue, cwd: "/forged" } })).toast.type, "error");
+    assert.equal(Object.keys(store.get().operations).length, 0);
+    const [one, two] = await Promise.all([menu.action(action), menu.action(action)]);
+    assert.equal(one.toast.type, "info"); assert.equal(two.toast.type, "info");
+    assert.equal(calls, 1); assert.equal(Object.keys(store.get().operations).length, 1);
+    finish();
+  } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
+});
