@@ -9,7 +9,7 @@ type StateWriter = (mutator: StateMutation) => Promise<PluginState>;
 
 export class StateStore {
   private coordinate?: (mutator: StateMutation, write: StateWriter) => Promise<PluginState>;
-  private readonly fence: StateWriteFence;
+  private fence: StateWriteFence;
   private readonly chain = new WriteChain();
   private readonly root: string;
   private readonly path: string;
@@ -73,6 +73,11 @@ export class StateStore {
 
   close(): Promise<void> {
     return this.fence.close();
+  }
+
+  reopen(): void {
+    this.fence = new StateWriteFence(this.path);
+    this.state = null;
   }
 
   drain(): Promise<void> {

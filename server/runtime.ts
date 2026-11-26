@@ -2365,7 +2365,14 @@ function createRoleQueue(
   });
   const kickStatus = (id: string) => { if (statusCardsEnabled) statusLane.kick(id); };
   const resumableRoleJobs = () => core.resumable(store.get()).filter(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
-  const nextJob = () => stopIntents.size ? undefined : resumableRoleJobs().find(job => job.interruptOf) ?? resumableRoleJobs()[0];
+  const nextJob = () => {
+    const runnable = resumableRoleJobs().filter(job => !stopIntents.has(job.id) &&
+      ![...stopIntents.values()].some(entry => {
+        const stopped = store.get().jobs.find(row => row.id === entry.jobId);
+        return stopped?.chatId === job.chatId && stopped.boundAt === job.boundAt;
+      }));
+    return runnable.find(job => job.interruptOf) ?? runnable[0];
+  };
   function retireJobApprovals(draft: PluginState, job: Job, changed: string[]) {
     draft.approvals = draft.approvals.map(approval => {
       if (approval.jobId !== job.id) return approval;
@@ -2683,7 +2690,8 @@ function createRoleQueue(
     const stillCurrent = () => !signal.aborted && authorized(store.get()) && generation !== null &&
       bindingGeneration(store.get(), message.chatId) === generation;
     const jobs = store.get().jobs.filter(job => job.chatId === message.chatId && allowed(job));
-    if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent || stopIntents.size) {
+    if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent ||
+        [...stopIntents.values()].some(entry => entry.binding.chatId === message.chatId)) {
       notices.notify(message.chatId, jobs.length ? texts().stopChanged : texts().stopIdle, "stop:" + message.messageId, stillCurrent);
       return;
     }
@@ -2698,7 +2706,7 @@ function createRoleQueue(
     let intent: PendingStop | undefined;
     const work = executeStop({ binding, jobs, agent: port, clock, signal, stillCurrent,
       prepareCancel: async (job, turnId) => {
-        if (!stillCurrent() || stopIntents.size || !allowed(job)) return "stopChanged";
+        if (!stillCurrent() || [...stopIntents.values()].some(entry => entry.binding.chatId === message.chatId) || !allowed(job)) return "stopChanged";
         intent = { jobId: job.id, binding, turnId };
         stopIntents.set(job.id, intent);
         try { await savePendingStop(sidecarRoot, intent); return null; }
@@ -2776,12 +2784,20 @@ function createRoleQueue(
             continue;
           }
         }
-        if (!stopEntryMatches(entry, job) || !allowed(job)) {
+        if (!stopEntryMatches(entry, job)) {
           logDiagnostic("INTERNAL", { operation: "role.stop.journalBindingChanged" });
           return;
         }
         try {
           const snapshot = entry.turnId && await agent.stopSnapshot?.(job.agentId, signal);
+          if (!allowed(job)) {
+            if (entry.turnId && snapshot && turnHasStopped(snapshot, entry.turnId)) {
+              await clearPendingStop(sidecarRoot, entry.jobId);
+              stopIntents.delete(entry.jobId); kick(); return;
+            }
+            await wait(2000, signal).catch(() => {});
+            continue;
+          }
           if (!entry.turnId || (snapshot && turnHasStopped(snapshot, entry.turnId))) {
             await settleRoleStop(entry); return;
           }
@@ -2860,6 +2876,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let stopWait: Promise<void> | undefined;
   let cleanupFailure: unknown;
   let cleanupFailed = false;
+  let fenced = false;
+  let fencing: Promise<void> | undefined;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2984,6 +3002,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     await Promise.allSettled(verificationWork);
     queue = undefined;
     await storage.drain();
+    await fencing;
     await release?.();
     release = undefined;
   }
@@ -2991,6 +3010,11 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   function start(): Promise<void> {
     if (stopping) return stopping.then(start);
     if (cleanupFailed) return Promise.reject(cleanupFailure);
+    if (fenced) return Promise.resolve(fencing).then(() => {
+      if (stopping) return stopping.then(start);
+      if (fenced) { storage.state.reopen(); fenced = false; fencing = undefined; }
+      return start();
+    });
     if (connecting && state !== "failed" && state !== "not_configured") return connecting;
     if (connecting) return stop().then(start);
     state = "connecting";
@@ -3028,6 +3052,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         if (result === "timeout") {
           logDiagnostic("INTERNAL", { operation: "role.stop.timeout" });
           void cleanup.catch(() => logDiagnostic("INTERNAL", { operation: "role.stop.late" }));
+          fenced = true;
+          fencing = storage.state.close();
+          await fencing;
         }
       } finally { clearTimeout(timer); }
     })();

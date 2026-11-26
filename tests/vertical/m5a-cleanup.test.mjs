@@ -101,9 +101,12 @@ for (const outcome of ["resolve", "reject"]) test(`M5a-28 late ${outcome} of sta
   const runtime = createRoleRuntime({ appId, name: "fixture", description: "", origin: "import", enabled: true,
     managedBy: { appId, openId: owner }, target: { agentId: "agent", ownerOpenId: owner, boundAt, cwd: root } }, storage, {
     home: root, claimApplication: async () => async () => { releases++; }, feishuForApp: async () => lark.deps,
-    connectRole: async () => { if (++connections === 1) { entered.resolve(); await gate.promise; }
+    connectRole: async () => { const first = ++connections === 1;
       return { connected: () => true, close: async () => { closes++; },
-        agent: { receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }) } }; },
+        agent: { receiptsSupported: async () => true, snapshot: async () => {
+          if (first) { entered.resolve(); await gate.promise; }
+          return { archived: false, busy: false };
+        } } }; },
   });
   t.after(async () => { gate.resolve(); await runtime.dispose(); await rm(root, { recursive: true, force: true }); });
   await storage.secrets.write({ appId, appSecret: "fixture" });
@@ -113,7 +116,26 @@ for (const outcome of ["resolve", "reject"]) test(`M5a-28 late ${outcome} of sta
   if (outcome === "resolve") gate.resolve(); else gate.reject(new Error("late failure"));
   await Promise.all([first, stopping, restart]);
   assert.equal(connections, 2);
-  assert.equal(closes, outcome === "resolve" ? 1 : 0);
+  assert.equal(lark.started, 1, "the retired startup must not open a socket");
+  assert.equal(closes, 1);
   assert.equal(releases, 1);
   assert.equal(runtime.status().hostConnected, true);
+});
+
+test("M5a-R1-04 hung startup respects stop deadline and cannot open retired socket", {timeout:8000}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "m5a-start-timeout-"));
+  const appId = "cli_0000000000000560", storage = assembleStorage(root, appId), lark = new FakeLark();
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  let releases = 0, closes = 0;
+  const runtime = createRoleRuntime({ appId, target:null }, storage, {
+    home:root, claimApplication:async()=>async()=>{releases++}, feishuForApp:async()=>lark.deps,
+    connectRole:async()=>{entered.resolve(); await gate.promise; return {connected:()=>true,close:async()=>{closes++}}},
+  });
+  t.after(async()=>{gate.resolve(); await runtime.dispose(); await rm(root,{recursive:true,force:true})});
+  await storage.secrets.write({appId,appSecret:"fixture"}); await storage.state.update(s=>{s.f6AppId=appId});
+  const starting = runtime.start(); await entered.promise;
+  const start = performance.now(); await runtime.stop();
+  assert.ok(performance.now()-start<1800); assert.equal(releases,0); assert.equal(lark.started,0);
+  gate.resolve(); await starting; await runtime.start();
+  assert.equal(closes,1); assert.equal(releases,1); assert.equal(lark.started,1);
 });

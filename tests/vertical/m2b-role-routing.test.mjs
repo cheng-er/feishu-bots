@@ -326,6 +326,7 @@ test("M5a-03 approval stays within its app, owner and original card", async t =>
   };
   await click(0, "stranger", approval.chatId, approval.messageId);
   await click(0, "owner0", "other-chat", approval.messageId);
+  await click(0, "owner0", approval.chatId, "wrong-message-id");
   await click(0, "owner0", approval.chatId, approval.messageId, apps[1]);
   await click(1, "owner0", approval.chatId, approval.messageId);
   assert.deepEqual(hosts.map(host => host.responds.length), [0, 0]);
@@ -418,6 +419,7 @@ test("M5a-07 media requires an app-scoped group binding and capability", async t
   assert.equal(resourceReads[0][0].path.message_id, "allowed-file");
   assert.deepEqual(hosts.map(host => host.uploads.length), [1, 0]);
   assert.equal(hosts[0].sends[0].attachments[0].id, "up");
+  assert.deepEqual((await persisted(1)).jobs.map(job => job.id), []);
   const saved = (await persisted(0)).jobs[0].media;
   assert.match(saved.path, /^media\//);
   assert.equal(await readFile(join(root, "apps", apps[0], saved.path), "utf8"), "fictional test file");
@@ -716,4 +718,45 @@ test("M5a-29 role shutdown gives in-flight work up to one second before closing 
   hosts[0].gate.resolve();
   await stop;
   assert.ok(performance.now() - start < 1800);
+});
+
+test("M5a-R1-01 stale stop journal cannot block a different conversation", async t => {
+  const { coordinator, larks, hosts, persisted, root } = await fixture(t, { hold: true });
+  const tagged = { mentions: [mention(ids[0], "@_t")] };
+  hosts[0].cancelFailure = true;
+  await larks[0].emit(event(0, "retiring-turn", tagged));
+  await until(() => hosts[0].sends.length === 1);
+  const stop = event(0, "stop-retiring", { ...tagged, text: "@_t \u505c\u6b62" });
+  stop.event.message.create_time = String(Date.now());
+  await larks[0].emit(stop);
+  await until(() => hosts[0].cancels === 1);
+  const journal = join(root, "apps", apps[0], "pending-stops");
+  assert.equal((await readdir(journal)).length, 1);
+  const raw = wireEvent({ chat_id: "group" }, "im.chat.member.bot.deleted_v1");
+  await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0], event_id: "remove-retiring" } });
+  await coordinator.setEnabled(apps[0], false);
+  hosts[0].gate.resolve();
+  await coordinator.setEnabled(apps[0], true);
+  await larks[0].emit(event(0, "new-private", { type: "p2p", chatId: "private-0" }));
+  await larks[1].emit(event(1, "app-stays-working", { type: "p2p", chatId: "private-1" }));
+  hosts[1].gate.resolve();
+  await until(() => replies(larks[1]).length === 1);
+  await delay(800);
+  const state = await persisted(0);
+  const next = state.jobs.find(job => job.id === "new-private");
+  console.log("stale-stop report", { journalFiles: (await readdir(journal)).length, nextDispatch: next?.dispatch,
+    hostSends: hosts.map(host => host.sends.length), cancels: hosts[0].cancels });
+  assert.equal(next?.dispatch, "sent", "reconciled old group intent must not permanently block private turns");
+  assert.equal((await readdir(journal)).length, 1, "unknown old turn remains in the journal");
+  hosts[0].stopReadFailure = false;
+  await until(async () => (await readdir(journal)).length === 0, 5000);
+  assert.equal(hosts[0].cancels, 1);
+  assert.equal(replies(larks[0]).some(row => row.uuid.startsWith("retiring-turn:")), false);
+  for (let i = 0; i < 2; i++) {
+    await coordinator.setEnabled(apps[0], false);
+    await coordinator.setEnabled(apps[0], true);
+  }
+  await larks[0].emit(event(0, "private-after-restarts", { type: "p2p", chatId: "private-0" }));
+  await until(async () => (await persisted(0)).jobs.find(job => job.id === "private-after-restarts")?.reply?.state === "sent");
+  assert.equal(hosts[0].cancels, 1);
 });

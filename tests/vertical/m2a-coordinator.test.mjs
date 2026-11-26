@@ -45,6 +45,7 @@ async function fixture(t, verify = async () => {}) {
   const host = new Map();
   const coordinator = createBotCoordinator({
     root, home: root,
+    claimApplication: async () => async () => {},
     feishuForApp: async id => feishu.get(id).deps,
     connectRole: async (_home, { clientId }) => {
       const client = { clientId, connected: () => host.get(clientId) === client,
@@ -188,4 +189,14 @@ test("M2a-05 active approvals and unfinished results occupy legacy agents", () =
   };
   assert.deepEqual([...legacyAgents(state)].sort(),
     ["approval", "legacy-unknown", "queued-reply", "turn", "unknown-reply"]);
+});
+
+test("M5a-R1-03 isolated fixture starts while another process holds its fake app lease", async t => {
+  const url = new URL("../../server/bots/coordinator.ts", import.meta.url).href;
+  const source = `import {claimBotLease} from ${JSON.stringify(url)}; const release = await claimBotLease("app:cli_0000000000000002"); console.log("READY"); process.stdin.resume(); await new Promise(resolve => process.stdin.once("end", resolve)); await release();`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], {stdio:["pipe","pipe","pipe"]});
+  t.after(async () => { child.stdin.end(); if (child.exitCode === null) await once(child, "exit"); });
+  const [data] = await once(child.stdout, "data"); assert.match(String(data), /READY/);
+  const { host } = await fixture(t);
+  assert.equal(host.size, 2);
 });
