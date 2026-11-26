@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -224,4 +224,91 @@ test("C1-18 旧服务重复关闭不能释放新实例的管理租约", async t 
   const next = new ManagementService(opts); await next.load(); await f.service.close();
   const competing = new ManagementService(opts); await assert.rejects(competing.load(), /already active/);
   await next.close();
+});
+
+test("C1-返工1-R1 待恢复操作阻止同一应用的其他确认，重载恢复原操作", async t => {
+  const f = await fixture(t);
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const first = await f.service.prepare(ctx, "disable", "cli_0", generation);
+  const second = await f.service.prepare(ctx, "disable", "cli_0", generation);
+  await f.service.bindConfirmation(ctx, first.token, "first-card");
+  await f.service.bindConfirmation(ctx, second.token, "second-card");
+  let fail = true;
+  f.runtime.withQuiesced = async (_id, work) => { if (fail) { fail = false; throw new Error("interrupted"); } return work(); };
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "first-card" }, first.token), /interrupted/);
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "second-card" }, second.token), /needs recovery/);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
+  await f.service.close();
+  const { ManagementService } = await import("../../server/bots/management.ts");
+  const resumed = new ManagementService({ root: f.root, catalog: f.catalog, ownership: f.ownership, runtime: f.runtime });
+  try {
+    await resumed.load(); await resumed.recover();
+    assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+    await assert.rejects(resumed.confirm({ ...ctx, messageId: "second-card" }, second.token), /Stale confirmation/);
+    await resumed.confirm({ ...ctx, messageId: "first-card" }, first.token);
+  } finally { await resumed.close(); }
+});
+
+test("C1-返工1-R2 已完成历史不能占满日志，保留有效确认与可恢复操作", async t => {
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const f = await fixture(t);
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const seed = await f.service.prepare(ctx, "disable", "cli_0", generation);
+  await f.service.bindConfirmation(ctx, seed.token, "seed-card");
+  await f.service.close();
+  const path = join(f.root, "management.v1.json");
+  const journal = JSON.parse(await readFile(path, "utf8"));
+  const base = journal.operations[0];
+  const token = (n: number) => n.toString(16).padStart(48, "0");
+  const keepPending = { ...base, token: token(1), appId: "cli_other1", state: "pending", expires: Date.now() + 600_000 };
+  const keepRunning = { ...base, token: token(2), appId: "cli_other2", state: "running" };
+  const keepCleaned = { ...base, token: token(3), appId: "cli_other3", state: "cleaned" };
+  journal.operations = [keepPending, keepRunning, keepCleaned, ...Array.from({ length: 9997 }, (_, n) => ({ ...base, token: token(n + 4), state: n === 0 ? "pending" : n % 2 === 0 ? "done" : "cancelled", expires: n === 0 ? 1 : Date.now() + 600_000 }))];
+  await writeFile(path, JSON.stringify(journal));
+  const { ManagementService } = await import("../../server/bots/management.ts");
+  const resumed = new ManagementService({ root: f.root, catalog: f.catalog, ownership: f.ownership, runtime: f.runtime });
+  try {
+    await resumed.load();
+    let disable: Awaited<ReturnType<typeof resumed.prepare>> | undefined;
+    let deletion: Awaited<ReturnType<typeof resumed.prepare>> | undefined;
+    await assert.doesNotReject(async () => { disable = await resumed.prepare(ctx, "disable", "cli_0", generation); });
+    await assert.doesNotReject(async () => { deletion = await resumed.prepare(ctx, "delete", "cli_0", generation); });
+    assert.ok(disable && deletion);
+    const after = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(after.operations.length, 10000);
+    assert.ok(!after.operations.some((op: { token: string }) => op.token === token(4)), "expired pending removed first");
+    assert.ok(!after.operations.some((op: { token: string }) => op.token === token(5)), "oldest terminal removed next");
+    await assert.rejects(resumed.confirm({ ...ctx, messageId: "seed-card" }, token(5)), /Unknown confirmation/);
+    for (const kept of [keepPending, keepRunning, keepCleaned, disable, deletion]) assert.ok(after.operations.some((op: { token: string }) => op.token === kept.token));
+    await resumed.bindConfirmation(ctx, disable.token, "new-card");
+  } finally { await resumed.close(); }
+});
+
+test("C1-返工1-R3 混合主人及管家时列表只包含当前归属", async t => {
+  const f = await fixture(t, 7);
+  await f.catalog.update(d => { d.apps.cli_1!.managedBy.openId = "other-owner"; d.apps.cli_3!.managedBy.appId = "cli_other"; });
+  const first = await f.service.list(ctx);
+  assert.deepEqual(first.rows.map(row => row.appId), ["cli_0", "cli_2", "cli_4", "cli_5", "cli_6"]);
+  assert.equal(first.nextToken, undefined);
+});
+
+test("C1-返工1-R4 容量全被有效确认占用时明确拒绝，不丢失操作", async t => {
+  const { readFile, writeFile } = await import("node:fs/promises");
+  const f = await fixture(t);
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  await f.service.prepare(ctx, "disable", "cli_0", generation);
+  await f.service.close();
+  const path = join(f.root, "management.v1.json");
+  const journal = JSON.parse(await readFile(path, "utf8"));
+  const base = journal.operations[0];
+  journal.operations = Array.from({ length: 10000 }, (_, n) => ({ ...base, token: n.toString(16).padStart(48, "0"), expires: Date.now() + 600_000 }));
+  await writeFile(path, JSON.stringify(journal));
+  const { ManagementService } = await import("../../server/bots/management.ts");
+  const resumed = new ManagementService({ root: f.root, catalog: f.catalog, ownership: f.ownership, runtime: f.runtime });
+  try {
+    await resumed.load();
+    await assert.rejects(resumed.prepare(ctx, "disable", "cli_0", generation), /capacity exhausted/);
+    assert.equal(JSON.parse(await readFile(path, "utf8")).operations.length, 10000);
+    await resumed.bindConfirmation(ctx, journal.operations[0].token, "still-valid");
+  } finally { await resumed.close(); }
 });

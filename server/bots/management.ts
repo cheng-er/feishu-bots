@@ -34,7 +34,8 @@ const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), ac
   generation: z.string().regex(/^[a-f0-9]{64}$/), disabledGeneration: z.string().regex(/^[a-f0-9]{64}$/), disabledRevision: z.string().regex(/^[a-f0-9]{48}$/),
   context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(),
   state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict();
-const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(10000) }).strict();
+const journalLimit = 10000;
+const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(journalLimit) }).strict();
 type Journal = z.infer<typeof journalSchema>;
 const active = new WeakMap<BotCatalogStore, object>();
 
@@ -80,6 +81,17 @@ export class ManagementService {
       const inFlight = await this.options.runtime.hasInFlight(appId);
       const token = randomBytes(24).toString("hex");
       const next = structuredClone(this.getJournal());
+      // Retain every recoverable operation and unexpired pending confirmation.
+      // At capacity, remove expired pending entries first, then oldest terminal entries.
+      if (next.operations.length >= journalLimit) {
+        const now = Date.now();
+        next.operations = next.operations.filter(op => op.state !== "pending" || op.expires > now);
+        while (next.operations.length >= journalLimit) {
+          const terminal = next.operations.findIndex(op => op.state === "done" || op.state === "cancelled");
+          if (terminal < 0) throw new Error("Management confirmation capacity exhausted");
+          next.operations.splice(terminal, 1);
+        }
+      }
       const disabledRevision = revision();
       next.operations.push({ token, action, appId, generation, disabledRevision, disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }), context: { ...context, privateChat: true }, expires: Date.now() + 15 * 60_000, inFlight, state: "pending" });
       await this.save(next);
@@ -105,6 +117,7 @@ export class ManagementService {
       if (op.state === "done") return;
       if (op.state === "pending") {
         if (op.expires <= Date.now() || roleGeneration(this.role(context, op.appId)) !== op.generation) throw new Error("Stale confirmation");
+        this.assertIdle(op.appId);
         const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "running"; await this.save(next); op = this.operation(token);
       }
       await this.finishOperation(token);
