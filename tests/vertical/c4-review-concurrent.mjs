@@ -78,11 +78,13 @@ test('C4-返工1-RV-C4-03 concurrent retiring branch stays exclusive until it se
     for(let i=0;i<100&&feishu.get(tId).closed===0;i++) await setTimeout(10);
     failed.reject(new Error('first close failure'));
     const firstResult=await first;
+    const firstAttempts=feishu.get(tId).closed;
     const beforeRetry={root:await blocked(key),failedApp:await blocked('app:'+tId),pendingApp:await blocked('app:'+t2Id)};
     feishu.get(tId).closeResult=undefined;
     const retry=coordinator.dispose();
     await setTimeout(50);
     const whilePending=await blocked(key);
+    assert.equal(feishu.get(tId).closed,firstAttempts,'retry must wait for the other retirement branch to settle');
     pending.resolve();
     await retry;
     const afterRetry={root:await blocked(key),failedApp:await blocked('app:'+tId),pendingApp:await blocked('app:'+t2Id)};

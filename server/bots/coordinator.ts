@@ -50,6 +50,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   let disposed = false;
   let disposal: Promise<void> | undefined;
   let retirement: Promise<void> | undefined;
+  let previousCleanup: Promise<void> | undefined;
 
   async function initialize() {
     await ensureDir(deps.root);
@@ -182,11 +183,22 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (disposal) return disposal;
     const completing = retirement ??= (async () => {
       await preparation?.catch(() => {});
-      await Promise.all([managementService?.close(), legacy.dispose(), ...[...roles.values()].map(async app => {
+      // A failed branch can settle before another branch. Do not run any
+      // cleanup twice until every branch from the preceding attempt settles.
+      await previousCleanup;
+      const branches = [managementService?.close(), legacy.dispose(), ...[...roles.values()].map(async app => {
         await app.connection.stop();
         await app.actions.drain();
         await app.connection.dispose();
-      })]);
+      })];
+      const settlement = Promise.allSettled(branches).then(results => {
+        const failures = results.filter(result => result.status === "rejected").length;
+        if (failures) logDiagnostic("INTERNAL", { operation: "bots.cleanupBranches", failures });
+      });
+      previousCleanup = settlement;
+      await Promise.all(branches);
+      await settlement;
+      if (previousCleanup === settlement) previousCleanup = undefined;
       await Promise.all([catalog.drain(), operations.drain(), legacyStorage?.drain()]);
       await Promise.all([catalog.close(), operations.close(), legacyStorage?.close()]);
       await releaseRoot?.();
