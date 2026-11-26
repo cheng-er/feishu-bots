@@ -35,3 +35,48 @@ test("C1-04 列表仅展示认证主人所属机器人并限制旧页与越权�
   await catalog.update(d => { d.apps.cli_0!.name = "changed"; });
   await assert.rejects(service.list(ctx, first.nextToken));
 });
+
+test("C1-05 有在途停用要求确认，重启保留停用，启用只启动一次", async t => {
+  const f = await fixture(t); let stops = 0, starts = 0;
+  f.runtime.hasInFlight = async () => true;
+  f.runtime.stop = async () => { stops++; }; f.runtime.start = async () => { starts++; };
+  assert.equal(typeof f.service.prepare, "function");
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  const pending = await f.service.prepare(ctx, "disable", "cli_0", generation);
+  assert.equal(pending.inFlight, true); assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
+  await f.service.bindConfirmation(ctx, pending.token, "confirm-card");
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "card" }, pending.token));
+  await assert.rejects(f.service.confirm({ ...ctx, ownerOpenId: "intruder", messageId: "confirm-card" }, pending.token));
+  await f.service.confirm({ ...ctx, messageId: "confirm-card" }, pending.token);
+  await f.service.confirm({ ...ctx, messageId: "confirm-card" }, pending.token);
+  assert.equal(stops, 1); assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+  const reloaded = new BotCatalogStore({ root: f.root }); await reloaded.load();
+  assert.equal(reloaded.get().apps.cli_0!.enabled, false); await reloaded.close();
+  const disabledGeneration = (await f.service.list(ctx)).rows[0]!.generation;
+  await f.service.enable(ctx, "cli_0", disabledGeneration);
+  await f.service.enable(ctx, "cli_0", disabledGeneration);
+  assert.equal(starts, 1); assert.equal(f.catalog.get().apps.cli_0!.enabled, true);
+});
+
+test("C1-06 过期代次和启用校验失败不改变角色或连接", async t => {
+  const f = await fixture(t); let starts = 0;
+  assert.equal(typeof f.service.prepare, "function");
+  const generation = (await f.service.list(ctx)).rows[0]!.generation;
+  await f.catalog.update(d => { d.apps.cli_0!.name = "new"; });
+  await assert.rejects(f.service.prepare(ctx, "disable", "cli_0", generation));
+  await f.catalog.update(d => { d.apps.cli_0!.enabled = false; });
+  f.runtime.validateEnable = async () => { throw new Error("credentials invalid"); };
+  f.runtime.start = async () => { starts++; };
+  await assert.rejects(f.service.enable(ctx, "cli_0", (await f.service.list(ctx)).rows[0]!.generation));
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false); assert.equal(starts, 0);
+});
+
+test("C1-07 启动失败后恢复停用，重试会重新校验并连接", async t => {
+  const f = await fixture(t); await f.catalog.update(d => { d.apps.cli_0!.enabled = false; });
+  const gen = (await f.service.list(ctx)).rows[0]!.generation; let attempts = 0; let stops = 0;
+  f.runtime.start = async () => { if (++attempts === 1) throw new Error("connect failed"); };
+  f.runtime.stop = async () => { stops++; };
+  await assert.rejects(f.service.enable(ctx, "cli_0", gen), /connect failed/);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false); assert.equal(stops, 1);
+  await f.service.enable(ctx, "cli_0", gen); assert.equal(attempts, 2);
+});
