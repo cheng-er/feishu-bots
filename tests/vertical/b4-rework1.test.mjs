@@ -84,13 +84,14 @@ test("B4-RV-01 legacy login survives a setup recovery write failure", async t =>
 
 test("B4-RV-02 revoked menu operator is withheld a form after config returns", async t => {
   const root = await mkdtemp(join(tmpdir(), "b4-review-identity-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new BotOperationsStore({ root }); await store.load();
+  t.after(async () => { await store.close(); await rm(root, { recursive: true, force: true }); });
   const began = Promise.withResolvers();
   const gate = Promise.withResolvers();
   let identity = { appId, openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" };
   let sent = 0;
   const manager = createManagerMenu({
-    appId, locale: "en", identity: () => identity, catalog: async () => catalog,
+    appId, locale: "en", store, identity: () => identity, catalog: async () => catalog,
     config: async () => {
       began.resolve();
       await gate.promise;

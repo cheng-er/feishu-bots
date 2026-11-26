@@ -1800,8 +1800,7 @@ export function createRuntime(deps: Dependencies) {
           const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), setupAbort.signal);
           setupService = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
             identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
-            config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
-              directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
+            config: async () => ({ directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
             send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
             update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
             registerApp,
