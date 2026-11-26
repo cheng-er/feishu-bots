@@ -13,6 +13,10 @@ type Ports = { appId: string; locale: Locale; identity(): Identity; service: Ser
 type Card = { owner: string; verifiedAt: string; chatId: string; kind: 'list' | 'confirmation'; token?: string; listId?: string };
 export function createManagementHandler(ports: Ports) {
   const cards = new Map<string, Card>();
+  const remember = (messageId: string, card: Card) => {
+    while (cards.size >= 1000) cards.delete(cards.keys().next().value!);
+    cards.set(messageId, card);
+  };
   const denied = (): CardActionResponse => ({ toast: { type: 'error', content: ports.locale === 'en' ? 'Action unavailable. Refresh and try again.' : '操作不可用，请刷新后重试。' } });
   const identityValid = (owner: string, verifiedAt?: string) => {
     const identity = ports.identity();
@@ -24,13 +28,13 @@ export function createManagementHandler(ports: Ports) {
   async function menu(event: { eventKey: string; operatorOpenId: string }) {
     if (event.eventKey !== 'list_bots' || !identityValid(event.operatorOpenId)) return;
     const verifiedAt = ports.identity()!.verifiedAt;
-    const delivery = await ports.send(event.operatorOpenId, managementListCard([], { locale: ports.locale }));
+    const delivery = await ports.send(event.operatorOpenId, { schema: '2.0', body: { elements: [{ tag: 'div', text: { tag: 'plain_text', content: ports.locale === 'en' ? 'Loading bots…' : '正在加载机器人…' } }] } });
     if (!delivery.messageId || !delivery.chatId || !identityValid(event.operatorOpenId, verifiedAt)) throw new Error('List delivery unavailable');
     const ctx = context(event.operatorOpenId, delivery.chatId, delivery.messageId);
     const page = await ports.service.list(ctx);
     if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error('Identity changed');
     await ports.update(delivery.messageId, managementListCard(page.rows, { ...page, locale: ports.locale }));
-    cards.set(delivery.messageId, { owner: event.operatorOpenId, verifiedAt, chatId: delivery.chatId, kind: 'list' });
+    remember(delivery.messageId, { owner: event.operatorOpenId, verifiedAt, chatId: delivery.chatId, kind: 'list' });
   }
   async function action(input: CardAction): Promise<CardActionResponse> {
     const card = cards.get(input.messageId);
@@ -60,8 +64,10 @@ export function createManagementHandler(ports: Ports) {
       if (typeof value.appId !== 'string' || typeof value.generation !== 'string') return denied();
       if (value.action === 'enable') {
         await ports.service.enable(ctx, value.appId, value.generation);
-        const page = await ports.service.list(ctx);
-        return { card: { type: 'raw', data: managementListCard(page.rows, { ...page, locale: ports.locale }) }, toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled' : '已启用' } };
+        try {
+          const page = await ports.service.list(ctx);
+          return { card: { type: 'raw', data: managementListCard(page.rows, { ...page, locale: ports.locale }) }, toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled' : '已启用' } };
+        } catch { return { toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled. Reopen the list to refresh.' : '已启用，请重新打开列表刷新。' } }; }
       }
       if (value.action !== 'disable' && value.action !== 'delete') return denied();
       // Resolve the name from an authorized page, never from button data.
@@ -74,7 +80,7 @@ export function createManagementHandler(ports: Ports) {
         inFlightCount: prepared.inFlightCount }));
       if (!identityValid(card.owner, card.verifiedAt) || confirmation.chatId !== card.chatId || !confirmation.messageId) throw new Error('Confirmation delivery unavailable');
       await ports.service.bindConfirmation(ctx, prepared.token, confirmation.messageId);
-      cards.set(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId });
+      remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId });
       return { toast: { type: 'info', content: ports.locale === 'en' ? 'Confirm in the new card' : '请在新卡片中确认' } };
     } catch { return denied(); }
   }

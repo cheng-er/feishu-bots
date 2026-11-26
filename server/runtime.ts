@@ -2318,7 +2318,9 @@ function createRoleQueue(
       const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
         guard: "reply", beforePost: () => allowed(job),
       });
-      if (allowed(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
+      // A send already dispatched before quiescing must retain its receipt; the
+      // management fence waits for this worker before inspecting in-flight work.
+      if (allowed(job) || (paused && !signal.aborted)) await update(core.applyCardResult(job, index, cards.length, result, now()));
       return 0;
     }
     if (job.dispatch === "pending") {

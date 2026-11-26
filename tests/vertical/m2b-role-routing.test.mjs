@@ -247,3 +247,22 @@ test('C4-10 本机停用先取消角色任务，再关闭目标连接', async t 
   assert.equal(coordinator.status(apps[1]).connection, 'ready');
   assert.equal((await persisted(0)).jobs[0].turnEnded, 'canceled');
 });
+
+test('C4-13 停用隔离时回复已发出，保留回执并要求重新确认', async t => {
+  const { coordinator, larks, persisted } = await fixture(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  larks[0].onSend = async () => { entered.resolve(); await release.promise; };
+  await larks[0].emit(event(0, 'receipt-race', { type:'p2p', chatId:'private-t' }));
+  await entered.promise;
+  const management = await coordinator.management();
+  const before = (await management.listLocal()).find(item => item.appId === apps[0]);
+  assert.equal(before.inFlightCount, 1);
+  const disabling = management.disableLocal(apps[0], before.generation, before.inFlightGeneration);
+  await delay(30); release.resolve();
+  await assert.rejects(disabling, /new confirmation/);
+  assert.equal((await persisted(0)).jobs[0].reply.state, 'sent');
+  const fresh = (await management.listLocal()).find(item => item.appId === apps[0]);
+  assert.equal(fresh.inFlightCount, 0);
+  await management.disableLocal(apps[0], fresh.generation, fresh.inFlightGeneration);
+  assert.equal(coordinator.status(apps[0]).connection, 'stopped');
+});
