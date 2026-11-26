@@ -1,4 +1,4 @@
-﻿import { AppIdSchema } from '../../shared/state.ts';
+import { AppIdSchema } from '../../shared/state.ts';
 import type { Credentials } from '../store/secret-store.ts';
 
 /** Validate identity before probing; the caller must recheck duplicates atomically on publication. */
@@ -9,6 +9,7 @@ export async function preflightImport(credentials: Credentials, existingAppIds: 
 }
 
 import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { RoleBotSchema, type BotCatalog } from '../../shared/bots.ts';
 import type { BotCatalogStore } from '../store/bot-catalog.ts';
@@ -19,7 +20,7 @@ import { WriteChain } from '../store/chain.ts';
 
 type Role = BotCatalog['apps'][string];
 type DraftInput = { credentials: Credentials; name: string; description: string; managedBy: Role['managedBy'] };
-const journalSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({ role: RoleBotSchema, phase: z.enum(['saving', 'draft']) }).strict()) }).strict().superRefine((journal, ctx) => {
+const journalSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({ role: RoleBotSchema, phase: z.enum(['saving', 'draft', 'withdrawing', 'withdrawn']) }).strict()) }).strict().superRefine((journal, ctx) => {
   for (const [id, entry] of Object.entries(journal.entries)) {
     if (id !== entry.role.appId || entry.role.origin !== 'import') ctx.addIssue({ code: 'custom', message: 'Invalid import journal identity' });
   }
@@ -74,9 +75,11 @@ export class ImportAppService {
       const { credentials } = input;
       const journal = this.current();
       const previous = journal.entries[credentials.appId];
-      const role = RoleBotSchema.parse({ appId: credentials.appId, name: input.name, description: input.description, managedBy: input.managedBy, origin: 'import', enabled: false, target: null });
+      const role = RoleBotSchema.parse({ appId: credentials.appId, name: input.name, description: input.description, managedBy: input.managedBy, origin: 'import', enabled: false, target: null, managementRevision: previous?.role.managementRevision ?? randomBytes(24).toString('hex') });
+      const published = this.options.catalog.get().apps[credentials.appId];
+      const alreadyPublished = !!previous && JSON.stringify(published) === JSON.stringify(role);
       const legacy = await this.options.legacyAppId();
-      const ids = [...Object.keys(this.options.catalog.get().apps), ...Object.keys(journal.entries).filter(id => id !== credentials.appId), ...(legacy ? [legacy] : [])];
+      const ids = [...Object.keys(this.options.catalog.get().apps).filter(id => !alreadyPublished || id !== credentials.appId), ...Object.keys(journal.entries).filter(id => id !== credentials.appId), ...(legacy ? [legacy] : [])];
       if (previous && (previous.phase !== 'saving' || JSON.stringify(previous.role) !== JSON.stringify(role))) throw new Error('Duplicate application ID');
       await preflightImport(credentials, ids, this.options.probe);
       const secrets = this.options.secretFor(credentials.appId);
@@ -87,13 +90,39 @@ export class ImportAppService {
         await this.save(journal);
       }
       if (!stored) await secrets.write(credentials);
-      await this.options.catalog.update(draft => {
+      if (!alreadyPublished) await this.options.catalog.update(draft => {
         if (Object.keys(draft.apps).some(id => id.toLowerCase() === credentials.appId.toLowerCase())) throw new Error('Duplicate application ID');
         draft.apps[credentials.appId] = role;
       });
       const next = this.current();
       next.entries[credentials.appId].phase = 'draft';
       await this.save(next);
+    });
+  }
+  withdraw(appId: string, runtime: { stopAndConfirm(appId: string): Promise<void> }): Promise<void> {
+    return this.chain.run(async () => {
+      let journal = this.current();
+      const entry = journal.entries[appId];
+      if (!entry) throw new Error('Unknown import');
+      if (entry.phase === 'withdrawn') return;
+      if (entry.phase === 'saving') throw new Error('Import requires reconciliation');
+      const current = this.options.catalog.get().apps[appId];
+      if (current && JSON.stringify(current) !== JSON.stringify(entry.role)) throw new Error('Import changed; reconcile before withdrawal');
+      if (entry.phase !== 'withdrawing') {
+        entry.phase = 'withdrawing';
+        await this.save(journal);
+      }
+      // Reconfirm on every retry, including after a crash or a lost response.
+      await runtime.stopAndConfirm(appId);
+      await this.options.catalog.update(draft => {
+        const role = draft.apps[appId];
+        if (role && JSON.stringify(role) !== JSON.stringify(entry.role)) throw new Error('Import changed; reconcile before withdrawal');
+        delete draft.apps[appId];
+      });
+      await this.options.secretFor(appId).delete();
+      journal = this.current();
+      journal.entries[appId].phase = 'withdrawn';
+      await this.save(journal);
     });
   }
   probeDraft(appId: string): Promise<string> {
@@ -107,4 +136,3 @@ export class ImportAppService {
     });
   }
 }
-

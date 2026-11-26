@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -48,5 +48,49 @@ test('M5d-04 concurrent case aliases publish at most one disabled draft', async 
   const result = await Promise.allSettled([service.createDraft(input), service.createDraft({ ...input, credentials: { appId: 'cli_import', appSecret: 'other' } })]);
   assert.equal(result.filter(x => x.status === 'fulfilled').length, 1);
   assert.equal(Object.keys(catalog.get().apps).length, 1);
+});
+
+
+test('M5d-05 resumes when catalog published but journal update was interrupted', async t => {
+  const { service, catalog, secretFor } = await fixture(t);
+  const update = catalog.update.bind(catalog);
+  let injected = true;
+  catalog.update = async fn => { const result = await update(fn); if (injected) { injected = false; throw new Error('lost result'); } return result; };
+  await assert.rejects(service.createDraft(input), /lost result/);
+  assert.equal(catalog.get().apps.cli_Import.enabled, false);
+  await service.createDraft(input);
+  assert.deepEqual(await secretFor(creds.appId).read(), creds);
+  assert.equal(await service.probeDraft(creds.appId), 'Bot');
+});
+
+test('M5d-06 rejects a pre-existing orphan secret and leaves it untouched', async t => {
+  const { service, secretFor, catalog } = await fixture(t);
+  await secretFor(creds.appId).write({ ...creds, appSecret: 'prior' });
+  await assert.rejects(service.createDraft(input), /reconciliation/);
+  assert.equal((await secretFor(creds.appId).read()).appSecret, 'prior');
+  assert.equal(Object.keys(catalog.get().apps).length, 0);
+});
+
+test('M5d-07 withdrawal stops and confirms before deleting only imported local data', async t => {
+  const { service, catalog, secretFor } = await fixture(t);
+  await service.createDraft(input);
+  const calls = [];
+  assert.equal(typeof service.withdraw, 'function');
+  await service.withdraw(creds.appId, { stopAndConfirm: async id => { calls.push(id); assert.ok(catalog.get().apps[id]); assert.ok(await secretFor(id).read()); } });
+  assert.deepEqual(calls, [creds.appId]);
+  assert.equal(catalog.get().apps[creds.appId], undefined);
+  assert.equal(await secretFor(creds.appId).read(), null);
+  await service.withdraw(creds.appId, { stopAndConfirm: async () => { throw new Error('must not repeat'); } });
+});
+
+test('M5d-08 withdrawal failure retains data and can resume', async t => {
+  const { service, catalog, secretFor } = await fixture(t);
+  await service.createDraft(input);
+  assert.equal(typeof service.withdraw, 'function');
+  await assert.rejects(service.withdraw(creds.appId, { stopAndConfirm: async () => { throw new Error('close unconfirmed'); } }), /close unconfirmed/);
+  assert.ok(catalog.get().apps[creds.appId]);
+  assert.ok(await secretFor(creds.appId).read());
+  await service.withdraw(creds.appId, { stopAndConfirm: async () => {} });
+  assert.equal(catalog.get().apps[creds.appId], undefined);
 });
 
