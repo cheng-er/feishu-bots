@@ -31,7 +31,7 @@ export function mapProfile(input: unknown) {
 }
 
 import { randomUUID } from "node:crypto";
-import { BotDirsConfigSchema } from "../../shared/provision.ts";
+import { AUTO_DIRECTORY_KEY, BotDirsConfigSchema } from "../../shared/provision.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operations.ts";
 import type { AgentOwnership } from "../store/bot-catalog.ts";
 import { createAutoDirectory, planAutoDirectory, validatePresetDirectory } from "../store/provision-directory.ts";
@@ -72,15 +72,37 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
       !["verifying_owner", "creating_agent", "needs_reconciliation"].includes(op.phase) ||
       (op.phase === "needs_reconciliation" && !op.plannedAgentId) ||
       (op.agentOwnerOpenId && op.agentOwnerOpenId !== verified.ownerOpenId)) throw new Error("Invalid verified operation");
-  if (op.profileId !== profile.id || op.profileFingerprint !== profileFingerprint(profile.config)) throw new Error("Profile changed");
-  const config = mapProfile(profile.config);
-  const dirs = BotDirsConfigSchema.parse(input.directories);
-  if (!op.directoryFingerprint || op.directoryFingerprint !== directoryFingerprint(dirs)) throw new Error("Directory configuration changed");
-  const preset = dirs.directories.find(entry => entry.path === op.cwd);
-  if (preset) await validatePresetDirectory(op.cwd);
-  else if (dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
-    await createAutoDirectory(dirs.autoCreateRoot, op.cwd, op.id, !!op.plannedAgentId);
-  } else throw new Error("Directory configuration changed");
+  const read = async (agentId: string) => { try { return await host.read(agentId); } catch { return { kind: "unknown" as const }; } };
+  // A reserved ID may already exist, even when local configuration is no longer usable.
+  let result = op.plannedAgentId ? await read(op.plannedAgentId) : undefined;
+  const { directoryKey } = op;
+  let config: AgentConfig;
+  try {
+    if (!directoryKey) throw new Error("Ambiguous legacy directory: missing directory key");
+    if (op.plannedAgentId && (!op.agentIdempotencyKey || op.agentOwnerOpenId !== verified.ownerOpenId)) throw new Error("Incomplete reservation");
+    if (op.profileId !== profile.id || op.profileFingerprint !== profileFingerprint(profile.config)) throw new Error("Profile changed");
+    config = mapProfile(profile.config);
+    const dirs = BotDirsConfigSchema.parse(input.directories);
+    if (!op.directoryFingerprint || op.directoryFingerprint !== directoryFingerprint(dirs)) throw new Error("Directory configuration changed");
+    const preset = directoryKey === AUTO_DIRECTORY_KEY ? undefined : dirs.directories.find(entry => entry.key === directoryKey);
+    if (preset) {
+      const configured = await validatePresetDirectory(preset.path);
+      const selected = await validatePresetDirectory(op.cwd);
+      if (configured !== selected) throw new Error("Directory configuration changed");
+    } else if (directoryKey === AUTO_DIRECTORY_KEY && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
+      await createAutoDirectory(dirs.autoCreateRoot, op.cwd, op.id, !!op.plannedAgentId);
+    } else throw new Error("Directory configuration changed");
+  } catch (error) {
+    if (op.plannedAgentId || !directoryKey) await ownership.updateOperations(draft => {
+      const current = draft.operations[op.id];
+      if (!current || current.phase !== op.phase || current.plannedAgentId !== op.plannedAgentId || current.appId !== verified.appId ||
+          current.agentOwnerOpenId !== op.agentOwnerOpenId || current.agentIdempotencyKey !== op.agentIdempotencyKey ||
+          current.directoryKey !== directoryKey) throw new Error("Reservation changed");
+      current.phase = "needs_reconciliation";
+      current.errorCode = directoryKey ? "AGENT_LOCAL_INVALID" : "AGENT_DIRECTORY_KEY_MISSING";
+    });
+    throw error;
+  }
   let fresh = false;
   if (!op.plannedAgentId) {
     const agentId = (input.newId ?? randomUUID)();
@@ -94,12 +116,11 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
     fresh = true; op = operations.get().operations[op.id];
   }
   if (!op.plannedAgentId || !op.agentIdempotencyKey || op.agentOwnerOpenId !== verified.ownerOpenId) throw new Error("Incomplete reservation");
-  const read = async () => { try { return await host.read(op.plannedAgentId!); } catch { return { kind: "unknown" as const }; } };
-  let result = await read();
+  if (!result) result = await read(op.plannedAgentId);
   if (result.kind === "absent" && fresh) {
     try { await host.create({ agentId: op.plannedAgentId, idempotencyKey: op.agentIdempotencyKey, cwd: op.cwd, title: op.name,
       background: true, config, operationId: op.id, appId: verified.appId, ownerOpenId: verified.ownerOpenId }); } catch { /* Readback determines the result. */ }
-    result = await read();
+    result = await read(op.plannedAgentId);
   }
   if (result.kind === "found" && matches(result.agent, op, verified, config)) {
     await ownership.updateOperations(draft => {

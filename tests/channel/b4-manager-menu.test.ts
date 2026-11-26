@@ -56,6 +56,7 @@ test("B4-05 accepted operation records private chat for authenticated replay", a
     const action = { operatorOpenId: "owner", chatId: "private", messageId: "msg", value: { action: "new_bot_submit", formId }, formValue: { role: "Bot", profile: "p", cwd: "work" } };
     assert.equal((await menu.action(action)).toast.type, "info");
     assert.equal(store.get().operations.id.formChatId, "private");
+    assert.equal(store.get().operations.id.directoryKey, "work");
     const restarted = api.createManagerMenu(ports);
     assert.equal((await restarted.action(action)).toast.type, "info");
     assert.equal((await restarted.action({ ...action, chatId: "group" })).toast.type, "error");
