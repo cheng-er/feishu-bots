@@ -38,4 +38,3 @@ test("M3d-02 auto paths are deterministic, isolated, recoverable and reject conf
     await assert.rejects(api.createAutoDirectory(root, conflict, "operation-3"));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-
