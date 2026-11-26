@@ -90,7 +90,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
         receiptsSupported: async () => true,
         stopSnapshot: async () => ({ archived: false, busy: !host.cancelled, activeTurnId: host.cancelled ? null : 'turn' }),
         turnOf: async (_agent, _cursor, key) => host.sends.some(send => send.key === key) ? 'turn' : null,
-        cancelAgent: async () => { host.cancelled = true; },
+        cancelAgent: async () => { host.cancelStarted?.resolve(); if (host.cancelGate) await host.cancelGate.promise; host.cancelled = true; },
         snapshot: async () => ({ archived: false, busy: false }),
         tail: async () => ({ epoch: "epoch", seq: host.sends.length }),
         submitted: async (_agent, _cursor, key) => {
@@ -265,4 +265,20 @@ test('C4-13 停用隔离时回复已发出，保留回执并要求重新确认',
   assert.equal(fresh.inFlightCount, 0);
   await management.disableLocal(apps[0], fresh.generation, fresh.inFlightGeneration);
   assert.equal(coordinator.status(apps[0]).connection, 'stopped');
+});
+
+test('C4-15 停用隔离期新消息不被静默确认或入队', async t => {
+  const {coordinator,larks,hosts,persisted} = await fixture(t,{hold:true});
+  hosts[0].cancelStarted=Promise.withResolvers(); hosts[0].cancelGate=Promise.withResolvers();
+  t.after(()=>hosts[0].cancelGate.resolve());
+  await larks[0].emit(event(0,'first',{type:'p2p',chatId:'private-t'}));
+  await until(()=>hosts[0].sends.length===1);
+  const management=await coordinator.management(); const row=(await management.listLocal()).find(item=>item.appId===apps[0]);
+  const stopping=management.disableLocal(apps[0],row.generation,row.inFlightGeneration);
+  await hosts[0].cancelStarted.promise;
+  let settled=false; const delivery=larks[0].emit(event(0,'during',{type:'p2p',chatId:'private-t'})).then(result=>{settled=true;return result;});
+  await delay(50); assert.equal(settled,false); assert.equal((await persisted(0)).jobs.some(job=>job.id==='during'),false);
+  hosts[0].cancelGate.resolve(); await stopping;
+  assert.equal((await delivery).acked,false);
+  assert.equal((await persisted(0)).jobs.some(job=>job.id==='during'),false);
 });

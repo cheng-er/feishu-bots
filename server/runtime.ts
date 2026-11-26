@@ -2279,7 +2279,22 @@ function createRoleQueue(
 ) {
   let worker: Promise<void> | undefined;
   let paused = false;
+  let resumeWait: Promise<void> | undefined;
+  let releaseWait: (() => void) | undefined;
   let workerAbort: AbortController | undefined;
+  async function waitForAdmission() {
+    while (paused) {
+      signal.throwIfAborted();
+      const gate = resumeWait!;
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(new UserFacingError("STOPPED"));
+        signal.addEventListener("abort", abort, { once: true });
+        gate.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+        if (signal.aborted) abort();
+      });
+    }
+    signal.throwIfAborted();
+  }
   const now = () => new Date().toISOString();
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
@@ -2395,9 +2410,14 @@ function createRoleQueue(
   async function receive(message: NormalizedMessage) {
     const text = roleText(message, target.ownerOpenId, source.botOpenId());
     // Role commands are handled by the M5a per-session capability layer.
-    if (paused || text === null || isStopCommand(text) || isGroupStatusCommand(text)) return;
-    await store.update(draft => {
-      if (signal.aborted || paused || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
+    if (text === null || isStopCommand(text) || isGroupStatusCommand(text)) return;
+    let retry: boolean;
+    do {
+      await waitForAdmission();
+      retry = false;
+      await store.update(draft => {
+      if (paused) { retry = true; return; }
+      if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
       if (message.chatType === "group") {
         const sessions = draft.roleSessions ??= [];
@@ -2418,27 +2438,34 @@ function createRoleQueue(
         ...core.createJob({ ...message, text }, target.agentId, now()),
         appId, ownerOpenId: target.ownerOpenId, boundAt, requestKey: "fb-role:" + hash([appId, message.messageId]),
       });
-    });
+      });
+    } while (retry);
     kick();
   }
 
   async function membership(event: MembershipEvent) {
     const key = "membership:" + hash([event.eventId]);
-    await store.update(draft => {
-      if (signal.aborted || paused || core.isSeen(draft.seen, key)) return;
+    let retry: boolean;
+    do {
+      await waitForAdmission();
+      retry = false;
+      await store.update(draft => {
+      if (paused) { retry = true; return; }
+      if (signal.aborted || core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
       const sessions = draft.roleSessions ??= [];
       const session = sessions.find(entry => entry.chatId === event.chatId);
       const next = { chatId: event.chatId, generation: randomUUID(), active: event.kind === "bot_added" };
       if (session) Object.assign(session, next);
       else sessions.push(next);
-    });
+      });
+    } while (retry);
     kick();
   }
 
   return { receive, membership, kick, drain: () => worker,
-    async pause() { paused = true; workerAbort?.abort(); await worker; await store.drain(); },
-    resume() { paused = false; kick(); },
+    async pause() { if (!paused) { paused = true; resumeWait = new Promise<void>(resolve => { releaseWait = resolve; }); } workerAbort?.abort(); await worker; await store.drain(); },
+    resume() { paused = false; releaseWait?.(); releaseWait = undefined; resumeWait = undefined; kick(); },
   };
 }
 
