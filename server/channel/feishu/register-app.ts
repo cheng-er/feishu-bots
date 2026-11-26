@@ -47,11 +47,20 @@ export class ProvisionRegistration {
       current.errorCode = "REGISTRATION_PENDING";
     });
     let result: RegisterResult;
+    let linkFailed = false;
+    const links: Promise<void>[] = [];
+    const onQRCodeReady = (info: { url: string; expireIn: number }) => {
+      const task = this.linkReady(id, info).catch(() => { linkFailed = true; });
+      links.push(task);
+      return task;
+    };
     try {
       result = await this.ports.registerApp({ source: "feishu-bots", createOnly: true,
-        appPreset: { name: op.name, desc: op.description }, onQRCodeReady: info => this.linkReady(id, info) });
+        appPreset: { name: op.name, desc: op.description }, onQRCodeReady });
     } catch {
       await this.change(id, current => { current.phase = "needs_reconciliation"; if (current.errorCode === "REGISTRATION_PENDING") current.errorCode = "REGISTRATION_UNKNOWN"; });
+      await Promise.all(links);
+      if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
       return this.get(id);
     }
     const appId = AppIdSchema.parse(result.client_id);
@@ -75,17 +84,20 @@ export class ProvisionRegistration {
       await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; });
       return this.get(id);
     }
-    const saved = await this.change(id, current => {
+    await this.change(id, current => {
       if (current.confirmationClosedReason) {
         current.phase = "needs_reconciliation";
-      } else { current.phase = "verifying_owner"; delete current.errorCode; }
+      } else { current.phase = "verifying_owner"; if (current.errorCode !== "CONFIRMATION_DELIVERY_UNKNOWN") delete current.errorCode; }
     });
-    if (saved.phase === "verifying_owner" && saved.confirmationMessageId) {
-      try { await this.ports.cards.update(saved.confirmationMessageId, setupResultCard({locale:this.ports.locale,state:"created"})); }
+    await Promise.all(links);
+    if (linkFailed) throw new Error("Confirmation processing failed; check operation state");
+    const latest = this.get(id);
+    if (latest.phase === "verifying_owner" && latest.confirmationMessageId) {
+      try { await this.ports.cards.update(latest.confirmationMessageId, setupResultCard({locale:this.ports.locale,state:"created"})); }
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
-    if (saved.confirmationClosedReason && saved.confirmationMessageId) {
-      try { await this.ports.cards.update(saved.confirmationMessageId, withdrawnCard(this.ports.locale)); }
+    if (latest.confirmationClosedReason && latest.confirmationMessageId) {
+      try { await this.ports.cards.update(latest.confirmationMessageId, withdrawnCard(this.ports.locale)); }
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
     return this.get(id);
@@ -100,11 +112,16 @@ export class ProvisionRegistration {
     let messageId: string;
     try { messageId = await this.ports.cards.send(op.managerOwnerOpenId, card); }
     catch {
-      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CONFIRMATION_DELIVERY_UNKNOWN"; });
+      await this.change(id, current => {
+        if (current.phase === "awaiting_confirmation") current.phase = "needs_reconciliation";
+        current.errorCode = "CONFIRMATION_DELIVERY_UNKNOWN";
+      });
       return;
     }
     const after = await this.change(id, current => { current.confirmationMessageId = messageId; });
-    if (after.phase !== "awaiting_confirmation") await this.ports.cards.update(messageId, withdrawnCard(this.ports.locale));
+    if (after.phase !== "awaiting_confirmation" && after.phase !== "saving_credentials" && after.phase !== "verifying_owner") {
+      await this.ports.cards.update(messageId, withdrawnCard(this.ports.locale));
+    }
   }
   // Invoke only after the old runtime has stopped; never restart a pending SDK call.
   async recover(id: string): Promise<BotSetupOperation> {

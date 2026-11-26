@@ -147,3 +147,19 @@ test("B2-09 recovery after late success with uncertain secret write keeps reconc
     const recovered=await restart.recover("op1");assert.equal(recovered.phase,"needs_reconciliation");assert.equal(recovered.confirmationClosedReason,"cancelled");
   } finally {await f.close();}
 });
+
+test("B2-10 SDK need not await link callback: credentials persist while card delivery is pending", async () => {
+  const f=await fixture();
+  try {
+    let release:any, persisted:any; const stored=new Promise<void>(r=>persisted=r);
+    const cards={...f.cards,send:async(owner:string,card:unknown)=>{await new Promise(r=>release=r);return f.cards.send(owner,card);}};
+    const secrets=(id:string)=>({read:()=>f.secrets(id).read(),write:async(v:any)=>{await f.secrets(id).write(v);persisted();}});
+    const svc=new api.ProvisionRegistration({store:f.store,secrets,cards,locale:"en",registerApp:async(o:any)=>{o.onQRCodeReady({url:"https://example.test/private",expireIn:120}); return {client_id:"cli_new",client_secret:secret};}});
+    const running=svc.start("op1");
+    await Promise.race([stored,new Promise((_,reject)=>setTimeout(()=>reject(new Error("credentials delayed by card delivery")),2000))]);
+    assert.equal((await f.secrets("cli_new").read())?.appSecret,secret);
+    release(); await running;
+    assert.equal(f.store.get().operations.op1.phase,"verifying_owner");
+    assert.equal(f.updated.at(-1).id,"confirm1"); assert.match(JSON.stringify(f.updated.at(-1).card),/Created/);
+  } finally {await f.close();}
+});
