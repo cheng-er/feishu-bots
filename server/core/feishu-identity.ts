@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FeishuIdentityChallenge, PluginState } from "../../shared/state.ts";
 import type { NormalizedMessage } from "./types.ts";
 
@@ -69,4 +70,32 @@ export function recordVerifiedIdentity(state: PluginState, appId: string, openId
 export function syncIdentityApp(state: PluginState, appId: string | null): PluginState {
   if (state.f6AppId === appId) return state;
   return { ...state, f6AppId: appId, verifiedFeishuIdentity: null, feishuIdentityChallenge: null };
+}
+
+// Provisioning challenges are scoped to the durable operation and its authenticated manager.
+type ProvisionIdentityOperation = {
+  id: string; appId?: string; phase: string; managerAppId: string; managerOwnerOpenId: string;
+  managerVerifiedAt?: string; creatorOpenId?: string;
+};
+type ManagerIdentity = { appId: string; openId: string; verifiedAt: string } | null;
+function provisionAuthorized(op: ProvisionIdentityOperation, manager: ManagerIdentity): boolean {
+  return op.phase === "verifying_owner" && !!op.appId && !!op.managerVerifiedAt &&
+    manager?.appId === op.managerAppId && manager.openId === op.managerOwnerOpenId && manager.verifiedAt === op.managerVerifiedAt;
+}
+function provisionHash(op: ProvisionIdentityOperation, suffix: string): string {
+  return createHash("sha256").update(JSON.stringify(["provision-identity-v1", op.id, op.appId,
+    op.managerAppId, op.managerOwnerOpenId, op.managerVerifiedAt, op.creatorOpenId ?? null, suffix.toLowerCase()])).digest("hex");
+}
+export function issueProvisionIdentity(state: PluginState, op: ProvisionIdentityOperation, manager: ManagerIdentity,
+  suffix: string, now: string): PluginState {
+  if (!provisionAuthorized(op, manager) || !op.appId || !/^[0-9a-f]{24}$/i.test(suffix)) throw new Error("Provision identity source unavailable");
+  const next = syncIdentityApp(state, op.appId);
+  if (next.verifiedFeishuIdentity) throw new Error("Application identity already verified");
+  return issueIdentityChallenge(next, op.appId, { id: op.id, codeHash: provisionHash(op, suffix) }, now);
+}
+export function attemptProvisionIdentity(state: PluginState, op: ProvisionIdentityOperation, manager: ManagerIdentity,
+  appId: string, message: Pick<NormalizedMessage, "text" | "chatType" | "senderType" | "senderOpenId">, now: string): PluginState {
+  if (!provisionAuthorized(op, manager) || op.appId !== appId || state.feishuIdentityChallenge?.id !== op.id ||
+      !message.senderOpenId || (op.creatorOpenId && op.creatorOpenId !== message.senderOpenId)) return state;
+  return attemptIdentityChallenge(state, appId, message, now, (_app, suffix) => provisionHash(op, suffix)).state;
 }
