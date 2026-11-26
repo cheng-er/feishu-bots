@@ -37,13 +37,15 @@ export async function planAutoDirectory(root: string, role: string, operationId:
 }
 // The dedicated root must be writable only by this service. Unmarked directories
 // are never adopted: interruption between mkdir and marker requires reconciliation.
-export async function createAutoDirectory(root: string, path: string, operationId: string): Promise<string> {
+export async function createAutoDirectory(root: string, path: string, operationId: string, existingOnly = false): Promise<string> {
   const base = await existingDirectory(root);
   canonicalSyntax(path);
   if (!same(dirname(path), base) || !basename(path).endsWith(`-${suffix(operationId)}`) || basename(path).includes(sep)) throw new Error("Path is outside reserved root");
   let created = false;
-  try { await mkdir(path, { mode: 0o700 }); created = true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  if (!existingOnly) {
+    try { await mkdir(path, { mode: 0o700 }); created = true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  }
   await existingDirectory(path);
   const file = join(path, marker);
   if (created) {

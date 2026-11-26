@@ -49,3 +49,31 @@ test("M3d-07 mismatched identity, changed configuration, and occupied IDs cannot
     await assert.rejects(api.provisionAgent({...f.args,host:h})); assert.equal(h.calls,0);
   } finally {await f.cleanup();}
 });
+
+test("M3d-09 recovery never recreates a removed automatic working directory", async () => {
+  const f=await fixture(); const h=host();
+  try {
+    const path=await (await import("../../server/store/provision-directory.ts")).planAutoDirectory(f.root,"Bot","op1");
+    const dirs={version:1,directories:[],autoCreateRoot:f.root};
+    await f.operations.update(d=>{d.operations.op1.cwd=path;});
+    const args={...f.args,directories:dirs,host:h};
+    assert.equal((await api.provisionAgent(args)).kind,"ready");
+    await rm(path,{recursive:true});
+    await assert.rejects(api.provisionAgent(args));
+    await assert.rejects((await import("node:fs/promises")).stat(path));
+    assert.equal(h.calls,1);
+  } finally {await f.cleanup();}
+});
+
+test("M3d-10 unknown lookup and mismatching readback stop, concurrent calls cannot create twice", async () => {
+  const f=await fixture(); let calls=0; let release!:()=>void; let started!:()=>void;
+  const waiting=new Promise<void>(resolve=>{started=resolve;}); const gate=new Promise<void>(resolve=>{release=resolve;});
+  const h={ async read(){ started(); await gate; return {kind:"unknown" as const}; }, async create(){calls++;} };
+  try {
+    const first=api.provisionAgent({...f.args,host:h}); await waiting;
+    await assert.rejects(api.provisionAgent({...f.args,host:h}),/already running/);
+    release(); assert.equal((await first).kind,"needs_reconciliation"); assert.equal(calls,0);
+    const bad={async read(){return {kind:"found" as const,agent:{id:"agent-1",cwd:f.cwd,config:api.mapProfile(profile),background:false,archived:false,operationId:"op1",appId:"cli_app",ownerOpenId:"owner"}};},async create(){calls++;}};
+    assert.equal((await api.provisionAgent({...f.args,host:bad})).kind,"needs_reconciliation"); assert.equal(calls,0);
+  } finally {release();await f.cleanup();}
+});
