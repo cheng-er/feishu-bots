@@ -238,12 +238,12 @@ export function createF6Controller(deps: F6ControllerDeps) {
     );
   }
 
-  async function onCredentialsChanged(root: string, rawAppId: string | null): Promise<void> {
+  async function onCredentialsChanged(root: string, rawAppId: string | null, store?: StateStore): Promise<void> {
     const targetAppId = normalizeF6AppId(rawAppId);
     currentAppId = targetAppId;
     liveSession = null;
     pendingResume = null;
-    await syncAppSwitchOnDisk(root, targetAppId, deps.clock.now());
+    await syncAppSwitchOnDisk(root, targetAppId, deps.clock.now(), store);
   }
 
   function stop(): Promise<unknown> {

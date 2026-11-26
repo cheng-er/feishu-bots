@@ -87,8 +87,8 @@ export function applyStartupRecoveryState(
 }
 
 /** Synchronizes persisted F6 state on disk when credentials change while runtime is stopped. */
-export async function syncAppSwitchOnDisk(root: string, targetAppId: string | null, now: string): Promise<void> {
-  const store = new StateStore({ root });
+export async function syncAppSwitchOnDisk(root: string, targetAppId: string | null, now: string, ownedStore?: StateStore): Promise<void> {
+  const store = ownedStore ?? new StateStore({ root });
   try {
     await store.load();
     const preview = applyAppSwitchState(store.get(), targetAppId, now);
@@ -101,7 +101,7 @@ export async function syncAppSwitchOnDisk(root: string, targetAppId: string | nu
     if (error instanceof UserFacingError && error.code === "STORE_CORRUPT") return;
     throw error;
   } finally {
-    await store.close();
+    if (!ownedStore) await store.close();
   }
 }
 

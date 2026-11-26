@@ -60,6 +60,12 @@ export class SecretStore {
       this.fence.assertOpen();
     });
   }
+  delete(): Promise<boolean> {
+    return this.chain.run(() => {
+      this.fence.assertOpen();
+      return deleteAppSecret(this.root);
+    });
+  }
   close(): Promise<void> { return this.fence.close(); }
   drain(): Promise<void> { return this.chain.drain(); }
 }

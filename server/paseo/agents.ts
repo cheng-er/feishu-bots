@@ -119,7 +119,7 @@ export interface AgentPort {
     requestKey: string,
     signal?: AbortSignal,
     attachments?: readonly UploadedFileRef[],
-    behavior?: "interrupt",
+    behavior?: "interrupt" | "queue",
   ): Promise<"accepted" | "duplicate" | "uncertain">;
   observeTurn?(agentId: string, after: Cursor, requestKey: string, alreadySent: boolean,
     onEnd: (outcome: TurnEnd) => void, signal: AbortSignal, onLost: () => void): Promise<TurnObservation | undefined>;
@@ -473,7 +473,7 @@ export function createAgentPort(conn: {
       try {
         await within(ref(id).send(text, {
           messageId: requestKey,
-          activeTurnBehavior: behavior ?? "steer",
+          ...(behavior === "queue" ? {} : { activeTurnBehavior: behavior ?? "steer" }),
           ...(attachments && attachments.length > 0
             ? { attachments: attachments.map(file => ({ type: "uploaded_file" as const, ...file })) }
             : {}),

@@ -34,6 +34,14 @@ export function validateAppId(appId: string) {
 }
 
 type Handler = (raw: unknown) => Promise<void>;
+type ConnectSession = {
+  register(dispatcher: DispatcherLike, current: () => boolean): void;
+  onConnection?: (state: ConnectionState) => void;
+  socket?: WSClientLike;
+  retries: number;
+  timer?: NodeJS.Timeout;
+  closing?: Promise<void>;
+};
 interface DispatcherLike {
   register(handlers: {
     "im.message.receive_v1": Handler;
@@ -611,12 +619,15 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   #groupClient?: ClientLike;
   #f7Client?: ClientLike;
   #mediaClient?: ClientLike;
-  #session?: { dispatcher: DispatcherLike; onConnection?: (state: ConnectionState) => void; socket?: WSClientLike; retries: number; timer?: NodeJS.Timeout };
+  #session?: ConnectSession;
+  #stopping?: Promise<void>;
+  readonly #awaitClose: boolean;
   #name: string | null = null;
   #requests = new AbortController();
   #openId: string | null = null;
 
-  constructor(cred: Credentials, deps: FeishuDeps) {
+  constructor(cred: Credentials, deps: FeishuDeps, awaitClose = false) {
+    this.#awaitClose = awaitClose;
     this.#cred = cred;
     this.#deps = deps;
     this.#client = deps.createClient(cred, this.#requests.signal);
@@ -671,15 +682,46 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     onMembership?: (event: MembershipEvent) => Promise<void>,
     onConnection?: (state: ConnectionState) => void,
     onCardAction?: (action: CardAction) => Promise<CardActionResponse>,
+    expectedAppId?: string,
   ): Promise<void> {
     validateAppId(this.#cred.appId);
-    if (this.#session) throw new UserFacingError("INTERNAL");
+    if (this.#session || this.#stopping) throw new UserFacingError("INTERNAL");
     if (this.#requests.signal.aborted) {
       this.#requests = new AbortController();
       this.#client = this.#deps.createClient(this.#cred, this.#requests.signal);
     }
     this.#name = null;
-    const session = { dispatcher: this.#deps.createDispatcher(), onConnection, retries: 0 };
+    const session: ConnectSession = {
+      onConnection, retries: 0,
+      register: (dispatcher, current) => {
+        const matchesApp = (raw: unknown) => {
+          if (expectedAppId === undefined) return true;
+          const envelope = fields(raw);
+          return [envelope.app_id, fields(envelope.header).app_id].every(id => id === undefined || id === expectedAppId);
+        };
+        const handleMembership: Handler = async raw => {
+          if (!current()) throw new Error("Feishu channel stopped");
+          if (!onMembership || !matchesApp(raw)) return;
+          const event = normalizeMembership(raw);
+          if (event) await onMembership(event);
+        };
+        const handlers: Parameters<DispatcherLike["register"]>[0] = {
+          "im.message.receive_v1": async raw => {
+            if (!current()) throw new Error("Feishu channel stopped");
+            if (!matchesApp(raw)) return;
+            const message = normalizeEvent(raw, this.#openId);
+            if (message) await onMessage(message);
+          },
+          "im.chat.member.bot.added_v1": handleMembership,
+          "im.chat.member.bot.deleted_v1": handleMembership,
+        };
+        if (onCardAction) {
+          const handleCard = cardActionHandler(action => current() ? onCardAction(action) : Promise.resolve({}));
+          handlers["card.action.trigger"] = raw => matchesApp(raw) ? handleCard(raw) : Promise.resolve({});
+        }
+        dispatcher.register(handlers);
+      },
+    };
     this.#session = session;
     try {
       let id: unknown;
@@ -695,27 +737,6 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       if (this.#session !== session) return;
       this.#openId = typeof id === "string" && id ? id : null;
       if (!this.#openId) logDiagnostic("FEISHU_UNAVAILABLE");
-      const handleMembership: Handler = async raw => {
-        if (this.#session !== session) throw new Error("Feishu channel stopped");
-        const event = normalizeMembership(raw);
-        if (event) await onMembership?.(event);
-      };
-      const handlers: Parameters<DispatcherLike["register"]>[0] = {
-        "im.message.receive_v1": async raw => {
-          if (this.#session !== session) throw new Error("Feishu channel stopped");
-          const message = normalizeEvent(raw, this.#openId);
-          if (message) await onMessage(message);
-        },
-        "im.chat.member.bot.added_v1": handleMembership,
-        "im.chat.member.bot.deleted_v1": handleMembership,
-      };
-      if (onCardAction) {
-        handlers["card.action.trigger"] = cardActionHandler(async action => {
-          if (this.#session !== session) return {};
-          return onCardAction(action);
-        });
-      }
-      session.dispatcher.register(handlers);
       await this.#connect();
     } catch (error) {
       if (this.#session === session) await this.stop();
@@ -727,7 +748,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     const session = this.#session;
     if (!session) return;
     let terminal = false;
-    const current = () => this.#session === session && session.socket === socket && !terminal;
+    const current = () => this.#session === session && session.socket === socket && !terminal && !this.#requests.signal.aborted;
     const ready = () => {
       if (!current()) return;
       session.retries = 0;
@@ -747,19 +768,21 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     });
     session.socket = socket;
     session.onConnection?.("connecting");
-    await socket.start({ eventDispatcher: session.dispatcher });
+    const dispatcher = this.#deps.createDispatcher();
+    session.register(dispatcher, current);
+    await socket.start({ eventDispatcher: dispatcher });
   }
 
   #retry() {
     const session = this.#session;
-    if (!session || session.timer) return;
+    if (!session || session.timer || this.#requests.signal.aborted) return;
     logDiagnostic("FEISHU_UNAVAILABLE");
     const delays = this.#deps.reconnectDelaysMs ?? [1000, 3000, 10000, 30000];
     if (!delays.length) return;
     const delay = delays[Math.min(session.retries++, delays.length - 1)];
     session.timer = setTimeout(async () => {
       try {
-        if (session.socket) await closeSocket(session.socket);
+        await this.#closeSessionSocket(session);
         if (this.#session !== session) return;
         session.timer = undefined;
         await this.#connect();
@@ -773,7 +796,16 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     session.timer.unref();
   }
 
+  #closeSessionSocket(session: ConnectSession): Promise<void> {
+    const socket = session.socket;
+    if (!socket) return Promise.resolve();
+    return session.closing ??= Promise.resolve().then(() =>
+      this.#awaitClose ? socket.close({ force: true }) : closeSocket(socket),
+    ).then(() => { session.socket = undefined; }).finally(() => { session.closing = undefined; });
+  }
+
   async stop(): Promise<void> {
+    if (this.#stopping) return this.#stopping;
     const session = this.#session;
     this.#requests.abort();
     this.#chatClient = undefined;
@@ -782,10 +814,19 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     this.#groupClient = undefined;
     this.#f7Client = undefined;
     this.#mediaClient = undefined;
-    this.#session = undefined;
     this.#openId = null;
-    clearTimeout(session?.timer);
-    if (session?.socket) await closeSocket(session.socket);
+    if (!session) return;
+    clearTimeout(session.timer);
+    const onConnection = session.onConnection;
+    session.onConnection = undefined;
+    // Remove delivery authority immediately. Keep the socket to retry a failed close.
+    this.#session = undefined;
+    this.#stopping = this.#closeSessionSocket(session).catch(error => {
+      this.#session = session;
+      session.onConnection = onConnection;
+      throw error;
+    }).finally(() => { this.#stopping = undefined; });
+    return this.#stopping;
   }
 
   async sendCard(chatId: string, card: object, uuid: string,

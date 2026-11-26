@@ -43,6 +43,7 @@ test("M1-R8 suspended rename: transient unlink error must not permanently retain
   try {
     await entered.promise;
     await assert.rejects(first.close(), {code:"EBUSY"});
+    assert.throws(() => assembleStorage(root, "cli_role"), /Storage root already active/);
     retry = await first.close().then(() => "ok", error => error.code);
   } finally {
     release.resolve();

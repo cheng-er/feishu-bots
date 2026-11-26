@@ -60,7 +60,7 @@ const mention = z.object({
   key: z.string().min(1),
   name: z.string().nullish(),
   id: z.object({ open_id: z.string().nullish() }).nullish(),
-  mentioned_type: z.unknown(),
+  mentioned_type: z.unknown().optional(),
 });
 
 function normalizeMention(raw: unknown): Mention[] {

@@ -16,7 +16,7 @@ function localTarget(listen: string) {
   return "tcp://" + host + ":" + tcp[2];
 }
 
-export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs?: number; signal?: AbortSignal }) {
+export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs?: number; signal?: AbortSignal; clientId?: string }) {
   let client: ReturnType<typeof createHostClient> | undefined;
   try {
     const lock = async () => JSON.parse(await readFile(join(home, "paseo.pid"), "utf8"));
@@ -36,7 +36,7 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
     await localCredential();
     const timeout = opts?.connectTimeoutMs ?? 8000;
     const active = createHostClient(address, {
-      clientId: "feishu-bots", clientType: "cli", localCredential, connectTimeoutMs: timeout,
+      clientId: opts?.clientId ?? "feishu-bots", clientType: "cli", localCredential, connectTimeoutMs: timeout,
       reconnect: { enabled: true }, logger: { debug() {}, info() {}, warn() {}, error() {} },
     });
     client = active;

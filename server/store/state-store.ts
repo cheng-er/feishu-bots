@@ -4,7 +4,11 @@ import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 
+type StateMutation = (draft: PluginState) => void;
+type StateWriter = (mutator: StateMutation) => Promise<PluginState>;
+
 export class StateStore {
+  private coordinate?: (mutator: StateMutation, write: StateWriter) => Promise<PluginState>;
   private readonly fence: StateWriteFence;
   private readonly chain = new WriteChain();
   private readonly root: string;
@@ -39,7 +43,15 @@ export class StateStore {
     return structuredClone(this.state);
   }
 
-  update(mutator: (draft: PluginState) => void): Promise<PluginState> {
+  coordinateUpdates(coordinate: NonNullable<StateStore["coordinate"]>) {
+    this.coordinate = coordinate;
+  }
+
+  update(mutator: StateMutation): Promise<PluginState> {
+    return this.coordinate ? this.coordinate(mutator, draft => this.write(draft)) : this.write(mutator);
+  }
+
+  private write(mutator: StateMutation): Promise<PluginState> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       if (!this.state) await this.reload();
