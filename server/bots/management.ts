@@ -33,7 +33,7 @@ const contextSchema = z.object({ managerAppId: z.string().min(1), ownerOpenId: z
 const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), action: z.enum(["disable", "delete"]), appId: z.string().min(1),
   generation: z.string().regex(/^[a-f0-9]{64}$/), disabledGeneration: z.string().regex(/^[a-f0-9]{64}$/), disabledRevision: z.string().regex(/^[a-f0-9]{48}$/),
   context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(),
-  state: z.enum(["pending", "running", "cleaned", "done"]) }).strict();
+  state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict();
 const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(10000) }).strict();
 type Journal = z.infer<typeof journalSchema>;
 const active = new WeakSet<BotCatalogStore>();
@@ -101,12 +101,23 @@ export class ManagementService {
       await this.authorize(context);
       let op = this.operation(token);
       if (!op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
+      if (op.state === "cancelled") throw new Error("Confirmation cancelled");
       if (op.state === "done") return;
       if (op.state === "pending") {
         if (op.expires <= Date.now() || roleGeneration(this.role(context, op.appId)) !== op.generation) throw new Error("Stale confirmation");
         const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "running"; await this.save(next); op = this.operation(token);
       }
       await this.finishOperation(token);
+    });
+  }
+  async cancel(context: ManagementContext, token: string) {
+    return this.chain.run(async () => {
+      await this.authorize(context);
+      const op = this.operation(token);
+      if (!op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
+      if (op.state === "cancelled") return;
+      if (op.state !== "pending") throw new Error("Operation already started");
+      const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cancelled"; await this.save(next);
     });
   }
   async recover() {

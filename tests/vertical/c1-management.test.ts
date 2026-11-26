@@ -190,3 +190,14 @@ test("C1-15 停用条目存储待核对时仍显示待核对", async t => {
   f.runtime.status = async () => "repair";
   assert.equal((await f.service.list(ctx)).rows[0]!.status, "repair");
 });
+
+test("C1-16 取消确认只允许同一确认卡与主人，取消后无法执行", async t => {
+  const f = await fixture(t); assert.equal(typeof f.service.cancel, "function");
+  const op = await f.service.prepare(ctx, "delete", "cli_0", (await f.service.list(ctx)).rows[0]!.generation);
+  await f.service.bindConfirmation(ctx, op.token, "confirm-card");
+  await assert.rejects(f.service.cancel({ ...ctx, messageId: "other" }, op.token));
+  await f.service.cancel({ ...ctx, messageId: "confirm-card" }, op.token);
+  await f.service.cancel({ ...ctx, messageId: "confirm-card" }, op.token);
+  await assert.rejects(f.service.confirm({ ...ctx, messageId: "confirm-card" }, op.token));
+  assert.ok(f.catalog.get().apps.cli_0);
+});
