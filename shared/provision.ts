@@ -1,10 +1,9 @@
-import { isAbsolute as isPosixAbsolute } from "node:path/posix";
 import { z } from "zod";
 
 // The file contains server-owned paths. Card submissions contain only directory keys.
 export const AUTO_DIRECTORY_KEY = "__auto__";
 const absolutePath = z.string().min(1).refine((value) =>
-  !value.includes("\0") && (isPosixAbsolute(value) || /^[a-zA-Z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value)),
+  !value.includes("\0") && (value.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value)),
   "Expected an absolute path");
 const directory = z.object({
   key: z.string().trim().min(1).max(128).refine((value) => value !== AUTO_DIRECTORY_KEY, "Reserved key"),
