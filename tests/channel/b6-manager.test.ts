@@ -23,6 +23,16 @@ test("B6-17 restart marks interrupted accepted setup for reconciliation without 
  finally{await service.stop();await store.close();await rm(root,{recursive:true,force:true});}
 });
 
+test("B6-18 aborted startup cannot reconcile a queued old generation",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-abort-recover-"));const store=new BotOperationsStore({root});await store.load();
+ await store.update(s=>{s.operations.op={id:"op",managerAppId:"cli_manager",managerOwnerOpenId:"owner",formMessageId:"msg",phase:"starting",name:"Bot",description:"",provider:"codex",model:"m",cwd:root};});
+ const entered=Promise.withResolvers<void>(),gate=Promise.withResolvers<void>(),signal=new AbortController();const original=store.update.bind(store);
+ store.update=async mutator=>{entered.resolve();await gate.promise;return original(mutator);};
+ const starting=manager.createSetupService({appId:"cli_manager",locale:"en",store,signal:signal.signal,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),update:async()=>{},secrets:()=>({} as any),registerApp:async()=>{throw Error("unexpected");}});
+ try{await entered.promise;signal.abort();gate.resolve();await assert.rejects(starting);assert.equal(store.get().operations.op?.phase,"starting");}
+ finally{gate.resolve();await store.close();await rm(root,{recursive:true,force:true});}
+});
+
 test("B6-11 form draft survives service restart and keeps selected provider",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-restart-"));const store=new BotOperationsStore({root});await store.load();
  const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
