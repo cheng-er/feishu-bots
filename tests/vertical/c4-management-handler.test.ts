@@ -28,3 +28,15 @@ test('C4-02 菜单发列表，确认卡绑定来源与主人，回调执行服�
   assert.ok(calls.includes('confirm:confirmation:tok'));
   assert.equal(calls.at(-1), 'list:list');
 });
+
+test('C4-17 身份在准备确认时变化，不发送角色确认卡', async () => {
+  let identity = {appId:'manager',openId:'owner',verifiedAt:'v1'}; const sent: object[]=[];
+  const service = {list:async()=>({rows:[{appId:'role',name:'Bot',status:'online' as const,profile:'P',cwd:'/a',generation:'g'}]}),
+    prepare:async()=>{identity={...identity,verifiedAt:'v2'};return {token:'t',inFlight:false,inFlightCount:0};},
+    bindConfirmation:async()=>{throw new Error('must not bind');},confirm:async()=>{},cancel:async()=>{},enable:async()=>{}};
+  const handler=createManagementHandler({appId:'manager',locale:'zh-CN',identity:()=>identity,service,
+    send:async(_owner,card)=>{sent.push(card);return {chatId:'chat',messageId:'list'};},update:async()=>{}});
+  await handler.menu({eventKey:'list_bots',operatorOpenId:'owner'});
+  const result=await handler.action({operatorOpenId:'owner',chatId:'chat',messageId:'list',value:{action:'disable',appId:'role',generation:'g'}});
+  assert.equal(result.toast?.type,'error'); assert.equal(sent.length,1);
+});

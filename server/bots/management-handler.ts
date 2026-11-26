@@ -62,6 +62,7 @@ export function createManagementHandler(ports: Ports) {
       if (card.kind !== 'list') return denied();
       if (value.action === 'page' && typeof value.token === 'string') {
         const page = await ports.service.list(ctx, value.token);
+        if (!identityValid(card.owner, card.verifiedAt)) return denied();
         return { card: { type: 'raw', data: managementListCard(page.rows, { ...page, locale: ports.locale }) } };
       }
       if (typeof value.appId !== 'string' || typeof value.generation !== 'string') return denied();
@@ -81,6 +82,7 @@ export function createManagementHandler(ports: Ports) {
       while (!row && page.nextToken) { page = await ports.service.list(ctx, page.nextToken); row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation); }
       if (!row) return denied();
       const prepared = await ports.service.prepare(ctx, value.action, value.appId, value.generation);
+      if (!identityValid(card.owner, card.verifiedAt)) return denied();
       const confirmation = await ports.send(card.owner, managementConfirmCard({ action: value.action, token: prepared.token, name: row.name, locale: ports.locale,
         inFlightCount: prepared.inFlightCount }));
       if (!identityValid(card.owner, card.verifiedAt) || confirmation.chatId !== card.chatId || !confirmation.messageId) throw new Error('Confirmation delivery unavailable');
