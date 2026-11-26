@@ -97,3 +97,17 @@ test("B4-10 old form cannot be submitted after owner identity generation changes
     assert.equal(result.toast.type, "error"); assert.equal(calls, 0); assert.equal(Object.keys(store.get().operations).length, 0);
   } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 });
+
+test("B4-14 missing setup options send an explicit failure card to the verified owner", async () => {
+  const root = await mkdtemp(join(tmpdir(), "b4-config-")); const store = new BotOperationsStore({ root }); await store.load();
+  try {
+    const sent: any[] = [];
+    const menu = api.createManagerMenu({ appId: "cli_manager", locale: "en", store,
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
+      config: async () => { throw new Error("missing config"); },
+      send: async (_: string, card: any) => { sent.push(card); return { messageId: "msg", chatId: "private" }; },
+      start: async () => {}, cancel: async () => {} });
+    await assert.doesNotReject(menu.menu({ eventKey: "new_bot", operatorOpenId: "owner" }));
+    assert.match(JSON.stringify(sent), /Creation needs attention/); assert.equal(Object.keys(store.get().operations).length, 0);
+  } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
+});

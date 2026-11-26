@@ -40,9 +40,19 @@ export function createManagerMenu(ports: Ports) {
   async function menu(event: { eventKey: string; operatorOpenId: string }): Promise<void> {
     if (event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return;
     const verifiedAt = ports.identity()!.verifiedAt;
-    const config = await ports.config();
-    const snapshot = createSetupSnapshot(config.profiles, config.directories);
-    if (!snapshot.profiles.length || (!snapshot.directories.directories.length && !snapshot.directories.autoCreateRoot)) throw new Error("Setup options unavailable");
+    let snapshot: SetupSnapshot;
+    try {
+      const config = await ports.config();
+      snapshot = createSetupSnapshot(config.profiles, config.directories);
+      if (!snapshot.profiles.length || (!snapshot.directories.directories.length && !snapshot.directories.autoCreateRoot)) throw new Error("Setup options unavailable");
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "bot.setupConfig" });
+      if (authorized(event.operatorOpenId, verifiedAt)) await ports.send(event.operatorOpenId, {
+        schema: "2.0", header: { title: { tag: "plain_text", content: texts.m3Failed }, template: "red" },
+        body: { elements: [{ tag: "markdown", content: texts.m3SetupUnavailable }] },
+      });
+      return;
+    }
     const formId = randomId();
     if (forms.has(formId)) throw new Error("Duplicate form identity");
     const delivery = await ports.send(event.operatorOpenId, setupFormCard({ locale: ports.locale, formId, snapshot }));

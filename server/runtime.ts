@@ -1834,8 +1834,9 @@ export function createRuntime(deps: Dependencies) {
               (value.action === "new_bot_submit" || value.action === "new_bot_cancel")) return setupService.action(action);
           return cardAction(action, token);
         } : undefined,
-        setupService ? cred.appId : undefined,
+        undefined,
         setupService ? event => setupService!.menu(event) : undefined,
+        setupService ? cred.appId : undefined,
       );
       if (generation !== token) return;
       bot = source.botName() ?? bot;

@@ -685,6 +685,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     onCardAction?: (action: CardAction) => Promise<CardActionResponse>,
     expectedAppId?: string,
     onMenu?: (event: { eventKey: string; operatorOpenId: string }) => Promise<void>,
+    expectedManagerAppId?: string,
   ): Promise<void> {
     validateAppId(this.#cred.appId);
     if (this.#session || this.#stopping) throw new UserFacingError("INTERNAL");
@@ -696,11 +697,12 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     const session: ConnectSession = {
       onConnection, retries: 0,
       register: (dispatcher, current) => {
-        const matchesApp = (raw: unknown) => {
-          if (expectedAppId === undefined) return true;
+        const matchesId = (raw: unknown, appId: string | undefined) => {
+          if (appId === undefined) return true;
           const envelope = fields(raw);
-          return [envelope.app_id, fields(envelope.header).app_id].every(id => id === undefined || id === expectedAppId);
+          return [envelope.app_id, fields(envelope.header).app_id].every(id => id === undefined || id === appId);
         };
+        const matchesApp = (raw: unknown) => matchesId(raw, expectedAppId);
         const handleMembership: Handler = async raw => {
           if (!current()) throw new Error("Feishu channel stopped");
           if (!onMembership || !matchesApp(raw)) return;
@@ -719,10 +721,16 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         };
         if (onCardAction) {
           const handleCard = cardActionHandler(action => current() ? onCardAction(action) : Promise.resolve({}));
-          handlers["card.action.trigger"] = raw => matchesApp(raw) ? handleCard(raw) : Promise.resolve({});
+          handlers["card.action.trigger"] = raw => {
+            const envelope = fields(raw);
+            const data = Object.keys(fields(envelope.event)).length ? fields(envelope.event) : envelope;
+            const value = fields(fields(data.action).value);
+            const managerAction = value.action === "new_bot_submit" || value.action === "new_bot_cancel";
+            return matchesApp(raw) && (!managerAction || matchesId(raw, expectedManagerAppId)) ? handleCard(raw) : Promise.resolve({});
+          };
         }
         if (onMenu) handlers["application.bot.menu_v6"] = async raw => {
-          if (!current() || !matchesApp(raw)) return;
+          if (!current() || !matchesApp(raw) || !matchesId(raw, expectedManagerAppId)) return;
           const envelope = fields(raw);
           const data = Object.keys(fields(envelope.event)).length ? fields(envelope.event) : envelope;
           const operator = fields(fields(data.operator).operator_id);
