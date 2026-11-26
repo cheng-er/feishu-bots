@@ -2216,7 +2216,7 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply">;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission">;
 
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
@@ -2239,6 +2239,40 @@ function createRoleQueue(
     const data = store.get();
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
+  const clock = { ...systemClock, now };
+  const limiter = createRateLimiter(clock);
+  const approvalCurrent = (approval: Approval) => {
+    const job = store.get().jobs.find(row => row.id === approval.jobId);
+    return !!job && job.reply === null && job.turnEnded === undefined && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
+      approval.agentId === job.agentId && approval.ownerOpenId === job.ownerOpenId && approval.boundAt === job.boundAt;
+  };
+  const approvalLane = createApprovalLane({
+    store, clock, isActive: () => !signal.aborted, gate: limiter.gate(),
+    channel: {
+      sendCard: (chatId, card, uuid) => {
+        const approval = store.get().approvals.find(row => "ap:" + row.id === uuid && row.chatId === chatId);
+        const valid = () => !!approval && approvalCurrent(approval);
+        if (!valid()) return Promise.resolve({ kind: "rejected", code: "STOPPED" });
+        return source.sendCard(chatId, card, uuid, { beforePost: valid });
+      },
+      patchCard: async (messageId, card) => {
+        const approval = store.get().approvals.find(row => row.messageId === messageId);
+        if (!approval || !approvalCurrent(approval)) return { kind: "rejected", code: "STOPPED" };
+        const result = await source.patchGuardedCard(messageId, card, () => approvalCurrent(approval));
+        return result.kind === "dispatched" ? result.result : { kind: "rejected", code: "STOPPED" };
+      },
+    },
+    port: { respondPermission: (agentId, requestId, reply, activeSignal) => {
+      const approval = store.get().approvals.find(row => row.agentId === agentId && row.requestId === requestId);
+      return approval && approvalCurrent(approval) ? agent.respondPermission(agentId, requestId, reply, activeSignal)
+        : Promise.resolve({ kind: "gone" });
+    } },
+    logic: {
+      render: approval => core.renderApprovalCard(approval, en),
+      markSent: core.markApprovalSent, markAnswering: core.markAnswering, applyRespond: core.applyRespond,
+      reconcile: core.reconcileApprovals, staleText: () => en.approvalStale,
+    },
+  });
   const statusLane = createStatusLane({
     store,
     channel: {
@@ -2256,7 +2290,7 @@ function createRoleQueue(
       },
       uploadImage: (bytes, name) => source.uploadImage(bytes, name),
     },
-    clock: { ...systemClock, now },
+    clock, limiter,
     texts: () => en,
     progressOf: () => null,
     isActive: () => !signal.aborted,
@@ -2319,7 +2353,33 @@ function createRoleQueue(
     }
     const result = await agent.finalReply(job.agentId, cursor, key, 1000, signal);
     if (!allowed(job)) return 0;
-    if (result.kind === "pending" || (result.kind === "attention" && result.reason === "permission")) return 1000;
+    if (result.kind === "pending") {
+      if (store.get().approvals.some(row => row.agentId === job.agentId && ACTIVE_APPROVAL_STATES.has(row.state))) {
+        const requests = await agent.permissions(job.agentId, signal);
+        if (allowed(job)) await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
+      }
+      return 1000;
+    }
+    if (result.kind === "attention" && result.reason === "permission") {
+      const requests = await agent.permissions(job.agentId, signal);
+      if (!allowed(job)) return 0;
+      const created: string[] = [];
+      await store.update(draft => {
+        if (!allowed(job)) return;
+        for (const request of requests) {
+          if (draft.approvals.some(row => row.agentId === job.agentId && row.requestId === request.requestId)) continue;
+          if (draft.approvals.length >= 200) break;
+          const approval = core.newApproval(job, request, en, now(), () => randomUUID().replaceAll("-", ""));
+          approval.appId = appId; approval.boundAt = job.boundAt; approval.ownerOpenId = job.ownerOpenId;
+          draft.approvals.push(approval); created.push(approval.id);
+        }
+      });
+      await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
+      for (const id of created) approvalLane.kick(id);
+      return 1000;
+    }
+    await approvalLane.reconcile(job.agentId, []);
+    if (!allowed(job)) return 0;
     const text = result.kind === "reply" ? core.stripLeadingDivider(result.text) : "";
     const outcome = result.kind === "reply" ? "reply" : result.reason === "interrupted" ? "interrupted" : "error";
     const fallback = outcome === "reply" ? en.empty : outcome === "interrupted" ? en.interrupted :
@@ -2399,8 +2459,20 @@ function createRoleQueue(
     kick();
   }
 
+  async function cardAction(action: CardAction): Promise<CardActionResponse> {
+    const data = store.get();
+    const binding = { chatId: action.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
+    const verdict = core.judgeAction({ ...data, bindings: [binding] }, action);
+    if (verdict.kind === "ignore") return {};
+    if (verdict.kind === "forbidden") return { toast: { type: "error", content: en.approvalForbidden } };
+    if (verdict.kind === "stale" || !approvalCurrent(verdict.approval)) return { toast: { type: "error", content: en.approvalStale } };
+    if (verdict.kind === "settled") return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, en) } };
+    return approvalLane.accept(verdict.approval.id, verdict.choice.id);
+  }
+
   for (const job of store.get().jobs) if (allowed(job)) statusLane.kick(job.id);
-  return { receive, membership, kick, drain: async () => { await statusLane.stop(); await worker; } };
+  approvalLane.resume();
+  return { receive, membership, cardAction, kick, drain: async () => { await Promise.all([statusLane.stop(), approvalLane.stop()]); await worker; } };
 }
 
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent };
@@ -2483,7 +2555,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         state = next;
         if (next === "ready") queue?.kick();
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
-      }, undefined, appId);
+      }, queue?.cardAction, appId);
     } catch (error) {
       if (signal.aborted) return;
       state = "failed";

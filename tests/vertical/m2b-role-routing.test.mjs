@@ -7,7 +7,7 @@ import test from "node:test";
 import { createBotCoordinator } from "../../server/bots/coordinator.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
-import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
+import { FakeLark, wireEvent, wireCardAction } from "../fakes/fake-lark.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 
@@ -47,7 +47,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
   });
   const clientApps = apps.map(() => []);
   const hosts = apps.map(() => ({
-    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [],
+    sends: [], gate: Promise.withResolvers(), dropReceipt: false, reconciled: [], permissionMode: false, responds: [],
     connected: () => true, async close() {},
   }));
   const compat = new FakePaseo(new FakeClock());
@@ -108,7 +108,10 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
           host.sends.push({ agent, text, key, behavior });
           return host.dropReceipt ? "uncertain" : "accepted";
         },
+        permissions: async () => host.permissionMode ? [{ requestId: "permission-1", kind: "tool", name: "tool", title: "Test", description: null, detail: null, planText: null, actions: [], questions: [] }] : [],
+        respondPermission: async (agent, requestId, reply) => { host.responds.push({ agent, requestId, reply }); host.permissionMode = false; return { kind: "resolved" }; },
         finalReply: async (_agent, _after, key, _timeout, signal) => {
+          if (host.permissionMode) return { kind: "attention", reason: "permission" };
           if (hold) await Promise.race([host.gate.promise, new Promise(resolve =>
             signal.addEventListener("abort", resolve, { once: true }))]);
           return { kind: "reply", text: "reply:" + key };
@@ -266,4 +269,49 @@ test("M5a-02 one app's rejected status card does not block the other app", async
   hosts[1].gate.resolve();
   await until(() => replies(larks[1]).length === 1);
   assert.deepEqual(sentKeys(replies(larks[1])), [["denied-1:0", "private-1"]]);
+});
+
+
+test("M5a-03 approval stays within its app, owner and original card", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].permissionMode = true;
+  await larks[0].emit(event(0, "permission-job", { type: "p2p", chatId: "private-0" }));
+  await until(async () => (await persisted(0)).approvals.some(row => row.state === "open"));
+  const approval = (await persisted(0)).approvals[0];
+  assert.equal(approval.appId, apps[0]);
+  assert.equal(approval.chatId, "private-0");
+  assert.equal(larks[0].sent.filter(row => row.uuid === "ap:" + approval.id).length, 1);
+  assert.equal(larks[1].sent.length, 0);
+  const value = { fb: 1, a: approval.id, n: approval.nonce, c: "allow" };
+  const click = (index, owner, chat, id, headerApp = apps[index]) => {
+    const raw = wireCardAction(value, { openId: owner, chatId: chat, messageId: id });
+    return larks[index].invoke({ ...raw, header: { ...raw.header, app_id: headerApp } });
+  };
+  await click(0, "stranger", approval.chatId, approval.messageId);
+  await click(0, "owner0", "other-chat", approval.messageId);
+  await click(0, "owner0", approval.chatId, approval.messageId, apps[1]);
+  await click(1, "owner0", approval.chatId, approval.messageId);
+  assert.deepEqual(hosts.map(host => host.responds.length), [0, 0]);
+  await click(0, "owner0", approval.chatId, approval.messageId);
+  await until(() => hosts[0].responds.length === 1);
+  await click(0, "owner0", approval.chatId, approval.messageId);
+  assert.deepEqual(hosts.map(host => host.responds.length), [1, 0]);
+  assert.deepEqual(hosts[0].responds[0], { agent: "agent0", requestId: "permission-1", reply: { behavior: "allow" } });
+});
+
+test("M5a-04 approval from a retired group generation cannot be accepted", async t => {
+  const { larks, hosts, persisted } = await fixture(t, { hold: true });
+  hosts[0].permissionMode = true;
+  await larks[0].emit(event(0, "permission-group", { mentions: [mention(ids[0], "@_t")] }));
+  await until(async () => (await persisted(0)).approvals.some(row => row.state === "open"));
+  const approval = (await persisted(0)).approvals[0];
+  for (const [kind, id] of [["im.chat.member.bot.deleted_v1", "remove"], ["im.chat.member.bot.added_v1", "rejoin"]]) {
+    const raw = wireEvent({ chat_id: "group" }, kind);
+    await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0], event_id: id } });
+  }
+  const value = { fb: 1, a: approval.id, n: approval.nonce, c: "allow" };
+  const raw = wireCardAction(value, { openId: "owner0", chatId: "group", messageId: approval.messageId });
+  const result = await larks[0].invoke({ ...raw, header: { ...raw.header, app_id: apps[0] } });
+  assert.equal(result.toast.type, "error");
+  assert.deepEqual(hosts.map(host => host.responds.length), [0, 0]);
 });
