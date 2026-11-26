@@ -1,4 +1,4 @@
-﻿import { test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -96,4 +96,44 @@ test("B2-返工1-R2 card update failure surfaces without overwriting credential 
     await assert.rejects(svc.start("op1"));
     const result=f.store.get().operations.op1;assert.equal(result.phase,"needs_reconciliation");assert.equal(result.confirmationClosedReason,"expired");assert.equal(result.errorCode,"CREDENTIAL_SAVE_UNKNOWN");assert.equal(result.appId,"cli_new");
   } finally {await f.close();}
+});
+
+for (const failure of ["write", "conflict"] as const) {
+  test(`B2-返工2 late receipt withdraws only once after ${failure}`, async()=>{
+    const f=await fixture();
+    let release:()=>void=()=>{};
+    try {
+      if(failure==="conflict") await f.secretStore.write({appId:"cli_new",appSecret:"previous-secret"});
+      let onSent!:()=>void;const sent=new Promise<void>(r=>{onSent=r;});
+      const gate=new Promise<void>(r=>{release=r;});
+      let attempts=0, calls=0, now=new Date("2026-01-01T00:00:00Z");
+      const cards={send:async(owner:string,card:unknown)=>{await f.cards.send(owner,card);onSent();await gate;return "confirm1";},update:async(id:string,card:unknown)=>{attempts++;if(attempts>1) throw new Error("second update rate limited");await f.cards.update(id,card);}};
+      const svc=new ProvisionRegistration({store:f.store,cards,locale:"en",now:()=>now,secrets:()=>({read:()=>f.secretStore.read(),write:async()=>{throw new Error("disk failure");}}),registerApp:async(o)=>{calls++;o.onQRCodeReady({url:"https://example.test/link",expireIn:60});await sent;now=expired;return {client_id:"cli_new",client_secret:"new-secret"};}});
+      const outcome=svc.start("op1").then(value=>({value,error:undefined}),error=>({value:undefined,error}));
+      const expected=failure==="write"?"CREDENTIAL_SAVE_UNKNOWN":"CREDENTIAL_CONFLICT";
+      for(let i=0;i<1000 && f.store.get().operations.op1.errorCode!==expected;i++) await new Promise<void>(r=>setTimeout(r,5));
+      assert.equal(f.store.get().operations.op1.errorCode,expected);
+      release();
+      const result=await outcome;
+      assert.equal(result.error,undefined);assert.equal(attempts,1);
+      assert.equal(result.value?.phase,"needs_reconciliation");assert.equal(result.value?.confirmationClosedReason,"expired");assert.equal(result.value?.errorCode,expected);assert.equal(result.value?.appId,"cli_new");
+      assert.equal(f.updated.at(-1)?.id,"confirm1");assert.doesNotMatch(JSON.stringify(f.updated.at(-1)?.card),/open_url/);
+      assert.equal((await acceptProvision(f.store,{...input,id:"op2",formMessageId:"other"})).kind,"busy");await assert.rejects(svc.start("op1"));assert.equal(calls,1);
+    } finally {release();await f.close();}
+  });
+}
+
+test("B2-返工2 late receipt reports a genuine first withdrawal failure", async()=>{
+  const f=await fixture();let release:()=>void=()=>{};
+  try {
+    let onSent!:()=>void;const sent=new Promise<void>(r=>{onSent=r;});const gate=new Promise<void>(r=>{release=r;});
+    let attempts=0,now=new Date("2026-01-01T00:00:00Z");
+    const cards={send:async(owner:string,card:unknown)=>{await f.cards.send(owner,card);onSent();await gate;return "confirm1";},update:async()=>{attempts++;throw new Error("withdrawal failed");}};
+    const svc=new ProvisionRegistration({store:f.store,cards,locale:"en",now:()=>now,secrets:()=>({read:()=>f.secretStore.read(),write:async()=>{throw new Error("disk failure");}}),registerApp:async(o)=>{o.onQRCodeReady({url:"https://example.test/link",expireIn:60});await sent;now=expired;return {client_id:"cli_new",client_secret:"new-secret"};}});
+    const outcome=svc.start("op1").then(value=>({value,error:undefined}),error=>({value:undefined,error}));
+    for(let i=0;i<1000 && f.store.get().operations.op1.errorCode!=="CREDENTIAL_SAVE_UNKNOWN";i++) await new Promise<void>(r=>setTimeout(r,5));
+    assert.equal(f.store.get().operations.op1.errorCode,"CREDENTIAL_SAVE_UNKNOWN");release();
+    const result=await outcome;assert.ok(result.error);assert.equal(attempts,1);
+    const op=f.store.get().operations.op1;assert.equal(op.phase,"needs_reconciliation");assert.equal(op.errorCode,"CREDENTIAL_SAVE_UNKNOWN");assert.equal(op.confirmationClosedReason,"expired");assert.equal(op.appId,"cli_new");
+  } finally {release();await f.close();}
 });

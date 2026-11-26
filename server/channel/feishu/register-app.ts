@@ -29,8 +29,22 @@ function applicationCreatedCard(locale: Locale) {
 // A single instance is owned by the runtime. Durable phase is the cross-instance guard.
 export class ProvisionRegistration {
   private readonly running = new Map<string, Promise<BotSetupOperation>>();
+  // Share the actual update outcome while this registration is in flight.
+  private readonly withdrawals = new Map<string, { messageId: string; promise: Promise<void> }>();
   private readonly ports: RegistrationPorts;
   constructor(ports: RegistrationPorts) { this.ports = ports; }
+  private async withdraw(id: string, messageId: string): Promise<void> {
+    let entry = this.withdrawals.get(id);
+    if (!entry || entry.messageId !== messageId) {
+      const promise = Promise.resolve().then(() => this.ports.cards.update(messageId, withdrawnCard(this.ports.locale)));
+      entry = { messageId, promise };
+      this.withdrawals.set(id, entry);
+    }
+    try { await entry.promise; }
+    finally {
+      if (!this.running.has(id) && this.withdrawals.get(id) === entry) this.withdrawals.delete(id);
+    }
+  }
   private get(id: string): BotSetupOperation {
     const op = this.ports.store.get().operations[id];
     if (!op) throw new Error("Unknown setup operation");
@@ -44,7 +58,7 @@ export class ProvisionRegistration {
   }
   start(id: string): Promise<BotSetupOperation> {
     const pending = this.running.get(id); if (pending) return pending;
-    const work = this.execute(id).finally(() => this.running.delete(id));
+    const work = this.execute(id).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
     this.running.set(id, work); return work;
   }
   private async execute(id: string): Promise<BotSetupOperation> {
@@ -65,7 +79,7 @@ export class ProvisionRegistration {
       await Promise.all(links);
       const current = this.get(id);
       if (current.confirmationClosedReason && current.confirmationMessageId) {
-        await this.ports.cards.update(current.confirmationMessageId, withdrawnCard(this.ports.locale));
+        await this.withdraw(id, current.confirmationMessageId);
       }
       if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
     };
@@ -114,7 +128,7 @@ export class ProvisionRegistration {
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
     if (latest.confirmationClosedReason && latest.confirmationMessageId) {
-      try { await this.ports.cards.update(latest.confirmationMessageId, withdrawnCard(this.ports.locale)); }
+      try { await this.withdraw(id, latest.confirmationMessageId); }
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
     return this.get(id);
@@ -137,7 +151,7 @@ export class ProvisionRegistration {
     }
     const after = await this.change(id, current => { current.confirmationMessageId = messageId; });
     if (after.phase !== "awaiting_confirmation" && after.phase !== "saving_credentials" && after.phase !== "verifying_owner") {
-      await this.ports.cards.update(messageId, withdrawnCard(this.ports.locale));
+      await this.withdraw(id, messageId);
     }
   }
   // Invoke only after the old runtime has stopped; never restart a pending SDK call.
@@ -163,7 +177,7 @@ export class ProvisionRegistration {
       if (current.phase === "awaiting_confirmation") current.errorCode = "CANCELLED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "cancelled";
     });
-    await this.ports.cards.update(input.messageId, withdrawnCard(this.ports.locale)); return op;
+    await this.withdraw(input.operationId, input.messageId); return op;
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
     const op = await this.change(id, current => {
@@ -171,7 +185,7 @@ export class ProvisionRegistration {
       if (current.phase === "awaiting_confirmation") current.errorCode = "EXPIRED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "expired";
     });
-    if (op.confirmationMessageId) await this.ports.cards.update(op.confirmationMessageId, withdrawnCard(this.ports.locale));
+    if (op.confirmationMessageId) await this.withdraw(id, op.confirmationMessageId);
     return op;
   }
 }
