@@ -12,10 +12,10 @@ async function fixture(t: TestContext, count = 1) {
   const root = await mkdtemp(join(tmpdir(), "c1-"));
   const catalog = new BotCatalogStore({ root }); const legacy = new StateStore({ root }); const operations = new BotOperationsStore({ root });
   await catalog.load(); await legacy.load(); await operations.load();
-  await catalog.update(d => { for (let i = 0; i < count; i++) { const appId = `cli_${i}`; d.apps[appId] = { appId, name: `bot${i}`, description: "", origin: "import", enabled: true, managedBy: { appId: "cli_manager", openId: "owner" }, target: { agentId: `agent${i}`, cwd: `/work/${i}`, profileId: "p", ownerOpenId: "owner", boundAt: `gen${i}` } }; } });
+  await catalog.update(d => { for (let i = 0; i < count; i++) { const appId = `cli_${i}`; d.apps[appId] = { appId, name: `bot${i}`, description: "", origin: "import", enabled: true, managedBy: { appId: "cli_manager", openId: "owner" }, target: { agentId: `agent${i}`, cwd: `/work/${i}`, ownerOpenId: "owner", boundAt: `gen${i}` } }; } });
   const ownership = new AgentOwnership({ catalog, legacy, operations });
   const runtime = { authorize: async (c: typeof ctx) => c.ownerOpenId === "owner" && c.managerAppId === "cli_manager" && c.privateChat,
-    status: async () => "online" as const, profileName: async () => "Pro", hasInFlight: async () => false,
+    status: async () => "online" as const, modelName: async (_agentId: string) => "Pro", hasInFlight: async () => false,
     validateEnable: async () => {}, start: async () => {}, stop: async () => {}, retire: async () => {},
     withQuiesced: async <T>(_appId: string, fn: () => Promise<T>) => fn() };
   t.after(async () => { await catalog.close(); await legacy.close(); await operations.close(); await rm(root, { recursive: true, force: true }); });
@@ -24,6 +24,13 @@ async function fixture(t: TestContext, count = 1) {
   await service.load();
   return { root, catalog, legacy, operations, ownership, runtime, service };
 }
+
+test("B6-14 management list looks up the bound agent model by agent ID", async t => {
+  const f = await fixture(t); const seen: unknown[] = [];
+  f.runtime.modelName = async (agentId: string) => { seen.push(agentId); return "codex/model"; };
+  const result = await f.service.list(ctx);
+  assert.deepEqual(seen, ["agent0"]); assert.equal(result.rows[0]!.model, "codex/model");
+});
 
 test("C1-04 列表仅展示认证主人所属机器人并限制旧页与越权访问", async t => {
   const { service, catalog } = await fixture(t, 7);
@@ -127,7 +134,7 @@ test("C1-10 改名只改本地，换绑在途和已占用目标被拒绝", async
   assert.equal(f.catalog.get().apps.cli_0!.target!.agentId, "agent0");
   await assert.rejects(f.service.rename(ctx, "cli_0", generation, "stale"));
   generation = (await f.service.list(ctx)).rows[0]!.generation;
-  const target = { agentId: "agent1", cwd: "/new", profileId: "p", ownerOpenId: "owner" };
+  const target = { agentId: "agent1", cwd: "/new", ownerOpenId: "owner" };
   f.runtime.hasInFlight = async () => true;
   await assert.rejects(f.service.rebind(ctx, "cli_0", generation, target), /in.flight/i);
   f.runtime.hasInFlight = async () => false;
@@ -139,7 +146,7 @@ test("C1-11 合法换绑经占用协调器并更新绑定代次", async t => {
   const f = await fixture(t); assert.equal(typeof f.service.rebind, "function");
   const old = f.catalog.get().apps.cli_0!.target!.boundAt;
   const generation = (await f.service.list(ctx)).rows[0]!.generation;
-  await f.service.rebind(ctx, "cli_0", generation, { agentId: "free", cwd: "/new", profileId: "p", ownerOpenId: "owner" });
+  await f.service.rebind(ctx, "cli_0", generation, { agentId: "free", cwd: "/new", ownerOpenId: "owner" });
   const target = f.catalog.get().apps.cli_0!.target!;
   assert.equal(target.agentId, "free"); assert.notEqual(target.boundAt, old);
   await assert.rejects(f.ownership.assignRole("cli_0", { ...target, agentId: "free" }, { ...f.catalog.get().apps.cli_0!, name: "outdated" }));

@@ -3,7 +3,7 @@ import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
 
 export type ManagementLocale = "en" | "zh-CN";
 export type ManagementStatus = "online" | "disabled" | "error" | "repair";
-export type ManagementRow = { appId: string; name: string; status: ManagementStatus; profile: string; cwd: string; generation: string };
+export type ManagementRow = { appId: string; name: string; status: ManagementStatus; model: string; cwd: string; generation: string };
 const plain = (content: string) => ({ tag: "plain_text", content });
 const bounded = (value: string, limit: number) => [...value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ")].slice(0, limit).join("");
 const strings = (locale?: ManagementLocale) => locale === "en" ? managementEn : managementZhCN;
@@ -17,7 +17,7 @@ export function managementListCard(rows: readonly ManagementRow[], options: { lo
   for (const row of rows) {
     const actions = row.status === "disabled" ? ["enable", "delete"] as const : row.status === "repair" ? ["delete"] as const : ["disable", "delete"] as const;
     elements.push({ tag: "column_set", flex_mode: "flow", horizontal_spacing: "8px", columns: [
-      { tag: "column", width: "weighted", weight: 1, elements: [{ tag: "div", text: plain(`${bounded(row.name, 120)}\n${t[row.status]} · ${bounded(row.profile, 100)}\n${bounded(row.cwd, 300)}`) }] },
+      { tag: "column", width: "weighted", weight: 1, elements: [{ tag: "div", text: plain(`${bounded(row.name, 120)}\n${t[row.status]} · ${bounded(row.model, 100)}\n${bounded(row.cwd, 300)}`) }] },
       ...actions.map(action => ({ tag: "column", width: "auto", elements: [button(t[action], { action, appId: row.appId, generation: row.generation })] })),
     ] });
   }
