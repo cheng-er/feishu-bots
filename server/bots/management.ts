@@ -34,8 +34,8 @@ export const roleGeneration = (role: Role) => fingerprint(role);
 const contextSchema = z.object({ managerAppId: z.string().min(1), ownerOpenId: z.string().min(1), chatId: z.string().min(1), messageId: z.string().min(1), privateChat: z.literal(true) }).strict();
 const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), action: z.enum(["disable", "delete"]), appId: z.string().min(1),
   generation: z.string().regex(/^[a-f0-9]{64}$/), disabledGeneration: z.string().regex(/^[a-f0-9]{64}$/), disabledRevision: z.string().regex(/^[a-f0-9]{48}$/),
-  context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(), inFlightTasks: z.array(z.string().min(1)).optional(),
-  state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict();
+  context: contextSchema.optional(), local: z.literal(true).optional(), confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(), inFlightTasks: z.array(z.string().min(1)).optional(),
+  state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict().refine(op => (op.local === true) !== (op.context !== undefined));
 const journalLimit = 10000;
 const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(journalLimit) }).strict();
 type Journal = z.infer<typeof journalSchema>;
@@ -105,7 +105,7 @@ export class ManagementService {
     return this.chain.run(async () => {
       await this.authorize(context);
       const op = this.operation(token);
-      if (!sameContext(op.context, context) || op.state !== "pending" || op.expires <= Date.now() || !messageId || op.confirmationMessageId) throw new Error("Invalid confirmation binding");
+      if (!op.context || !sameContext(op.context, context) || op.state !== "pending" || op.expires <= Date.now() || !messageId || op.confirmationMessageId) throw new Error("Invalid confirmation binding");
       const next = structuredClone(this.getJournal());
       next.operations.find(item => item.token === token)!.confirmationMessageId = messageId;
       await this.save(next);
@@ -115,7 +115,7 @@ export class ManagementService {
     return this.chain.run(async () => {
       await this.authorize(context);
       let op = this.operation(token);
-      if (!op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
+      if (!op.context || !op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
       if (op.state === "cancelled") throw new Error("Confirmation cancelled");
       if (op.state === "done") return;
       if (op.state === "pending") {
@@ -130,7 +130,7 @@ export class ManagementService {
     return this.chain.run(async () => {
       await this.authorize(context);
       const op = this.operation(token);
-      if (!op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
+      if (!op.context || !op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
       if (op.state === "cancelled") return;
       if (op.state !== "pending") throw new Error("Operation already started");
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cancelled"; await this.save(next);
@@ -144,8 +144,11 @@ export class ManagementService {
     });
   }
   private async finishOperation(token: string) {
-    let op = this.operation(token);
-    await this.options.runtime.withQuiesced(op.appId, async () => {
+    const op = this.operation(token);
+    await this.options.runtime.withQuiesced(op.appId, () => this.finishQuiesced(token));
+  }
+  private async finishQuiesced(token: string) {
+      let op = this.operation(token);
       if (op.state === "running") {
           const role = this.options.catalog.get().apps[op.appId];
           if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
@@ -182,7 +185,6 @@ export class ManagementService {
         });
       }
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "done"; await this.save(next);
-    });
   }
   async enable(context: ManagementContext, appId: string, generation: string) {
     return this.chain.run(async () => {
@@ -272,14 +274,22 @@ export class ManagementService {
         if (!role || !role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
         const tasks = (await this.options.runtime.inFlightTasks(appId)).sort();
         if (fingerprint(tasks) !== inFlightGeneration) throw new Error("In-flight work changed; new confirmation required");
-        await this.options.runtime.stopInFlight(appId, tasks);
-        await this.options.runtime.stop(appId);
-        await this.options.catalog.update(draft => {
-          const current = draft.apps[appId];
-          if (!current || roleGeneration(current) !== generation) throw new Error("Stale application");
-          current.enabled = false;
-          current.managementRevision = revision();
-        });
+        const token = randomBytes(24).toString("hex"), disabledRevision = revision();
+        const next = structuredClone(this.getJournal());
+        if (next.operations.length >= journalLimit) {
+          const now = Date.now();
+          next.operations = next.operations.filter(op => op.state !== "pending" || op.expires > now);
+          while (next.operations.length >= journalLimit) {
+            const terminal = next.operations.findIndex(op => op.state === "done" || op.state === "cancelled");
+            if (terminal < 0) throw new Error("Management confirmation capacity exhausted");
+            next.operations.splice(terminal, 1);
+          }
+        }
+        next.operations.push({ token, action: "disable", appId, generation, disabledRevision,
+          disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }),
+          local: true, expires: Date.now() + 15 * 60_000, inFlight: tasks.length > 0, inFlightTasks: tasks, state: "running" });
+        await this.save(next);
+        await this.finishQuiesced(token);
       });
     });
   }

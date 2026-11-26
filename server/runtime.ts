@@ -2423,7 +2423,7 @@ function createRoleQueue(
   async function membership(event: MembershipEvent) {
     const key = "membership:" + hash([event.eventId]);
     await store.update(draft => {
-      if (signal.aborted || core.isSeen(draft.seen, key)) return;
+      if (signal.aborted || paused || core.isSeen(draft.seen, key)) return;
       draft.seen = core.remember(draft.seen, key);
       const sessions = draft.roleSessions ??= [];
       const session = sessions.find(entry => entry.chatId === event.chatId);
@@ -2585,14 +2585,36 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       finally { if (!(await loadPendingStops(storage.root)).length) queue?.resume(); }
     },
     async stopInFlight(tasks: string[]) {
+      const pending = await loadPendingStops(storage.root);
+      for (const entry of pending) {
+        const job = storage.state.get().jobs.find(item => item.id === entry.jobId);
+        if (job?.stoppedAt) await clearPendingStop(storage.root, entry.jobId);
+        else if (!tasks.includes(entry.jobId)) throw new Error("Role stop intent requires reconciliation");
+      }
       if (!tasks.length) return;
-      const agent = host?.agent;
-      if (!role.target || !agent?.stopSnapshot || !agent.turnOf || !agent.cancelAgent || !generation) throw new Error("Role stop unavailable");
-      const current = generation;
-      await stopRoleTasks({ root: storage.root, appId, target: role.target, store: storage.state,
-        agent: { stopSnapshot: agent.stopSnapshot.bind(agent), turnOf: agent.turnOf.bind(agent), cancelAgent: agent.cancelAgent.bind(agent),
-          ...(agent.turnOrigin ? { turnOrigin: agent.turnOrigin.bind(agent) } : {}) },
-        tasks, stillCurrent: () => generation === current && !current.signal.aborted, signal: current.signal });
+      if (!role.target) throw new Error("Role stop unavailable");
+      const current = generation?.signal.aborted ? undefined : generation;
+      const temporary = current ? undefined : new AbortController();
+      let recoveryHost: RoleHost | undefined;
+      try {
+        if (temporary) {
+          if (deps.connectRole) recoveryHost = await deps.connectRole(deps.home, { clientId, signal: temporary.signal });
+          else {
+            const connection = await connectLocalDaemon(deps.home, { clientId, signal: temporary.signal });
+            recoveryHost = { ...connection, agent: createAgentPort(connection) };
+          }
+        }
+        const agent = (recoveryHost ?? host)?.agent;
+        if (!agent?.stopSnapshot || !agent.turnOf || !agent.cancelAgent) throw new Error("Role stop unavailable");
+        const activeSignal = current?.signal ?? temporary!.signal;
+        await stopRoleTasks({ root: storage.root, appId, target: role.target, store: storage.state,
+          agent: { stopSnapshot: agent.stopSnapshot.bind(agent), turnOf: agent.turnOf.bind(agent), cancelAgent: agent.cancelAgent.bind(agent),
+            ...(agent.turnOrigin ? { turnOrigin: agent.turnOrigin.bind(agent) } : {}) },
+          tasks, stillCurrent: () => !activeSignal.aborted && (temporary !== undefined || generation === current), signal: activeSignal });
+      } finally {
+        if (recoveryHost) await recoveryHost.close();
+        temporary?.abort();
+      }
     },
     async dispose() { await stop(); await storage.close(); await storage.drain(); },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,

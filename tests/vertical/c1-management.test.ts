@@ -356,3 +356,16 @@ test("C4-05 本机列表和停用同一目录并核对代次和任务快照", as
   assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
   assert.equal(f.catalog.get().apps.cli_1!.enabled, true);
 });
+
+test('C4-11 本机停用断连中断后重启恢复，不恢复旧代次', async t => {
+  const f = await fixture(t); const row = (await f.service.listLocal())[0]!; let attempts = 0;
+  f.runtime.stop = async () => { if (++attempts === 1) throw new Error('connection close interrupted'); };
+  await assert.rejects(f.service.disableLocal('cli_0', row.generation, row.inFlightGeneration), /interrupted/);
+  assert.equal(f.catalog.get().apps.cli_0!.enabled, false);
+  await f.service.close();
+  const {ManagementService} = await import('../../server/bots/management.ts');
+  const service = new ManagementService({root:f.root,catalog:f.catalog,ownership:f.ownership,runtime:f.runtime});
+  try { await service.load(); await service.recover(); assert.equal(attempts, 2);
+    await assert.rejects(service.disableLocal('cli_0', row.generation, row.inFlightGeneration));
+  } finally { await service.close(); }
+});

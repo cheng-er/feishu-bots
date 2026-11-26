@@ -1,4 +1,4 @@
-﻿import { test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createManagementHandler } from '../../server/bots/management-handler.ts';
 
@@ -28,4 +28,3 @@ test('C4-02 菜单发列表，确认卡绑定来源与主人，回调执行服�
   assert.ok(calls.includes('confirm:confirmation:tok'));
   assert.equal(calls.at(-1), 'list:list');
 });
-
