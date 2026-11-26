@@ -56,3 +56,11 @@ test("B6-08 stop aborts a stalled catalog read and ignores a late result",async(
  try {const opening=wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});await entered;await Promise.race([wizard.stop(),new Promise((_,reject)=>setTimeout(()=>reject(Error("stop blocked")),500))]);release();await opening;assert.equal(sent,0);}
  finally{release();await store.close();await rm(root,{recursive:true,force:true});}
 });
+test("B6-09 duplicate final clicks while live revalidation is blocked receive the same acknowledgement",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-replay-"));const store=new BotOperationsStore({root});await store.load();let n=0,release!:()=>void;const gate=new Promise<void>(r=>{release=r;});let starts=0;
+ const w=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++n>1)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"});
+ try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const action=(revision:number,formValue:any)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
+ await w.action(action(0,{role:"Bot",directoryKey:"w",provider:"codex"}));await w.action(action(1,{model:"m"}));const a=action(2,{thinkingOptionId:"high",modeId:"auto"});
+ const [first,second]=await Promise.all([w.action(a),w.action(a)]);assert.equal(first.toast.type,"info");assert.equal(second.toast.type,"info");release();for(let i=0;i<100&&!starts;i++)await new Promise(r=>setTimeout(r,10));assert.equal(starts,1);
+ }finally{release();await w.stop();await store.close();await rm(root,{recursive:true,force:true});}
+});

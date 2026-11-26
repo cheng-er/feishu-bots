@@ -4,12 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { createBotCoordinator } from "../../server/bots/coordinator.ts";
-import { createRuntime } from "../../server/runtime.ts";
+import { registerHooks } from "node:module";
+
 import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeLark, wireEvent, wireCardAction } from "../fakes/fake-lark.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
+const fakeCatalog = [{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Auto"}],models:[{id:"model",label:"Model",thinkingOptions:[]}]}];
+globalThis[Symbol.for("b6.runtime.catalog")] = async () => fakeCatalog;
+const loader=registerHooks({resolve(specifier,context,next){if(specifier==="../paseo/daemon.ts"&&context.parentURL?.includes("/server/bots/manager-menu.ts"))return {url:"data:text/javascript,export const readWizardCatalog=(...args)=>globalThis[Symbol.for('b6.runtime.catalog')](...args)",shortCircuit:true};return next(specifier,context);}});
+const {createBotCoordinator}=await import("../../server/bots/coordinator.ts");
+const {createRuntime}=await import("../../server/runtime.ts");
 
 test("B4-09 runtime routes owner menu and form into the registration service", async t => {
   const root = await mkdtemp(join(tmpdir(), "b4-runtime-")); const appId = "cli_0000000000000001";
@@ -25,7 +30,7 @@ test("B4-09 runtime routes owner menu and form into the registration service", a
     }; return c;
   } };
   const host = new FakePaseo(new FakeClock()); let coordinator;
-  t.after(async () => { await coordinator?.dispose(); await rm(root, { force: true, recursive: true }); });
+  t.after(async () => { await coordinator?.dispose(); loader.deregister(); delete globalThis[Symbol.for("b6.runtime.catalog")]; await rm(root, { force: true, recursive: true }); });
   coordinator = createBotCoordinator({ root, home: root, feishu: deps, connect: async () => host,
     managementAvailable: () => coordinator.managementAvailable(),
     setupProfiles: async () => [{ id: "p", name: "Profile", config: { provider: "codex" } }],
@@ -36,9 +41,10 @@ test("B4-09 runtime routes owner menu and form into the registration service", a
   await fake.invoke({ ...menu, header: { ...menu.header, app_id: appId } });
   assert.equal(sent.length, 1);
   const formId = sent[0].body.elements[0].elements[3].behaviors[0].value.formId;
-  const action = wireCardAction({ action: "new_bot_submit", formId }, { chatId: "private", messageId: "msg1" });
-  action.header.app_id = appId; action.event.action.form_value = { role: "B4", profile: "p", cwd: "w" };
-  assert.equal((await fake.invoke(action)).toast.type, "info");
+  const invoke = async (revision,formValue) => {const action=wireCardAction({action:"new_bot_submit",formId,revision,direction:"next"},{chatId:"private",messageId:"msg1"});action.header.app_id=appId;action.event.action.form_value=formValue;return fake.invoke(action);};
+  assert.equal((await invoke(0,{role:"B4",directoryKey:"w",provider:"codex"})).card.type,"raw");
+  assert.equal((await invoke(1,{model:"model"})).card.type,"raw");
+  assert.equal((await invoke(2,{modeId:"auto"})).toast.type,"info");
   for (let i = 0; i < 200 && sent.length < 2; i++) await delay(10);
   assert.equal(calls, 1); assert.equal(sent.length, 2);
 });

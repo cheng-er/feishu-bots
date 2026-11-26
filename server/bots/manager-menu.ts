@@ -68,8 +68,9 @@ export function createManagerMenu(ports: Ports) {
     const id=input.value.formId, form=forms.get(id);
     const existing=Object.values(ports.store.get().operations).find(op=>op.managerAppId===ports.appId&&op.managerOwnerOpenId===input.operatorOpenId&&op.formMessageId===input.messageId);
     if(existing) return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
-    if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId||form.expiresAt<=now()||input.value.revision!==form.revision) return denied();
-    if(form.pending) return checking();
+    if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId||form.expiresAt<=now()) return denied();
+    if(form.pending&&form.step===4&&input.value.direction==="next"&&input.value.revision===form.revision-1) return checking();
+    if(input.value.revision!==form.revision||form.pending) return denied();
     const raw=object(input.formValue)?input.formValue:{};
     const direction=input.value.direction;
     if(direction==="restart") {form.step=1;form.draft={};form.revision++;return {card:{type:"raw",data:card(id,form)}};}

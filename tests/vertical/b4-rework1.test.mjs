@@ -14,6 +14,7 @@ import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 
 const appId = "cli_0000000000000001";
+const catalog = [{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Auto"}],models:[{id:"model",label:"Model",thinkingOptions:[]}]}];
 
 test("B4-RV-01 legacy login survives a setup recovery write failure", async t => {
   const root = await mkdtemp(join(tmpdir(), "b4-review-failure-"));
@@ -33,7 +34,7 @@ test("B4-RV-01 legacy login survives a setup recovery write failure", async t =>
   await operations.update(d => { d.operations.op = {
     id: "op", managerAppId: appId, managerOwnerOpenId: "owner", formMessageId: "form",
     confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot",
-    description: "", profileId: "p", profileFingerprint: "fp", cwd: root,
+    description: "", provider:"codex", model:"model", cwd: root,
   }; });
   const fake = new FakeLark();
   const host = new FakePaseo(new FakeClock());
@@ -89,7 +90,7 @@ test("B4-RV-02 revoked menu operator is withheld a form after config returns", a
   let identity = { appId, openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" };
   let sent = 0;
   const manager = createManagerMenu({
-    appId, locale: "en", identity: () => identity,
+    appId, locale: "en", identity: () => identity, catalog: async () => catalog,
     config: async () => {
       began.resolve();
       await gate.promise;
@@ -118,15 +119,16 @@ test("B4-RV-03 setup callback acknowledges durable acceptance before SDK work be
   const gate = Promise.withResolvers(); let calls = 0;
   const service = await createSetupService({ appId, locale: "en", store,
     identity: () => ({ appId, openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
-    config: async () => ({ profiles: [{ id: "p", name: "P", config: { provider: "codex" } }], directories: { version: 1, directories: [{ key: "w", name: "W", path: root }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "W", path: root }] } }), catalog: async () => catalog,
     send: async () => ({ messageId: "form", chatId: "private" }), update: async () => {},
     secrets: () => ({ read: async () => null, write: async () => {} }),
     registerApp: async () => { calls++; await gate.promise; throw new Error("fixture"); }, randomId: () => "id" });
   t.after(async () => { gate.resolve(); await service.stop(); await store.close(); await rm(root, { recursive: true, force: true }); });
   await service.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-  const raw = wireCardAction({ action: "new_bot_submit", formId: "id" }, { chatId: "private", messageId: "form" });
-  raw.event.action.form_value = { role: "Bot", profile: "p", cwd: "w" };
-  const response = await cardActionHandler(service.action)(raw);
+  const invoke = async (revision, formValue) => { const raw=wireCardAction({ action:"new_bot_submit",formId:"id",revision,direction:"next" },{chatId:"private",messageId:"form"});raw.event.action.form_value=formValue;return cardActionHandler(service.action)(raw); };
+  assert.equal((await invoke(0,{role:"Bot",directoryKey:"w",provider:"codex"})).card.type,"raw");
+  assert.equal((await invoke(1,{model:"model"})).card.type,"raw");
+  const response = await invoke(2,{modeId:"auto"});
   assert.equal(response.toast?.type, "info");
   assert.equal(calls, 0, "SDK work must begin after the callback resolves");
   for (let i = 0; i < 100 && !calls; i++) await delay(10);
