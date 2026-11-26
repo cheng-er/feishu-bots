@@ -1811,8 +1811,13 @@ export function createRuntime(deps: Dependencies) {
               return app.secrets;
             },
           });
+          if (generation !== token || state === "stopped") {
+            await setupService.stop();
+            return;
+          }
           setupState = "ready";
         } catch (error) {
+          if (generation !== token || state === "stopped") return;
           setupAbort.abort();
           setupAbort = undefined;
           setupState = "needs_reconciliation";
@@ -1849,7 +1854,10 @@ export function createRuntime(deps: Dependencies) {
         setupService ? event => setupService!.menu(event) : undefined,
         setupService ? cred.appId : undefined,
       );
-      if (generation !== token) return;
+      if (generation !== token || state === "stopped") {
+        await source.stop();
+        return;
+      }
       bot = source.botName() ?? bot;
       try {
         await noticeManager.resume();

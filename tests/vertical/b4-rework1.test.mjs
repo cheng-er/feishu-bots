@@ -132,3 +132,37 @@ test("B4-RV-03 setup callback acknowledges durable acceptance before SDK work be
   for (let i = 0; i < 100 && !calls; i++) await delay(10);
   assert.equal(calls, 1);
 });
+
+test("B4-RV-04 stop during failed recovery never opens a stale websocket", async t => {
+  const root = await mkdtemp(join(tmpdir(), "b4-stop-recovery-"));
+  const legacy = assembleStorage(root);
+  const operations = new BotOperationsStore({ root });
+  let coordinator;
+  t.after(async () => { await coordinator?.dispose(); await legacy.close(); await operations.close(); await rm(root, { recursive: true, force: true }); });
+  await legacy.secrets.write({ appId, appSecret: "fixture" });
+  await legacy.close();
+  await operations.load();
+  await operations.update(d => { d.operations.op = {
+    id: "op", managerAppId: appId, managerOwnerOpenId: "owner", formMessageId: "form",
+    confirmationMessageId: "confirm", phase: "awaiting_confirmation", name: "Bot",
+    description: "", profileId: "p", profileFingerprint: "fp", cwd: root,
+  }; });
+  const fake = new FakeLark();
+  coordinator = createBotCoordinator({ root, home: root, feishu: fake.deps,
+    connect: async () => new FakePaseo(new FakeClock()), claimApplication: async () => async () => {},
+    managementAvailable: () => coordinator.managementAvailable(), setupRegisterApp: async () => assert.fail("unexpected registration") }, createRuntime);
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const update = BotOperationsStore.prototype.update;
+  BotOperationsStore.prototype.update = function () { entered.resolve(); return gate.promise; };
+  try {
+    const starting = coordinator.start();
+    await entered.promise;
+    const stopping = coordinator.legacy.stop();
+    gate.reject(Object.assign(new Error("fixture write failure"), { code: "EACCES" }));
+    await Promise.all([starting, stopping]);
+  } finally { BotOperationsStore.prototype.update = update; }
+  assert.equal(coordinator.legacy.status().state, "stopped");
+  assert.equal(fake.started, 0, "stopped runtime must not start a websocket");
+  assert.equal(coordinator.legacy.setupStatus(), "disabled");
+});
