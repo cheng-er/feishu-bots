@@ -16,12 +16,13 @@ export type ManagementContext = { managerAppId: string; ownerOpenId: string; cha
 export interface ManagementRuntime {
   isActive?(): boolean;
   authorize(context: ManagementContext): Promise<boolean>;
+  canEnable?(appId: string, context: ManagementContext): boolean;
   status(appId: string): Promise<ManagementStatus>;
   modelName(agentId: string): Promise<string>;
   inFlightTasks(appId: string): Promise<string[]>;
   stopInFlight(appId: string, tasks: string[]): Promise<void>;
   validateEnable(appId: string): Promise<void>;
-  start(appId: string): Promise<void>;
+  start(appId: string, mayStart: () => boolean): Promise<void>;
   stop(appId: string): Promise<void>;
   retire(appId: string): Promise<void>;
   forget(appId: string): Promise<void>;
@@ -222,32 +223,28 @@ export class ManagementService {
       await this.options.runtime.withQuiesced(appId, async () => {
         await this.options.runtime.validateEnable(appId);
         await this.authorize(context);
-        if (roleGeneration(this.role(context, appId)) !== generation) throw new Error("Stale application");
-        await this.options.catalog.update(draft => {
-          const current = draft.apps[appId];
-          if (!current || roleGeneration(current) !== generation) throw new Error("Stale application");
-          current.enabled = true;
-        });
+        const mayStart = () => {
+          const current = this.options.catalog.get().apps[appId];
+          return this.accepting && this.options.runtime.isActive?.() !== false &&
+            this.options.runtime.canEnable?.(appId, context) !== false &&
+            !!current && roleGeneration(current) === generation;
+        };
+        const checkCurrent = () => {
+          if (!mayStart()) throw new Error("Stale application");
+        };
+        checkCurrent();
         try {
+          // Keep the disabled record until startup succeeds. Shutdown can then
+          // fence the catalog without a late enable needing to write a rollback.
+          await this.options.runtime.start(appId, mayStart);
           await this.authorize(context);
-          const current = this.role(context, appId);
-          if (!current.enabled || roleGeneration({ ...current, enabled: false }) !== generation) throw new Error("Stale application");
-          await this.options.runtime.start(appId);
-          await this.authorize(context);
-          const started = this.role(context, appId);
-          if (!started.enabled || roleGeneration({ ...started, enabled: false }) !== generation) throw new Error("Stale application");
-        }
-        catch (error) {
-          const failures: unknown[] = [error];
-          try { await this.options.runtime.stop(appId); } catch (stopError) { failures.push(stopError); }
-          try {
-            await this.options.catalog.update(draft => {
-              const current = draft.apps[appId];
-              if (!current || roleGeneration({ ...current, enabled: false }) !== generation) throw new Error("Stale application during enable rollback");
-              current.enabled = false;
-            });
-          } catch (rollbackError) { failures.push(rollbackError); }
-          if (failures.length > 1) throw new AggregateError(failures, "Enable failed and cleanup was incomplete");
+          await this.options.catalog.update(draft => {
+            checkCurrent();
+            draft.apps[appId].enabled = true;
+          }, checkCurrent);
+        } catch (error) {
+          try { await this.options.runtime.stop(appId); }
+          catch (stopError) { throw new AggregateError([error, stopError], "Enable failed and cleanup was incomplete"); }
           throw error;
         }
       });

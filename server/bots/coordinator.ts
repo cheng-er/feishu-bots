@@ -10,7 +10,7 @@ import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { bindProvisionOwner } from "./provision.ts";
-import { ManagementService, type ManagementRuntime } from "./management.ts";
+import { ManagementService, type ManagementContext, type ManagementRuntime } from "./management.ts";
 import { wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
@@ -109,12 +109,15 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (!entry) throw new Error("Role unavailable");
         return entry;
       };
+      const authorized = (context: ManagementContext) => {
+        const identity = legacyStorage!.state.get().verifiedFeishuIdentity;
+        return !disposed && context.privateChat && !!identity?.verifiedAt && identity.appId === context.managerAppId &&
+          identity.openId === context.ownerOpenId && (context.verifiedAt === undefined || identity.verifiedAt === context.verifiedAt);
+      };
       const adapter: ManagementRuntime = {
         isActive: () => !disposed,
-        authorize: async context => {
-          const identity = legacyStorage!.state.get().verifiedFeishuIdentity;
-          return !disposed && context.privateChat && !!identity?.verifiedAt && identity.appId === context.managerAppId && identity.openId === context.ownerOpenId && (context.verifiedAt === undefined || identity.verifiedAt === context.verifiedAt);
-        },
+        authorize: async context => authorized(context),
+        canEnable: (appId, context) => authorized(context) && !role(appId).pendingDisables && !hasPendingOwner(appId),
         status: async appId => {
           const connection = status(appId);
           if (connection && "repair" in connection && connection.repair) return "repair";
@@ -129,11 +132,12 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           if (!item || !item.target || result.repair[appId]) throw new Error("Role requires repair");
           await role(appId).connection.validateEnable();
         },
-        start: async appId => {
+        start: async (appId, mayStart) => {
           const connection = role(appId).connection;
-          await connection.start();
+          await connection.start(mayStart);
           const deadline = Date.now() + 30_000;
-          while (connection.status().connection === "connecting" && Date.now() < deadline && !disposed) await wait(100);
+          while (connection.status().connection === "connecting" && Date.now() < deadline && mayStart()) await wait(100);
+          if (!mayStart()) throw new UserFacingError("STOPPED");
           if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
         },
         stop: appId => role(appId).connection.stop(),
@@ -182,10 +186,12 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     return entries?.[appId]?.enabled === true;
   }
 
-  function mayStartExistingRole(appId: string) {
-    return enabledNow(appId) && (!startupResult?.managementAvailable ||
-      !Object.values(operations.get().operations).some(op => op.appId === appId && op.phase === "verifying_owner"));
+  function hasPendingOwner(appId: string) {
+    return startupResult?.managementAvailable &&
+      Object.values(operations.get().operations).some(op => op.appId === appId && op.phase === "verifying_owner");
   }
+
+  function mayStartExistingRole(appId: string) { return enabledNow(appId) && !hasPendingOwner(appId); }
 
   function refreshProvisioning() {
     return provisioning.run(async () => {

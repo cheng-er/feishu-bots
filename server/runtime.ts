@@ -2542,6 +2542,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let verified = false;
   let stopping: Promise<void> | undefined;
   let stateLoaded = false;
+  let quiescing = false;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2601,6 +2602,10 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
       if (target && host.agent) queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal);
+      if (quiescing && queue) {
+        await queue.pause();
+        checkCurrent();
+      }
       await channel.start(async message => {
         if (!current() || state !== "ready") return;
         if (queue) return queue.receive(message);
@@ -2684,9 +2689,14 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       if (!role.target || !identity?.verifiedAt || identity.appId !== appId || identity.openId !== role.target.ownerOpenId || credentials?.appId !== appId) throw new Error("Role identity or credentials unavailable");
     },
     async withQuiesced<T>(work: () => Promise<T>) {
-      await queue?.pause();
-      try { return await work(); }
-      finally { if (!(await loadPendingStops(storage.root)).length) queue?.resume(); }
+      quiescing = true;
+      try {
+        await queue?.pause();
+        return await work();
+      } finally {
+        quiescing = false;
+        if (!(await loadPendingStops(storage.root)).length) queue?.resume();
+      }
     },
     async stopInFlight(tasks: string[]) {
       const pending = await loadPendingStops(storage.root);

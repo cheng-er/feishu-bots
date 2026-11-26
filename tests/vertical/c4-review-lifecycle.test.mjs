@@ -212,3 +212,66 @@ test("C4-返工1-RV-C4-07 late connect rejection during enable can be retired", 
   assert.equal(roleLark.started,0);
   assert.equal(JSON.parse(await readFile(catalogFile,'utf8')).apps[roleId].enabled,false);
 });
+test("BC-合并 迟到启用在建连窗口撤权时零 WS 且目录仍停用", { timeout: 8000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "bc-enable-"));
+  const managerId = "cli_0000000000000bc1", roleId = "cli_0000000000000bc2";
+  const verifiedAt = "2026-01-01T00:00:00.000Z";
+  const manager = assembleStorage(root);
+  await manager.state.update(state => {
+    state.f6AppId = managerId;
+    state.verifiedFeishuIdentity = { appId: managerId, openId: "manager", verifiedAt };
+  });
+  await manager.close();
+  const role = assembleStorage(root, roleId);
+  await role.secrets.write({ appId: roleId, appSecret: "fixture" });
+  await role.state.update(state => {
+    state.f6AppId = roleId;
+    state.verifiedFeishuIdentity = { appId: roleId, openId: "owner", verifiedAt };
+  });
+  await role.close();
+  const catalogFile = join(root, "bots.v2.json");
+  await writeFile(catalogFile, JSON.stringify({ version: 2, legacy: null, apps: {
+    [roleId]: { appId: roleId, name: "Role", description: "", origin: "import", enabled: false,
+      managedBy: { appId: managerId, openId: "manager" },
+      target: { agentId: "agent", cwd: root, ownerOpenId: "owner", boundAt: verifiedAt } },
+  } }));
+  const socket = new FakeLark();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let managerState;
+  const lookups = [];
+  const coordinator = createBotCoordinator({
+    root, home: root,
+    claimApplication: async () => async () => {},
+    feishuForApp: async () => { entered.resolve(); await release.promise; return socket.deps; },
+    connectRole: async () => ({ connected: () => true, close: async () => {},
+      agent: { receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }) } }),
+  }, deps => ({
+    start: async () => { managerState = (await deps.prepareStorage()).state; },
+    dispose: async () => {},
+    status: () => ({ state: "running" }),
+    connectionStatus: () => ({ appId: managerId, connection: "ready" }),
+    modelName: async agentId => { lookups.push(agentId); return "fixture-model"; },
+  }));
+  t.after(async () => {
+    release.resolve();
+    await coordinator.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  await coordinator.start();
+  const service = await coordinator.management();
+  const [row] = await service.listLocal();
+  assert.equal(row.profile, "fixture-model");
+  assert.deepEqual(lookups, ["agent"]);
+  const context = { managerAppId: managerId, ownerOpenId: "manager", chatId: "private", messageId: "list",
+    privateChat: true, verifiedAt };
+  const enabling = assert.rejects(service.enable(context, roleId, row.generation));
+  await entered.promise;
+  const during = JSON.parse(await readFile(catalogFile, "utf8")).apps[roleId].enabled;
+  await managerState.update(state => {
+    state.verifiedFeishuIdentity.verifiedAt = "2026-01-02T00:00:00.000Z";
+  });
+  release.resolve();
+  await enabling;
+  const after = JSON.parse(await readFile(catalogFile, "utf8")).apps[roleId].enabled;
+  assert.deepEqual({ sockets: socket.started, during, after }, { sockets: 0, during: false, after: false });
+});
