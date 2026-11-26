@@ -62,7 +62,12 @@ export function assembleStorage(baseRoot: string, appId?: string) {
   return {
     root, sidecarRoot: root, state, secrets,
     close() {
-      return closing ??= Promise.all([state.close(), secrets.close()]).then(() => {
+      return closing ??= Promise.allSettled([state.close(), secrets.close()]).then(results => {
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) {
+          closing = undefined;
+          throw failure.reason;
+        }
         if (leases.get(key) === lease) leases.delete(key);
       });
     },
