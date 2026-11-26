@@ -55,6 +55,7 @@ export function createManagerMenu(ports: Ports) {
     }
     const formId = randomId();
     if (forms.has(formId)) throw new Error("Duplicate form identity");
+    if (!authorized(event.operatorOpenId, verifiedAt)) return;
     const delivery = await ports.send(event.operatorOpenId, setupFormCard({ locale: ports.locale, formId, snapshot }));
     if (!delivery.messageId || !delivery.chatId || !authorized(event.operatorOpenId, verifiedAt)) throw new Error("Form delivery unavailable");
     forms.set(formId, { owner: event.operatorOpenId, verifiedAt, ...delivery, snapshot, expiresAt: now() + 30 * 60_000, operationId: randomId() });
@@ -108,6 +109,7 @@ type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
   update(messageId: string, card: object): Promise<void>;
+  signal?: AbortSignal;
   sweepIntervalMs?: number;
 };
 
@@ -144,8 +146,12 @@ export async function createSetupService(ports: SetupServicePorts) {
     cancel: input => track(registration.cancel(input)),
   });
   for (const op of Object.values(ports.store.get().operations)) {
-    if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials")) await registration.recover(op.id);
+    ports.signal?.throwIfAborted();
+    if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials")) {
+      await registration.recover(op.id, ports.signal);
+    }
   }
+  ports.signal?.throwIfAborted();
   const timer = setInterval(() => {
     if (stopped) return;
     for (const op of Object.values(ports.store.get().operations)) {

@@ -134,6 +134,7 @@ export function createRuntime(deps: Dependencies) {
   let channel: FeishuChannel | undefined;
   let setupService: Awaited<ReturnType<typeof createSetupService>> | undefined;
   let setupAbort: AbortController | undefined;
+  let setupState: "disabled" | "ready" | "needs_reconciliation" = "disabled";
   const setupStorage = new Map<string, ReturnType<typeof assembleStorage>>();
   let channelAppId: string | undefined;
   let port: Port | undefined;
@@ -210,11 +211,11 @@ export function createRuntime(deps: Dependencies) {
   }
 
   // Finish revoking before opening intake. A crash before marker removal safely repeats the revocation.
-  async function syncStatusApp(appId: string, token: number) {
-    const current = store;
+  async function syncStatusApp(appId: string, current: () => boolean) {
+    const activeStore = store;
     const pending = await hasPendingStatusRevocation(deps.root);
-    if (generation !== token) return;
-    const state = current.get();
+    if (!current()) return;
+    const state = activeStore.get();
     const anchor = state.groupStatusAppAnchor ?? null;
     const legacyClear = state.groupStatusAppCleared ?? false;
     const revoke = pending || legacyClear || (anchor !== null && anchor !== appId);
@@ -222,11 +223,14 @@ export function createRuntime(deps: Dependencies) {
     const hasHistory = state.bindings.length > 0 || anchor !== null || legacyClear ||
       (state.groupStatusApp ?? null) !== null || (state.groupStatusRevoked ?? []).length > 0;
     if (hasHistory && (revoke || legacy)) {
-      await current.update(draft => reconcileBindingStatus(draft, appId, revoke));
+      await activeStore.update(draft => {
+        if (!current()) throw new UserFacingError("STOPPED");
+        reconcileBindingStatus(draft, appId, revoke);
+      });
     }
     if (pending) {
       await statusRevocationWrites.run(async () => {
-        if (generation === token) await clearPendingStatusRevocation(deps.root);
+        if (current()) await clearPendingStatusRevocation(deps.root);
       });
     }
   }
@@ -1698,52 +1702,59 @@ export function createRuntime(deps: Dependencies) {
     readyDeadline = undefined;
   }
   async function startSession(token: number) {
+    const signal = session.signal;
+    const current = () => generation === token && !stopping && state !== "stopped";
     let failure: ErrorCode = "INTERNAL";
     try {
-      if (storage) store = (await storage()).state;
-      if (generation !== token) return;
-      await prefs.start(session.signal, clock);
-      if (generation !== token) return;
+      if (storage) {
+        const prepared = await storage();
+        if (!current()) return;
+        store = prepared.state;
+      }
+      await prefs.start(signal, clock);
+      if (!current()) return;
       await store.load();
-      if (generation !== token) return;
+      if (!current()) return;
       const pendingStops = await loadPendingStops(deps.root);
-      if (generation !== token) return;
+      if (!current()) return;
       for (const entry of pendingStops) stopLatches.set(entry.jobId, "terminal");
       loaded = true;
-      followDeclaration = await loadFollowDeclaration(deps.root, session.signal);
-      if (generation !== token) return;
+      const declaration = await loadFollowDeclaration(deps.root, signal);
+      if (!current()) return;
+      followDeclaration = declaration;
       if (followDeclaration.status === "invalid") {
         logDiagnostic(followDeclaration.diagnostic.code, { operation: followDeclaration.diagnostic.operation });
       }
       try {
-        await deps.mediaCapabilities?.load();
+        await deps.mediaCapabilities?.load(current);
       } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "media.capabilities" });
       }
-      if (generation !== token) return;
+      if (!current()) return;
       let mediaRemaining = false;
       try {
-        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now())).remaining > 0;
+        mediaRemaining = (await mediaFiles.cleanupDetailed(clock.now(), current)).remaining > 0;
       } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
       }
-      if (generation !== token) return;
+      if (!current()) return;
       const cred = await readSecret();
-      if (generation !== token) return;
-      if (cred) await syncStatusApp(cred.appId, token);
-      if (generation !== token) return;
-      await f6.onSessionStart(token, store, cred?.appId ?? null);
-      if (generation !== token) return;
+      if (!current()) return;
+      if (cred) await syncStatusApp(cred.appId, current);
+      if (!current()) return;
+      await f6.onSessionStart(token, store, cred?.appId ?? null, current);
+      if (!current()) return;
       if (!cred) { state = "not_configured"; return; }
       if (deps.claimApplication) {
         const release = await deps.claimApplication(cred.appId);
-        if (generation !== token) { await release(); return; }
+        if (!current()) { await release(); return; }
         releaseApp = release;
       }
       channelAppId = cred.appId;
       // G5: adopt legacy rows into the current binding generation so effects
       // can always be fenced. Legacy approvals with no generation stay closed.
       await store.update(draft => {
+        if (!current()) throw new UserFacingError("STOPPED");
         for (const job of draft.jobs) {
           if (job.boundAt == null) {
             const binding = draft.bindings.find(entry => entry.chatId === job.chatId && entry.agentId === job.agentId);
@@ -1759,20 +1770,26 @@ export function createRuntime(deps: Dependencies) {
           if (approval.boundAt != null && approval.appId == null) approval.appId = cred.appId;
         }
       });
-      if (generation !== token) return;
+      if (!current()) return;
       const jobs = store.get();
       for (const job of resumableJobs(jobs)) waitingAgents.add(job.agentId);
       for (const job of jobs.jobs.filter(plannedInterrupt)) waitingAgents.add(job.agentId);
       failure = "PASEO_UNAVAILABLE";
-      const connection = await connectWithRetry(session.signal);
-      if (generation !== token) { await connection.close(); return; }
+      const connection = await connectWithRetry(signal);
+      if (!current()) { await connection.close(); return; }
       port = connection;
       code = null;
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
-      if (generation !== token) return;
+      if (!current()) return;
       failure = "FEISHU_UNAVAILABLE";
-      const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps(), !!deps.claimApplication);
-      if (generation !== token) return;
+      let source: FeishuChannel;
+      if (deps.channel) {
+        source = deps.channel(cred);
+      } else {
+        const feishu = await feishuDeps();
+        if (!current()) return;
+        source = new FeishuChannel(cred, feishu, !!deps.claimApplication);
+      }
       channel = source;
       channelAppId = cred.appId;
       const cardExtensions = createExtensions({
@@ -1786,33 +1803,56 @@ export function createRuntime(deps: Dependencies) {
         ...(deps.cardBudget ? { budget: deps.cardBudget } : {}),
         log: logDiagnostic,
       });
+      await cardExtensions.start(signal);
+      if (!current()) {
+        await cardExtensions.stop();
+        return;
+      }
       extensions = cardExtensions;
-      await cardExtensions.start(session.signal);
-      if (generation !== token) return;
       groups = chatNames(source, clock);
       accepting = true;
       notices = createNotices(source, clock, () => live && token === generation, texts);
       const operations = operationsForLegacy(store);
+      let sessionSetup: typeof setupService;
       if (operations && deps.managementAvailable?.()) {
-        setupAbort = new AbortController();
-        const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), setupAbort.signal);
-        setupService = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
-          identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
-          config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
-            directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
-          send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
-          update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
-          registerApp,
-          secrets: appId => {
-            let app = setupStorage.get(appId);
-            if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
-            return app.secrets;
-          },
-        });
+        const controller = new AbortController();
+        setupAbort = controller;
+        try {
+          const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), controller.signal);
+          if (!current()) return;
+          const service = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
+            signal: controller.signal,
+            identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
+            config: async () => ({ profiles: await (deps.setupProfiles ?? connection.setupProfiles ?? (() => Promise.reject(new Error("Profiles unavailable"))))(),
+              directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
+            send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
+            update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
+            registerApp,
+            secrets: appId => {
+              let app = setupStorage.get(appId);
+              if (!app) { app = assembleStorage(deps.root, appId); setupStorage.set(appId, app); }
+              return app.secrets;
+            },
+          });
+          if (!current()) {
+            await service.stop();
+            return;
+          }
+          setupService = sessionSetup = service;
+          setupState = "ready";
+        } catch (error) {
+          if (!current()) return;
+          controller.abort();
+          setupAbort = undefined;
+          setupState = "needs_reconciliation";
+          const rawCode = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "";
+          const errorCode = /^[A-Z0-9_]{1,40}$/.test(rawCode) ? rawCode : "UNKNOWN";
+          logDiagnostic("INTERNAL", { operation: "bot.setupRecovery", errorCode });
+        }
       }
       let ready = false;
       function connectionChanged(next: ConnectionState) {
-        if (!accepting || generation !== token) return;
+        if (!accepting || !current()) return;
         connectionState = next;
         ready = next === "ready";
         if (ready) {
@@ -1824,32 +1864,38 @@ export function createRuntime(deps: Dependencies) {
         }
         if (live) state = ready ? "running" : "starting";
       }
-      await source.start(
-        m => receive(m, token, source, cred.appId),
-        event => membership(event, token, cred.appId),
-        connectionChanged,
-        deps.approvals === true || setupService ? (action: CardAction) => {
-          const value = action.value;
-          if (setupService && value && typeof value === "object" && "action" in value &&
-              (value.action === "new_bot_submit" || value.action === "new_bot_cancel")) return setupService.action(action);
-          return cardAction(action, token);
-        } : undefined,
-        undefined,
-        setupService ? event => setupService!.menu(event) : undefined,
-        setupService ? cred.appId : undefined,
-      );
-      if (generation !== token) return;
+      const activeSetup = sessionSetup;
+      try {
+        await source.start(
+          m => receive(m, token, source, cred.appId),
+          event => membership(event, token, cred.appId),
+          connectionChanged,
+          deps.approvals === true || activeSetup ? (action: CardAction) => {
+            const value = action.value;
+            if (activeSetup && value && typeof value === "object" && "action" in value &&
+                (value.action === "new_bot_submit" || value.action === "new_bot_cancel")) return activeSetup.action(action);
+            return cardAction(action, token);
+          } : undefined,
+          undefined,
+          activeSetup ? event => activeSetup.menu(event) : undefined,
+          activeSetup ? cred.appId : undefined,
+        );
+      } finally {
+        // An injected factory can reuse the channel for the next startup.
+        if (!current() && (channel !== source || stopping)) await source.stop();
+      }
+      if (!current()) return;
       bot = source.botName() ?? bot;
       try {
         await noticeManager.resume();
       } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "notices.resume" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "notices.resume" });
       }
-      if (generation !== token) return;
+      if (!current()) return;
       live = true;
       state = ready ? "running" : "starting";
       for (const entry of pendingStops) void recoverStop(entry, token);
-      f6.onSessionLive(token, store, source, connection, cred.appId, session.signal);
+      f6.onSessionLive(token, store, source, connection, cred.appId, signal);
       void follow.flush().catch(() => logDiagnostic("INTERNAL", { operation: "follow.summary" }));
       noticeManager.kick();
       for (const item of earlyStops.splice(0)) {
@@ -1857,7 +1903,8 @@ export function createRuntime(deps: Dependencies) {
       }
       if (!ready && code === null) {
         readyDeadline = clock.setTimeout(() => {
-          if (live && generation === token && !ready) code = "FEISHU_UNAVAILABLE";
+          if (!current()) return;
+          if (live && !ready) code = "FEISHU_UNAVAILABLE";
           readyDeadline = undefined;
         }, 15_000);
       }
@@ -1945,7 +1992,7 @@ export function createRuntime(deps: Dependencies) {
         approvalLane.resume();
       }
     } catch (error) {
-      if (generation !== token) return;
+      if (!current()) return;
       accepting = false;
       connectionState = "failed";
       earlyStops.length = 0;
@@ -1960,9 +2007,9 @@ export function createRuntime(deps: Dependencies) {
       const active = port;
       port = undefined;
       try { await active?.close(); } catch {
-        if (generation === token) logDiagnostic("INTERNAL", { operation: "port.close" });
+        if (current()) logDiagnostic("INTERNAL", { operation: "port.close" });
       } finally {
-        if (generation === token) state = "error";
+        if (current()) state = "error";
       }
     }
   }
@@ -2000,8 +2047,10 @@ export function createRuntime(deps: Dependencies) {
     groups?.stop();
     groups = undefined;
     setupAbort?.abort();
+    setupAbort = undefined;
     const setupStopping = setupService?.stop();
     setupService = undefined;
+    setupState = "disabled";
     const closed = channel?.stop();
     if (storage) void closed?.catch(() => {});
     const unsubscribed = prefs.stop();
@@ -2083,11 +2132,16 @@ export function createRuntime(deps: Dependencies) {
     clock,
     texts,
     declaration: () => followDeclaration.status === "loaded" ? followDeclaration.declaration : null,
-    session: () => live && accepting && state === "running" && channelAppId ? {
-      appId: channelAppId,
-      generation,
-      check: () => live && accepting && state === "running" && channelAppId !== undefined ? null : "STOPPED",
-    } : null,
+    session: () => {
+      if (!live || !accepting || state !== "running" || !channelAppId) return null;
+      const appId = channelAppId;
+      const token = generation;
+      return {
+        appId, generation: token,
+        check: () => live && accepting && state === "running" && channelAppId === appId && generation === token
+          ? null : "STOPPED",
+      };
+    },
     inspect: async agentId => {
       const active = port;
       if (!active || !live) return null;
@@ -2116,15 +2170,17 @@ export function createRuntime(deps: Dependencies) {
     },
     deliver: async (record, text) => {
       const source = channel;
+      const token = generation;
       if (!live || !accepting || !source || channelAppId !== record.appId) return "rejected";
       if (!follow.isCurrentBinding(record)) return "rejected";
       const card = core.renderReply(text)[0];
       const uuid = core.cardUuid(record.key, 0);
-      const guard = () => live && accepting && channelAppId === record.appId && follow.isCurrentBinding(record);
+      const guard = () => live && accepting && generation === token && channelAppId === record.appId &&
+        follow.isCurrentBinding(record);
       try {
         const wire = await source.sendF7Card(record.chatId, card, uuid, guard);
         if (wire.kind === "cancelled_before_post") return "rejected";
-        if (!live || !accepting || channelAppId !== record.appId) return "unknown";
+        if (!live || !accepting || generation !== token || channelAppId !== record.appId) return "unknown";
         const result = wire.result;
         if (result.kind === "sent") return "sent";
         if (result.kind === "rejected") return "rejected";
@@ -2240,7 +2296,7 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return {
-    status, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    status, setupStatus: () => setupState, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
     takeProvisionStorage: (appId: string) => {
       const owned = setupStorage.get(appId);
       if (owned) setupStorage.delete(appId);

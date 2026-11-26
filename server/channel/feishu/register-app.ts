@@ -50,8 +50,9 @@ export class ProvisionRegistration {
     if (!op) throw new Error("Unknown setup operation");
     return op;
   }
-  private async change(id: string, mutate: (op: BotSetupOperation) => void): Promise<BotSetupOperation> {
+  private async change(id: string, mutate: (op: BotSetupOperation) => void, signal?: AbortSignal): Promise<BotSetupOperation> {
     const state = await this.ports.store.update(draft => {
+      signal?.throwIfAborted();
       const op = draft.operations[id]; if (!op) throw new Error("Unknown setup operation"); mutate(op);
     });
     return state.operations[id];
@@ -155,18 +156,18 @@ export class ProvisionRegistration {
     }
   }
   // Invoke only after the old runtime has stopped; never restart a pending SDK call.
-  async recover(id: string): Promise<BotSetupOperation> {
+  async recover(id: string, signal?: AbortSignal): Promise<BotSetupOperation> {
     if (this.running.has(id)) throw new Error("Registration is still running");
     const op = this.get(id);
     if (op.phase === "awaiting_confirmation") {
-      return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; });
+      return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; }, signal);
     }
     if ((op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "CREDENTIAL_SAVE_UNKNOWN")) && op.appId) {
       return this.change(id, current => {
         // A pre-existing secret for this app might differ from the lost SDK result.
         // Its presence alone cannot prove this operation saved the right credential.
         current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN";
-      });
+      }, signal);
     }
     return op;
   }

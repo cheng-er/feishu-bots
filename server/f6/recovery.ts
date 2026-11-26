@@ -110,12 +110,14 @@ export async function recoverStoreOnStart(
   store: StateStore,
   targetAppId: string | null,
   now: string,
+  current: () => boolean,
 ): Promise<GroupCreation | null> {
   const preview = applyStartupRecoveryState(store.get(), targetAppId, now);
   if (!preview.changed) return preview.resumeOp;
 
   let resumeOp: GroupCreation | null = null;
   await store.update(draft => {
+    if (!current()) throw new UserFacingError("STOPPED");
     const applied = applyStartupRecoveryState(draft, targetAppId, now);
     resumeOp = applied.resumeOp;
     if (applied.changed) Object.assign(draft, applied.state);
