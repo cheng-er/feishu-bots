@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
 import { open, readFile, rename, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ZodType } from "zod";
@@ -67,7 +68,10 @@ async function renameWithRetry(temporary: string, destination: string, fence?: S
     beforePublish?.();
     fence?.beforeRename(temporary);
     try {
-      await rename(temporary, destination);
+      // Guarded writes commit in the same turn as authorization. An async
+      // rename could publish after the caller that authorized it is retired.
+      if (beforePublish) renameSync(temporary, destination);
+      else await rename(temporary, destination);
       return;
     } catch (error) {
       fence?.assertOpen();

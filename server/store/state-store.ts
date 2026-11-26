@@ -47,11 +47,11 @@ export class StateStore {
     this.coordinate = coordinate;
   }
 
-  update(mutator: StateMutation): Promise<PluginState> {
-    return this.coordinate ? this.coordinate(mutator, draft => this.write(draft)) : this.write(mutator);
+  update(mutator: StateMutation, beforePublish?: () => void): Promise<PluginState> {
+    return this.coordinate ? this.coordinate(mutator, draft => this.write(draft, beforePublish)) : this.write(mutator, beforePublish);
   }
 
-  private write(mutator: StateMutation): Promise<PluginState> {
+  private write(mutator: StateMutation, beforePublish?: () => void): Promise<PluginState> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       if (!this.state) await this.reload();
@@ -64,7 +64,7 @@ export class StateStore {
       }
       const next = PluginStateSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
       this.fence.assertOpen();
       this.state = next;
       return this.get();

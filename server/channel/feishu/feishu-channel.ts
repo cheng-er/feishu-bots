@@ -37,6 +37,7 @@ type Handler = (raw: unknown) => Promise<void>;
 type ConnectSession = {
   register(dispatcher: DispatcherLike, current: () => boolean): void;
   onConnection?: (state: ConnectionState) => void;
+  mayConnect?: () => boolean;
   socket?: WSClientLike;
   retries: number;
   timer?: NodeJS.Timeout;
@@ -686,6 +687,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     expectedAppId?: string,
     onMenu?: (event: { eventKey: string; operatorOpenId: string }) => Promise<void>,
     expectedManagerAppId?: string,
+    mayConnect?: () => boolean,
   ): Promise<void> {
     validateAppId(this.#cred.appId);
     if (this.#session || this.#stopping) throw new UserFacingError("INTERNAL");
@@ -695,7 +697,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
     this.#name = null;
     const session: ConnectSession = {
-      onConnection, retries: 0,
+      onConnection, mayConnect, retries: 0,
       register: (dispatcher, current) => {
         const matchesId = (raw: unknown, appId: string | undefined) => {
           if (appId === undefined) return true;
@@ -766,8 +768,10 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   async #connect(): Promise<void> {
     const session = this.#session;
     if (!session) return;
+    if (session.mayConnect?.() === false) throw new UserFacingError("STOPPED");
     let terminal = false;
-    const current = () => this.#session === session && session.socket === socket && !terminal && !this.#requests.signal.aborted;
+    const current = () => this.#session === session && session.socket === socket && !terminal &&
+      !this.#requests.signal.aborted && session.mayConnect?.() !== false;
     const ready = () => {
       if (!current()) return;
       session.retries = 0;
@@ -790,7 +794,9 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     const dispatcher = this.#deps.createDispatcher();
     session.register(dispatcher, current);
     try {
+      if (session.mayConnect?.() === false) throw new UserFacingError("STOPPED");
       await socket.start({ eventDispatcher: dispatcher });
+      if (session.mayConnect?.() === false) throw new UserFacingError("STOPPED");
     } finally {
       if (this.#session !== session || session.socket !== socket || this.#requests.signal.aborted) {
         // The stop or retry close may have run before this SDK start finished.
@@ -805,7 +811,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
 
   #retry() {
     const session = this.#session;
-    if (!session || session.timer || this.#requests.signal.aborted) return;
+    if (!session || session.timer || this.#requests.signal.aborted || session.mayConnect?.() === false) return;
     logDiagnostic("FEISHU_UNAVAILABLE");
     const delays = this.#deps.reconnectDelaysMs ?? [1000, 3000, 10000, 30000];
     if (!delays.length) return;

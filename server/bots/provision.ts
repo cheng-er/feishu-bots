@@ -1,4 +1,5 @@
-﻿import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
+import type { StateStore } from "../store/state-store.ts";
+import { BotSetupOperationSchema, type BotOperationsStore, type BotSetupOperation } from "../store/bot-operations.ts";
 
 import { AUTO_DIRECTORY_KEY, validateWizardSelection, type WizardSnapshot } from "../../shared/provision.ts";
 import { directoryFingerprint } from "../paseo/provision-agent.ts";
@@ -56,4 +57,30 @@ export async function discardUnstartedProvision(store: BotOperationsStore, id: s
       delete draft.operations[id];
     }
   });
+}
+
+export async function bindProvisionOwner(operations: BotOperationsStore, state: StateStore, id: string, now: string, active: () => boolean = () => true, cancelled: () => boolean = () => false) {
+  const stopped = new Error("Provision binding stopped");
+  let binding = false;
+  try {
+    await state.update(draft => {
+      if (cancelled()) throw stopped;
+      if (!active()) return;
+      const op = operations.get().operations[id];
+      if (!op || op.phase !== "verifying_owner" || !op.appId || !op.creatorOpenId || op.agentOwnerOpenId !== op.creatorOpenId || op.plannedAgentId) throw new Error("Provision owner requires reconciliation");
+      if (draft.f6AppId && draft.f6AppId !== op.appId) throw new Error("Provision app mismatch");
+      if (draft.verifiedFeishuIdentity) {
+        if (draft.verifiedFeishuIdentity.appId !== op.appId || draft.verifiedFeishuIdentity.openId !== op.creatorOpenId) throw new Error("Provision owner mismatch");
+        return;
+      }
+      binding = true;
+      draft.f6AppId = op.appId;
+      draft.verifiedFeishuIdentity = { appId: op.appId, openId: op.creatorOpenId, verifiedAt: now };
+      draft.feishuIdentityChallenge = null;
+    }, () => {
+      if (cancelled() || (binding && !active())) throw stopped;
+    });
+  } catch (error) {
+    if (error !== stopped) throw error;
+  }
 }

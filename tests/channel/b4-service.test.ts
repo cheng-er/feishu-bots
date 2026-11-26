@@ -16,9 +16,9 @@ test("B4-08 menu to SDK sends confirmation and stores returned credentials once"
  const svc=await createSetupService({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:at}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:root}]}}),catalog:async()=>catalog,
  send:async(_,card)=>{sent.push(card);return {messageId:`msg${sent.length}`,chatId:"private"};},update:async(id,card)=>{patched.push({id,card});},secrets:()=>({read:async()=>null,write:async v=>{credential=v;}}),registerApp:async options=>{calls++;await options.onQRCodeReady({url:"https://example.test/setup",expireIn:60});return await gate as any;},randomId:()=>"id"});
  try{await svc.menu({eventKey:"new_bot",operatorOpenId:"owner"});assert.equal((await select(svc,"msg1","work")).toast.type,"info");for(let i=0;i<100&&store.get().operations.id?.confirmationMessageId!=="msg2";i++)await delay(10);
- assert.equal(sent.length,2);assert.equal(calls,1);assert.equal(store.get().operations.id.confirmationMessageId,"msg2");finish({client_id:"cli_created",client_secret:"fixture-secret"});
+ assert.equal(sent.length,2);assert.equal(calls,1);assert.equal(store.get().operations.id.confirmationMessageId,"msg2");finish({client_id:"cli_created",client_secret:"fixture-secret",user_info:{open_id:"creator"}});
  for(let i=0;i<100&&store.get().operations.id.phase!=="verifying_owner";i++)await delay(10);assert.equal(store.get().operations.id.phase,"verifying_owner");assert.deepEqual(credential,{appId:"cli_created",appSecret:"fixture-secret"});for(let i=0;i<100&&!patched.length;i++)await delay(10);assert.equal(patched[0].id,"msg2");
- }finally{finish({client_id:"cli_created",client_secret:"fixture-secret"});await svc.stop();await store.close();await rm(root,{recursive:true,force:true});}
+ }finally{finish({client_id:"cli_created",client_secret:"fixture-secret",user_info:{open_id:"creator"}});await svc.stop();await store.close();await rm(root,{recursive:true,force:true});}
 });
 
 test("B4-12 restart retries a failed withdrawal for a closed confirmation",async()=>{

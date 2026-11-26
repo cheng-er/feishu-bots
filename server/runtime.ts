@@ -2296,6 +2296,11 @@ export function createRuntime(deps: Dependencies) {
   }
   return {
     status, setupStatus: () => setupState, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    takeProvisionStorage: (appId: string) => {
+      const owned = setupStorage.get(appId);
+      if (owned) setupStorage.delete(appId);
+      return owned;
+    },
     pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
@@ -2500,49 +2505,59 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
 
-  async function open(signal: AbortSignal) {
+  async function open(signal: AbortSignal, mayStart: () => boolean) {
+    let started = false;
+    const current = () => !signal.aborted && (started || mayStart());
+    const checkCurrent = () => {
+      if (!current()) throw new UserFacingError("STOPPED");
+    };
     let failure: ErrorCode = "INTERNAL";
     try {
       await storage.state.load();
+      checkCurrent();
       const cfg = storage.state.get().verifiedFeishuIdentity;
-      verified = !!role.target && cfg?.appId === appId && cfg.openId === role.target.ownerOpenId;
+      verified = cfg?.appId === appId && (!role.target || cfg.openId === role.target.ownerOpenId);
       const credentials = await storage.secrets.read();
-      signal.throwIfAborted();
+      checkCurrent();
       if (!credentials) { state = "not_configured"; return; }
       failure = "FEISHU_AUTH";
       if (credentials.appId !== appId) throw new UserFacingError(failure);
       validateAppId(appId);
       failure = "FEISHU_UNAVAILABLE";
       const adapter = await (deps.feishuForApp?.(appId) ?? loadLark().then(lark => createFeishuDeps(lark)));
+      checkCurrent();
       try {
         await probe(credentials, adapter, systemClock, signal);
       } catch (error) {
+        checkCurrent();
         if (!(error instanceof UserFacingError) || error.code !== "FEISHU_UNAVAILABLE") throw error;
         await wait(1000, signal);
+        checkCurrent();
         await probe(credentials, adapter, systemClock, signal);
       }
-      signal.throwIfAborted();
+      checkCurrent();
       release = await deps.claimApplication(appId);
-      signal.throwIfAborted();
+      checkCurrent();
       failure = "PASEO_UNAVAILABLE";
       if (deps.connectRole) host = await deps.connectRole(deps.home, { clientId, signal });
       else {
         const connection = await connectLocalDaemon(deps.home, { clientId, signal });
         host = { ...connection, agent: createAgentPort(connection) };
       }
-      signal.throwIfAborted();
+      checkCurrent();
       const target = verified ? role.target : null;
       if (target) {
         if (!host.agent || !await host.agent.receiptsSupported()) throw new UserFacingError("PASEO_UNAVAILABLE");
+        checkCurrent();
         const snapshot = await host.agent.snapshot(target.agentId, signal);
+        checkCurrent();
         if (!snapshot || snapshot.archived) throw new UserFacingError("AGENT_GONE");
       }
-      signal.throwIfAborted();
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
       if (target && host.agent) queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal);
       await channel.start(async message => {
-        if (signal.aborted || state !== "ready") return;
+        if (!current() || state !== "ready") return;
         if (queue) return queue.receive(message);
         if (!verified &&
             message.chatType === "p2p" && message.senderType === "user" && !message.media && message.text.trim()) {
@@ -2552,17 +2567,24 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           try { await verify; } finally { verificationWork.delete(verify); }
         }
       }, queue?.membership, next => {
-        if (signal.aborted) return;
+        if (!current()) return;
         state = next;
         if (next === "ready") queue?.kick();
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
-      }, undefined, appId);
+      }, undefined, appId, undefined, undefined, current);
+      checkCurrent();
+      started = true;
     } catch (error) {
       if (signal.aborted) return;
-      state = "failed";
-      code = error instanceof UserFacingError ? error.code : failure;
+      const retired = !current();
       generation?.abort();
+      state = "failed";
+      code = retired ? null : error instanceof UserFacingError ? error.code : failure;
       await close();
+      if (retired) {
+        state = "stopped";
+        connecting = undefined;
+      }
     }
   }
 
@@ -2578,14 +2600,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     release = undefined;
   }
 
-  function start(): Promise<void> {
-    if (stopping) return stopping.then(start);
+  function start(mayStart: () => boolean = () => true): Promise<void> {
+    if (!mayStart()) return Promise.resolve();
+    if (stopping) return stopping.then(() => start(mayStart));
     if (connecting && state !== "failed" && state !== "not_configured") return connecting;
-    if (connecting) return stop().then(start);
+    if (connecting) return stop().then(() => start(mayStart));
     state = "connecting";
     code = null;
     generation = new AbortController();
-    return connecting = open(generation.signal);
+    return connecting = open(generation.signal, mayStart);
   }
 
   function stop() {
