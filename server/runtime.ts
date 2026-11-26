@@ -1,5 +1,8 @@
-﻿import { randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import type { BotCatalog } from "../shared/bots.ts";
 import { StateStore } from "./store/state-store.ts";
+import type { assembleStorage } from "./store/paths.ts";
+import { ACTIVE_APPROVAL_STATES } from "./store/bot-catalog.ts";
 import { clearPendingStop, loadPendingStops, savePendingStop, type PendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
@@ -70,7 +73,6 @@ type TurnObserver = {
 const MEDIA_MAX_ATTEMPTS = 5;
 const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
-const ACTIVE_APPROVAL_STATES = new Set<Approval["state"]>(["sending", "open", "answering"]);
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
 
 function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pendingIds: Set<string>): number {
@@ -93,6 +95,10 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
+  let releaseApp: (() => Promise<void>) | undefined;
+  let connectionState: ConnectionState | "stopped" = "stopped";
+  const storage = deps.prepareStorage;
+  const readSecret = async () => storage ? (await storage()).secrets.read() : readAppSecret(deps.root);
   let followDeclaration: GCapabilitiesLoadResult = { status: "disabled" };
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
   const monotonic = deps.monotonic ?? (() => performance.now());
@@ -1651,7 +1657,7 @@ export function createRuntime(deps: Dependencies) {
   };
   async function connect(signal: AbortSignal): Promise<Port> {
     if (deps.connect) return deps.connect(signal);
-    const conn = await connectLocalDaemon(deps.home, { signal });
+    const conn = await connectLocalDaemon(deps.home, { signal, clientId: channelAppId ? 'feishu-bots:' + channelAppId : undefined });
     return {
       ...createAgentPort(conn, { clock }),
       connected: conn.connected,
@@ -1682,6 +1688,8 @@ export function createRuntime(deps: Dependencies) {
   async function startSession(token: number) {
     let failure: ErrorCode = "INTERNAL";
     try {
+      if (storage) store = (await storage()).state;
+      if (generation !== token) return;
       await prefs.start(session.signal, clock);
       if (generation !== token) return;
       await store.load();
@@ -1708,13 +1716,19 @@ export function createRuntime(deps: Dependencies) {
         if (generation === token) logDiagnostic("INTERNAL", { operation: "media.cleanup" });
       }
       if (generation !== token) return;
-      const cred = await readAppSecret(deps.root);
+      const cred = await readSecret();
       if (generation !== token) return;
       if (cred) await syncStatusApp(cred.appId, token);
       if (generation !== token) return;
       await f6.onSessionStart(token, store, cred?.appId ?? null);
       if (generation !== token) return;
       if (!cred) { state = "not_configured"; return; }
+      if (deps.claimApplication) {
+        const release = await deps.claimApplication(cred.appId);
+        if (generation !== token) { await release(); return; }
+        releaseApp = release;
+      }
+      channelAppId = cred.appId;
       // G5: adopt legacy rows into the current binding generation so effects
       // can always be fenced. Legacy approvals with no generation stay closed.
       await store.update(draft => {
@@ -1745,7 +1759,7 @@ export function createRuntime(deps: Dependencies) {
       if (!await connection.receiptsSupported()) throw new UserFacingError(failure);
       if (generation !== token) return;
       failure = "FEISHU_UNAVAILABLE";
-      const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps());
+      const source = deps.channel ? deps.channel(cred) : new FeishuChannel(cred, await feishuDeps(), !!deps.claimApplication);
       if (generation !== token) return;
       channel = source;
       channelAppId = cred.appId;
@@ -1769,6 +1783,7 @@ export function createRuntime(deps: Dependencies) {
       let ready = false;
       function connectionChanged(next: ConnectionState) {
         if (!accepting || generation !== token) return;
+        connectionState = next;
         ready = next === "ready";
         if (ready) {
           clearReadyDeadline();
@@ -1894,6 +1909,7 @@ export function createRuntime(deps: Dependencies) {
     } catch (error) {
       if (generation !== token) return;
       accepting = false;
+      connectionState = "failed";
       earlyStops.length = 0;
       code = error instanceof UserFacingError ? error.code : failure;
       if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
@@ -1909,8 +1925,9 @@ export function createRuntime(deps: Dependencies) {
   }
   function start(): Promise<void> {
     if (stopping) return stopping.then(start);
+    if (state === "error" && releaseApp) return stop().then(start);
     if (!startup || state === "error") {
-      if (session.signal.aborted) store = new StateStore({ root: deps.root });
+      if (!storage && session.signal.aborted) store = new StateStore({ root: deps.root });
       session = new AbortController();
       loaded = false;
       followDeclaration = { status: "disabled" };
@@ -1940,6 +1957,7 @@ export function createRuntime(deps: Dependencies) {
     groups?.stop();
     groups = undefined;
     const closed = channel?.stop();
+    if (storage) void closed?.catch(() => {});
     const unsubscribed = prefs.stop();
     if (!live) {
       generation++;
@@ -1971,17 +1989,29 @@ export function createRuntime(deps: Dependencies) {
     for (const timer of stopPersistTimers.values()) clock.clearTimeout(timer);
     stopPersistTimers.clear();
     for (const jobId of stopCleanups.keys()) forgetStopCleanup(jobId);
-    await settle(Promise.all([closed, unsubscribed]), "channel.stop");
+    if (storage) {
+      await settle(Promise.resolve(unsubscribed), "preferences.stop");
+    } else {
+      await settle(Promise.all([closed, unsubscribed]), "channel.stop");
+    }
     await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, pendingExtensions, startup]), "inflight", 1000);
     generation++;
     stopPersistAttempts.clear();
     stopLatches.clear();
     stopPreparing.clear();
     session.abort();
-    await settle(Promise.resolve(port?.close()), "port.close");
+    if (storage) {
+      await port?.close();
+      await closed;
+      await store.drain();
+      await releaseApp?.();
+      releaseApp = undefined;
+    } else {
+      await settle(Promise.resolve(port?.close()), "port.close");
+    }
     // Keep a short part of the total budget for revoking any rename still in flight.
     await settle(store.drain(), "store.drain", Math.max(0, deadline - performance.now() - 100));
-    await settle(store.close(), "store.close");
+    if (!storage) await settle(store.close(), "store.close");
     workers.clear();
     queuedAfterIntentFailure.clear();
     retries.clear();
@@ -1991,6 +2021,7 @@ export function createRuntime(deps: Dependencies) {
     waitingAgents.clear();
     channel = undefined;
     channelAppId = undefined;
+    connectionState = "stopped";
     port = undefined;
     startup = undefined;
     state = "stopped";
@@ -2078,7 +2109,7 @@ export function createRuntime(deps: Dependencies) {
   }
   async function verify(input: ProbeInput) {
     validateAppId(input.appId);
-    const saved = input.appSecret === undefined ? await readAppSecret(deps.root) : null;
+    const saved = input.appSecret === undefined ? await readSecret() : null;
     const appSecret = input.appSecret ?? (saved?.appId === input.appId ? saved.appSecret : undefined);
     if (!appSecret) throw new UserFacingError("SECRET_REQUIRED");
     const cred = { appId: input.appId, appSecret };
@@ -2097,7 +2128,7 @@ export function createRuntime(deps: Dependencies) {
   }
   const credentials = {
     async get() {
-      const saved = await readAppSecret(deps.root);
+      const saved = await readSecret();
       if (saved && !credentialsTest.input.safeParse(saved).success) throw new UserFacingError("STORE_CORRUPT");
       return { configured: !!saved, appId: saved?.appId ?? null, secretHint: secretHint(saved), botName: bot };
     },
@@ -2108,7 +2139,7 @@ export function createRuntime(deps: Dependencies) {
       let matchesSavedApp = input.appSecret === undefined; // verify already matched the stored ID in this case.
       if (!matchesSavedApp) {
         try {
-          matchesSavedApp = (await readAppSecret(deps.root))?.appId === input.appId;
+          matchesSavedApp = (await readSecret())?.appId === input.appId;
         } catch (error) {
           if (!(error instanceof UserFacingError && error.code === "STORE_CORRUPT")) throw error;
         }
@@ -2118,7 +2149,7 @@ export function createRuntime(deps: Dependencies) {
       return { botName: name };
     },
     save: (input: ProbeInput) => enqueue(async () => {
-      const previous = await readAppSecret(deps.root).catch(error => {
+      const previous = await readSecret().catch(error => {
         if (error instanceof UserFacingError && error.code === "STORE_CORRUPT") return null;
         throw error;
       });
@@ -2127,8 +2158,10 @@ export function createRuntime(deps: Dependencies) {
         if (previous?.appId !== cred.appId) {
           await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
         }
-        await writeAppSecret(deps.root, cred);
-        await f6.onCredentialsChanged(deps.root, cred.appId);
+        const owned = await storage?.();
+        if (owned) await owned.secrets.write(cred);
+        else await writeAppSecret(deps.root, cred);
+        await f6.onCredentialsChanged(deps.root, cred.appId, owned?.state);
         credentialVersion++;
         bot = name;
       });
@@ -2138,8 +2171,9 @@ export function createRuntime(deps: Dependencies) {
       let removed = false;
       await restart(async () => {
         await statusRevocationWrites.run(() => markPendingStatusRevocation(deps.root));
-        removed = await deleteAppSecret(deps.root);
-        await f6.onCredentialsChanged(deps.root, null);
+        const owned = await storage?.();
+        removed = owned ? await owned.secrets.delete() : await deleteAppSecret(deps.root);
+        await f6.onCredentialsChanged(deps.root, null, owned?.state);
         credentialVersion++;
         bot = null;
       });
@@ -2157,7 +2191,8 @@ export function createRuntime(deps: Dependencies) {
     return stopping;
   }
   return {
-    status, pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
+    status, connectionStatus: () => ({ appId: channelAppId, connection: connectionState, hostConnected: port?.connected?.() === true }),
+    pairing, credentials, f6: f6.api, readF7Session, readMediaSession, notices: noticeManager, locale: prefs.locale, start, stop, dispose,
     follow: { ...follow, status: () => followDeclaration.status },
     transfer: {
       readSession: readTransferSession, sendCard: sendTransferCard, store: transferStore,
@@ -2172,8 +2207,126 @@ export function createRuntime(deps: Dependencies) {
   };
 }
 
+type Release = () => Promise<void>;
+type Role = BotCatalog["apps"][string];
+type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected">;
+export type RoleRuntimeDependencies = {
+  home: string;
+  claimApplication: (appId: string) => Promise<Release>;
+  feishuForApp?: (appId: string) => Promise<FeishuDeps>;
+  connectRole?: (home: string, options: { clientId: string; signal: AbortSignal }) => Promise<RoleHost>;
+  onVerification?: (appId: string, message: NormalizedMessage, signal: AbortSignal) => Promise<void>;
+};
+
+export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembleStorage>, deps: RoleRuntimeDependencies) {
+  const appId = role.appId;
+  let state: ConnectionState | "stopped" | "not_configured" = "stopped";
+  let code: ErrorCode | null = null;
+  let generation: AbortController | undefined;
+  let connecting: Promise<void> | undefined;
+  let channel: FeishuChannel | undefined;
+  let host: RoleHost | undefined;
+  let release: Release | undefined;
+  let verified = false;
+  let stopping: Promise<void> | undefined;
+  const clientId = "feishu-bots:" + appId;
+  const verificationWork = new Set<Promise<void>>();
+
+  async function open(signal: AbortSignal) {
+    let failure: ErrorCode = "INTERNAL";
+    try {
+      await storage.state.load();
+      const cfg = storage.state.get().verifiedFeishuIdentity;
+      verified = !!role.target && cfg?.appId === appId && cfg.openId === role.target.ownerOpenId;
+      const credentials = await storage.secrets.read();
+      signal.throwIfAborted();
+      if (!credentials) { state = "not_configured"; return; }
+      failure = "FEISHU_AUTH";
+      if (credentials.appId !== appId) throw new UserFacingError(failure);
+      validateAppId(appId);
+      failure = "FEISHU_UNAVAILABLE";
+      const adapter = await (deps.feishuForApp?.(appId) ?? loadLark().then(lark => createFeishuDeps(lark)));
+      try {
+        await probe(credentials, adapter, systemClock, signal);
+      } catch (error) {
+        if (!(error instanceof UserFacingError) || error.code !== "FEISHU_UNAVAILABLE") throw error;
+        await wait(1000, signal);
+        await probe(credentials, adapter, systemClock, signal);
+      }
+      signal.throwIfAborted();
+      release = await deps.claimApplication(appId);
+      signal.throwIfAborted();
+      failure = "PASEO_UNAVAILABLE";
+      host = await (deps.connectRole ?? connectLocalDaemon)(deps.home, { clientId, signal });
+      signal.throwIfAborted();
+      failure = "FEISHU_UNAVAILABLE";
+      channel = new FeishuChannel(credentials, adapter, true);
+      await channel.start(async message => {
+        if (!signal.aborted && state === "ready" && !verified &&
+            message.chatType === "p2p" && message.senderType === "user" && !message.media && message.text.trim()) {
+          const verify = deps.onVerification?.(appId, message, signal);
+          if (!verify) return;
+          verificationWork.add(verify);
+          try { await verify; } finally { verificationWork.delete(verify); }
+        }
+      }, undefined, next => {
+        if (signal.aborted) return;
+        state = next;
+        code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
+      }, undefined, appId);
+    } catch (error) {
+      if (signal.aborted) return;
+      state = "failed";
+      code = error instanceof UserFacingError ? error.code : failure;
+      await close();
+    }
+  }
+
+  async function close() {
+    await Promise.all([channel?.stop(), host?.close()]);
+    channel = undefined;
+    host = undefined;
+    await Promise.allSettled(verificationWork);
+    await storage.drain();
+    await release?.();
+    release = undefined;
+  }
+
+  function start(): Promise<void> {
+    if (stopping) return stopping.then(start);
+    if (connecting && state !== "failed" && state !== "not_configured") return connecting;
+    if (connecting) return stop().then(start);
+    state = "connecting";
+    code = null;
+    generation = new AbortController();
+    return connecting = open(generation.signal);
+  }
+
+  function stop() {
+    if (stopping) return stopping;
+    generation?.abort();
+    const socketClosed = channel?.stop();
+    return stopping = (async () => {
+      await Promise.all([connecting, socketClosed]);
+      await close();
+      connecting = undefined;
+      state = "stopped";
+      code = null;
+    })().finally(() => { stopping = undefined; });
+  }
+
+  return {
+    start, stop,
+    async dispose() { await stop(); await storage.close(); await storage.drain(); },
+    status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
+      mode: verified ? "verified" : "verification" }),
+  };
+}
+
 type ProbeInput = RpcInput<typeof credentialsTest>;
 interface Dependencies {
+  prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
+  claimApplication?: (appId: string) => Promise<() => Promise<void>>;
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
   channel?: (cred: Credentials) => FeishuChannel;
   clock?: Clock;

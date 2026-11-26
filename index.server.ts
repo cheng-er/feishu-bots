@@ -4,6 +4,7 @@ import { registerAgents, registerCredentials, registerF6, registerPairing, regis
 
 import { dirname } from "node:path";
 import { createRuntime } from "./server/runtime.ts";
+import { createBotCoordinator } from "./server/bots/coordinator.ts";
 import { dataRoot } from "./server/store/paths.ts";
 import { logDiagnostic } from "./server/diag/log.ts";
 import { createF7AgentTool } from "./server/f7/agent-tool.ts";
@@ -25,11 +26,12 @@ export default function contribute(server: PluginServerContext) {
     consume: (_delivery: GEventDelivery, _signal: AbortSignal): Promise<GEventConsumption> =>
       runtime.gCards.consume(_delivery),
   }));
-  runtime = createRuntime({
+  const bots = createBotCoordinator({
     root, preferences: server.registerSettings(preferences), home: dirname(dirname(root)),
     // 11-25 user decision: status cards show status only; the reply body is posted once as its own message.
     streaming: false, approvals: true, mediaCapabilities, cardBudget: budget, eventConsumers: [cardConsumer],
-  });
+  }, createRuntime);
+  runtime = bots.legacy;
   const unregisterAgents = registerAgents(server);
   const unregister = registerStatus(server, runtime.status);
   const unregisterPairing = registerPairing(server, runtime.pairing);
@@ -57,7 +59,7 @@ export default function contribute(server: PluginServerContext) {
     void media.stop().catch(() => {});
     logDiagnostic("INTERNAL", { operation: "f7.register" });
   }
-  void runtime.start().catch(() => logDiagnostic("INTERNAL"));
+  void bots.start().catch(() => logDiagnostic("INTERNAL"));
   return () => {
     f7.stop();
     transfer.stop();
@@ -72,6 +74,6 @@ export default function contribute(server: PluginServerContext) {
     unregisterPairing();
     unregisterCredentials();
     unregisterF6();
-    return Promise.all([stoppingMedia, runtime.dispose()]).then(() => {});
+    return Promise.all([stoppingMedia, bots.dispose()]).then(() => {});
   };
 }
