@@ -1,5 +1,6 @@
 ﻿import type { Locale } from '../../shared/settings.ts';
 import type { CardAction, CardActionResponse } from '../core/types.ts';
+import { logDiagnostic } from '../diag/log.ts';
 import { managementEn } from '../../shared/i18n/en.ts';
 import { managementZhCN } from '../../shared/i18n/zh-CN.ts';
 import { managementConfirmCard, managementListCard } from './management-cards.ts';
@@ -54,6 +55,7 @@ export function createManagementHandler(ports: Ports) {
             const page = await ports.service.list(context(card.owner, card.chatId, card.listId));
             await ports.update(card.listId, managementListCard(page.rows, { ...page, locale: ports.locale }));
           } catch {
+            logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' });
             return { toast: { type: 'info', content: t.doneRefresh } };
           }
         }
@@ -73,7 +75,7 @@ export function createManagementHandler(ports: Ports) {
           const data = managementListCard(page.rows, { ...page, locale: ports.locale });
           await ports.update(input.messageId, data);
           return { card: { type: 'raw', data }, toast: { type: 'info', content: t.enabled } };
-        } catch { return { toast: { type: 'info', content: t.enabledRefresh } }; }
+        } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' }); return { toast: { type: 'info', content: t.enabledRefresh } }; }
       }
       if (value.action !== 'disable' && value.action !== 'delete') return denied();
       // Resolve the name from an authorized page, never from button data.
@@ -89,7 +91,7 @@ export function createManagementHandler(ports: Ports) {
       await ports.service.bindConfirmation(ctx, prepared.token, confirmation.messageId);
       remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId });
       return { toast: { type: 'info', content: t.confirmNewCard } };
-    } catch { return denied(); }
+    } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementAction' }); return denied(); }
   }
   return { menu, action, owns: (id: string) => cards.has(id) };
 }
