@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
+import { roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
 import { operationsForLegacy } from "./store/bot-catalog.ts";
 import { readBotDirsConfig } from "../shared/provision.ts";
 import { assembleStorage } from "./store/paths.ts";
@@ -2259,13 +2260,15 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply">;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "tail" | "submitted" | "send" | "finalReply" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
 
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal,
 ) {
   let worker: Promise<void> | undefined;
+  let paused = false;
+  let workerAbort: AbortController | undefined;
   const now = () => new Date().toISOString();
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
@@ -2278,7 +2281,7 @@ function createRoleQueue(
     return group.active ? hash([target.boundAt, group.generation]).slice(0, 32) : null;
   }
   const allowed = (job: Job) => {
-    if (signal.aborted || job.appId !== appId || job.agentId !== target.agentId || job.ownerOpenId !== target.ownerOpenId) return false;
+    if (signal.aborted || paused || job.appId !== appId || job.agentId !== target.agentId || job.ownerOpenId !== target.ownerOpenId) return false;
     const data = store.get();
     return authorized(data) && job.boundAt === bindingGeneration(data, job.chatId);
   };
@@ -2289,7 +2292,7 @@ function createRoleQueue(
     if (index >= 0) draft.jobs[index] = job;
   });
 
-  async function step(job: Job): Promise<number> {
+  async function step(job: Job, workSignal: AbortSignal): Promise<number> {
     if (!allowed(job)) {
       const legacyResult = job.dispatch === "sent" ? "accepted" : job.sendStartedAt ? "uncertain" : undefined;
       await update(legacyResult ? { ...job, legacyResult } : { ...job, dispatch: "failed" });
@@ -2308,14 +2311,14 @@ function createRoleQueue(
       return 0;
     }
     if (job.dispatch === "pending") {
-      const snapshot = await agent.snapshot(job.agentId, signal);
+      const snapshot = await agent.snapshot(job.agentId, workSignal);
       if (!allowed(job)) return 0;
       if (!snapshot || snapshot.archived) {
         await update(core.queueReply(core.markDispatchFailed(job), en.gone, time, "error"));
         return 0;
       }
       if (snapshot.busy) return 1000;
-      const cursor = await agent.tail(job.agentId, signal);
+      const cursor = await agent.tail(job.agentId, workSignal);
       if (allowed(job)) await update(core.markSending(job, cursor));
       return 0;
     }
@@ -2324,7 +2327,7 @@ function createRoleQueue(
     if (!cursor) throw new UserFacingError("STORE_CORRUPT");
     if (job.dispatch === "sending") {
       if (job.sendStartedAt) {
-        const receipt = await agent.submitted(job.agentId, cursor, key, signal);
+        const receipt = await agent.submitted(job.agentId, cursor, key, workSignal);
         if (receipt === "found") {
           await update(core.markSent(job));
           return 0;
@@ -2334,11 +2337,11 @@ function createRoleQueue(
       const prepared = { ...job, sendStartedAt: time };
       await update(prepared);
       if (!allowed(job)) return 0;
-      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, signal, undefined, "queue");
+      const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, workSignal, undefined, "queue");
       if (result === "accepted") await update(core.markSent(prepared));
       return result === "accepted" ? 0 : 1000;
     }
-    const result = await agent.finalReply(job.agentId, cursor, key, 1000, signal);
+    const result = await agent.finalReply(job.agentId, cursor, key, 1000, workSignal);
     if (!allowed(job)) return 0;
     if (result.kind === "pending" || (result.kind === "attention" && result.reason === "permission")) return 1000;
     const text = result.kind === "reply" ? core.stripLeadingDivider(result.text) : "";
@@ -2350,36 +2353,38 @@ function createRoleQueue(
     return 0;
   }
 
-  async function run() {
-    while (!signal.aborted) {
+  async function run(workSignal: AbortSignal) {
+    while (!signal.aborted && !workSignal.aborted && !paused) {
       const job = nextJob();
       if (!job) return;
       let retry = 0;
-      try { retry = await step(job); }
+      try { retry = await step(job, workSignal); }
       catch (error) {
-        if (signal.aborted) return;
+        if (signal.aborted || workSignal.aborted) return;
         const code = error instanceof UserFacingError ? error.code : isConnectionError(error) ? "PASEO_UNAVAILABLE" : "INTERNAL";
         logDiagnostic(code, { operation: "role.job" });
         retry = 2000;
       }
-      if (retry && !signal.aborted) await wait(retry, signal).catch(error => { if (!signal.aborted) throw error; });
+      if (retry && !signal.aborted && !workSignal.aborted) await wait(retry, workSignal).catch(error => { if (!signal.aborted && !workSignal.aborted) throw error; });
     }
   }
 
   function kick() {
-    if (signal.aborted || worker) return;
-    worker = run().finally(() => {
+    if (signal.aborted || paused || worker) return;
+    workerAbort = new AbortController();
+    worker = run(AbortSignal.any([signal, workerAbort.signal])).finally(() => {
       worker = undefined;
-      if (!signal.aborted && nextJob()) kick();
+      workerAbort = undefined;
+      if (!signal.aborted && !paused && nextJob()) kick();
     });
   }
 
   async function receive(message: NormalizedMessage) {
     const text = roleText(message, target.ownerOpenId, source.botOpenId());
     // Role commands are handled by the M5a per-session capability layer.
-    if (text === null || isStopCommand(text) || isGroupStatusCommand(text)) return;
+    if (paused || text === null || isStopCommand(text) || isGroupStatusCommand(text)) return;
     await store.update(draft => {
-      if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
+      if (signal.aborted || paused || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
       if (message.chatType === "group") {
         const sessions = draft.roleSessions ??= [];
@@ -2418,7 +2423,10 @@ function createRoleQueue(
     kick();
   }
 
-  return { receive, membership, kick, drain: () => worker };
+  return { receive, membership, kick, drain: () => worker,
+    async pause() { paused = true; workerAbort?.abort(); await worker; await store.drain(); },
+    resume() { paused = false; kick(); },
+  };
 }
 
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent };
@@ -2441,6 +2449,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let release: Release | undefined;
   let verified = false;
   let stopping: Promise<void> | undefined;
+  let stateLoaded = false;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2448,7 +2457,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   async function open(signal: AbortSignal) {
     let failure: ErrorCode = "INTERNAL";
     try {
-      await storage.state.load();
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      if ((await loadPendingStops(storage.root)).length) throw new Error("Role stop requires reconciliation");
       const cfg = storage.state.get().verifiedFeishuIdentity;
       verified = !!role.target && cfg?.appId === appId && cfg.openId === role.target.ownerOpenId;
       const credentials = await storage.secrets.read();
@@ -2548,6 +2558,25 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
   return {
     start, stop,
+    async inFlightTasks() {
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      return roleInFlightTasks(storage.state.get(), appId);
+    },
+    async withQuiesced<T>(work: () => Promise<T>) {
+      await queue?.pause();
+      try { return await work(); }
+      finally { if (!(await loadPendingStops(storage.root)).length) queue?.resume(); }
+    },
+    async stopInFlight(tasks: string[]) {
+      if (!tasks.length) return;
+      const agent = host?.agent;
+      if (!role.target || !agent?.stopSnapshot || !agent.turnOf || !agent.cancelAgent || !generation) throw new Error("Role stop unavailable");
+      const current = generation;
+      await stopRoleTasks({ root: storage.root, appId, target: role.target, store: storage.state,
+        agent: { stopSnapshot: agent.stopSnapshot.bind(agent), turnOf: agent.turnOf.bind(agent), cancelAgent: agent.cancelAgent.bind(agent),
+          ...(agent.turnOrigin ? { turnOrigin: agent.turnOrigin.bind(agent) } : {}) },
+        tasks, stillCurrent: () => generation === current && !current.signal.aborted, signal: current.signal });
+    },
     async dispose() { await stop(); await storage.close(); await storage.drain(); },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),
