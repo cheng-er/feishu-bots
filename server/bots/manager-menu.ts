@@ -99,13 +99,15 @@ export function createManagerMenu(ports: Ports) {
     if(input.value.revision!==form.revision||form.pending) return denied();
     const raw=object(input.formValue)?input.formValue:{};
     const direction=input.value.direction;
+    const shown=form.snapshot;
     if ((direction==="next" && form.step<3) || direction==="restart" || direction==="back") {
       let latest: WizardSnapshot;
       try { latest=await within(snapshot(),1200,abort.signal); }
       catch { return denied(); }
       if(stopped||!authorized(form.owner,form.verifiedAt)) return denied();
       if(now()>=form.expiresAt) return closeForm(id,form);
-      if(direction!=="restart" && JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
+      if(direction!=="restart" && (JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories) ||
+          (direction==="back" && form.step===3 && !latest.providers.some(p=>p.id===form.draft.provider)))) {
         form.snapshot=latest;form.revision++;await save(id,form);
         return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
       }
@@ -119,13 +121,13 @@ export function createManagerMenu(ports: Ports) {
       if(typeof raw.role!=="string"||!raw.role.trim()||raw.role.trim().length>200||/[\u0000-\u001f\u007f]/.test(raw.role)||typeof raw.directoryKey!=="string"||typeof raw.provider!=="string") return fail();
       const directory=form.snapshot.directories.directories.some(d=>d.key===raw.directoryKey)||(raw.directoryKey==="__auto__"&&!!form.snapshot.directories.autoCreateRoot);
       const provider=form.snapshot.providers.find(p=>p.id===raw.provider);
-      if(!directory||!provider||!provider.models.length) return fail();
+      if(!directory||!provider||!provider.models.length||!shown.providers.some(p=>p.id===raw.provider)) return fail();
       form.draft={role:raw.role.trim(),directoryKey:raw.directoryKey,provider:raw.provider};form.step=2;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
     if(form.step===2) {
       const provider=form.snapshot.providers.find(p=>p.id===form.draft.provider);
-      if(typeof raw.model!=="string"||!provider?.models.some(m=>m.id===raw.model)) return fail();
+      if(typeof raw.model!=="string"||!provider?.models.some(m=>m.id===raw.model)||!shown.providers.find(p=>p.id===form.draft.provider)?.models.some(m=>m.id===raw.model)) return fail();
       form.draft={...form.draft,model:raw.model,thinkingOptionId:undefined,modeId:undefined};form.step=3;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
@@ -136,7 +138,8 @@ export function createManagerMenu(ports: Ports) {
     const work=(async()=>{
       try {
         const latest=await snapshot();
-        if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) return;
+        if(stopped||!authorized(form.owner,form.verifiedAt)) return;
+        if(now()>=form.expiresAt) {await closeForm(id,form);return;}
         const valid=validateWizardSelection(selection,latest);
         if(!valid.ok||JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
           form.snapshot=latest;form.pending=false;
@@ -145,7 +148,8 @@ export function createManagerMenu(ports: Ports) {
           return;
         }
         const data=await prepareWizardProvision(selection,latest,form.operationId);
-        if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) return;
+        if(stopped||!authorized(form.owner,form.verifiedAt)) return;
+        if(now()>=form.expiresAt) {await closeForm(id,form);return;}
         const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:"",...data},()=>{
           if(stopped||!authorized(form.owner,form.verifiedAt)||now()>=form.expiresAt) throw new Error("Form expired or authorization changed");
         });
@@ -155,6 +159,7 @@ export function createManagerMenu(ports: Ports) {
         logDiagnostic("INTERNAL",{operation:"bot.setupAcceptance"});
         form.pending=false;
         if(!stopped&&authorized(form.owner,form.verifiedAt)) {
+          if(now()>=form.expiresAt) {await closeForm(id,form);return;}
           try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})); if(delivery.chatId===form.chatId) {form.messageId=delivery.messageId;await save(id,form);} }
           catch {logDiagnostic("INTERNAL",{operation:"bot.setupFeedback"});}
         }

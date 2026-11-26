@@ -68,6 +68,13 @@ test("AUD-03 intermediate step rejects a model removed after opening",async t=>{
   assert.match(JSON.stringify(response.card?.data),/"direction":"restart"/);
 });
 
+test("B6-返工1-03 new unshown model cannot be forged into an old step",async t=>{
+ const f=await fixture(t);await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
+ f.state.providers=[{...fixtureCatalog[0],models:[...fixtureCatalog[0].models,{id:"new-model",label:"New",thinkingOptions:[]}]},fixtureCatalog[1]];
+ const response=await f.act(1,{model:"new-model"});assert.match(JSON.stringify(response.card?.data),/restart/);
+ assert.deepEqual(Object.keys(f.store.get().operations),[]);assert.equal(f.started.length,0);
+});
+
 test("AUD-04 final validation cannot accept after crossing expiry",async t=>{
   const f=await fixture(t);
   await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
@@ -172,4 +179,13 @@ test("AUD-08 revocation while acceptance is queued leaves no durable operation",
   await finished.promise;
   assert.deepEqual(f.started,[]);
   assert.deepEqual(Object.keys(f.store.get().operations),[]);
+});
+
+test("B6-返工1-01 queued acceptance crossing the deadline creates nothing",async t=>{
+ const f=await fixture(t);await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});await f.act(1,{model:"custom2"});
+ const entered=Promise.withResolvers(),release=Promise.withResolvers(),finished=Promise.withResolvers();const update=f.store.update.bind(f.store);let n=0;
+ f.store.update=async mutator=>{if(++n!==2)return update(mutator);entered.resolve();try{await release.promise;return await update(mutator);}finally{finished.resolve();}};
+ f.state.current=30*60_000-1;
+ try{assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");await entered.promise;f.state.current++;}finally{release.resolve();}
+ await finished.promise;await f.drain();assert.deepEqual(Object.keys(f.store.get().operations),[]);assert.deepEqual(f.started,[]);
 });
