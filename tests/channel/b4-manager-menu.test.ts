@@ -23,6 +23,12 @@ test("B4-01 authenticated menu and form accept once while registration blocks",a
  }finally{release();await menu.stop();await f.close();}
 });
 
+test("B6-返工1-05 tampered directory is rejected without creating an operation",async()=>{
+ const f=await fixture();let starts=0;const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"});
+ try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});const response=await menu.action(event(0,{role:"Bot",directoryKey:"/tampered",provider:"codex"}));assert.match(JSON.stringify(response.card?.data),/restart/);assert.equal(starts,0);assert.deepEqual(Object.keys(f.store.get().operations),[]);}
+ finally{await menu.stop();await f.close();}
+});
+
 test("B4-05 accepted operation records private chat for authenticated replay",async()=>{
  const f=await fixture();let started=0;const ports={appId:"cli_manager",locale:"en" as const,store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"};
  const menu=createManagerMenu(ports);try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});await menu.action(first);await menu.action(second);await menu.action(third);for(let i=0;i<100&&!started;i++)await new Promise(r=>setTimeout(r,10));
