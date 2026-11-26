@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BotCatalog } from "../../shared/bots.ts";
 import { RoleTargetSchema } from "../../shared/bots.ts";
 import type { BotCatalogStore, AgentOwnership } from "../store/bot-catalog.ts";
-import { atomicWrite, readJsonStrict } from "../store/files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence } from "../store/files.ts";
 import { ensureDir } from "../store/paths.ts";
 import { appDataRoot } from "../store/paths.ts";
 import { deleteAppSecret } from "../store/secret-store.ts";
@@ -12,28 +12,31 @@ import { WriteChain } from "../store/chain.ts";
 import type { ManagementRow, ManagementStatus } from "./management-cards.ts";
 
 type Role = BotCatalog["apps"][string];
-export type ManagementContext = { managerAppId: string; ownerOpenId: string; chatId: string; messageId: string; privateChat: boolean };
+export type ManagementContext = { managerAppId: string; ownerOpenId: string; chatId: string; messageId: string; privateChat: boolean; verifiedAt?: string };
 export interface ManagementRuntime {
+  isActive?(): boolean;
   authorize(context: ManagementContext): Promise<boolean>;
   status(appId: string): Promise<ManagementStatus>;
   modelName(agentId: string): Promise<string>;
-  hasInFlight(appId: string): Promise<boolean>;
+  inFlightTasks(appId: string): Promise<string[]>;
+  stopInFlight(appId: string, tasks: string[]): Promise<void>;
   validateEnable(appId: string): Promise<void>;
   start(appId: string): Promise<void>;
   stop(appId: string): Promise<void>;
   retire(appId: string): Promise<void>;
+  forget(appId: string): Promise<void>;
   withQuiesced<T>(appId: string, work: () => Promise<T>): Promise<T>;
 }
 type Options = { root: string; catalog: BotCatalogStore; ownership: AgentOwnership; runtime: ManagementRuntime };
 const fingerprint = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const revision = () => randomBytes(24).toString("hex");
-const sameContext = (a: ManagementContext, b: ManagementContext) => a.managerAppId === b.managerAppId && a.ownerOpenId === b.ownerOpenId && a.chatId === b.chatId && a.messageId === b.messageId && a.privateChat === b.privateChat;
+const sameContext = (a: ManagementContext, b: ManagementContext) => a.managerAppId === b.managerAppId && a.ownerOpenId === b.ownerOpenId && a.chatId === b.chatId && a.messageId === b.messageId && a.privateChat === b.privateChat && a.verifiedAt === b.verifiedAt;
 export const roleGeneration = (role: Role) => fingerprint(role);
-const contextSchema = z.object({ managerAppId: z.string().min(1), ownerOpenId: z.string().min(1), chatId: z.string().min(1), messageId: z.string().min(1), privateChat: z.literal(true) }).strict();
+const contextSchema = z.object({ managerAppId: z.string().min(1), ownerOpenId: z.string().min(1), chatId: z.string().min(1), messageId: z.string().min(1), privateChat: z.literal(true), verifiedAt: z.string().min(1).optional() }).strict();
 const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), action: z.enum(["disable", "delete"]), appId: z.string().min(1),
   generation: z.string().regex(/^[a-f0-9]{64}$/), disabledGeneration: z.string().regex(/^[a-f0-9]{64}$/), disabledRevision: z.string().regex(/^[a-f0-9]{48}$/),
-  context: contextSchema, confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(),
-  state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict();
+  context: contextSchema.optional(), local: z.literal(true).optional(), confirmationMessageId: z.string().min(1).optional(), expires: z.number().int(), inFlight: z.boolean(), inFlightTasks: z.array(z.string().min(1)).optional(),
+  state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict().refine(op => (op.local === true) !== (op.context !== undefined));
 const journalLimit = 10000;
 const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(journalLimit) }).strict();
 type Journal = z.infer<typeof journalSchema>;
@@ -42,21 +45,30 @@ const active = new WeakMap<BotCatalogStore, object>();
 export class ManagementService {
   private readonly options: Options;
   private readonly chain = new WriteChain();
+  private readonly fence: StateWriteFence;
+  private accepting = false;
+  private closing: Promise<void> | undefined;
   private journal: Journal | undefined;
   private readonly pages = new Map<string, { context: ManagementContext; version: string; offset: number; expires: number }>();
-  constructor(options: Options) { this.options = options; }
+  constructor(options: Options) { this.options = options; this.fence = new StateWriteFence(join(options.root, "management.v1.json")); }
   async load() {
     if (this.journal || active.has(this.options.catalog)) throw new Error("Management service already active");
     active.set(this.options.catalog, this);
-    try { this.journal = await readJsonStrict(join(this.options.root, "management.v1.json"), journalSchema) ?? { version: 1, operations: [] }; }
+    try { await this.fence.beforeLoad(); this.journal = await readJsonStrict(join(this.options.root, "management.v1.json"), journalSchema) ?? { version: 1, operations: [] }; this.fence.assertOpen(); this.accepting = true; }
     catch (error) { if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); throw error; }
   }
-  async close() { await this.chain.drain(); this.journal = undefined; if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); }
+  close() {
+    this.accepting = false;
+    return this.closing ??= (async () => { await this.fence.close(); await this.chain.drain(); this.journal = undefined; if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); })().catch(error => { this.closing = undefined; throw error; });
+  }
+  private assertActive() { if (!this.accepting || this.options.runtime.isActive?.() === false) throw new Error("Management service stopped"); }
   private getJournal(): Journal { if (!this.journal) throw new Error("Management service not loaded"); return this.journal; }
   private async save(journal: Journal) {
+    this.assertActive();
     const next = journalSchema.parse(journal);
     await ensureDir(this.options.root);
-    await atomicWrite(join(this.options.root, "management.v1.json"), JSON.stringify(next));
+    await atomicWrite(join(this.options.root, "management.v1.json"), JSON.stringify(next), this.fence);
+    this.assertActive();
     this.journal = next;
   }
   private role(context: ManagementContext, appId: string): Role {
@@ -72,13 +84,17 @@ export class ManagementService {
   private assertIdle(appId: string) {
     if (this.getJournal().operations.some(op => op.appId === appId && (op.state === "running" || op.state === "cleaned"))) throw new Error("Application operation needs recovery");
   }
+  private modelName(role: Role) { return role.target ? this.options.runtime.modelName(role.target.agentId) : Promise.resolve("-"); }
   async prepare(context: ManagementContext, action: "disable" | "delete", appId: string, generation: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
       this.assertIdle(appId);
       const role = this.role(context, appId);
       if (roleGeneration(role) !== generation) throw new Error("Stale application");
-      const inFlight = await this.options.runtime.hasInFlight(appId);
+      const inFlightTasks = await this.options.runtime.inFlightTasks(appId);
+      await this.authorize(context);
+      if (roleGeneration(this.role(context, appId)) !== generation) throw new Error("Stale application");
+      const inFlight = inFlightTasks.length > 0;
       const token = randomBytes(24).toString("hex");
       const next = structuredClone(this.getJournal());
       // Retain every recoverable operation and unexpired pending confirmation.
@@ -93,16 +109,16 @@ export class ManagementService {
         }
       }
       const disabledRevision = revision();
-      next.operations.push({ token, action, appId, generation, disabledRevision, disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }), context: { ...context, privateChat: true }, expires: Date.now() + 15 * 60_000, inFlight, state: "pending" });
+      next.operations.push({ token, action, appId, generation, disabledRevision, disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }), context: { ...context, privateChat: true }, expires: Date.now() + 15 * 60_000, inFlight, inFlightTasks, state: "pending" });
       await this.save(next);
-      return { token, inFlight };
+      return { token, inFlight, inFlightCount: inFlightTasks.length };
     });
   }
   async bindConfirmation(context: ManagementContext, token: string, messageId: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
       const op = this.operation(token);
-      if (!sameContext(op.context, context) || op.state !== "pending" || op.expires <= Date.now() || !messageId || op.confirmationMessageId) throw new Error("Invalid confirmation binding");
+      if (!op.context || !sameContext(op.context, context) || op.state !== "pending" || op.expires <= Date.now() || !messageId || op.confirmationMessageId) throw new Error("Invalid confirmation binding");
       const next = structuredClone(this.getJournal());
       next.operations.find(item => item.token === token)!.confirmationMessageId = messageId;
       await this.save(next);
@@ -112,7 +128,7 @@ export class ManagementService {
     return this.chain.run(async () => {
       await this.authorize(context);
       let op = this.operation(token);
-      if (!op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
+      if (!op.context || !op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
       if (op.state === "cancelled") throw new Error("Confirmation cancelled");
       if (op.state === "done") return;
       if (op.state === "pending") {
@@ -127,7 +143,7 @@ export class ManagementService {
     return this.chain.run(async () => {
       await this.authorize(context);
       const op = this.operation(token);
-      if (!op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
+      if (!op.context || !op.confirmationMessageId || !sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) throw new Error("Invalid confirmation identity");
       if (op.state === "cancelled") return;
       if (op.state !== "pending") throw new Error("Operation already started");
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cancelled"; await this.save(next);
@@ -141,19 +157,43 @@ export class ManagementService {
     });
   }
   private async finishOperation(token: string) {
-    let op = this.operation(token);
-    await this.options.runtime.withQuiesced(op.appId, async () => {
+    const op = this.operation(token);
+    await this.options.runtime.withQuiesced(op.appId, () => this.finishQuiesced(token));
+  }
+  private async finishQuiesced(token: string) {
+      this.assertActive();
+      let op = this.operation(token);
       if (op.state === "running") {
+          const role = this.options.catalog.get().apps[op.appId];
+          if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
+          const tasks = await this.options.runtime.inFlightTasks(op.appId);
+          this.assertActive();
+          if (op.context) await this.authorize(op.context);
+          const current = this.options.catalog.get().apps[op.appId];
+          if (!current || ![op.generation, op.disabledGeneration].includes(roleGeneration(current))) throw new Error("Stale application");
+          const authorizedTasks = op.inFlightTasks ?? (op.inFlight ? null : []);
+          if (!authorizedTasks || tasks.some(id => !authorizedTasks.includes(id))) {
+            const next = structuredClone(this.getJournal());
+            next.operations.find(item => item.token === token)!.state = "cancelled";
+            await this.save(next);
+            throw new Error("In-flight work changed; new confirmation required");
+          }
+          await this.options.runtime.stopInFlight(op.appId, tasks);
+          if (op.context) await this.authorize(op.context); else this.assertActive();
           await this.options.catalog.update(draft => {
             const role = draft.apps[op.appId];
             if (!role || ![op.generation, op.disabledGeneration].includes(roleGeneration(role))) throw new Error("Stale application");
             role.enabled = false;
             role.managementRevision = op.disabledRevision;
           });
+          if (op.context) await this.authorize(op.context); else this.assertActive();
           await this.options.runtime.stop(op.appId);
+          if (op.context) await this.authorize(op.context); else this.assertActive();
           if (op.action === "delete") {
             await this.options.runtime.retire(op.appId);
+            if (op.context) await this.authorize(op.context); else this.assertActive();
             await deleteAppSecret(appDataRoot(this.options.root, op.appId));
+            if (op.context) await this.authorize(op.context); else this.assertActive();
           }
         if (op.action === "delete") {
           const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "cleaned"; await this.save(next);
@@ -161,14 +201,16 @@ export class ManagementService {
         }
       }
       if (op.action === "delete" && op.state === "cleaned") {
+        this.assertActive();
         await this.options.catalog.update(draft => {
           const role = draft.apps[op.appId];
           if (role && roleGeneration(role) !== op.disabledGeneration) throw new Error("Stale application");
           if (role) delete draft.apps[op.appId];
         });
+        if (op.context) await this.authorize(op.context); else this.assertActive();
+        await this.options.runtime.forget(op.appId);
       }
       const next = structuredClone(this.getJournal()); next.operations.find(item => item.token === token)!.state = "done"; await this.save(next);
-    });
   }
   async enable(context: ManagementContext, appId: string, generation: string) {
     return this.chain.run(async () => {
@@ -179,12 +221,22 @@ export class ManagementService {
       if (role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
       await this.options.runtime.withQuiesced(appId, async () => {
         await this.options.runtime.validateEnable(appId);
+        await this.authorize(context);
+        if (roleGeneration(this.role(context, appId)) !== generation) throw new Error("Stale application");
         await this.options.catalog.update(draft => {
           const current = draft.apps[appId];
           if (!current || roleGeneration(current) !== generation) throw new Error("Stale application");
           current.enabled = true;
         });
-        try { await this.options.runtime.start(appId); }
+        try {
+          await this.authorize(context);
+          const current = this.role(context, appId);
+          if (!current.enabled || roleGeneration({ ...current, enabled: false }) !== generation) throw new Error("Stale application");
+          await this.options.runtime.start(appId);
+          await this.authorize(context);
+          const started = this.role(context, appId);
+          if (!started.enabled || roleGeneration({ ...started, enabled: false }) !== generation) throw new Error("Stale application");
+        }
         catch (error) {
           const failures: unknown[] = [error];
           try { await this.options.runtime.stop(appId); } catch (stopError) { failures.push(stopError); }
@@ -223,7 +275,9 @@ export class ManagementService {
         const role = this.role(context, appId);
         if (roleGeneration(role) !== generation) throw new Error("Stale application");
         if (target.ownerOpenId !== context.ownerOpenId) throw new Error("Invalid target owner");
-        if (await this.options.runtime.hasInFlight(appId)) throw new Error("Application has in-flight work");
+        if ((await this.options.runtime.inFlightTasks(appId)).length) throw new Error("Application has in-flight work");
+        await this.authorize(context);
+        if (roleGeneration(this.role(context, appId)) !== generation) throw new Error("Stale application");
         const previous = Date.parse(role.target?.boundAt ?? "");
         const boundAt = new Date(Math.max(Date.now(), Number.isFinite(previous) ? previous + 1 : 0)).toISOString();
         await this.options.ownership.assignRole(appId, RoleTargetSchema.parse({ ...target, boundAt }), role);
@@ -231,7 +285,58 @@ export class ManagementService {
     });
   }
   private async authorize(context: ManagementContext) {
+    this.assertActive();
     if (!context.privateChat || !await this.options.runtime.authorize(context)) throw new Error("Unauthorized management request");
+    this.assertActive();
+  }
+  async listLocal() {
+    this.assertActive();
+    let catalog = this.options.catalog.get();
+    if (Object.values(catalog.apps).some(role => !role.managementRevision)) {
+      catalog = await this.options.catalog.update(draft => {
+        for (const role of Object.values(draft.apps)) role.managementRevision ??= revision();
+      });
+    }
+    const roles = Object.values(catalog.apps).sort((a, b) => a.appId.localeCompare(b.appId));
+    if (roles.length > 500) throw new Error("Too many bots for status list");
+    return Promise.all(roles.map(async role => {
+      const status = await this.options.runtime.status(role.appId);
+      const tasks = (await this.options.runtime.inFlightTasks(role.appId)).sort();
+      return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
+        profile: await this.modelName(role), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role),
+        inFlightCount: tasks.length, inFlightGeneration: fingerprint(tasks) };
+    }));
+  }
+  async disableLocal(appId: string, generation: string, inFlightGeneration: string) {
+    return this.chain.run(async () => {
+      this.assertActive();
+      this.assertIdle(appId);
+      await this.options.runtime.withQuiesced(appId, async () => {
+        const role = this.options.catalog.get().apps[appId];
+        if (!role || !role.enabled || roleGeneration(role) !== generation) throw new Error("Stale application");
+        const tasks = (await this.options.runtime.inFlightTasks(appId)).sort();
+        this.assertActive();
+        const current = this.options.catalog.get().apps[appId];
+        if (!current || !current.enabled || roleGeneration(current) !== generation) throw new Error("Stale application");
+        if (fingerprint(tasks) !== inFlightGeneration) throw new Error("In-flight work changed; new confirmation required");
+        const token = randomBytes(24).toString("hex"), disabledRevision = revision();
+        const next = structuredClone(this.getJournal());
+        if (next.operations.length >= journalLimit) {
+          const now = Date.now();
+          next.operations = next.operations.filter(op => op.state !== "pending" || op.expires > now);
+          while (next.operations.length >= journalLimit) {
+            const terminal = next.operations.findIndex(op => op.state === "done" || op.state === "cancelled");
+            if (terminal < 0) throw new Error("Management confirmation capacity exhausted");
+            next.operations.splice(terminal, 1);
+          }
+        }
+        next.operations.push({ token, action: "disable", appId, generation, disabledRevision,
+          disabledGeneration: roleGeneration({ ...role, enabled: false, managementRevision: disabledRevision }),
+          local: true, expires: Date.now() + 15 * 60_000, inFlight: tasks.length > 0, inFlightTasks: tasks, state: "running" });
+        await this.save(next);
+        await this.finishQuiesced(token);
+      });
+    });
   }
   private page(context: ManagementContext, version: string, offset: number): string {
     const now = Date.now();
@@ -262,8 +367,10 @@ export class ManagementService {
     const rows = await Promise.all(roles.slice(offset, offset + 5).map(async role => {
       const status = await this.options.runtime.status(role.appId);
       return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
-        model: role.target ? await this.options.runtime.modelName(role.target.agentId) : "-", cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) };
+        model: await this.modelName(role), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) };
     }));
+    await this.authorize(context);
+    if (fingerprint(this.options.catalog.get()) !== version) throw new Error("Stale page");
     return { rows, ...(offset > 0 ? { previousToken: this.page(context, version, Math.max(0, offset - 5)) } : {}),
       ...(offset + 5 < roles.length ? { nextToken: this.page(context, version, offset + 5) } : {}) };
   }

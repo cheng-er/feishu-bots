@@ -10,6 +10,8 @@ import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { bindProvisionOwner } from "./provision.ts";
+import { ManagementService, type ManagementRuntime } from "./management.ts";
+import { wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
 
 type Release = () => Promise<void>;
@@ -46,9 +48,12 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   let releaseRoot: Release | undefined;
   let legacyStorage: Storage | undefined;
   let startupResult: Awaited<ReturnType<typeof loadStartup>> | undefined;
+  let managementService: ManagementService | undefined;
   let preparation: Promise<Awaited<ReturnType<typeof loadStartup>>> | undefined;
   let disposed = false;
   let disposal: Promise<void> | undefined;
+  let retirement: Promise<void> | undefined;
+  let previousCleanup: Promise<void> | undefined;
 
   async function initialize() {
     await ensureDir(deps.root);
@@ -90,7 +95,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         }
       }
     }
-    new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
+    const ownership = new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
       () => result.managementAvailable ? catalog.get().apps : result.ready,
       () => operationsLoaded ? operations.get() : { version: 1, operations: {} });
     if (disposed) return result;
@@ -98,11 +103,67 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const storage = assembleStorage(deps.root, role.appId);
       addRole(role, storage);
     }
+    if (result.managementAvailable) {
+      const role = (appId: string) => {
+        const entry = roles.get(appId);
+        if (!entry) throw new Error("Role unavailable");
+        return entry;
+      };
+      const adapter: ManagementRuntime = {
+        isActive: () => !disposed,
+        authorize: async context => {
+          const identity = legacyStorage!.state.get().verifiedFeishuIdentity;
+          return !disposed && context.privateChat && !!identity?.verifiedAt && identity.appId === context.managerAppId && identity.openId === context.ownerOpenId && (context.verifiedAt === undefined || identity.verifiedAt === context.verifiedAt);
+        },
+        status: async appId => {
+          const connection = status(appId);
+          if (connection && "repair" in connection && connection.repair) return "repair";
+          if (connection?.connection === "ready" && "mode" in connection && connection.mode !== "verified") return "repair";
+          return connection?.connection === "ready" ? "online" : "error";
+        },
+        modelName: agentId => legacy.modelName(agentId),
+        inFlightTasks: appId => role(appId).connection.inFlightTasks(),
+        stopInFlight: (appId, tasks) => role(appId).connection.stopInFlight(tasks),
+        validateEnable: async appId => {
+          const item = catalog.get().apps[appId];
+          if (!item || !item.target || result.repair[appId]) throw new Error("Role requires repair");
+          await role(appId).connection.validateEnable();
+        },
+        start: async appId => {
+          const connection = role(appId).connection;
+          await connection.start();
+          const deadline = Date.now() + 30_000;
+          while (connection.status().connection === "connecting" && Date.now() < deadline && !disposed) await wait(100);
+          if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
+        },
+        stop: appId => role(appId).connection.stop(),
+        retire: async appId => { await role(appId).connection.dispose(); },
+        forget: async appId => { roles.delete(appId); },
+        withQuiesced: (appId, work) => {
+          const entry = roles.get(appId);
+          if (!entry && !catalog.get().apps[appId]) return work();
+          if (!entry) throw new Error("Role unavailable");
+          return entry.actions.run(() => entry.connection.withQuiesced(work));
+        },
+      };
+      managementService = new ManagementService({ root: deps.root, catalog, ownership, runtime: adapter });
+      try {
+        await managementService.load();
+        await managementService.recover();
+      } catch (error) {
+        result.managementAvailable = false;
+        logDiagnostic(error instanceof StoreCorruptError ? "STORE_CORRUPT" : "INTERNAL", { operation: "bots.managementRecovery" });
+        // Keep the service for disposal if closing itself fails.
+        try { await managementService.close(); managementService = undefined; }
+        catch { logDiagnostic("INTERNAL", { operation: "bots.managementClose" }); }
+      }
+    }
     return result;
   }
 
   const prepare = () => preparation ??= initialize();
-  const legacy = buildLegacy({ ...deps, prepareStorage: async () => (await prepare()).legacy, claimApplication });
+  const legacy = buildLegacy({ ...deps, prepareStorage: async () => (await prepare()).legacy, claimApplication,
+    managementService: () => managementService });
 
   function managerIdentity() {
     if (!legacyStorage || legacy.status().state !== "running" || legacy.connectionStatus()?.connection !== "ready") return null;
@@ -256,22 +317,46 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   function dispose() {
     disposed = true;
     if (provisioningTimer) clearInterval(provisioningTimer);
-    return disposal ??= (async () => {
-      const closingCatalog = catalog.close();
-      const stoppingRoles = [...roles.values()].map(app => app.connection.stop());
-      const closingStates = [...roles.values()].map(app => app.storage.state.close());
-      await Promise.all([closingCatalog, preparation?.catch(() => {}), provisioning.drain(), ...stoppingRoles, ...closingStates]);
-      await Promise.all([legacy.dispose(), ...[...roles.values()].map(async app => {
-        await app.connection.stop();
-        await app.actions.drain();
-        await app.connection.dispose();
-      })]);
+    if (disposal) return disposal;
+    const completing = retirement ??= (async () => {
+      // A retry must wait for every branch in the preceding attempt.
+      if (previousCleanup) await previousCleanup;
+      const prepared = Promise.resolve(preparation).catch(() => {});
+      // Fence writers before waiting for preparation, startup or provisioning.
+      const branches = [catalog.close(), provisioning.drain(),
+        ...[...roles.values()].map(app => app.storage.state.close()),
+        ...[...roles.values()].map(async app => {
+          await app.connection.stop();
+          await app.actions.drain();
+          await app.connection.dispose();
+        }),
+        prepared.then(() => managementService?.close()),
+        prepared.then(() => legacy.dispose())];
+      const settlement = Promise.allSettled(branches).then(results => {
+        const failures = results.filter(result => result.status === "rejected").length;
+        if (failures) logDiagnostic("INTERNAL", { operation: "bots.cleanupBranches", failures });
+      });
+      previousCleanup = settlement;
+      await Promise.all(branches);
+      await settlement;
+      if (previousCleanup === settlement) previousCleanup = undefined;
       await Promise.all([catalog.drain(), operations.drain(), legacyStorage?.drain()]);
       await Promise.all([operations.close(), legacyStorage?.close()]);
       await releaseRoot?.();
+    })().catch(error => { retirement = undefined; disposal = undefined; logDiagnostic("INTERNAL", { operation: "bots.retire" }); throw error; });
+    // Keep the root/application leases until every old writer and socket has
+    // actually retired, even when the host's cleanup deadline has elapsed.
+    const timeout = Symbol("cleanup-timeout");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const budget = new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), 1700); });
+    return disposal = (async () => {
+      try {
+        if (await Promise.race([completing, budget]) === timeout) logDiagnostic("INTERNAL", { operation: "bots.disposeTimeout" });
+      } finally { if (timer) clearTimeout(timer); }
     })().catch(error => { disposal = undefined; throw error; });
   }
 
   return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, refreshProvisioning,
+    async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
 }

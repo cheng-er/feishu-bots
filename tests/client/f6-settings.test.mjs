@@ -2714,3 +2714,17 @@ test("C2-返工1-R1 overlapping refresh cannot erase a disable failure and next 
     assert.ok(!surface.allTexts().includes(en.errSTOPPED), "next successful disable clears action failure");
   } finally { resolveRefresh(); resolveSecond(); surface.unmount(); }
 });
+
+test('C4-14 settings confirmation shows task count and submits its snapshot', async () => {
+  const row = { appId:'cli_One', name:'Alpha', status:'online', profile:'P', cwd:'/alpha', generation:'gen', inFlightCount:3, inFlightGeneration:'tasks-hash' };
+  const surface = await createSurface({rpcHandlers:{'bots.list':async()=>({ok:true,bots:[row]}),'bots.disable':async()=>({ok:true})}});
+  const colors = { foreground:'#111', foregroundMuted:'#666', surface1:'#fff', surface2:'#eee', border:'#ccc', accent:'#00f', accentForeground:'#fff', statusDanger:'#f00', statusWarning:'#fa0', statusSuccess:'#0a0', surface0:'#fff' };
+  try {
+    surface.render(surface.exports.BotStatusList,{colors,compact:false}); await surface.flush();
+    surface.findButton(en.botDisable).props.onPress(); await surface.flush();
+    assert.ok(surface.allTexts().some(text=>text.includes('3') && text.includes('tasks in progress')));
+    assert.equal(surface.rpcCalls.filter(call=>call.name==='bots.disable').length,0);
+    surface.findButton(en.botDisable,surface.collectNodes().find(n=>String(n.type)==='Modal')).props.onPress(); await surface.flush();
+    assert.deepEqual(surface.rpcCalls.find(call=>call.name==='bots.disable').input,{appId:'cli_One',generation:'gen',confirmed:true,inFlightGeneration:'tasks-hash'});
+  } finally { surface.unmount(); }
+});

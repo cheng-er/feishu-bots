@@ -26,7 +26,7 @@ export function BotStatusList({ colors, compact }: { colors: Colors; compact: bo
     if (locked.current) return;
     locked.current = true; setBusy(true);
     try {
-      const result = await disable({ appId: row.appId, generation: row.generation, confirmed: true });
+      const result = await disable({ appId: row.appId, generation: row.generation, confirmed: true, ...(row.inFlightGeneration === undefined ? {} : { inFlightGeneration: row.inFlightGeneration }) });
       if (!mounted.current) return;
       setActionError(result.ok ? null : result.code);
       await reader.refresh(true);
@@ -44,7 +44,7 @@ export function BotStatusList({ colors, compact }: { colors: Colors; compact: bo
       <Button colors={colors} label={t("botRefresh")} disabled={busy} onPress={() => void reader.refresh(true)} />
     </Actions>{readError && <Notice color={colors.statusDanger}>{t(errorKey(readError))}</Notice>}
     {actionError && <Notice color={colors.statusDanger}>{t(errorKey(actionError))}</Notice>}</View>
-    {target && <Confirmation colors={colors} compact={compact} title={t("botDisableQuestion", { name: target.name })} body={t("botDisableImpact")}
+    {target && <Confirmation colors={colors} compact={compact} title={t("botDisableQuestion", { name: target.name })} body={target.inFlightCount ? t("botDisableTasks", { count: target.inFlightCount }) : t("botDisableImpact")}
       confirm={t("botDisable")} onClose={() => setTarget(null)} onConfirm={() => { const row = target; setTarget(null); void stop(row); }} />}
   </SettingsCard></SettingsSection>;
 }
