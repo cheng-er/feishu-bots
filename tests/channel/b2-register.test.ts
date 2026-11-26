@@ -1,4 +1,4 @@
-﻿import { test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,7 +34,7 @@ test("B2-02 one registration sends SDK URL and expiry, persists credentials and 
     assert.match(JSON.stringify(f.sent[0].card), /https:\/\/example.test\/private/); assert.match(JSON.stringify(f.sent[0].card), /120/);
     const op=f.store.get().operations.op1; assert.equal(op.appId,"cli_new"); assert.equal(op.creatorOpenId,"candidate"); assert.equal(op.confirmationMessageId,"confirm1");
     assert.deepEqual(await f.secrets("cli_new").read(),{appId:"cli_new",appSecret:secret});
-    assert.equal(f.updated[0].id,"confirm1"); assert.doesNotMatch(JSON.stringify(f.updated[0].card), /open_url/);
+    assert.equal(f.updated[0].id,"confirm1"); assert.doesNotMatch(JSON.stringify(f.updated[0].card), /open_url/); assert.match(JSON.stringify(f.updated[0].card), /awaiting identity verification/i);
     const disk=await readFile(join(f.root,"bot-operations.v1.json"),"utf8"); assert.ok(!disk.includes(secret)); assert.ok(!disk.includes("example.test/private"));
   } finally { await f.close(); }
 });
@@ -75,7 +75,7 @@ test("B2-04 restart and unknown SDK result never start a second registration", a
   } finally { await f.close(); }
 });
 
-test("B2-05 credential write uncertainty retains same app and recovery reads back before continuing", async () => {
+test("B2-05 credential write uncertainty retains same app and requires reconciliation", async () => {
   assert.equal(typeof api.ProvisionRegistration.prototype.recover,"function");
   for(const persisted of [false,true]) {
     const f=await fixture();
@@ -86,13 +86,13 @@ test("B2-05 credential write uncertainty retains same app and recovery reads bac
       const stopped=await svc.start("op1"); assert.equal(stopped.phase,"needs_reconciliation"); assert.equal(stopped.appId,"cli_new");
       const restarted=new api.ProvisionRegistration({store:f.store,registerApp:async()=>{calls++; throw new Error("must not call");},secrets:f.secrets,cards:f.cards,locale:"en"});
       const recovered=await restarted.recover("op1");
-      assert.equal(recovered.phase,persisted?"verifying_owner":"needs_reconciliation");
+      assert.equal(recovered.phase,"needs_reconciliation");
       await assert.rejects(restarted.start("op1")); assert.equal(calls,1);
     } finally { await f.close(); }
   }
 });
 
-test("B2-06 restart after pending link or saving phase requires reconciliation unless credentials are confirmed", async () => {
+test("B2-06 restart after pending link or saving phase requires reconciliation", async () => {
   assert.equal(typeof api.ProvisionRegistration.prototype.recover,"function");
   for(const phase of ["awaiting_confirmation","saving_credentials"]) {
     const f=await fixture();
@@ -161,5 +161,16 @@ test("B2-10 SDK need not await link callback: credentials persist while card del
     release(); await running;
     assert.equal(f.store.get().operations.op1.phase,"verifying_owner");
     assert.equal(f.updated.at(-1).id,"confirm1"); assert.match(JSON.stringify(f.updated.at(-1).card),/Created/);
+  } finally {await f.close();}
+});
+
+test("B2-12 recovery must not trust a pre-existing credential after interruption before conflict check", async () => {
+  const f=await fixture();
+  try {
+    await f.secrets("cli_new").write({appId:"cli_new",appSecret:"old-credential"});
+    await f.store.update(d=>{d.operations.op1.phase="saving_credentials";d.operations.op1.appId="cli_new";});
+    const svc=new api.ProvisionRegistration({store:f.store,secrets:f.secrets,cards:f.cards,locale:"en",registerApp:async()=>{throw new Error("must not call");}});
+    assert.equal((await svc.recover("op1")).phase,"needs_reconciliation");
+    assert.equal((await f.secrets("cli_new").read())?.appSecret,"old-credential");
   } finally {await f.close();}
 });

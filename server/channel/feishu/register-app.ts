@@ -18,6 +18,12 @@ export interface RegistrationPorts {
 }
 const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{ tag: "markdown", content:
   locale === "zh-CN" ? "确认入口已关闭，创建结果待核对。" : "Confirmation closed; creation result requires reconciliation." }] } });
+function applicationCreatedCard(locale: Locale) {
+  const card = setupResultCard({ locale, state: "created" });
+  card.header.title.content = locale === "zh-CN" ? "应用已创建" : "Application Created";
+  card.body.elements[0].content = locale === "zh-CN" ? "应用已创建，等待验证主人身份。" : "Application created; awaiting identity verification.";
+  return card;
+}
 
 // A single instance is owned by the runtime. Durable phase is the cross-instance guard.
 export class ProvisionRegistration {
@@ -93,7 +99,7 @@ export class ProvisionRegistration {
     if (linkFailed) throw new Error("Confirmation processing failed; check operation state");
     const latest = this.get(id);
     if (latest.phase === "verifying_owner" && latest.confirmationMessageId) {
-      try { await this.ports.cards.update(latest.confirmationMessageId, setupResultCard({locale:this.ports.locale,state:"created"})); }
+      try { await this.ports.cards.update(latest.confirmationMessageId, applicationCreatedCard(this.ports.locale)); }
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
     if (latest.confirmationClosedReason && latest.confirmationMessageId) {
@@ -131,11 +137,10 @@ export class ProvisionRegistration {
       return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; });
     }
     if ((op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "CREDENTIAL_SAVE_UNKNOWN")) && op.appId) {
-      const saved = await this.ports.secrets(op.appId).read();
       return this.change(id, current => {
-        if (!saved || saved.appId !== current.appId) { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; }
-        else if (current.confirmationClosedReason) { current.phase = "needs_reconciliation"; current.errorCode = "LATE_SUCCESS"; }
-        else { current.phase = "verifying_owner"; delete current.errorCode; }
+        // A pre-existing secret for this app might differ from the lost SDK result.
+        // Its presence alone cannot prove this operation saved the right credential.
+        current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN";
       });
     }
     return op;
