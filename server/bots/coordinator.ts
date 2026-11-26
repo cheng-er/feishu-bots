@@ -33,11 +33,9 @@ export async function claimBotLease(key: string): Promise<Release> {
   });
 }
 
-function claimApplication(appId: string) {
-  return claimBotLease("app:" + appId.toLowerCase());
-}
-
 export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof createRuntime) {
+  const claimApplication = deps.claimApplication ?? (appId => claimBotLease("app:" + appId.toLowerCase()));
+  const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
   const operations = new BotOperationsStore({ root: deps.root });
   const roles = new Map<string, { connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain }>();
@@ -52,7 +50,11 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     await ensureDir(deps.root);
     const canonical = await realpath(deps.root);
     releaseRoot = await claimBotLease("root:" + (process.platform === "win32" ? canonical.toLowerCase() : canonical));
-    const result = startupResult = await loadStartup(deps.root);
+    const result = startupResult = await loadStartup(deps.root, now).catch(async error => {
+      await releaseRoot?.();
+      releaseRoot = undefined;
+      throw error;
+    });
     legacyStorage = result.legacy;
     if (result.managementAvailable) await catalog.load();
     let operationsLoaded = false;
@@ -68,7 +70,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         delete result.ready[appId];
       }
     }
-    new AgentOwnership({ catalog, operations, legacy: legacyStorage.state },
+    new AgentOwnership({ catalog, operations, legacy: legacyStorage.state, now },
       () => result.managementAvailable ? catalog.get().apps : result.ready,
       () => operationsLoaded ? operations.get() : { version: 1, operations: {} });
     if (disposed) return result;

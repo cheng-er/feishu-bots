@@ -1915,6 +1915,11 @@ export function createRuntime(deps: Dependencies) {
       code = error instanceof UserFacingError ? error.code : failure;
       if (code === "PASEO_UNAVAILABLE") reportConnectionFailure();
       else logDiagnostic(code);
+      if (releaseApp) {
+        // A concurrent stop already owns cleanup. Otherwise omit this startup task from the drain.
+        if (!stopping) await stop(code);
+        return;
+      }
       const active = port;
       port = undefined;
       try { await active?.close(); } catch {
@@ -1940,7 +1945,7 @@ export function createRuntime(deps: Dependencies) {
     }
     return startup;
   }
-  async function shutdown() {
+  async function shutdown(failure?: ErrorCode) {
     // Leave headroom for timer resolution and synchronous cleanup under the host deadline.
     const deadline = performance.now() + 1700;
     async function settle(operation: Promise<unknown>, name: string, limit = Infinity) {
@@ -1995,13 +2000,13 @@ export function createRuntime(deps: Dependencies) {
     } else {
       await settle(Promise.all([closed, unsubscribed]), "channel.stop");
     }
-    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, pendingExtensions, startup]), "inflight", 1000);
+    await settle(Promise.all([...workers.values(), pendingF6, pendingNotices, pendingCards, pendingPreview, pendingApprovals, pendingG6, pendingExtensions, failure ? undefined : startup]), "inflight", 1000);
     generation++;
     stopPersistAttempts.clear();
     stopLatches.clear();
     stopPreparing.clear();
     session.abort();
-    if (storage) {
+    if (storage || releaseApp) {
       await port?.close();
       await closed;
       await store.drain();
@@ -2021,12 +2026,12 @@ export function createRuntime(deps: Dependencies) {
     replyFailures.clear();
     waitingAgents.clear();
     channel = undefined;
-    channelAppId = undefined;
-    connectionState = "stopped";
+    if (!failure) channelAppId = undefined;
+    connectionState = failure ? "failed" : "stopped";
     port = undefined;
     startup = undefined;
-    state = "stopped";
-    code = null;
+    state = failure ? "error" : "stopped";
+    code = failure ?? null;
   }
   const prefs = watchPreferences(deps.preferences);
   const texts = () => messages(prefs.locale());
@@ -2187,8 +2192,8 @@ export function createRuntime(deps: Dependencies) {
     await Promise.all([mutations.drain(), stop()]);
     await noticeManager.close();
   }
-  function stop() {
-    if (!stopping) stopping = shutdown().finally(() => { stopping = undefined; });
+  function stop(failure?: ErrorCode) {
+    if (!stopping) stopping = shutdown(failure).finally(() => { stopping = undefined; });
     return stopping;
   }
   return {

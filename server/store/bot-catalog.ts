@@ -33,13 +33,13 @@ function isReadFailure(error: unknown): boolean {
 
 // Read each role separately without rewriting any unrecognized or damaged entry.
 // Management remains read-only until the complete index can be safely edited.
-export async function loadStartup(root: string) {
+export async function loadStartup(root: string, now = Date.now) {
   const legacy = assembleStorage(root);
-  try { return await loadStartupWithLegacy(root, legacy); }
+  try { return await loadStartupWithLegacy(root, legacy, now); }
   catch (error) { await legacy.close(); throw error; }
 }
 
-async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof assembleStorage>) {
+async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof assembleStorage>, now: () => number) {
   await legacy.state.load();
   const ready: BotCatalog["apps"] = Object.create(null);
   const repair: Record<string, string> = Object.create(null);
@@ -104,7 +104,7 @@ async function loadStartupWithLegacy(root: string, legacy: ReturnType<typeof ass
       await state.close();
     }
   }
-  const legacyOccupied = legacyAgents(legacy.state.get());
+  const legacyOccupied = legacyAgents(legacy.state.get(), now());
   const targetCounts = new Map<string, number>();
   for (const role of candidates.values()) {
     if (role.target) targetCounts.set(role.target.agentId, (targetCounts.get(role.target.agentId) ?? 0) + 1);
@@ -187,11 +187,11 @@ export class BotCatalogStore {
 
 const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations: BotOperationsStore }>();
 
-export function legacyAgents(state: PluginState): Set<string> {
+export function legacyAgents(state: PluginState, now = Date.now()): Set<string> {
   const agents = new Set(state.bindings.map(binding => binding.agentId));
   for (const pairing of state.pairings) {
     const expiry = Date.parse(pairing.expiresAt);
-    if (!Number.isFinite(expiry) || expiry > Date.now()) agents.add(pairing.agentId);
+    if (!Number.isFinite(expiry) || expiry > now) agents.add(pairing.agentId);
   }
   for (const operation of state.groupCreations) {
     if (["creating", "checking_member", "needs_reconciliation"].includes(operation.state)) agents.add(operation.agentId);
@@ -214,9 +214,10 @@ export function legacyAgents(state: PluginState): Set<string> {
 // The enclosing runtime must provide one coordinator for the shared stores.
 export class AgentOwnership {
   private readonly chain: WriteChain;
+  private readonly now: () => number;
   private readonly stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore };
   constructor(
-    stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore },
+    stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore; now?: () => number },
     roles: () => BotCatalog["apps"] = () => stores.catalog.get().apps,
     reservations: () => BotOperations = () => stores.operations.get(),
   ) {
@@ -228,6 +229,7 @@ export class AgentOwnership {
     ownershipQueues.set(stores.catalog, queue);
     this.chain = queue.chain;
     this.stores = stores;
+    this.now = stores.now ?? Date.now;
     if (!existing) stores.legacy.coordinateUpdates((mutator, write) =>
       this.writeLegacy(mutator, write, roles, reservations));
   }
@@ -237,7 +239,7 @@ export class AgentOwnership {
       const bot = draft.apps[appId];
       if (!bot) throw new Error("Unknown application");
       if (target) {
-        if (legacyAgents(this.stores.legacy.get()).has(target.agentId)) throw new Error("Agent is occupied");
+        if (legacyAgents(this.stores.legacy.get(), this.now()).has(target.agentId)) throw new Error("Agent is occupied");
         if (Object.values(this.stores.operations.get().operations).some(op => op.plannedAgentId === target.agentId && op.appId !== appId)) throw new Error("Agent is occupied");
         for (const [otherId, other] of Object.entries(draft.apps)) {
           if (otherId !== appId && other.target?.agentId === target.agentId) throw new Error("Agent is occupied");
@@ -258,13 +260,14 @@ export class AgentOwnership {
     reservations: () => BotOperations,
   ): Promise<PluginState> {
     return this.chain.run(() => write(draft => {
-      const before = legacyAgents(draft);
+      const now = this.now();
+      const before = legacyAgents(draft, now);
       const result: unknown = mutator(draft);
       if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
         void Promise.resolve(result).catch(() => {});
         throw new Error("Ownership mutators must be synchronous");
       }
-      const agents = legacyAgents(draft);
+      const agents = legacyAgents(draft, now);
       for (const agent of before) agents.delete(agent);
       if (!agents.size) return;
       for (const operation of Object.values(reservations().operations)) {
@@ -285,7 +288,7 @@ export class AgentOwnership {
         throw new Error("Ownership mutators must be synchronous");
       }
       const seen = new Set<string>();
-      const legacy = legacyAgents(this.stores.legacy.get());
+      const legacy = legacyAgents(this.stores.legacy.get(), this.now());
       const roles = this.stores.catalog.get().apps;
       for (const operation of Object.values(draft.operations)) {
         const agent = operation.plannedAgentId;

@@ -92,7 +92,7 @@ async function setup(t: TestContext, options: { consumers?: readonly GEventConsu
   const factoryKey = Symbol.for("feishu.test.g6.runtime");
   Reflect.set(globalThis, factoryKey, (deps: Parameters<typeof createRuntime>[0]) => {
     assert.equal(deps.root, root);
-    runtime = createRuntime({ ...deps, connect: async () => paseo, feishu, clock, statusCards: false,
+    runtime = createRuntime({ ...deps, claimApplication: async () => async () => {}, connect: async () => paseo, feishu, clock, statusCards: false,
       eventConsumers: options.consumers, slotResolver: options.slotResolver });
     return runtime;
   });
