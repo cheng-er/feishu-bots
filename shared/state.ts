@@ -524,7 +524,12 @@ export const PluginStateSchema = z
     version: z.literal(1),
     bindings: z.array(StoredBindingSchema).max(bindingLimit),
     seen: z.array(id).max(1000),
-    roleSessions: z.array(z.object({ chatId: id, generation: isoTime, active: z.boolean() }).strict()).max(bindingLimit).optional(),
+    roleSessions: z.array(z.object({
+      chatId: id,
+      // Opaque session identifier. Keep the existing v1 length bounds.
+      generation: z.string().min(1).max(40),
+      active: z.boolean(),
+    }).strict()).max(bindingLimit).optional(),
     jobs: z.array(JobSchema).max(200),
     pairings: z.array(PairingSchema).max(50).default([]),
     pairLocks: z.array(PairLockSchema).max(500).default([]),

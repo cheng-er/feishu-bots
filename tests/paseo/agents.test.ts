@@ -26,6 +26,19 @@ test("D1-D4-receipts-snapshot-steer-send-classification", async () => {
   const timed = createAgentPort({ api: p.api, receiptsSupported: () => true }, { callTimeoutMs: 2 });
   assert.equal(await timed.send("a","in","k"), "uncertain");
 });
+test("M2b-返工1 host send omits activeTurnBehavior only for queue", async () => {
+  const host = new FakePaseo();
+  const agent = createAgentPort({ api: host.api, receiptsSupported: () => true });
+  assert.equal(await agent.send("a", "queued prompt", "queued", undefined, undefined, "queue"), "accepted");
+  assert.equal(await agent.send("a", "normal prompt", "normal"), "accepted");
+  assert.equal(await agent.send("a", "interrupt prompt", "interrupt", undefined, undefined, "interrupt"), "accepted");
+  assert.deepEqual(host.calls, [
+    { id: "a", text: "queued prompt", messageId: "queued" },
+    { id: "a", text: "normal prompt", messageId: "normal", activeTurnBehavior: "steer" },
+    { id: "a", text: "interrupt prompt", messageId: "interrupt", activeTurnBehavior: "interrupt" },
+  ]);
+});
+
 test("D1-canonical-paged-interleaved", async () => {
   const p = new FakePaseo();
   p.pageSize = 1;
