@@ -216,3 +216,12 @@ test("C1-17 删除清理与移除目录保持在同一运行时隔离区内", as
   await f.service.confirm({ ...ctx, messageId: "confirm-card" }, op.token);
   assert.equal(f.catalog.get().apps.cli_0, undefined);
 });
+
+test("C1-18 旧服务重复关闭不能释放新实例的管理租约", async t => {
+  const f = await fixture(t); await f.service.close();
+  const { ManagementService } = await import("../../server/bots/management.ts");
+  const opts = { root: f.root, catalog: f.catalog, ownership: f.ownership, runtime: f.runtime };
+  const next = new ManagementService(opts); await next.load(); await f.service.close();
+  const competing = new ManagementService(opts); await assert.rejects(competing.load(), /already active/);
+  await next.close();
+});

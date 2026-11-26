@@ -36,7 +36,7 @@ const operationSchema = z.object({ token: z.string().regex(/^[a-f0-9]{48}$/), ac
   state: z.enum(["pending", "running", "cleaned", "done", "cancelled"]) }).strict();
 const journalSchema = z.object({ version: z.literal(1), operations: z.array(operationSchema).max(10000) }).strict();
 type Journal = z.infer<typeof journalSchema>;
-const active = new WeakSet<BotCatalogStore>();
+const active = new WeakMap<BotCatalogStore, object>();
 
 export class ManagementService {
   private readonly options: Options;
@@ -46,11 +46,11 @@ export class ManagementService {
   constructor(options: Options) { this.options = options; }
   async load() {
     if (this.journal || active.has(this.options.catalog)) throw new Error("Management service already active");
-    active.add(this.options.catalog);
+    active.set(this.options.catalog, this);
     try { this.journal = await readJsonStrict(join(this.options.root, "management.v1.json"), journalSchema) ?? { version: 1, operations: [] }; }
-    catch (error) { active.delete(this.options.catalog); throw error; }
+    catch (error) { if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); throw error; }
   }
-  async close() { await this.chain.drain(); this.journal = undefined; active.delete(this.options.catalog); }
+  async close() { await this.chain.drain(); this.journal = undefined; if (active.get(this.options.catalog) === this) active.delete(this.options.catalog); }
   private getJournal(): Journal { if (!this.journal) throw new Error("Management service not loaded"); return this.journal; }
   private async save(journal: Journal) {
     const next = journalSchema.parse(journal);
