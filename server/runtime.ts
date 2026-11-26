@@ -2958,13 +2958,13 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
 
   async function close() {
-    await mediaTool?.stop();
+    const draining = queue?.drain();
+    const stoppingMedia = mediaTool?.stop();
     mediaTool = undefined;
-    await Promise.all([channel?.stop(), host?.close()]);
+    await Promise.all([channel?.stop(), host?.close(), draining, stoppingMedia]);
     channel = undefined;
     host = undefined;
     await Promise.allSettled(verificationWork);
-    await queue?.drain();
     queue = undefined;
     await storage.drain();
     await release?.();
