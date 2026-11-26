@@ -8,6 +8,13 @@ import {BotOperationsStore} from "../../server/store/bot-operations.ts";
 
 const catalog=[{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Ask"},{id:"full-access",label:"Full"}],models:[{id:"m",label:"Model",isDefault:true,thinkingOptions:[{id:"high",label:"High"}],defaultThinkingOptionId:"high"}]}];
 
+test("B6-15 unavailable setup describes providers rather than obsolete profiles in both languages",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"b6-text-"));const store=new BotOperationsStore({root});await store.load();
+ try{for(const locale of ["en","zh-CN"] as const){let sent:object|undefined;const w=manager.createManagerMenu({appId:"cli_manager",locale,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>{throw Error("missing");},catalog:async()=>catalog,send:async(_,card)=>{sent=card;return {messageId:"msg",chatId:"private"};},start:async()=>{},cancel:async()=>{}});
+ await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const text=JSON.stringify(sent);assert.doesNotMatch(text,/profile|档位/i);assert.match(text,locale==="en"?/provider/i:/厂商/);await w.stop();
+ }}finally{await store.close();await rm(root,{recursive:true,force:true});}
+});
+
 test("B6-11 form draft survives service restart and keeps selected provider",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-restart-"));const store=new BotOperationsStore({root});await store.load();
  const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
