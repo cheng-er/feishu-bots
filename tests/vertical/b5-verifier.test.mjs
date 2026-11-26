@@ -42,13 +42,18 @@ test("B5-05 recovers an identity committed to the operation before the role stat
   const root = await mkdtemp(join(tmpdir(), "b5-recovery-"));
   const ops = new BotOperationsStore({ root });
   const state = new StateStore({ root: join(root, "app") });
+  let failStateWrite = false;
   try {
     await ops.load(); await state.load(); await ops.update(d => { d.operations[id] = op; });
-    const verifier = provision.createProvisionVerifier({ operations: ops, state, identity: () => manager, now: () => now,
+    const injected = { get: () => state.get(), update: mutate => failStateWrite ? Promise.reject(new Error("injected state write failure")) : state.update(mutate) };
+    const verifier = provision.createProvisionVerifier({ operations: ops, state: injected, identity: () => manager, now: () => now,
       code: () => "0123456789abcdef01234567", send: async () => {} });
     await verifier.issue(id);
-    await ops.update(d => { d.operations[id].agentOwnerOpenId = "creator"; });
+    failStateWrite = true;
+    await assert.rejects(verifier.receive(id, appId, message), /injected state write failure/);
+    assert.equal(ops.get().operations[id].agentOwnerOpenId, "creator");
     assert.equal(state.get().verifiedFeishuIdentity, null);
+    failStateWrite = false;
     await assert.rejects(verifier.issue(id), /already committed/);
     assert.equal(await verifier.recover(id), true);
     assert.equal(state.get().verifiedFeishuIdentity.openId, "creator");
