@@ -2857,6 +2857,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let release: Release | undefined;
   let verified = false;
   let stopping: Promise<void> | undefined;
+  let stopWait: Promise<void> | undefined;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
   let queue: ReturnType<typeof createRoleQueue> | undefined;
@@ -2982,22 +2983,42 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
 
   function stop() {
-    if (stopping) return stopping;
+    if (stopWait) return stopWait;
     generation?.abort();
     const socketClosed = channel?.stop();
-    return stopping = (async () => {
+    stopping = (async () => {
       await Promise.all([connecting, socketClosed]);
       await close();
       connecting = undefined;
       state = "stopped";
       code = null;
-    })().finally(() => { stopping = undefined; });
+    })().finally(() => { stopping = undefined; stopWait = undefined; });
+    const cleanup = stopping;
+    // Keep the application lease until every old operation has actually closed.
+    // A timed-out stop can return to the host, but a restart waits for cleanup.
+    stopWait = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([cleanup.then(() => "closed" as const),
+          new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), 1650); })]);
+        if (result === "timeout") {
+          logDiagnostic("INTERNAL", { operation: "role.stop.timeout" });
+          void cleanup.catch(() => logDiagnostic("INTERNAL", { operation: "role.stop.late" }));
+        }
+      } finally { clearTimeout(timer); }
+    })();
+    return stopWait;
   }
 
   return {
     mediaToolFor: (agentId: string) => mediaTool?.approved(agentId) ? mediaTool.tool : undefined,
     start, stop,
-    async dispose() { await stop(); await storage.close(); await storage.drain(); },
+    async dispose() {
+      await stop();
+      const finish = async () => { await stopping; await storage.close(); await storage.drain(); };
+      if (stopping) void finish().catch(() => logDiagnostic("INTERNAL", { operation: "role.dispose.late" }));
+      else await finish();
+    },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),
   };

@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { createRoleRuntime } from "../../server/runtime.ts";
+import { assembleStorage } from "../../server/store/paths.ts";
+import { FakeLark } from "../fakes/fake-lark.ts";
+
+test("M5a-25 role stop respects the deadline and retains the lease until old work closes", { timeout: 8000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "m5a-cleanup-"));
+  const appId = "cli_0000000000000555", owner = "owner", boundAt = "2026-01-01T00:00:00.000Z";
+  const storage = assembleStorage(root, appId), lark = new FakeLark(), gate = Promise.withResolvers();
+  let closes = 0, claims = 0, releases = 0;
+  const runtime = createRoleRuntime({ appId, name: "fixture", description: "", origin: "import", enabled: true,
+    managedBy: { appId, openId: owner }, target: { agentId: "agent", ownerOpenId: owner, boundAt, cwd: root } }, storage, {
+    home: root, claimApplication: async () => { claims++; return async () => { releases++; }; },
+    feishuForApp: async () => lark.deps,
+    connectRole: async () => ({ connected: () => true, close: async () => { if (++closes === 1) await gate.promise; },
+      agent: { receiptsSupported: async () => true, snapshot: async () => ({ archived: false, busy: false }) } }),
+  });
+  t.after(async () => { gate.resolve(); await runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  await storage.secrets.write({ appId, appSecret: "fixture" });
+  await storage.state.update(state => { state.f6AppId = appId; state.verifiedFeishuIdentity = { appId, openId: owner, verifiedAt: boundAt }; });
+  await runtime.start();
+  const started = performance.now();
+  const stopped = runtime.stop();
+  const result = await Promise.race([stopped.then(() => "stopped"), delay(1800).then(() => "timeout")]);
+  assert.equal(result, "stopped");
+  assert.ok(performance.now() - started < 1800);
+  assert.equal(releases, 0);
+  const restart = runtime.start();
+  await delay(30);
+  assert.equal(claims, 1, "restart cannot overlap the old application lease");
+  gate.resolve();
+  await restart;
+  assert.equal(releases, 1);
+  assert.equal(claims, 2);
+});
