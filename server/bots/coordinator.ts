@@ -98,7 +98,6 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           return connection?.connection === "ready" ? "online" : "error";
         },
         profileName: id => legacy.profileName(id),
-        hasInFlight: async appId => (await role(appId).connection.inFlightTasks()).length > 0,
         inFlightTasks: appId => role(appId).connection.inFlightTasks(),
         stopInFlight: (appId, tasks) => role(appId).connection.stopInFlight(tasks),
         validateEnable: async appId => {

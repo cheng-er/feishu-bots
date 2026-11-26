@@ -17,7 +17,6 @@ export interface ManagementRuntime {
   authorize(context: ManagementContext): Promise<boolean>;
   status(appId: string): Promise<ManagementStatus>;
   profileName(profileId?: string): Promise<string>;
-  hasInFlight(appId: string): Promise<boolean>;
   inFlightTasks(appId: string): Promise<string[]>;
   stopInFlight(appId: string, tasks: string[]): Promise<void>;
   validateEnable(appId: string): Promise<void>;
@@ -239,7 +238,7 @@ export class ManagementService {
         const role = this.role(context, appId);
         if (roleGeneration(role) !== generation) throw new Error("Stale application");
         if (target.ownerOpenId !== context.ownerOpenId) throw new Error("Invalid target owner");
-        if (await this.options.runtime.hasInFlight(appId)) throw new Error("Application has in-flight work");
+        if ((await this.options.runtime.inFlightTasks(appId)).length) throw new Error("Application has in-flight work");
         const previous = Date.parse(role.target?.boundAt ?? "");
         const boundAt = new Date(Math.max(Date.now(), Number.isFinite(previous) ? previous + 1 : 0)).toISOString();
         await this.options.ownership.assignRole(appId, RoleTargetSchema.parse({ ...target, boundAt }), role);
