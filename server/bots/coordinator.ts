@@ -10,6 +10,7 @@ import { WriteChain } from "../store/chain.ts";
 import { assembleStorage, ensureDir } from "../store/paths.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { ManagementService, type ManagementRuntime } from "./management.ts";
+import { wait } from "../paseo/deadline.ts";
 
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
@@ -108,6 +109,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         start: async appId => {
           const connection = role(appId).connection;
           await connection.start();
+          const deadline = Date.now() + 30_000;
+          while (connection.status().connection === "connecting" && Date.now() < deadline && !disposed) await wait(100);
           if (connection.status().connection !== "ready") throw new Error("Role connection unavailable");
         },
         stop: appId => role(appId).connection.stop(),

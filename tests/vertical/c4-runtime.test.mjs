@@ -48,7 +48,12 @@ test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async
   assert.equal((await click(findButton(managerLark.patched.at(-1).card,'disable'),'msg1')).toast.type,'info');
   assert.equal((await click(findButton(sent[1],'confirm'),'msg2')).toast.type,'info');
   assert.equal(coordinator.status(roleId).connection,'stopped');
-  const enabled=await click(findButton(managerLark.patched.at(-1).card,'enable'),'msg1');
+  roleLark.autoReady=false;
+  const enabling=click(findButton(managerLark.patched.at(-1).card,'enable'),'msg1');
+  for (let i=0;i<100 && roleLark.sockets.length<2;i++) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(coordinator.status(roleId).connection,'connecting');
+  roleLark.sockets.at(-1).onReady();
+  const enabled=await enabling;
   assert.equal(enabled.toast.type,'info'); assert.equal(coordinator.status(roleId).connection,'ready');
   assert.equal((await click(findButton(enabled.card.data,'delete'),'msg1')).toast.type,'info');
   assert.equal((await click(findButton(sent[2],'confirm'),'msg3')).toast.type,'info');

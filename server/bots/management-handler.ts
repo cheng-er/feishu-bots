@@ -66,7 +66,9 @@ export function createManagementHandler(ports: Ports) {
         await ports.service.enable(ctx, value.appId, value.generation);
         try {
           const page = await ports.service.list(ctx);
-          return { card: { type: 'raw', data: managementListCard(page.rows, { ...page, locale: ports.locale }) }, toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled' : '已启用' } };
+          const data = managementListCard(page.rows, { ...page, locale: ports.locale });
+          await ports.update(input.messageId, data);
+          return { card: { type: 'raw', data }, toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled' : '已启用' } };
         } catch { return { toast: { type: 'info', content: ports.locale === 'en' ? 'Enabled. Reopen the list to refresh.' : '已启用，请重新打开列表刷新。' } }; }
       }
       if (value.action !== 'disable' && value.action !== 'delete') return denied();
