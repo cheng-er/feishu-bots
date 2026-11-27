@@ -1514,5 +1514,7 @@ test("M5b-R1-03 missing pin permission is visible only for the affected role", a
   await until(async () => (await persisted(1)).gCardInstances?.[0]?.pin === "pinned", 5000);
   assert.equal(coordinator.f6For(apps[0]).get().pinNeedsConfiguration, true);
   assert.equal(coordinator.f6For(apps[1]).get().pinNeedsConfiguration, false);
+  assert.equal((await persisted(0)).gCardInstances[0].notice ?? null, null, "role must not record the compatibility warning");
+  assert.equal((await persisted(1)).gCardInstances[0].notice ?? null, null, "the other role must not record a warning");
   assert.deepEqual(larks.map(lark => lark.sent.length), [1, 1]);
 });
