@@ -133,6 +133,16 @@ test("F2-B-R1-G9-truncation-notice", () => {
   const {render,data} = surface(); const shown = () => render("Bindings").some(props=>props.children==="agentLimit");
   assert.ok(shown()); data.agents.value.truncated=false; assert.ok(!shown());
 });
+test("工具补完-返工1-R2 注入状态和生效说明在设置页可见", () => {
+  const {render, data} = surface();
+  for (const state of ["disabled", "unknown", "enabled"]) {
+    data.connection.value.toolInjection = state;
+    const rows = render("Connection");
+    assert.equal(rows.some(props => props.children === "toolInjectionDisabled"), state === "disabled", state);
+    assert.equal(rows.some(props => props.hint === "toolInjectionUnknown"), state === "unknown", state);
+    assert.ok(rows.some(props => props.hint === "toolInjectionRestartHint"), state);
+  }
+});
 test("F2-B-R1-repair-corrupt-credentials", async () => {
   const {render,data,calls} = surface();
   for (const code of ["STORE_CORRUPT","PASEO_UNAVAILABLE"]) {
