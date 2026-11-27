@@ -110,7 +110,10 @@ export class ProvisionRegistration {
       result = await this.ports.registerApp({ source: "feishu-bots", createOnly: true,
         appPreset: { name: op.name, desc: op.description }, onQRCodeReady });
     } catch {
-      await this.change(id, current => { current.phase = "needs_reconciliation"; if (current.errorCode === "REGISTRATION_PENDING") current.errorCode = "REGISTRATION_UNKNOWN"; });
+      await this.change(id, current => {
+        if (current.confirmationClosedReason) current.phase = current.confirmationClosedReason;
+        else { current.phase = "needs_reconciliation"; if (current.errorCode === "REGISTRATION_PENDING") current.errorCode = "REGISTRATION_UNKNOWN"; }
+      });
       await Promise.all(links);
       if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
       return this.get(id);

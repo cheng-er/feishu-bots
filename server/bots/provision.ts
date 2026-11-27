@@ -80,7 +80,7 @@ export async function acceptProvision(store: BotOperationsStore, input: Provisio
       result = { kind: "duplicate", operation: same };
       return;
     }
-    const active = operations.find(op => op.phase !== "complete");
+    const active = operations.find(op => op.phase !== "complete" && op.phase !== "cancelled" && op.phase !== "expired");
     if (active) { result = { kind: "busy", operation: active }; return; }
     if (draft.operations[proposed.id]) throw new Error("Operation ID already exists");
     draft.operations[proposed.id] = proposed;
