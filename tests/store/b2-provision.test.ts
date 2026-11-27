@@ -27,7 +27,7 @@ test("B2-01 persisted acceptance deduplicates concurrent delivery and rejects un
   } finally { await store.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("B2-11 untrusted initial state is rejected and old cancelled or expired operations cannot imply remote absence", async () => {
+test("B2-11 rejects untrusted initial state, releases terminal operations and blocks reconciliation", async () => {
   assert.equal(typeof api.acceptProvision,"function");
   const root=await mkdtemp(join(tmpdir(),"b2-guard-")); const store=new BotOperationsStore({root});
   try {
@@ -37,7 +37,15 @@ test("B2-11 untrusted initial state is rejected and old cancelled or expired ope
     await api.acceptProvision(store,input);
     for(const phase of ["cancelled","expired"]) {
       await store.update(d=>{d.operations.op1.phase=phase;});
+      assert.equal((await api.acceptProvision(store,{...input,id:"op2",formMessageId:"other"})).kind,"accepted");
+      assert.equal(store.get().operations.op2?.phase,"starting");
+      assert.equal(store.get().operations.op2?.formMessageId,"other");
+      await store.update(d=>{delete d.operations.op2;});
+    }
+    for (const code of [undefined, "REGISTRATION_UNKNOWN", "CREDENTIAL_SAVE_UNKNOWN", "OTHER"]) {
+      await store.update(d=>{d.operations.op1.phase="needs_reconciliation"; if (code) d.operations.op1.errorCode=code; else delete d.operations.op1.errorCode;});
       assert.equal((await api.acceptProvision(store,{...input,id:"op2",formMessageId:"other"})).kind,"busy");
+      assert.equal(store.get().operations.op2,undefined);
     }
   } finally {await store.close();await rm(root,{recursive:true,force:true});}
 });
