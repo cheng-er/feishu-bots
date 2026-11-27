@@ -9,6 +9,7 @@ import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { listAgents } from "../paseo/list-agents.ts";
+import { readToolInjection } from "../paseo/tool-injection.ts";
 type Failure = { ok: false; code: ErrorCode };
 type Handler<C extends PluginRpcContract, R> =
   (input: RpcInput<C>, context: PluginHandlerContext) => R | Promise<R>;
@@ -45,16 +46,6 @@ export function registerAgents(server: Pick<PluginServerContext, "handle">) {
     return listAgents(context.paseo, lifetime.signal);
   });
   return () => lifetime.abort();
-}
-
-export async function readToolInjection(readConfig: () => Promise<unknown>): Promise<"enabled" | "disabled" | "unknown"> {
-  try {
-    const value = await readConfig() as { mcp?: { enabled?: unknown; injectIntoAgents?: unknown } } | null;
-    const mcp = value?.mcp;
-    if (mcp?.enabled === false || mcp?.injectIntoAgents === false) return "disabled";
-    if (mcp?.enabled === true && mcp?.injectIntoAgents === true) return "enabled";
-  } catch { /* An unavailable daemon config is unknown, not a status failure. */ }
-  return "unknown";
 }
 
 export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus,

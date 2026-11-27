@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { preferences } from "./shared/settings.ts";
-import { readToolInjection, registerAgents, registerBotStatus, registerCredentials, registerF6, registerPairing, registerStatus } from "./server/rpc/register.ts";
+import { registerAgents, registerBotStatus, registerCredentials, registerF6, registerPairing, registerStatus } from "./server/rpc/register.ts";
 
 import { dirname } from "node:path";
 import { createRuntime } from "./server/runtime.ts";
@@ -8,6 +8,7 @@ import { createBotCoordinator } from "./server/bots/coordinator.ts";
 import { dataRoot } from "./server/store/paths.ts";
 import { logDiagnostic } from "./server/diag/log.ts";
 import { connectLocalDaemon } from "./server/paseo/daemon.ts";
+import { readToolInjection } from "./server/paseo/tool-injection.ts";
 import { within } from "./server/paseo/deadline.ts";
 import { createF7AgentTool } from "./server/f7/agent-tool.ts";
 import { createTransferTool } from "./server/transfer/tool.ts";
