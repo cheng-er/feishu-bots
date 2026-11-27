@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
 import { roleBindingGeneration, roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
 import type { ManagementService } from "./bots/management.ts";
-import { operationsForLegacy } from "./store/bot-catalog.ts";
+import { ACTIVE_APPROVAL_STATES, operationsForLegacy } from "./store/bot-catalog.ts";
 import { readBotDirsConfig } from "../shared/provision.ts";
 import { assembleStorage } from "./store/paths.ts";
 import type { RegisterApp } from "./channel/feishu/register-app.ts";
@@ -12,7 +12,7 @@ import { roleText } from "./core/route.ts";
 import type { BotCatalog } from "../shared/bots.ts";
 import { readJsonStrict } from "./store/files.ts";
 import { StateStore } from "./store/state-store.ts";
-import { ACTIVE_APPROVAL_STATES } from "./store/bot-catalog.ts";
+import { recordDispatchFailure, type DispatchStage } from "./paseo/dispatch-errors.ts";
 import { clearPendingStop, loadPendingStops, savePendingStop, type PendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
@@ -165,7 +165,10 @@ export function createRuntime(deps: Dependencies) {
   const replyPolls = new Map<string, AbortController>();
   const turnObservers = new Map<string, TurnObserver>();
   const queuedAfterIntentFailure = new Set<string>();
-  const retries = new Map<string, number>();
+  function clearAgentCode(onlyPaseo = false) {
+    if (code === "PASEO_UNAVAILABLE" || (!onlyPaseo && code === "AGENT_UNAVAILABLE")) code = null;
+  }
+  const retries = new Map<string, number>(), dispatchAttempts = new Map<string, number>(), sendingBackoffAttempts = new Map<string, number>();
   const mediaAttempts = new Map<string, number>();
   const mediaFirstSend = new Set<string>();
   const mediaFiles = new MediaFileStore({ root: deps.root });
@@ -443,7 +446,7 @@ export function createRuntime(deps: Dependencies) {
   }
 
   function finishSuperseded(jobId: string) {
-    retries.delete(jobId);
+    retries.delete(jobId); dispatchAttempts.delete(jobId); sendingBackoffAttempts.delete(jobId);
     replyFailures.delete(jobId);
     progressMap.delete(jobId);
     previewReader?.unwatch(jobId);
@@ -652,6 +655,7 @@ export function createRuntime(deps: Dependencies) {
   }
 
   function finishStopped(job: Job) {
+    dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
     progressMap.delete(job.id);
     previewReader?.unwatch(job.id);
     unwatchTurn(job.id);
@@ -719,7 +723,7 @@ export function createRuntime(deps: Dependencies) {
   function status(): RuntimeStatus {
     const data = loaded ? store.get() : null;
     const currentCode = state === "running" && port?.connected
-      ? (port.connected() ? null : "PASEO_UNAVAILABLE") : code;
+      ? (port.connected() ? (code === "PASEO_UNAVAILABLE" ? null : code) : "PASEO_UNAVAILABLE") : code;
     return { state, code: currentCode, bindings: data?.bindings.length ?? 0,
       pendingJobs: data ? resumableJobs(data).length : 0 };
   }
@@ -744,7 +748,16 @@ export function createRuntime(deps: Dependencies) {
     if (!canInterrupt(previous, next) || queuedAfterIntentFailure.has(next.id) ||
         stopPreparing.has(previous.id) || stopLatches.has(previous.id) ||
         !interruptBindingCurrent(previous)) return;
-    const snapshot = await port!.snapshot(previous.agentId, session.signal);
+    let snapshot: Awaited<ReturnType<AgentPort["snapshot"]>>;
+    try { snapshot = await port!.snapshot(previous.agentId, session.signal); }
+    catch (error) {
+      if (isConnectionError(error) || error instanceof UserFacingError) throw error;
+      if (live && generation === token) {
+        code = "AGENT_UNAVAILABLE";
+        recordDispatchFailure(dispatchAttempts, sendingBackoffAttempts, previous, "snapshot", error);
+      }
+      return;
+    }
     if (!snapshot?.busy || snapshot.archived || !live || generation !== token) return;
     try {
       const saved = await store.update(draft => {
@@ -843,6 +856,7 @@ export function createRuntime(deps: Dependencies) {
         const index = draft.jobs.findIndex(j => j.id === job.id);
         if (index >= 0 && draft.jobs[index].legacyResult === undefined) {
           const current = draft.jobs[index];
+          if (next.dispatch === "failed" && (isTerminal(current) || stopLatches.has(current.id) || stopPreparing.has(current.id))) return;
           const settled = draft.jobs[index] = {
             ...next,
             stoppedAt: current.stoppedAt,
@@ -874,10 +888,12 @@ export function createRuntime(deps: Dependencies) {
       return poll ? Math.min(5000, 2000 * 2 ** count) : core.backoff(count);
     };
     const failDispatch = async (text: string) => {
-      retries.delete(job.id);
-      mediaAttempts.delete(job.id);
-      mediaFirstSend.delete(job.id);
-      await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error"));
+      retries.delete(job.id); dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+      mediaAttempts.delete(job.id); mediaFirstSend.delete(job.id);
+      const current = store.get().jobs.find(row => row.id === job.id);
+      if (!current || isTerminal(current) || current.legacyResult !== undefined ||
+          stopPreparing.has(job.id) || stopLatches.has(job.id)) return 0;
+      await update(core.queueReply(core.markDispatchFailed(current), text, clock.now(), "error"));
       return 0;
     };
     const retryMedia = async (exhaustedText: string, retryAfterMs?: number | null): Promise<number> => {
@@ -928,188 +944,172 @@ export function createRuntime(deps: Dependencies) {
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
       queuedAfterIntentFailure.delete(job.id);
-      // A host receipt settles the send independently of the local attachment's lifetime.
-      if (needsInterruptReconciliation(job)) {
-        const submitted = await agent.submitted(job.agentId, job.after!, job.id, signal);
-        if (!live || generation !== token || signal.aborted) return 0;
-        if (!jobBindingCurrent(job)) {
-          await terminalizeLegacyJob(job.id, submitted === "found" ? "accepted" : "uncertain");
-          return 0;
-        }
-        if (submitted === "found") {
-          retries.delete(job.id);
-          await update(core.markSent(job));
-          return 0;
-        }
-        if (submitted === "unknown") return retry(false);
-        if (isTerminal(job)) {
-          await update(clearInterrupt(job));
-          return 0;
-        }
-        if ((job.interruptAttempts ?? 0) >= MAX_INTERRUPT_ATTEMPTS) {
-          logDiagnostic("PASEO_UNAVAILABLE", { operation: "interrupt.retryExhausted" });
-          return failDispatch(texts().interruptSubmitFailed);
-        }
-      }
-      if (job.media) {
-        const media = job.media;
-        if (!mediaStillCurrent(media) || !mediaGrantActive(media)) return failDispatch(texts().mediaRejected);
-        if (mediaExpired(media, clock.now())) return failDispatch(texts().mediaExpired);
-        if (media.stage === "queued") {
-          if (!port?.uploadFile || !channel) return failDispatch(texts().mediaRejected);
-          const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal,
-            mediaBindingGuard(media, token, signal));
-          if (generation !== token || !live) return 0;
-          if (acquired.kind === "cancelled") return 0;
-          if (acquired.kind === "rejected") return failDispatch(mediaFailureText(acquired.reason));
-          if (acquired.kind === "retry") {
-            logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
-            return retryMedia(texts().errFEISHU_UNAVAILABLE, acquired.retryAfterMs);
-          }
-          await update({ ...job, media: {
-            ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
-            mimeType: acquired.mimeType, fileName: acquired.fileName,
-          } });
-          return 0;
-        }
-        if (media.stage === "saved") {
-          if (!port?.uploadFile) return failDispatch(texts().mediaRejected);
-          const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal,
-            mediaBindingGuard(media, token, signal));
-          if (generation !== token || !live) return 0;
-          if (uploaded.kind === "cancelled") return 0;
-          if (uploaded.kind === "expired") return failDispatch(texts().mediaExpired);
-          if (uploaded.kind === "rejected") return failDispatch(texts().mediaRejected);
-          if (uploaded.kind === "retry") {
-            logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
-            return retryMedia(texts().errPASEO_UNAVAILABLE);
-          }
-          await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
-          return 0;
-        }
-      }
-      const snapshot = await agent.snapshot(job.agentId, signal);
-      if (generation !== token || !live) return 0;
-      if (!jobBindingCurrent(job)) {
-        await terminalizeLegacyJob(job.id);
-        return 0;
-      }
-      code = null;
-      if (!snapshot || snapshot.archived) {
-        retries.delete(job.id);
-        await update(core.queueReply(core.markDispatchFailed(job), texts().gone, clock.now(), "error"));
-        return 0;
-      }
-      if (job.interruptOf && !snapshot.busy) {
-        const previous = store.get().jobs.find(row => row.id === job.interruptOf);
-        if (previous && previous.turnEnded === undefined && !isTerminal(previous)) {
-          // The successor never reached the host, or the timeline confirmed it is absent.
-          await deferInterrupt(job);
-          return 0;
-        }
-      }
-      if (job.dispatch === "pending") {
-        if (!jobBindingCurrent(job)) {
-          await terminalizeLegacyJob(job.id);
-          return 0;
-        }
-        const cursor = await agent.tail(job.agentId, signal);
-        if (!jobBindingCurrent(job)) {
-          await terminalizeLegacyJob(job.id);
-          return 0;
-        }
-        await update(core.markSending(job, cursor));
-        if (job.media && generation === token && live && !signal.aborted) mediaFirstSend.add(job.id);
-        return 0;
-      }
       const media = job.media;
-      if (media && (
-        !mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now())
-      )) {
-        return failDispatch(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
-      }
       const recoveringMedia = media != null && !job.interruptOf && !mediaFirstSend.has(job.id);
-      await watchTurn(job, token);
-      if (!live || generation !== token || signal.aborted) return 0;
-      const sending = store.get().jobs.find(row => row.id === job.id);
-      if (!sending || isTerminal(sending)) return 0;
-      if (job.interruptOf) {
-        const previous = store.get().jobs.find(row => row.id === job.interruptOf);
-        if (previous && !interruptBindingCurrent(previous)) {
-          await deferInterrupt(job);
-          return 0;
-        }
-      }
+      let stage: DispatchStage = "snapshot";
       let result: Awaited<ReturnType<AgentPort["send"]>>;
-      if (recoveringMedia) {
-        // A durable sending job without a first-send permit must reconcile.
-        result = "uncertain";
-      } else {
-        const predecessor = () => job.interruptOf ? store.get().jobs.find(row => row.id === job.interruptOf) : undefined;
-        const stopInProgress = (job: Job | undefined) => job !== undefined &&
-          (stopPreparing.has(job.id) || stopLatches.get(job.id) === "inFlight");
-        if (stopInProgress(predecessor())) return core.backoff(0);
-        // Persist the send intent immediately before the host call so a follow
-        // can distinguish an in-flight row from one that never started.
-        const prepared = await store.update(draft => {
-          const row = draft.jobs.find(entry => entry.id === job.id);
-          if (!row) return;
-          if (row.interruptOf && row.interruptRequested === undefined) {
-            const previous = draft.jobs.find(entry => entry.id === row.interruptOf);
-            // The host binds the request key to the behavior as well as the prompt.
-            row.interruptRequested = previous !== undefined && !isTerminal(previous) &&
-              previous.reply === null && previous.turnEnded === undefined && interruptBindingCurrent(previous, draft);
+      try {
+        // A host receipt settles the send independently of the local attachment's lifetime.
+        if (needsInterruptReconciliation(job)) {
+          stage = "submitted";
+          const submitted = await agent.submitted(job.agentId, job.after!, job.id, signal);
+          if (!live || generation !== token || signal.aborted) return 0;
+          if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id, submitted === "found" ? "accepted" : "uncertain"); return 0; }
+          if (submitted === "found") {
+            retries.delete(job.id); dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+            clearAgentCode(); await update(core.markSent(job)); return 0;
           }
-          if (row.interruptOf) row.interruptAttempts = (row.interruptAttempts ?? 0) + 1;
-          row.sendStartedAt = clock.now();
-        });
-        if (generation !== token || !live || signal.aborted) return 0;
+          if (submitted === "unknown") return retry(false);
+          if (isTerminal(job)) { await update(clearInterrupt(job)); return 0; }
+          if ((job.interruptAttempts ?? 0) >= MAX_INTERRUPT_ATTEMPTS) {
+            logDiagnostic("PASEO_UNAVAILABLE", { operation: "interrupt.retryExhausted" });
+            return failDispatch(texts().interruptSubmitFailed);
+          }
+        }
+        if (media) {
+          if (!mediaStillCurrent(media) || !mediaGrantActive(media)) return failDispatch(texts().mediaRejected);
+          if (mediaExpired(media, clock.now())) return failDispatch(texts().mediaExpired);
+          if (media.stage === "queued") {
+            if (!port?.uploadFile || !channel) return failDispatch(texts().mediaRejected);
+            const acquired = await acquireInbound(media, job.id, channel, mediaFiles, clock, signal,
+              mediaBindingGuard(media, token, signal));
+            if (generation !== token || !live) return 0;
+            if (acquired.kind === "cancelled") return 0;
+            if (acquired.kind === "rejected") return failDispatch(mediaFailureText(acquired.reason));
+            if (acquired.kind === "retry") {
+              logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.download" });
+              return retryMedia(texts().errFEISHU_UNAVAILABLE, acquired.retryAfterMs);
+            }
+            await update({ ...job, media: {
+              ...media, stage: "saved", path: acquired.path, savedAt: acquired.savedAt,
+              mimeType: acquired.mimeType, fileName: acquired.fileName,
+            } });
+            return 0;
+          }
+          if (media.stage === "saved") {
+            if (!port?.uploadFile) return failDispatch(texts().mediaRejected);
+            const uploaded = await uploadInbound(media, job.id, { uploadFile: port.uploadFile }, mediaFiles, clock, signal,
+              mediaBindingGuard(media, token, signal));
+            if (generation !== token || !live) return 0;
+            if (uploaded.kind === "cancelled") return 0;
+            if (uploaded.kind === "expired") return failDispatch(texts().mediaExpired);
+            if (uploaded.kind === "rejected") return failDispatch(texts().mediaRejected);
+            if (uploaded.kind === "retry") {
+              logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.upload" });
+              return retryMedia(texts().errPASEO_UNAVAILABLE);
+            }
+            await update({ ...job, media: { ...media, stage: "uploaded", upload: uploaded.file } });
+            return 0;
+          }
+        }
+        stage = "snapshot";
+        const snapshot = await agent.snapshot(job.agentId, signal);
+        if (generation !== token || !live) return 0;
         if (!jobBindingCurrent(job)) {
           await terminalizeLegacyJob(job.id);
           return 0;
         }
-        if (media && (!mediaBindingGuard(media, token, signal)() || mediaExpired(media, clock.now()))) {
+        clearAgentCode(true);
+        if (!snapshot || snapshot.archived) {
+          retries.delete(job.id);
+          dispatchAttempts.delete(job.id);
+          sendingBackoffAttempts.delete(job.id);
+          clearAgentCode();
+          await update(core.queueReply(core.markDispatchFailed(job), texts().gone, clock.now(), "error"));
+          return 0;
+        }
+        if (job.interruptOf && !snapshot.busy) {
+          const previous = store.get().jobs.find(row => row.id === job.interruptOf);
+          if (previous && previous.turnEnded === undefined && !isTerminal(previous)) { await deferInterrupt(job); return 0; }
+        }
+        if (job.dispatch === "pending") {
+          if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id); return 0; }
+          stage = "tail";
+          const cursor = await agent.tail(job.agentId, signal);
+          if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id); return 0; }
+          dispatchAttempts.delete(job.id); clearAgentCode();
+          await update(core.markSending(job, cursor));
+          if (job.media && generation === token && live && !signal.aborted) mediaFirstSend.add(job.id);
+          return 0;
+        }
+        if (media && (!mediaStillCurrent(media) || !mediaGrantActive(media) || mediaExpired(media, clock.now()))) {
           return failDispatch(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
         }
-        const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
-        const previous = predecessor();
-        if (stopInProgress(previous)) return core.backoff(0);
-        const interrupt = prepared.jobs.find(row => row.id === job.id)?.interruptRequested === true;
-        if (interrupt && previous && (!interruptBindingCurrent(previous) ||
-            (snapshot.busy && (isTerminal(previous) || previous.turnEnded !== undefined)))) {
-          return core.backoff(0);
+        await watchTurn(job, token);
+        if (!live || generation !== token || signal.aborted) return 0;
+        const sending = store.get().jobs.find(row => row.id === job.id);
+        if (!sending || isTerminal(sending)) return 0;
+        if (job.interruptOf) {
+          const previous = store.get().jobs.find(row => row.id === job.interruptOf);
+          if (previous && !interruptBindingCurrent(previous)) { await deferInterrupt(job); return 0; }
         }
-        // Legacy media uses a one-shot permit. Interrupted submits reconcile by request ID.
-        if (media) mediaFirstSend.delete(job.id);
-        result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments,
-          interrupt ? "interrupt" : undefined);
-        if (generation !== token) return 0;
-        if (!jobBindingCurrent(job)) {
-          await terminalizeLegacyJob(job.id, result === "uncertain" ? "uncertain" : "accepted");
-          return 0;
+        if (recoveringMedia) {
+          // A durable sending job without a first-send permit must reconcile.
+          result = "uncertain";
+        } else {
+          const predecessor = () => job.interruptOf ? store.get().jobs.find(row => row.id === job.interruptOf) : undefined;
+          const stopInProgress = (job: Job | undefined) => job !== undefined && (stopPreparing.has(job.id) || stopLatches.get(job.id) === "inFlight");
+          if (stopInProgress(predecessor())) return core.backoff(0);
+          // Persist the send intent immediately before the host call so a follow
+          // can distinguish an in-flight row from one that never started.
+          const prepared = await store.update(draft => {
+            const row = draft.jobs.find(entry => entry.id === job.id);
+            if (!row) return;
+            if (row.interruptOf && row.interruptRequested === undefined) {
+              const previous = draft.jobs.find(entry => entry.id === row.interruptOf);
+              // The host binds the request key to the behavior as well as the prompt.
+              row.interruptRequested = previous !== undefined && !isTerminal(previous) &&
+                previous.reply === null && previous.turnEnded === undefined && interruptBindingCurrent(previous, draft);
+            }
+            if (row.interruptOf) row.interruptAttempts = (row.interruptAttempts ?? 0) + 1;
+            row.sendStartedAt = clock.now();
+          });
+          if (generation !== token || !live || signal.aborted) return 0;
+          if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id); return 0; }
+          if (media && (!mediaBindingGuard(media, token, signal)() || mediaExpired(media, clock.now()))) {
+            return failDispatch(mediaExpired(media, clock.now()) ? texts().mediaExpired : texts().mediaRejected);
+          }
+          const attachments = media?.stage === "uploaded" && media.upload ? [media.upload] : undefined;
+          const previous = predecessor();
+          if (stopInProgress(previous)) return core.backoff(0);
+          const interrupt = prepared.jobs.find(row => row.id === job.id)?.interruptRequested === true;
+          if (interrupt && previous && (!interruptBindingCurrent(previous) || (snapshot.busy && (isTerminal(previous) || previous.turnEnded !== undefined)))) {
+            return core.backoff(0);
+          }
+          // Legacy media uses a one-shot permit. Interrupted submits reconcile by request ID.
+          if (media) mediaFirstSend.delete(job.id);
+          stage = "send";
+          result = await agent.send(job.agentId, en.inbound + "\n" + job.text, job.id, signal, attachments, interrupt ? "interrupt" : undefined);
+          if (generation !== token) return 0;
+          if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id, result === "uncertain" ? "uncertain" : "accepted"); return 0; }
         }
+      } catch (error) {
+        if (!live || generation !== token || signal.aborted) return 0;
+        if (isConnectionError(error) || error instanceof UserFacingError) throw error;
+        const latest = store.get().jobs.find(row => row.id === job.id);
+        if (!latest || isTerminal(latest) || latest.legacyResult !== undefined) { dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id); return 0; }
+        if (stopPreparing.has(job.id) || stopLatches.get(job.id) === "inFlight") return core.backoff(0);
+        if (!jobBindingCurrent(latest)) { dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id); await terminalizeLegacyJob(job.id); return 0; }
+        code = "AGENT_UNAVAILABLE";
+        const outcome = recordDispatchFailure(dispatchAttempts, sendingBackoffAttempts, latest, stage, error);
+        if (outcome.kind === "exhausted") return failDispatch(texts().dispatchAgentUnavailable);
+        return outcome.delay;
       }
-      if (job.interruptOf && result !== "accepted") return retry(false);
+      if (job.interruptOf && result !== "accepted") { sendingBackoffAttempts.delete(job.id); clearAgentCode(); return retry(false); }
       if (result === "uncertain") {
-        if (!media) return retry(false);
+        if (!media) { sendingBackoffAttempts.delete(job.id); clearAgentCode(); return retry(false); }
         if (!mediaBindingGuard(media, token, signal)()) return failDispatch(texts().mediaRejected);
         let reconciled: Awaited<ReturnType<AgentPort["submitted"]>>;
         try {
           reconciled = await agent.submitted(job.agentId, job.after!, job.id, signal);
         } catch {
           if (generation !== token || !live) return 0;
-          if (!jobBindingCurrent(job)) {
-            await terminalizeLegacyJob(job.id, "uncertain");
-            return 0;
-          }
+          if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id, "uncertain"); return 0; }
           logDiagnostic("PASEO_UNAVAILABLE", { operation: "media.reconcile" });
           return failDispatch(texts().mediaInboundUncertain);
         }
         if (generation !== token || !live || signal.aborted) return 0;
-        if (!jobBindingCurrent(job)) {
-          await terminalizeLegacyJob(job.id, reconciled === "found" ? "accepted" : "uncertain");
-          return 0;
-        }
+        if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id, reconciled === "found" ? "accepted" : "uncertain"); return 0; }
         if (!mediaBindingGuard(media, token, signal)()) return failDispatch(texts().mediaRejected);
         if (reconciled !== "found") {
           if (recoveringMedia && mediaExpired(media, clock.now())) return failDispatch(texts().mediaExpired);
@@ -1117,8 +1117,8 @@ export function createRuntime(deps: Dependencies) {
           return failDispatch(texts().mediaInboundUncertain);
         }
       }
-      retries.delete(job.id);
-      await update(core.markSent(job));
+      retries.delete(job.id); dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+      clearAgentCode(); await update(core.markSent(job));
       return 0;
     }
     if (!job.after) throw new UserFacingError("STORE_CORRUPT");
@@ -2138,6 +2138,8 @@ export function createRuntime(deps: Dependencies) {
     workers.clear();
     queuedAfterIntentFailure.clear();
     retries.clear();
+    dispatchAttempts.clear();
+    sendingBackoffAttempts.clear();
     mediaAttempts.clear();
     mediaFirstSend.clear();
     replyFailures.clear();
@@ -2387,7 +2389,7 @@ function createRoleQueue(
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
   mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale,
   initiallyPaused: boolean, cardLimiter: RateLimiter | undefined, canDispatch: () => boolean,
-  extensions?: ReturnType<typeof createExtensions>,
+  extensions?: ReturnType<typeof createExtensions>, injectedClock?: Clock,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2429,7 +2431,9 @@ function createRoleQueue(
     store.get().jobs.some(row => row.id === job.id && row.appId === job.appId && row.requestKey === job.requestKey &&
       row.boundAt === job.boundAt && row.ownerOpenId === job.ownerOpenId && !row.stoppedAt && !row.supersededBy);
   const working = (job: Job) => !paused && ownsRunnableJob(job);
-  const clock = { ...systemClock, now };
+  const clock: Clock = injectedClock ?? { ...systemClock, now };
+  const dispatchAttempts = new Map<string, number>();
+  const sendingBackoffAttempts = new Map<string, number>();
   const texts = () => messages(locale());
   const notices = createNotices(source, clock, () => !signal.aborted, texts);
   const mediaFiles = new MediaFileStore({ root: sidecarRoot });
@@ -2605,13 +2609,20 @@ function createRoleQueue(
       return 0;
     }
     const time = now();
+    let stage: DispatchStage = "snapshot";
     let mediaReceiptChecked = false;
+    try {
     if (job.media && job.dispatch === "sending" && job.sendStartedAt && job.after && job.requestKey) {
+      stage = "submitted";
       const receipt = await agent.submitted(job.agentId, job.after, job.requestKey, workSignal);
       if (!working(job)) return 0;
-      if (receipt === "found") { await update(core.markSent(job)); return 0; }
+      if (receipt === "found") {
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+        await update(core.markSent(job)); return 0;
+      }
       if (!job.interruptOf) {
-        await update(core.queueReply(core.markDispatchFailed(job), texts().mediaInboundUncertain, now(), "error"));
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+        await update(core.queueReply(core.markDispatchFailed(job), texts().mediaInboundUncertain, clock.now(), "error"));
         return 0;
       }
       if (receipt === "unknown") return 1000;
@@ -2619,7 +2630,10 @@ function createRoleQueue(
     }
     if (job.media && (job.dispatch === "pending" || job.dispatch === "sending")) {
       const media = job.media;
-      const fail = async (text: string) => { await update(core.queueReply(core.markDispatchFailed(job), text, now(), "error")); return 0; };
+      const fail = async (text: string) => {
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+        await update(core.queueReply(core.markDispatchFailed(job), text, clock.now(), "error")); return 0;
+      };
       if (!mediaCurrent(job)) return fail(texts().mediaRejected);
       if (mediaExpired(media, time)) return fail(texts().mediaExpired);
       if (media.stage === "queued") {
@@ -2665,13 +2679,15 @@ function createRoleQueue(
         guard: "reply", beforePost: () => working(job),
       });
       // Quiescing waits for the worker so a posted reply can record its receipt.
-      if (ownsRunnableJob(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
+      if (ownsRunnableJob(job)) await update(core.applyCardResult(job, index, cards.length, result, clock.now()));
       return 0;
     }
     if (job.dispatch === "pending") {
+      stage = "snapshot";
       const snapshot = await agent.snapshot(job.agentId, workSignal);
       if (!allowed(job)) return 0;
       if (!snapshot || snapshot.archived) {
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
         await update(core.queueReply(core.markDispatchFailed(job), en.gone, time, "error"));
         return 0;
       }
@@ -2683,8 +2699,12 @@ function createRoleQueue(
           return 0;
         }
       }
+      stage = "tail";
       const cursor = await agent.tail(job.agentId, workSignal);
-      if (allowed(job)) await update(core.markSending(job, cursor));
+      if (allowed(job)) {
+        dispatchAttempts.delete(job.id);
+        await update(core.markSending(job, cursor));
+      }
       return 0;
     }
     const key = job.requestKey!;
@@ -2692,15 +2712,18 @@ function createRoleQueue(
     if (!cursor) throw new UserFacingError("STORE_CORRUPT");
     if (job.dispatch === "sending") {
       if (job.sendStartedAt && !mediaReceiptChecked) {
+        stage = "submitted";
         const receipt = await agent.submitted(job.agentId, cursor, key, workSignal);
         if (receipt === "found") {
+          dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
           await update(core.markSent(job));
           return 0;
         }
         if (receipt === "unknown") return 1000;
       }
       if (job.interruptOf && (job.interruptAttempts ?? 0) >= MAX_INTERRUPT_ATTEMPTS) {
-        await update(core.queueReply(core.markDispatchFailed(clearInterrupt(job)), texts().interruptSubmitFailed, now(), "error"));
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+        await update(core.queueReply(core.markDispatchFailed(clearInterrupt(job)), texts().interruptSubmitFailed, clock.now(), "error"));
         return 0;
       }
       if (job.interruptOf) {
@@ -2710,7 +2733,9 @@ function createRoleQueue(
           return 0;
         }
         if (!previous.after || !previous.requestKey || !agent.stopSnapshot || !agent.turnOf) return 1000;
+        stage = "turnOf";
         const turn = await agent.turnOf(previous.agentId, previous.after, previous.requestKey, workSignal);
+        stage = "stopSnapshot";
         const live = await agent.stopSnapshot(previous.agentId, workSignal);
         if (!working(previous) || !working(job) || !turn || !live?.busy || live.activeTurnId !== turn) return 1000;
       }
@@ -2723,11 +2748,31 @@ function createRoleQueue(
         if (!predecessor || !working(predecessor) || predecessor.reply !== null || predecessor.turnEnded !== undefined) return 0;
       }
       if (job.media && !mediaCurrent(job)) return 0;
+      stage = "send";
       const result = await agent.send(job.agentId, en.inbound + "\n" + job.text, key, workSignal,
         job.media?.stage === "uploaded" && job.media.upload ? [job.media.upload] : undefined, job.interruptOf ? "interrupt" : "queue");
-      if (result === "accepted") await update(core.markSent(prepared));
+      if (result === "accepted") {
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+        await update(core.markSent(prepared));
+      }
       return result === "accepted" ? 0 : 1000;
     }
+    } catch (error) {
+      if (signal.aborted || workSignal.aborted || job.dispatch === "sent" || job.reply !== null) throw error;
+      if (isConnectionError(error) || error instanceof UserFacingError) throw error;
+      const latest = store.get().jobs.find(row => row.id === job.id);
+      if (!latest || !working(latest)) { dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id); return 0; }
+      const outcome = recordDispatchFailure(dispatchAttempts, sendingBackoffAttempts, latest, stage, error);
+      if (outcome.kind === "exhausted") {
+        dispatchAttempts.delete(job.id); sendingBackoffAttempts.delete(job.id);
+        await update(core.queueReply(core.markDispatchFailed(clearInterrupt(latest)), texts().dispatchAgentUnavailable, clock.now(), "error"));
+        return 0;
+      }
+      return outcome.delay;
+    }
+    const key = job.requestKey!;
+    const cursor = job.after;
+    if (!cursor) throw new UserFacingError("STORE_CORRUPT");
     const poll = new AbortController();
     replyPoll = poll;
     let result: Awaited<ReturnType<RoleAgent["finalReply"]>>;
@@ -2797,7 +2842,12 @@ function createRoleQueue(
       try {
         const [head, next] = resumableRoleJobs();
         if (!job.interruptOf && head && next && canInterrupt(head, next) && working(head) && working(next)) {
-          const snapshot = await agent.snapshot(head.agentId, workSignal);
+          let snapshot: Awaited<ReturnType<RoleAgent["snapshot"]>> = null;
+          try { snapshot = await agent.snapshot(head.agentId, workSignal); }
+          catch (error) {
+            if (isConnectionError(error) || error instanceof UserFacingError) throw error;
+            recordDispatchFailure(dispatchAttempts, sendingBackoffAttempts, head, "snapshot", error);
+          }
           if (snapshot?.busy && !snapshot.archived && working(head) && working(next)) {
             await store.update(draft => {
               const first = draft.jobs.find(row => row.id === head.id);
@@ -2818,7 +2868,7 @@ function createRoleQueue(
       }
       if (retry && !workSignal.aborted) {
         const pause = retryWait = new AbortController();
-        try { await wait(retry, AbortSignal.any([workSignal, pause.signal])); }
+        try { await wait(retry, AbortSignal.any([workSignal, pause.signal]), clock); }
         catch (error) { if (!workSignal.aborted && !pause.signal.aborted) throw error; }
         finally { if (retryWait === pause) retryWait = undefined; }
       }
@@ -3024,6 +3074,8 @@ function createRoleQueue(
       settled = true;
     });
     if (!settled) return false;
+    dispatchAttempts.delete(entry.jobId);
+    sendingBackoffAttempts.delete(entry.jobId);
     for (const id of changedApprovals) approvalLane.kick(id);
     await clearPendingStop(sidecarRoot, entry.jobId);
     stopIntents.delete(entry.jobId);
@@ -3153,6 +3205,8 @@ function createRoleQueue(
         unissuedStops.delete(jobId);
         stopIntents.delete(jobId);
       }
+      dispatchAttempts.clear();
+      sendingBackoffAttempts.clear();
     },
   };
 }
@@ -3172,6 +3226,7 @@ export type RoleRuntimeDependencies = {
   statusCards?: boolean;
   cardLimiter?: RateLimiter;
   cardBudget?: SharedCardBudget;
+  clock?: Clock;
 };
 
 export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembleStorage>, deps: RoleRuntimeDependencies) {
@@ -3343,7 +3398,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           void manager.closeAndDrain().catch(() => logDiagnostic("INTERNAL", { operation: "role.notices.stop" }));
         }, { once: true });
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
-          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter, canDispatch, extension);
+          pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter, canDispatch, extension, deps.clock);
       }
       const markF6Live = () => {
         if (f6Prepared && state === "ready" && channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
