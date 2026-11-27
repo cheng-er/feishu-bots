@@ -51,6 +51,7 @@ export interface TransferOutcome {
 
 export interface TransferControllerDeps {
   store: TransferStore;
+  roleOwned?: (agentId: string) => boolean;
   readSession(): TransferSession;
   getDeclaration(): GCapabilitiesV1 | undefined;
   slots?: RoleSlotSource;
@@ -65,7 +66,8 @@ type Admission =
   | { kind: "reuse"; state: GTransferState; target?: GTransferTarget; refusal?: string }
   | { kind: "conflict" }
   | { kind: "busy" }
-  | { kind: "unavailable" };
+  | { kind: "unavailable" }
+  | { kind: "rejected"; code: TransferRejectionCode };
 
 const UNCERTAIN: GTransferResult = { status: "uncertain", code: "SEND_UNCERTAIN", retryAfterMs: null };
 
@@ -107,7 +109,7 @@ export function createTransferController(deps: TransferControllerDeps) {
           : outcome({ status: "confirmed" }, label);
       case "rejected":
         return outcome({ status: "rejected", code: state.code, retryAfterMs: state.retryAfterMs }, null,
-          refusal !== undefined ? deps.texts().transferFailed : undefined);
+          refusal !== undefined && refusal !== "ROLE_OWNED" ? deps.texts().transferFailed : undefined);
       case "uncertain": return outcome(UNCERTAIN, null);
       case "queued": return outcome({ status: "queued" }, null);
       // The caller settles an abandoned intent before returning.
@@ -131,7 +133,7 @@ export function createTransferController(deps: TransferControllerDeps) {
     }
   }
 
-  async function admit(key: string, fingerprint: string, scope: GTransferScope, target: ResolvedSlot): Promise<Admission> {
+  async function admit(key: string, fingerprint: string, scope: GTransferScope, target: ResolvedSlot, beforePublish: () => void): Promise<Admission> {
     let admission: Admission = { kind: "unavailable" };
     try {
       await deps.store.update(draft => {
@@ -162,9 +164,10 @@ export function createTransferController(deps: TransferControllerDeps) {
           target: { agentId: target.agentId, label: target.displayName },
         });
         admission = { kind: "new" };
-      });
-    } catch {
-      admission = { kind: "unavailable" };
+      }, beforePublish);
+    } catch (error) {
+      admission = error instanceof UserFacingError && isRejectionCode(error.code)
+        ? { kind: "rejected", code: error.code } : { kind: "unavailable" };
     }
     return admission;
   }
@@ -252,6 +255,8 @@ export function createTransferController(deps: TransferControllerDeps) {
         target.code === "NOT_CONFIGURED" ? deps.texts().transferSlotMissing : undefined);
     }
 
+    if (deps.roleOwned?.(target.slot.agentId)) return outcome(rejected("G_NOT_AUTHORIZED"), null);
+
     let snapshot: { archived: boolean; busy: boolean } | null;
     try {
       snapshot = await deps.agent.snapshot(target.slot.agentId, call.signal);
@@ -268,7 +273,12 @@ export function createTransferController(deps: TransferControllerDeps) {
     if (!reauthorized.ok) return outcome(rejected(reauthorized.code), null);
     if (recheck.session.generation !== generation) return outcome(rejected("STOPPED"), null);
 
-    const admission = await admit(key, fingerprint, scope, target.slot);
+    if (deps.roleOwned?.(target.slot.agentId)) return outcome(rejected("G_NOT_AUTHORIZED"), null);
+    const admission = await admit(key, fingerprint, scope, target.slot, () => {
+      const failure = validateBeforeSend(call, declaration, scope, generation, ownerOpenId);
+      if (failure || deps.roleOwned?.(target.slot.agentId)) throw new UserFacingError(failure ?? "G_NOT_AUTHORIZED");
+    });
+    if (admission.kind === "rejected") return outcome(rejected(admission.code), null);
     if (admission.kind === "conflict") return outcome(rejected("G_REQUEST_CONFLICT"), null);
     if (admission.kind === "busy") return outcome(rejected("G_BUSY"), null);
     if (admission.kind === "unavailable") return outcome(rejected("STOPPED"), null);
@@ -281,8 +291,11 @@ export function createTransferController(deps: TransferControllerDeps) {
     }
 
     let blocked: TransferRejectionCode | null = null;
+    let roleBlocked = false;
     const beforeSend = (): boolean => {
-      const failure = validateBeforeSend(call, declaration, scope, generation, ownerOpenId);
+      roleBlocked = deps.roleOwned?.(target.slot.agentId) === true;
+      const failure = roleBlocked ? "G_NOT_AUTHORIZED" :
+        validateBeforeSend(call, declaration, scope, generation, ownerOpenId);
       if (failure !== null) {
         blocked = failure;
         return false;
@@ -306,7 +319,7 @@ export function createTransferController(deps: TransferControllerDeps) {
       // The dispatch guard refused before any request. This is a definite termination,
       // never a pending/uncertain result.
       const result = rejected(blocked ?? "STOPPED");
-      await settle(key, fingerprint, result);
+      await settle(key, fingerprint, result, roleBlocked ? "ROLE_OWNED" : undefined);
       return outcome(result, null);
     }
     if (sent === "rejected") {

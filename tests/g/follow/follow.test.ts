@@ -81,14 +81,17 @@ function event(payload: Partial<FollowEvent["payload"]> = {}, patch: Partial<Fol
   };
 }
 
-function memoryStore(initial: PluginState) {
+function memoryStore(initial: PluginState, beforePublish?: () => void) {
   let state = structuredClone(initial);
   return {
     get: () => structuredClone(state),
-    update: async (mutator: (draft: PluginState) => void) => {
+    update: async (mutator: (draft: PluginState) => void, guard?: () => void) => {
       const draft = structuredClone(state);
       mutator(draft);
-      state = PluginStateSchema.parse(draft);
+      const next = PluginStateSchema.parse(draft);
+      beforePublish?.();
+      guard?.();
+      state = next;
       return structuredClone(state);
     },
     raw: () => structuredClone(state),
@@ -101,8 +104,10 @@ function harness(initial: PluginState, options: {
   session?: { appId: string } | null;
   inspect?: (agentId: string) => Promise<{ archived: boolean } | null>;
   active?: boolean;
+  roleOwned?: (agentId: string) => boolean;
+  beforePublish?: () => void;
 } = {}) {
-  const store = memoryStore(initial);
+  const store = memoryStore(initial, options.beforePublish);
   const notes: { chatId: string; text: string; key: string }[] = [];
   const clock = { now: () => options.now ?? T2 };
   const controller = createFollowController({
@@ -111,6 +116,7 @@ function harness(initial: PluginState, options: {
     texts: () => en,
     declaration: () => options.declaration === undefined ? declaration : options.declaration,
     session: () => options.session === undefined ? { appId } : options.session,
+    roleOwned: options.roleOwned,
     inspect: options.inspect ?? (async () => ({ archived: false })),
     notify: (chatId, text, key) => notes.push({ chatId, text, key }),
     isActive: () => options.active ?? true,
@@ -420,4 +426,40 @@ test("G5-08 pure decision does not mutate the input state", () => {
   const decision = decideRoleFollow({ declaration, state: initial, appId, now: T2, event: event() });
   assert.equal(decision.kind, "apply");
   assert.deepEqual(initial, snapshot);
+});
+
+
+test("M5c follow rejects an already role-owned target without state changes", async () => {
+  let inspections = 0;
+  const h = harness(baseState(), { roleOwned: id => id === "agent-b", inspect: async () => { inspections++; return { archived: false }; } });
+  const before = h.store.raw();
+  assert.deepEqual(await h.controller.apply(event()), { status: "rejected", code: "G_NOT_AUTHORIZED", reason: "ROLE_OWNED" });
+  assert.equal(inspections, 0);
+  assert.deepEqual(h.store.raw(), before);
+  assert.equal(h.notes.length, 0);
+});
+
+test("M5c follow rejects when target becomes role-owned during inspection", async () => {
+  let occupied = false;
+  const h = harness(baseState(), {
+    roleOwned: id => id === "agent-b" && occupied,
+    inspect: async () => { occupied = true; return { archived: false }; },
+  });
+  const before = h.store.raw();
+  assert.deepEqual(await h.controller.apply(event()), { status: "rejected", code: "G_NOT_AUTHORIZED", reason: "ROLE_OWNED" });
+  assert.deepEqual(h.store.raw(), before);
+  assert.equal(h.notes.length, 0);
+});
+
+
+test("M5c follow rejects ownership acquired at publication", async () => {
+  let occupied = false;
+  const h = harness(baseState(), {
+    roleOwned: id => id === "agent-b" && occupied,
+    beforePublish: () => { occupied = true; },
+  });
+  const before = h.store.raw();
+  assert.deepEqual(await h.controller.apply(event()), { status: "rejected", code: "G_NOT_AUTHORIZED", reason: "ROLE_OWNED" });
+  assert.deepEqual(h.store.raw(), before);
+  assert.equal(h.notes.length, 0);
 });

@@ -38,6 +38,7 @@ function harness(options: {
   manifest?: typeof declaration | null;
   store?: MemoryStore;
   locale?: "en" | "zh-CN";
+  roleOwned?: (agentId: string) => boolean;
   slots?: { resolve(slotId: string): { slotId: string; agentId: string; displayName: string } | null };
 } = {}) {
   const store = options.store ?? new MemoryStore();
@@ -55,6 +56,7 @@ function harness(options: {
     sendCard: cards.send,
     texts: () => messages(options.locale ?? "zh-CN"),
     sha256,
+    roleOwned: options.roleOwned,
     ...(options.slots ? { slots: options.slots } : {}),
   });
   const run = (text = "请处理", routeId = "to-assistant", id = REQUEST_ID,
@@ -384,4 +386,78 @@ test("G3-08d simultaneous target and receipt failures report the target error on
   assert.deepEqual(out.result, { status: "rejected", code: "AGENT_GONE", retryAfterMs: null });
   assert.equal(h.cards.sent.length, 0);
   assert.equal(h.port.sends.length, 0);
+});
+
+
+test("M5c transfer rejects an already role-owned target with no effect", async () => {
+  const h = harness({ roleOwned: id => id === ASSISTANT.agentId });
+  let snapshots = 0; h.port.snapshotEntered = () => { snapshots++; };
+  const before = h.store.get();
+  const out = await h.run();
+  assert.deepEqual(out.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
+  assert.equal(snapshots, 0);
+  assert.equal(h.store.updateCount, 0);
+  assert.equal(h.port.sends.length, 0);
+  assert.equal(h.cards.sent.length, 0);
+  assert.deepEqual(h.store.get(), before);
+});
+
+test("M5c transfer rejects when target becomes role-owned during inspection", async () => {
+  let occupied = false;
+  const h = harness({ roleOwned: id => id === ASSISTANT.agentId && occupied });
+  h.port.snapshotEntered = () => { occupied = true; };
+  const before = h.store.get();
+  const out = await h.run();
+  assert.deepEqual(out.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
+  assert.equal(h.store.updateCount, 0);
+  assert.equal(h.port.sends.length, 0);
+  assert.equal(h.cards.sent.length, 0);
+  assert.deepEqual(h.store.get(), before);
+});
+
+
+test("M5c transfer rejects ownership acquired at publication", async () => {
+  let occupied = false;
+  const h = harness({ roleOwned: id => id === ASSISTANT.agentId && occupied });
+  h.store.beforePublish = () => { occupied = true; };
+  const before = h.store.get();
+  const out = await h.run();
+  assert.deepEqual(out.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
+  assert.equal(h.port.sends.length, 0);
+  assert.deepEqual(h.store.get(), before);
+});
+
+
+test("M5c role ownership after intent settles once and replays after restart", async () => {
+  let occupied = false;
+  const store = new MemoryStore({ bindings: [{ ...QUESTION, ownerOpenId: "ou_owner" }] });
+  const h = harness({ store, roleOwned: id => id === ASSISTANT.agentId && occupied });
+  const original = store.update.bind(store);
+  store.update = async (...args) => {
+    const result = await original(...args);
+    occupied = true;
+    return result;
+  };
+  const before = store.get();
+  const result = await h.run();
+  assert.deepEqual(result.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
+  assert.equal(h.port.sends.length, 0);
+  assert.equal(h.cards.sent.length, 0);
+  assert.deepEqual(store.get().bindings, before.bindings);
+  assert.deepEqual(store.get().roleFollow, before.roleFollow);
+  const expected = [{ scope: scopeFor(), fingerprint: fingerprint(),
+    state: { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null },
+    target: { agentId: ASSISTANT.agentId, label: declaration.roleSlots[1]!.displayName }, refusal: "ROLE_OWNED" }];
+  assert.deepEqual(store.get().gTransferRequests, expected);
+  store.update = original;
+  occupied = false;
+  const restarted = harness({ store, roleOwned: () => false });
+  const replay = await restarted.run();
+  assert.deepEqual(replay.result, result.result);
+  assert.equal(replay.text, result.text);
+  assert.equal(restarted.port.sends.length, 0);
+  assert.equal(restarted.cards.sent.length, 0);
+  assert.deepEqual(store.get().gTransferRequests, expected);
+  assert.deepEqual(store.get().bindings, before.bindings);
+  assert.deepEqual(store.get().roleFollow, before.roleFollow);
 });

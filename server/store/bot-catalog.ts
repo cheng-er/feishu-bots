@@ -188,7 +188,7 @@ export class BotCatalogStore {
   drain(): Promise<void> { return this.chain.drain(); }
 }
 
-const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations: BotOperationsStore }>();
+const ownershipQueues = new WeakMap<BotCatalogStore, { chain: WriteChain; legacy: StateStore; operations: BotOperationsStore; pending: Map<string, number> }>();
 const legacyOperations = new WeakMap<StateStore, BotOperationsStore>();
 
 // The runtime must use the same loaded store that ownership checks consult.
@@ -224,6 +224,7 @@ export function legacyAgents(state: PluginState, now = Date.now()): Set<string> 
 export class AgentOwnership {
   private readonly chain: WriteChain;
   private readonly now: () => number;
+  private readonly pending: Map<string, number>;
   private readonly stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore };
   constructor(
     stores: { catalog: BotCatalogStore; legacy: StateStore; operations: BotOperationsStore; now?: () => number },
@@ -236,17 +237,32 @@ export class AgentOwnership {
     if (existing && existing.operations !== stores.operations) throw new Error("Catalog already has a different operations store");
     const attached = legacyOperations.get(stores.legacy);
     if (attached && attached !== stores.operations) throw new Error("Legacy already has a different operations store");
-    const queue = existing ?? { chain: new WriteChain(), legacy: stores.legacy, operations: stores.operations };
+    const queue = existing ?? { chain: new WriteChain(), legacy: stores.legacy, operations: stores.operations, pending: new Map<string, number>() };
     ownershipQueues.set(stores.catalog, queue);
     legacyOperations.set(stores.legacy, stores.operations);
     this.chain = queue.chain;
+    this.pending = queue.pending;
     this.stores = stores;
     this.now = stores.now ?? Date.now;
     if (!existing) stores.legacy.coordinateUpdates((mutator, write) =>
       this.writeLegacy(mutator, write, roles, reservations));
   }
 
+  isRoleOwned(agentId: string): boolean {
+    return this.pending.has(agentId) || Object.values(this.stores.catalog.get().apps).some(role => role.target?.agentId === agentId) ||
+      Object.values(this.stores.operations.get().operations).some(op => op.plannedAgentId === agentId);
+  }
+
+  private hold(agentId: string): () => void {
+    this.pending.set(agentId, (this.pending.get(agentId) ?? 0) + 1);
+    return () => {
+      const count = this.pending.get(agentId)!;
+      if (count === 1) this.pending.delete(agentId); else this.pending.set(agentId, count - 1);
+    };
+  }
+
   assignRole(appId: string, target: import("../../shared/bots.ts").BotCatalog["apps"][string]["target"], expected?: BotCatalog["apps"][string], assertCurrent?: () => void): Promise<BotCatalog> {
+    const release = target ? this.hold(target.agentId) : () => {};
     return this.chain.run(() => this.stores.catalog.update(draft => {
       assertCurrent?.();
       const bot = draft.apps[appId];
@@ -260,7 +276,7 @@ export class AgentOwnership {
         }
       }
       bot.target = target;
-    }, assertCurrent));
+    }, assertCurrent)).finally(release);
   }
 
   updateLegacy(mutator: (draft: PluginState) => void): Promise<PluginState> {
@@ -295,22 +311,32 @@ export class AgentOwnership {
 
   updateOperations(mutator: (draft: BotOperations) => void, assertCurrent?: () => void): Promise<BotOperations> {
     const operations = this.stores.operations;
-    return this.chain.run(() => operations.update(draft => {
-      assertCurrent?.();
-      const result: unknown = mutator(draft);
-      if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
-        void Promise.resolve(result).catch(() => {});
-        throw new Error("Ownership mutators must be synchronous");
+    return this.chain.run(async () => {
+      const releases: (() => void)[] = [];
+      try {
+        return await operations.update(draft => {
+          assertCurrent?.();
+          const result: unknown = mutator(draft);
+          if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
+            void Promise.resolve(result).catch(() => {});
+            throw new Error("Ownership mutators must be synchronous");
+          }
+          for (const op of Object.values(draft.operations)) {
+            if (op.plannedAgentId) releases.push(this.hold(op.plannedAgentId));
+          }
+          const seen = new Set<string>();
+          const legacy = legacyAgents(this.stores.legacy.get(), this.now());
+          const roles = this.stores.catalog.get().apps;
+          for (const operation of Object.values(draft.operations)) {
+            const agent = operation.plannedAgentId;
+            if (!agent) continue;
+            if (seen.has(agent) || legacy.has(agent) || Object.entries(roles).some(([id, role]) => id !== operation.appId && role.target?.agentId === agent)) throw new Error("Agent is occupied");
+            seen.add(agent);
+          }
+        }, assertCurrent);
+      } finally {
+        for (const release of releases) release();
       }
-      const seen = new Set<string>();
-      const legacy = legacyAgents(this.stores.legacy.get(), this.now());
-      const roles = this.stores.catalog.get().apps;
-      for (const operation of Object.values(draft.operations)) {
-        const agent = operation.plannedAgentId;
-        if (!agent) continue;
-        if (seen.has(agent) || legacy.has(agent) || Object.entries(roles).some(([id, role]) => id !== operation.appId && role.target?.agentId === agent)) throw new Error("Agent is occupied");
-        seen.add(agent);
-      }
-    }, assertCurrent));
+    });
   }
 }

@@ -86,6 +86,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   let provisioningTimer: ReturnType<typeof setInterval> | undefined;
   let releaseRoot: Release | undefined;
   let legacyStorage: Storage | undefined;
+  let ownershipView: AgentOwnership | undefined;
   let startupResult: Awaited<ReturnType<typeof loadStartup>> | undefined;
   let managementService: ManagementService | undefined;
   let preparation: Promise<Awaited<ReturnType<typeof loadStartup>>> | undefined;
@@ -217,10 +218,15 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         catch { logDiagnostic("INTERNAL", { operation: "bots.managementClose" }); }
       }
     }
+    if (result.managementAvailable && operationsLoaded && !disposed) ownershipView = ownership;
     return result;
   }
 
   const prepare = () => preparation ??= initialize();
+  const roleOwned = (agentId: string) => {
+    if (!startupResult?.managementAvailable || !ownershipView || disposed) return true;
+    return ownershipView.isRoleOwned(agentId);
+  };
   const legacyAppId = async () => (await legacyStorage!.secrets.read())?.appId ?? null;
   const registrationUses = (appId: string) => Object.values(operations.get().operations)
     .some(op => op.appId?.toLowerCase() === appId.toLowerCase());
@@ -229,7 +235,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (!startupResult?.managementAvailable || !importService) throw new Error("Application identities unavailable");
     if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
   };
-  const legacy = buildLegacy({ ...deps, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication,
+  const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication,
     managementService: () => managementService, withIdentityLock,
     assertLegacyApp: async appId => {
       if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
@@ -875,7 +881,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     });
   }
 
-  return { legacy, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor,
+  return { legacy, roleOwned, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor,
     f6For: (appId: string) => { const role = roles.get(appId); if (!role) throw new UserFacingError("NOT_CONFIGURED"); return role.connection.f6; }, refreshProvisioning, imports,
     async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };
