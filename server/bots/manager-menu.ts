@@ -327,8 +327,8 @@ export async function createSetupService(ports: SetupServicePorts) {
     if (stopped) return;
     void manager.expireForms().catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
-      if (op.managerAppId === ports.appId && op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN" &&
-          !op.confirmationClosedReason && !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
+      if (op.managerAppId === ports.appId && !op.appId && op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN" &&
+          !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
         void track(registration.recover(op.id, ports.signal)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.recoverExpiredRegistration" }));
       } else if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
