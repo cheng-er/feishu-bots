@@ -72,7 +72,7 @@ async function fixture(t, { realHandoff = false } = {}) {
     });
   };
   const readOperations = () => JSON.parse(syncFs.readFileSync(dataFile, "utf8")).operations;
-  return { wizard, state, starts, patches, store, open, act, selectModel, onPublish, readOperations };
+  return { wizard, state, starts, patches, store, ports, open, act, selectModel, onPublish, readOperations };
 }
 
 for (const [number, invalidation] of [["01", "expiry"], ["02", "verification generation"]]) {
@@ -170,3 +170,37 @@ for (const [number, invalidation] of [["05", "expiry"], ["06", "verification gen
     assert.deepEqual({ starts: f.starts, operations: f.readOperations() }, { starts: [], operations: {} });
   });
 }
+
+
+test('polish4 timeouts reuse an outstanding catalog query across retries', {timeout:8000}, async t => {
+  const f=await fixture(t);
+  const gate=Promise.withResolvers(); let calls=0;
+  f.ports.catalog=async()=>{calls++;return gate.promise;};
+  const wizard=createManagerMenu(f.ports);
+  t.after(async()=>{gate.resolve([]);await wizard.stop();});
+  const event={operatorOpenId:'owner',chatId:'private',messageId:'msg1',value:{action:'new_bot_submit',formId:'id1',revision:0,direction:'next'},formValue:{role:'Bot',directoryKey:'w',provider:'codex'}};
+  assert.equal((await wizard.action(event)).toast.type,'error');
+  assert.equal((await wizard.action(event)).toast.type,'error');
+  assert.equal(calls,1);
+});
+
+test('polish4 retain bounded withdrawn history while preserving other forms', async t => {
+  const f=await fixture(t); const form=f.store.get().wizardForms.id1;
+  await f.store.update(d=>{for(let i=0;i<102;i++) d.wizardForms['old'+i]={...form,expiresAt:i,closed:true,withdrawn:true}; d.wizardForms.unwithdrawn={...form,expiresAt:0,closed:true,withdrawn:false};});
+  const wizard=createManagerMenu(f.ports); t.after(()=>wizard.stop());
+  await wizard.menu({eventKey:'new_bot',operatorOpenId:'owner'});
+  const forms=f.store.get().wizardForms;
+  assert.equal(Object.values(forms).filter(x=>x.withdrawn).length,100);
+  assert.equal(forms.old0,undefined); assert.equal(forms.old1,undefined);
+  assert.ok(forms.old2); assert.ok(forms.unwithdrawn); assert.ok(forms.id1);
+});
+
+test('polish4 discard refuses mismatched phase and error code', async t => {
+  const f=await fixture(t); const {discardUnstartedProvision}=await import('../../server/bots/provision.ts');
+  const base={managerAppId:'cli_manager',managerOwnerOpenId:'owner',formMessageId:'msg',name:'Bot',description:'',provider:'codex',model:'m',cwd:'work'};
+  await f.store.update(d=>{d.operations.a={...base,id:'a',phase:'awaiting_confirmation'}; d.operations.b={...base,id:'b',phase:'needs_reconciliation',errorCode:'REGISTRATION_UNKNOWN'}; d.operations.c={...base,id:'c',phase:'starting'};});
+  await discardUnstartedProvision(f.store,'a','starting');
+  await discardUnstartedProvision(f.store,'b','needs_reconciliation');
+  await discardUnstartedProvision(f.store,'c','needs_reconciliation');
+  assert.deepEqual(Object.keys(f.store.get().operations).sort(),['a','b','c']);
+});

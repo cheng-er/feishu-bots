@@ -34,6 +34,7 @@ type Ports = {
   signal?: AbortSignal;
 };
 type Form = { owner:string; verifiedAt:string; messageId:string; chatId:string; snapshot:WizardSnapshot; expiresAt:number; operationId:string; step:1|2|3|4; revision:number; draft:Partial<WizardSelection>; pending:boolean; closed?:boolean; withdrawn?:boolean };
+const withdrawnFormLimit = 100;
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
@@ -45,13 +46,21 @@ export function createManagerMenu(ports: Ports) {
     const assertCurrent = () => {
       if (closing ? isStopped() : !isCurrent(form)) throw new Error("Form expired or authorization changed");
     };
-    await ports.store.update(state => {
+    const persisted = await ports.store.update(state => {
       assertCurrent();
       state.wizardForms ??= {};
       state.wizardForms[id] = { appId: ports.appId, ...saved };
+      const withdrawn = Object.entries(state.wizardForms)
+        .filter(([, entry]) => entry.appId === ports.appId && entry.withdrawn)
+        .sort(([a, x], [b, y]) => x.expiresAt - y.expiresAt || a.localeCompare(b));
+      for (const [key] of withdrawn.slice(0, -withdrawnFormLimit)) delete state.wizardForms[key];
     }, assertCurrent);
     assertCurrent();
-    forms.set(id, saved);
+    for (const [key, entry] of forms) {
+      if (entry.withdrawn && !persisted.wizardForms?.[key]) forms.delete(key);
+    }
+    if (persisted.wizardForms?.[id]) forms.set(id, saved);
+    else forms.delete(id);
   };
   const tasks = new Set<Promise<unknown>>();
   const validating = new Set<string>();
@@ -60,7 +69,19 @@ export function createManagerMenu(ports: Ports) {
   let stopped = false;
   const isStopped = () => stopped || ports.signal?.aborted === true;
   const catalog = ports.catalog ?? (() => readWizardCatalog(dirname(dirname(ports.store.getRoot())), { signal: abort.signal }));
-  const snapshot = async () => { const [options, config] = await within(Promise.all([catalog(),ports.config()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
+  function singleFlight<T>(read: () => Promise<T>): () => Promise<T> {
+    let pending: Promise<T> | undefined;
+    return () => {
+      if (pending) return pending;
+      const current = Promise.resolve().then(read);
+      pending = current;
+      void current.then(() => { if (pending === current) pending = undefined; },
+        () => { if (pending === current) pending = undefined; });
+      return current;
+    };
+  }
+  const readCatalog = singleFlight(catalog), readConfig = singleFlight(() => ports.config());
+  const snapshot = async () => { const [options, config] = await within(Promise.all([readCatalog(),readConfig()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
   const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
   const closedCard = () => ({schema:"2.0",body:{elements:[{tag:"markdown",content:texts.m3ConfirmationClosed}]}});
