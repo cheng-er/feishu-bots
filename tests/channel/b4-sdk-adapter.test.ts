@@ -15,3 +15,11 @@ test("B4-06 SDK adapter forwards create-only, signal and role event defaults", a
   assert.ok(options.addons.callbacks.items.includes("card.action.trigger"));
   assert.equal(options.addons.events.items.tenant.includes("application.bot.menu_v6"), false);
 });
+
+test("X2-01 registration requests the six role tenant scopes", async () => {
+  let observed: any;
+  const sdk = { registerApp: async (input: any) => { observed = input; return {client_id:"cli_test",client_secret:"fixture"}; } };
+  const adapter = (menu as any).createRegistrationAdapter(sdk, new AbortController().signal);
+  await adapter({source:"feishu-bots",createOnly:true,appPreset:{name:"test",desc:""},onQRCodeReady:async()=>{}});
+  assert.deepEqual(observed.addons.scopes?.tenant, ["im:message.group_msg", "im:message.p2p_msg:readonly", "im:message:send_as_bot", "im:chat:readonly", "im:resource", "im:chat:create"]);
+});

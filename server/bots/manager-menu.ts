@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ROLE_TENANT_SCOPES } from "../../shared/role-scopes.ts";
 import { createWizardSnapshot, validateWizardSelection, type WizardSnapshot, type WizardSelection } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
@@ -17,7 +18,7 @@ import type { ManagementService } from "./management.ts";
 
 export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, signal: AbortSignal): RegisterApp {
   return options => sdk.registerApp({ ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
-    addons: { events: { items: { tenant: ["im.message.receive_v1"] } }, callbacks: { items: ["card.action.trigger"] } } });
+    addons: { scopes: { tenant: [...ROLE_TENANT_SCOPES] }, events: { items: { tenant: ["im.message.receive_v1"] } }, callbacks: { items: ["card.action.trigger"] } } });
 }
 
 type Ports = {

@@ -3,6 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { ExternalLink, Icon, TextInput, Loading, SettingsCard, SettingsInput, SettingsRow, SettingsSection, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
 import { connectionRestart, credentialsClear, credentialsSave, credentialsTest } from "../shared/contracts.ts";
+import { ROLE_TENANT_SCOPES } from "../shared/role-scopes.ts";
 import { Actions, Button, Confirmation, Notice, type Colors } from "./controls.tsx";
 import { useAction, type Dashboard } from "./hooks.ts";
 import { useMessages } from "./messages.ts";
@@ -75,7 +76,7 @@ export function Connection({ data, colors, compact }: { data: Dashboard; colors:
         <Icon name={details ? "ChevronUp" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
       </Pressable>
     </View>
-    {details && <><SettingsRow label={t("permissions")} hint={t("scopes")} /><SettingsRow label={t("events")} hint={t("eventNames")} />
+    {details && <><SettingsRow label={t("permissions")} hint={ROLE_TENANT_SCOPES.join(" · ")} /><SettingsRow label={t("events")} hint={t("eventNames")} />
       <View style={{ width: "100%", padding: 14 }}><Notice color={colors.foregroundMuted}>{t("setupHint")}</Notice></View></>}
   </SettingsCard>
   {confirm && <Confirmation colors={colors} compact={compact} title={t(confirm === "clear" ? "clearQuestion" : "switchQuestion")} body={t(confirm === "clear" ? "clearBody" : "switchBody")}
