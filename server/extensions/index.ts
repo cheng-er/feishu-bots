@@ -18,6 +18,7 @@ import {
 } from "./cards.ts";
 import { EMPTY_G_CARD_REGISTRY, loadGCardRegistry, type GCardRegistrySnapshot } from "./registry.ts";
 import { createGCardSender } from "./send.ts";
+import { PinConfigStore } from "../store/pin-config.ts";
 
 export type ExtensionsDeps = {
   root: string;
@@ -60,6 +61,7 @@ export function createGCardsEventConsumer(get: () => GCardG6Port): GEventConsume
 /** Wires the G4 declaration, controller and F7-style send guards without importing any other G unit. */
 export function createExtensions(deps: ExtensionsDeps): Extensions {
   let registry: GCardRegistrySnapshot = EMPTY_G_CARD_REGISTRY;
+  const pinConfig = deps.pinPermissionNotice ? new PinConfigStore({ root: deps.root }) : undefined;
   const sender = createGCardSender({
     nowMs: deps.nowMs,
     readSession: deps.readSession,
@@ -68,6 +70,7 @@ export function createExtensions(deps: ExtensionsDeps): Extensions {
   const controller = createGCardsController({
     store: deps.store,
     pinPermissionNotice: deps.pinPermissionNotice,
+    ...(pinConfig ? { onPinConfigState: (key, needed) => pinConfig.set(key, needed) } : {}),
     registry: () => registry,
     sender,
     readSession: deps.readSession,
@@ -79,6 +82,7 @@ export function createExtensions(deps: ExtensionsDeps): Extensions {
   });
   return {
     async start(signal) {
+      if (pinConfig) await pinConfig.load();
       registry = await loadGCardRegistry(deps.root, signal, { capabilities: true });
     },
     registry: () => registry,
@@ -90,6 +94,7 @@ export function createExtensions(deps: ExtensionsDeps): Extensions {
     async stop() {
       sender.stop();
       await controller.stop();
+      if (pinConfig) { await pinConfig.drain(); await pinConfig.close(); }
     },
   };
 }

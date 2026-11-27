@@ -12,6 +12,7 @@ import { BotOperationsStore, type BotSetupOperation } from "../store/bot-operati
 import { WriteChain } from "../store/chain.ts";
 import { appDataRoot, assembleStorage, ensureDir } from "../store/paths.ts";
 import { deleteAppSecret } from "../store/secret-store.ts";
+import { migrateLegacyOwnerUnion, OwnerUnionStore } from "../store/owner-union.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
@@ -28,7 +29,6 @@ import { connectLocalDaemon } from "../paseo/daemon.ts";
 import { createAgentPort } from "../paseo/agents.ts";
 import type { NormalizedMessage } from "../core/types.ts";
 import { remember, cardUuid } from "../core/index.ts";
-
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
 type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication"> & {
@@ -65,7 +65,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const claimApplication = deps.claimApplication ?? (appId => claimBotLease("app:" + appId.toLowerCase()));
   const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
-  const operations = new BotOperationsStore({ root: deps.root });
+  const operations = new BotOperationsStore({ root: deps.root }), ownerUnion = new OwnerUnionStore({ root: deps.root });
   const roles = new Map<string, RoleEntry>();
   const appStorage = new Map<string, Storage>();
   const identityWrites = new WriteChain();
@@ -154,6 +154,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       catch { logDiagnostic("STORE_CORRUPT", { operation: "bots.importLoad" }); }
     }
     if (disposed) return result;
+    await migrateRootUnion();
     for (const role of Object.values(result.ready)) {
       const storage = storageFor(role.appId);
       addRole(role, storage);
@@ -235,7 +236,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (!startupResult?.managementAvailable || !importService) throw new Error("Application identities unavailable");
     if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
   };
-  const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication,
+  const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, ownerUnion, claimApplication,
     managementService: () => managementService, withIdentityLock,
     assertLegacyApp: async appId => {
       if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
@@ -249,8 +250,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
   function managerIdentity() {
     if (!legacyStorage || legacy.status().state !== "running" || legacy.connectionStatus()?.connection !== "ready") return null;
-    const identity = legacyStorage.state.get().verifiedFeishuIdentity;
-    return identity?.appId === legacy.connectionStatus()?.appId ? identity : null;
+    return ownerUnion.attach(legacyStorage.state.get().verifiedFeishuIdentity, legacy.connectionStatus()?.appId);
   }
 
   function roleConnection(role: Role, storage: Storage) {
@@ -267,6 +267,11 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       },
     } : {};
     return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
+  }
+  function migrateRootUnion() {
+    return withIdentityLock(() => migrateLegacyOwnerUnion(legacyStorage!.state, ownerUnion, () => {
+      if (disposed) throw new UserFacingError("STOPPED");
+    }));
   }
 
   function addRole(role: Role, storage: Storage) {
@@ -847,8 +852,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       await Promise.all(branches);
       await settlement;
       if (previousCleanup === settlement) previousCleanup = undefined;
-      await Promise.all([catalog.drain(), operations.drain(), legacyStorage?.drain()]);
-      await Promise.all([operations.close(), legacyStorage?.close(), ...[...appStorage.values()].map(storage => storage.close())]);
+      await Promise.all([catalog.drain(), operations.drain(), ownerUnion.drain(), legacyStorage?.drain()]);
+      await Promise.all([operations.close(), ownerUnion.close(), legacyStorage?.close(), ...[...appStorage.values()].map(storage => storage.close())]);
       await releaseRoot?.();
     })().catch(error => { retirement = undefined; disposal = undefined; logDiagnostic("INTERNAL", { operation: "bots.retire" }); throw error; });
     // Keep the root/application leases until every old writer and socket has

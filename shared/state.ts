@@ -653,3 +653,13 @@ export function emptyState(): PluginState {
     stopRequests: [],
   };
 }
+
+export const OwnerUnionSchema = z
+  .object({
+    appId: AppIdSchema,
+    openId: id,
+    verifiedAt: f6Time,
+    unionId: id,
+  })
+  .strict();
+export type OwnerUnionRecord = z.infer<typeof OwnerUnionSchema>;

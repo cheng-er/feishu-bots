@@ -49,6 +49,10 @@ export interface GCardsDeps {
   store: () => GCardsStore;
   /** Preserve the original group warning for the compatibility application. */
   pinPermissionNotice?: boolean;
+  onPinConfigState?: (
+    key: { appId: string; agentId: string; chatId: string; boundAt: string; templateId: string; instanceKey: string },
+    needsConfiguration: boolean,
+  ) => Promise<void>;
   registry: () => GCardRegistrySnapshot;
   sender: GCardSender;
   readSession: () => F7SessionSnapshot;
@@ -429,6 +433,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     uuid: string,
   ): Promise<boolean> {
     let settled = false;
+    let resetPinConfig = false;
     try {
       await deps.store().update(draft => {
         if (!draft.gCardSends?.some(entry => entry.uuid === uuid)) return;
@@ -450,6 +455,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
           row.pending = null;
           row.pin = "none";
           row.updatedAt = nowIso();
+          resetPinConfig = true;
         } else {
           if (draft.gCardInstances.length >= G_CARD_INSTANCE_LIMIT) {
             let oldest = draft.gCardInstances.findIndex(entry => entry.terminal);
@@ -467,7 +473,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       log("INTERNAL", { operation: "g4.settle" });
       settled = false;
     }
-    if (settled) await updateVersion(template, binding, key, input.revision, input.revision);
+    if (settled) {
+      if (resetPinConfig) await syncPinConfigState(template.appId, binding, template.id, key, false);
+      await updateVersion(template, binding, key, input.revision, input.revision);
+    }
     return settled;
   }
 
@@ -716,11 +725,13 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
           });
         }
         await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "unconfirmed"; });
+        await syncPinConfigState(template.appId, binding, template.id, instance.instanceKey, false);
         return;
       }
       const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, currentItem);
       if (!confirmedRecord || guard()) return;
       await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
+      await syncPinConfigState(template.appId, binding, template.id, instance.instanceKey, false);
       await cleanOwnPins(binding, instance.messageId, records, handle.ops, guard);
       return;
     }
@@ -730,6 +741,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
         row.pin = "none";
         row.manualUnpinVersion = row.contentVersion;
       });
+      await syncPinConfigState(template.appId, binding, template.id, instance.instanceKey, false);
       return;
     }
     if (record?.state === "pending" || record?.state === "unknown") {
@@ -787,14 +799,29 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
     const confirmedRecord = await confirmPinRecord(template, binding, instance.messageId, item);
     if (!confirmedRecord || guard()) return;
     await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => { row.pin = "pinned"; row.notice = null; });
+    await syncPinConfigState(template.appId, binding, template.id, instance.instanceKey, false);
     await cleanOwnPins(binding, instance.messageId, records, handle.ops, guard);
+  }
+
+  async function syncPinConfigState(
+    appId: string, binding: Binding, templateId: string, instanceKey: string, needsConfiguration: boolean,
+  ): Promise<void> {
+    if (!deps.pinPermissionNotice || !deps.onPinConfigState) return;
+    try {
+      await deps.onPinConfigState({
+        appId, agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt, templateId, instanceKey,
+      }, needsConfiguration);
+    } catch {
+      log("INTERNAL", { operation: "g4.pin.configState" });
+    }
   }
 
   async function markPinFailure(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
     guard: Guard, result: { kind: string; code?: string }): Promise<void> {
     if (result.kind === "rejected" && (result.code === "FEISHU_99991672" || result.code === "FEISHU_99991663")) {
       if (deps.pinPermissionNotice) {
-        await markPinUncertain(template, binding, instance, guard, "needs_configuration");
+        await syncPinConfigState(template.appId, binding, template.id, instance.instanceKey, true);
+        await markPinUncertain(template, binding, instance, guard, "unconfirmed");
         return;
       }
       if (!guard()) await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
@@ -802,6 +829,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
       });
       return;
     }
+    await syncPinConfigState(template.appId, binding, template.id, instance.instanceKey, false);
     await markPinUncertain(template, binding, instance, guard);
   }
 
@@ -893,6 +921,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
           row.pin = "none";
           row.manualUnpinVersion = row.contentVersion;
         });
+        await syncPinConfigState(template.appId, binding, template.id, key, false);
         const refreshed = state();
         instance = refreshed
           ? findInstance(refreshed, template.appId, binding, template.id, key) ?? instance

@@ -25,7 +25,7 @@ import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type PluginState } from "../shared/state.ts";
+import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type OwnerUnionRecord, type PluginState } from "../shared/state.ts";
 import {
   executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
   type StopAgent, type StopResult,
@@ -71,6 +71,8 @@ import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
 import { createMediaCapabilities, type MediaCapabilitySource } from "./media/capabilities.ts";
 import { createMediaAgentTool } from "./media/agent-tool.ts";
 import type { Locale } from "../shared/settings.ts";
+import { captureOwnerUnionCandidate, migrateLegacyOwnerUnion, OwnerUnionStore, persistOwnerUnion } from "./store/owner-union.ts";
+import { migrateLegacyRootPinConfig, PinConfigStore } from "./store/pin-config.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
@@ -86,10 +88,8 @@ type TurnObserver = {
   watch?: Awaited<ReturnType<NonNullable<AgentPort["observeTurn"]>>>;
   retry?: unknown;
 };
-
 const MEDIA_MAX_ATTEMPTS = 5;
 const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
-
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
 
 function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pendingIds: Set<string>): number {
@@ -111,7 +111,7 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 }
 
 export function createRuntime(deps: Dependencies) {
-  let store = new StateStore({ root: deps.root });
+  let store = new StateStore({ root: deps.root }), ownerUnion = deps.ownerUnion ?? new OwnerUnionStore({ root: deps.root });
   let releaseApp: (() => Promise<void>) | undefined;
   let connectionState: ConnectionState | "stopped" = "stopped";
   const storage = deps.prepareStorage;
@@ -1294,12 +1294,9 @@ export function createRuntime(deps: Dependencies) {
     let queuedMedia = false;
     let stopRequest: StopRequest | null = null;
     let evictedStop: string | undefined;
-    const captureOwner = (draft: PluginState) => {
-      const owner = draft.verifiedFeishuIdentity;
-      if (deps.withIdentityLock && owner?.appId === appId && owner.openId === m.senderOpenId &&
-          !owner.unionId && m.chatType === "p2p" && m.senderType === "user" && m.senderUnionId) owner.unionId = m.senderUnionId;
-    };
-    const receiveUpdate = () => store.update(draft => {
+    let pendingUnion: OwnerUnionRecord | undefined;
+    const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
+    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined;
       if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
@@ -1415,7 +1412,7 @@ export function createRuntime(deps: Dependencies) {
       job.appId = appId;
       job.ownerOpenId = binding?.ownerOpenId;
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
-    });
+    }); await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
     if (stopRequest !== null) {
@@ -1735,6 +1732,9 @@ export function createRuntime(deps: Dependencies) {
       if (!current()) return;
       await store.load();
       if (!current()) return;
+      await migrateRootUnion(current);
+      if (!current()) return;
+      if (!current()) return;
       const pendingStops = await loadPendingStops(deps.root);
       if (!current()) return;
       for (const entry of pendingStops) stopLatches.set(entry.jobId, "terminal");
@@ -2041,7 +2041,7 @@ export function createRuntime(deps: Dependencies) {
     if (stopping) return stopping.then(start);
     if (state === "error" && releaseApp) return stop().then(start);
     if (!startup || state === "error") {
-      if (!storage && session.signal.aborted) store = new StateStore({ root: deps.root });
+      if (!storage && session.signal.aborted) store = new StateStore({ root: deps.root }); if (!deps.ownerUnion && session.signal.aborted) ownerUnion = new OwnerUnionStore({ root: deps.root });
       session = new AbortController();
       loaded = false;
       followDeclaration = { status: "disabled" };
@@ -2125,15 +2125,16 @@ export function createRuntime(deps: Dependencies) {
       setupStorage.clear();
       await port?.close();
       await closed;
-      await store.drain();
+      await Promise.all([store.drain(), ownerUnion.drain()]);
       await releaseApp?.();
       releaseApp = undefined;
     } else {
       await settle(Promise.resolve(port?.close()), "port.close");
     }
     // Keep a short part of the total budget for revoking any rename still in flight.
-    await settle(store.drain(), "store.drain", Math.max(0, deadline - performance.now() - 100));
+    await settle(Promise.all([store.drain(), ownerUnion.drain()]), "store.drain", Math.max(0, deadline - performance.now() - 100));
     if (!storage) await settle(store.close(), "store.close");
+    if (!deps.ownerUnion) await settle(ownerUnion.close(), "ownerUnion.close");
     workers.clear();
     queuedAfterIntentFailure.clear();
     retries.clear();
@@ -2148,6 +2149,25 @@ export function createRuntime(deps: Dependencies) {
     startup = undefined;
     state = failure ? "error" : "stopped";
     code = failure ?? null;
+  }
+  async function migrateRootUnion(current: () => boolean) {
+    if (!current()) return;
+    const runMigrate = async () => {
+      await migrateLegacyOwnerUnion(store, ownerUnion, () => {
+        if (!current()) throw new UserFacingError("STOPPED");
+      });
+      if ((store.get().gCardInstances ?? []).some(entry => entry.pin === "needs_configuration")) {
+        const pinConfig = new PinConfigStore({ root: deps.root });
+        try {
+          await migrateLegacyRootPinConfig(store, pinConfig, () => {
+            if (!current()) throw new UserFacingError("STOPPED");
+          });
+        } finally {
+          await pinConfig.close();
+        }
+      }
+    };
+    await (deps.withIdentityLock ? deps.withIdentityLock(runMigrate) : runMigrate());
   }
   const prefs = watchPreferences(deps.preferences);
   const texts = () => messages(prefs.locale());
@@ -3653,6 +3673,7 @@ interface Dependencies {
   managementService?: () => ManagementService | undefined;
   setupRegisterApp?: RegisterApp;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
+  ownerUnion?: OwnerUnionStore;
   withIdentityLock?<T>(work: () => Promise<T>): Promise<T>;
   assertLegacyApp?(appId: string): Promise<void>;
   assertRegistrationApp?(appId: string): Promise<void>;
