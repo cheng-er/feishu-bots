@@ -312,3 +312,293 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(expireCard.header.title.content, locale === "zh-CN" ? "已过期" : "Expired");
   });
 }
+
+async function createTimingFixture(
+  t: { after(fn: () => Promise<void>): void },
+  opts: { active: boolean; locale?: "zh-CN" | "en"; initialNowMs?: number },
+) {
+  const root = await mkdtemp(join(tmpdir(), "z1-rw1-"));
+  const store = new BotOperationsStore({ root });
+  await store.load();
+  let nowMs = opts.initialNowMs ?? 1_000_000;
+  let savedSecret: unknown = null;
+  if (!opts.active) {
+    await store.update(d => {
+      d.operations.op1 = {
+        id: "op1",
+        managerAppId: credentials.appId,
+        managerOwnerOpenId: "owner",
+        managerVerifiedAt: verifiedAt,
+        formMessageId: "form1",
+        formChatId: "chat-1",
+        confirmationMessageId: "confirm",
+        phase: "needs_reconciliation",
+        name: "Bot",
+        description: "",
+        provider: "codex",
+        model: "model",
+        cwd: root,
+      };
+    });
+  }
+
+  const fake = new FakeLark();
+  const channel = new FeishuChannel(credentials, fake.deps);
+  const lateResult = Promise.withResolvers<any>();
+  const linkReady = Promise.withResolvers<void>();
+  let customPatch: ((messageId: string, card: any) => Promise<void>) | undefined;
+  let patchCount = 0;
+
+  const makeService = async () => {
+    const setup = await createSetupService({
+      appId: credentials.appId,
+      locale: opts.locale ?? "en",
+      store,
+      now: () => nowMs,
+      identity: () => ({ appId: credentials.appId, openId: "owner", verifiedAt }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }] } }),
+      catalog: async () => catalog,
+      send: async (_owner, card) => {
+        const res = await channel.sendCard("chat-1", card);
+        assert.equal(res.kind, "sent");
+        return { messageId: res.messageId, chatId: "chat-1" };
+      },
+      update: async (messageId, card) => {
+        if (customPatch) {
+          await customPatch(messageId, card);
+          return;
+        }
+        patchCount++;
+        const res = await channel.patchCard(messageId, card);
+        assert.equal(res.kind, "sent");
+      },
+      secrets: () => ({ read: async () => null, write: async value => { savedSecret = value; } }),
+      registerApp: async sdkOpts => {
+        await sdkOpts.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 3600 });
+        linkReady.resolve();
+        return lateResult.promise;
+      },
+      randomId: () => "op1",
+      sweepIntervalMs: 10,
+    });
+    return setup;
+  };
+
+  let setup = await makeService();
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (opts.active) lateResult.reject(new Error("fixture stopped"));
+    await setup.stop();
+    await channel.stop();
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  };
+  t.after(cleanup);
+
+  await channel.start(async () => {}, undefined, undefined, action => setup.action(action));
+
+  if (opts.active) {
+    await setup.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+    for (const [revision, form_value] of [
+      { role: "Bot", directoryKey: "work", provider: "codex" },
+      { model: "model" },
+      { modeId: "auto" },
+    ].entries()) {
+      const raw = wireCardAction(
+        { action: "new_bot_submit", formId: "op1", revision, direction: "next" },
+        { openId: "owner", chatId: "chat-1", messageId: "out-1", eventId: `evt-s-${revision}` },
+      );
+      (raw.event.action as Record<string, unknown>).form_value = form_value;
+      await fake.invoke(raw);
+    }
+    await linkReady.promise;
+    for (let i = 0; i < 50 && store.get().operations.op1?.confirmationMessageId !== "out-2"; i++) await delay(5);
+    assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
+  }
+
+  return {
+    fake,
+    store,
+    lateResult,
+    channel,
+    getNow: () => nowMs,
+    setNow: (ms: number) => { nowMs = ms; },
+    advance: (ms: number) => { nowMs += ms; },
+    getSavedSecret: () => savedSecret,
+    getPatchCount: () => patchCount,
+    setCustomPatch: (fn: ((messageId: string, card: any) => Promise<void>) | undefined) => { customPatch = fn; },
+    holdNextStoreUpdate: (ms: number) => {
+      const origUpdate = store.update.bind(store);
+      let once = true;
+      store.update = async (...args) => {
+        if (once) {
+          once = false;
+          await delay(ms);
+        }
+        return origUpdate(...args);
+      };
+    },
+    restartSetup: async () => {
+      await setup.stop();
+      setup = await makeService();
+      return setup;
+    },
+    invokeCancel: (messageId: string) => fake.invoke(
+      wireCardAction(
+        { action: "new_bot_cancel", operationId: "op1" },
+        { openId: "owner", chatId: "chat-1", messageId, eventId: "evt-cancel" },
+      ),
+    ),
+  };
+}
+
+test("Z1-返工1-Timing1 slow cancel inside 2500ms sends 0 PATCH before 10s and 1 confirmation PATCH after 10s", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  f.holdNextStoreUpdate(2100);
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  assert.equal(response?.card?.data?.header?.title?.content, "Cancelled");
+
+  const closedAt = f.getNow();
+  await delay(60);
+  assert.equal(f.fake.patched.length, 0, "must not PATCH immediately after slow callback");
+
+  f.setNow(closedAt + 9_999);
+  await delay(40);
+  assert.equal(f.fake.patched.length, 0, "must not PATCH before 10s window expires");
+
+  f.setNow(closedAt + 10_000);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  assert.equal(hasInteractiveAction(f.fake.patched[0].card), false);
+  await delay(40);
+  assert.equal(f.fake.patched.length, 1, "must not PATCH a second time");
+});
+
+test("Z1-返工1-Timing2 timeout >2500ms returns empty response, sends 0 PATCH before 10s/peer receipt, and patches once >=10s", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  f.holdNextStoreUpdate(2610);
+  const response = await f.invokeCancel("confirm");
+  assert.deepEqual(response, {});
+  const closedAt = f.getNow();
+
+  // Delayed transport peer receives {} well before 10s confirmation PATCH fires.
+  await delay(340);
+  assert.equal(f.fake.patched.length, 0, "sweep must not race ahead of delayed callback timeout receipt");
+
+  f.setNow(closedAt + 9_999);
+  await delay(40);
+  assert.equal(f.fake.patched.length, 0);
+
+  f.setNow(closedAt + 10_000);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  await delay(40);
+  assert.equal(f.fake.patched.length, 1);
+});
+
+test("Z1-返工1-Timing3 missed inline card recovers via single PATCH >=10s and enforces 10s across restart", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const closedAt = f.getNow();
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  // Simulate dropped WS callback frame; check before 10s, across restart, and after 10s.
+  f.advance(4_000);
+  await delay(40);
+  assert.equal(f.fake.patched.length, 0);
+
+  await f.restartSetup();
+  f.setNow(closedAt + 9_999);
+  await delay(40);
+  assert.equal(f.fake.patched.length, 0, "restarted sweep must honor persisted closedAt + 10s");
+
+  f.setNow(closedAt + 10_000);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  await delay(40);
+  assert.equal(f.fake.patched.length, 1);
+});
+
+test("Z1-返工1-Timing4 late registration success after fast inline cancel preserves credentials and sends 0 early PATCH, total <=1", async t => {
+  const f = await createTimingFixture(t, { active: true });
+  const closedAt = f.getNow();
+  const response: any = await f.invokeCancel("out-2");
+  assert.equal(response?.card?.type, "raw");
+  assert.equal(f.fake.patched.length, 0);
+
+  f.advance(10);
+  f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
+  for (let i = 0; i < 50 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
+  assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
+  await delay(40);
+  assert.equal(f.fake.patched.length, 0, "late registration must obey shared earliest PATCH time (closedAt + 10s)");
+
+  f.setNow(closedAt + 10_000);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  await delay(40);
+  assert.equal(f.fake.patched.length, 1);
+});
+
+test("Z1-返工1-Timing5 slow cancel + late success + concurrent in-flight sweep deduplicates to 1 PATCH total", async t => {
+  const f = await createTimingFixture(t, { active: true });
+  f.holdNextStoreUpdate(2100);
+  const response: any = await f.invokeCancel("out-2");
+  assert.equal(response?.card?.type, "raw");
+  const closedAt = f.getNow();
+  assert.equal(f.fake.patched.length, 0, "no PATCH before callback finishes");
+
+  f.advance(40);
+  f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
+  for (let i = 0; i < 50 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
+  assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
+  await delay(40);
+  assert.equal(f.fake.patched.length, 0, "must not PATCH before closedAt + 10s");
+
+  // Hold the first PATCH in-flight while multiple sweep ticks run to prove in-flight dedupe.
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  f.setCustomPatch(async (messageId, card) => {
+    calls++;
+    entered.resolve();
+    await release.promise;
+    await f.channel.patchCard(messageId, card);
+  });
+  f.setNow(closedAt + 10_000);
+  await entered.promise;
+  await delay(40);
+  assert.equal(calls, 1, "must not launch a second PATCH while first PATCH is in-flight");
+  release.resolve();
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await delay(40);
+  assert.equal(calls, 1);
+  assert.equal(f.fake.patched.length, 1);
+});
+
+test("Z1-返工1-SweepRetry sweep retries after transient PATCH failure and stops once succeeded", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const closedAt = f.getNow();
+  await f.invokeCancel("confirm");
+
+  let attempts = 0;
+  f.setCustomPatch(async (messageId, card) => {
+    attempts++;
+    if (attempts === 1) throw new Error("temporary network failure");
+    await f.channel.patchCard(messageId, card);
+  });
+
+  f.setNow(closedAt + 10_000);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await delay(50);
+  assert.equal(attempts, 2);
+  assert.equal(f.fake.patched.length, 1);
+});

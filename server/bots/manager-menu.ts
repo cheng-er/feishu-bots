@@ -281,15 +281,15 @@ type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
 
 export async function createSetupService(ports: SetupServicePorts) {
   let stopped = false;
+  const now = ports.now ?? Date.now;
   const tasks = new Set<Promise<unknown>>();
-  const withdrawn = new Set<string>();
-  const updating = new Set<string>();
   const track = <T>(promise: Promise<T>): Promise<T> => {
     tasks.add(promise);
     void promise.then(() => tasks.delete(promise), () => tasks.delete(promise));
     return promise;
   };
   const registration = new ProvisionRegistration({ store: ports.store, locale: ports.locale,
+    now: ports.now ? () => new Date(ports.now!()) : undefined,
     registerApp: ports.registerApp, secrets: ports.secrets,
     withIdentityLock: ports.withIdentityLock, assertAppAvailable: ports.assertAppAvailable,
     cards: { send: async (owner, card) => {
@@ -300,23 +300,10 @@ export async function createSetupService(ports: SetupServicePorts) {
       const result = await ports.send(owner, card);
       if (result.chatId !== operation.formChatId) throw new Error("Confirmation chat changed");
       return result.messageId;
-    }, update: async (messageId, card) => {
-      updating.add(messageId);
-      try {
-        await ports.update(messageId, card);
-        const operation = Object.values(ports.store.get().operations).find(op => op.confirmationMessageId === messageId && op.managerAppId === ports.appId);
-        if (operation?.confirmationClosedReason) withdrawn.add(messageId);
-      } finally { updating.delete(messageId); }
-    } } });
+    }, update: (messageId, card) => ports.update(messageId, card) } });
   const manager = createManagerMenu({ ...ports,
     start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent())),
-    cancel: input => track((async () => {
-      const startedAt = Date.now();
-      const op = await registration.cancel(input, { withdraw: false });
-      // Suppress the sweep patch only when cancel settles comfortably inside cardActionHandler's 2500ms response budget.
-      if (Date.now() - startedAt < 2000) withdrawn.add(input.messageId);
-      return op;
-    })()),
+    cancel: input => track(registration.cancel(input, { deferPatchMs: 10_000 })),
   });
   const management = ports.management ? createManagementHandler({ ...ports, service: ports.management }) : undefined;
   for (const op of Object.values(ports.store.get().operations)) {
@@ -341,20 +328,18 @@ export async function createSetupService(ports: SetupServicePorts) {
     void manager.expireForms().catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
       if (op.managerAppId === ports.appId && op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN" &&
-          !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
+          !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
         void track(registration.recover(op.id, ports.signal)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.recoverExpiredRegistration" }));
       } else if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
-          !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
+          !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
         void track(registration.expire(op.id)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireRegistration" }));
       }
       const messageId = op.confirmationMessageId;
-      if (op.managerAppId === ports.appId && op.confirmationClosedReason && messageId && !withdrawn.has(messageId) && !updating.has(messageId)) {
-        updating.add(messageId);
-        const reason = op.confirmationClosedReason === "expired" ? "expired" : "cancelled";
-        const card = setupWithdrawnCard({ locale: ports.locale, reason });
-        void track(ports.update(messageId, card)).then(() => withdrawn.add(messageId), () => {
+      if (op.managerAppId === ports.appId && op.confirmationClosedReason && messageId &&
+          (op.confirmationNextAt ?? 0) <= now() && !registration.isWithdrawn(messageId, op.confirmationClosedReason)) {
+        void track(registration.withdrawClosed(op.id)).catch(() => {
           logDiagnostic("INTERNAL", { operation: "bot.withdrawConfirmation" });
-        }).finally(() => updating.delete(messageId));
+        });
       }
     }
   }, ports.sweepIntervalMs ?? 5000);
