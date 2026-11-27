@@ -54,13 +54,13 @@ export class SecretStore {
       return readAppSecret(this.root);
     });
   }
-  write(value: Credentials): Promise<void> {
+  write(value: Credentials, beforePublish?: () => void): Promise<void> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
       const parsed = parseAppCredentials(value);
       const folder = join(this.root, "secrets");
       await ensureDir(folder);
-      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed), this.fence);
+      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed), this.fence, beforePublish);
       this.fence.assertOpen();
     });
   }

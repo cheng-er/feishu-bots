@@ -61,7 +61,9 @@ export function recordVerifiedIdentity(state: PluginState, appId: string, openId
   if (state.f6AppId !== appId) return state;
   return {
     ...state,
-    verifiedFeishuIdentity: { appId, openId, verifiedAt: now },
+    verifiedFeishuIdentity: { appId, openId, verifiedAt: now,
+      ...(state.verifiedFeishuIdentity?.openId === openId && state.verifiedFeishuIdentity.unionId
+        ? { unionId: state.verifiedFeishuIdentity.unionId } : {}) },
     feishuIdentityChallenge: null,
   };
 }

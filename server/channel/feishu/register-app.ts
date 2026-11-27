@@ -14,10 +14,16 @@ export interface RegistrationPorts {
   store: BotOperationsStore;
   registerApp: RegisterApp;
   secrets: (appId: string) => { read(): Promise<Credentials | null>; write(value: Credentials): Promise<void> };
+  withIdentityLock?<T>(work: () => Promise<T>): Promise<T>;
+  assertAppAvailable?(appId: string): Promise<void>;
   cards: { send(ownerOpenId: string, card: Card): Promise<string>; update(messageId: string, card: Card): Promise<void> };
   locale: Locale;
   now?: () => Date;
 }
+export const isPendingRegistration = (op: BotSetupOperation) =>
+  (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
+  !op.plannedAgentId && op.errorCode !== "AGENT_DIRECTORY_KEY_MISSING";
+
 const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{ tag: "markdown", content:
   messages(locale).m3ConfirmationClosed }] } });
 function applicationCreatedCard(locale: Locale) {
@@ -59,6 +65,7 @@ export class ProvisionRegistration {
     }, beforePublish);
     return state.operations[id];
   }
+  pending(id: string): boolean { return this.running.has(id); }
   start(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
     const pending = this.running.get(id); if (pending) return pending;
     const work = this.execute(id, isCurrent).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
@@ -111,24 +118,34 @@ export class ProvisionRegistration {
     const appId = AppIdSchema.parse(result.client_id);
     if (typeof result.client_secret !== "string" || !result.client_secret) throw new Error("Registration returned invalid credentials");
     const completedAt = (this.ports.now?.() ?? new Date()).getTime();
-    await this.change(id, current => {
-      if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
-        current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
+    const save = async () => {
+      try { await this.ports.assertAppAvailable?.(appId); }
+      catch {
+        await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
+        return false;
       }
-      current.appId = appId; current.phase = "saving_credentials";
-      if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
-      if (result.user_info?.union_id) current.creatorUnionId = result.user_info.union_id;
-    });
-    const vault = this.ports.secrets(appId);
-    const existing = await vault.read();
-    if (existing && (existing.appId !== appId || existing.appSecret !== result.client_secret)) {
-      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
-      await withdrawClosed();
-      return this.get(id);
-    }
-    try { if (!existing) await vault.write({ appId, appSecret: result.client_secret }); }
-    catch {
-      await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; });
+      await this.change(id, current => {
+        if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
+          current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
+        }
+        current.appId = appId; current.phase = "saving_credentials";
+        if (result.user_info?.open_id) current.creatorOpenId = result.user_info.open_id;
+        if (result.user_info?.union_id) current.creatorUnionId = result.user_info.union_id;
+      });
+      const vault = this.ports.secrets(appId);
+      const existing = await vault.read();
+      if (existing && (existing.appId !== appId || existing.appSecret !== result.client_secret)) {
+        await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_CONFLICT"; });
+        return false;
+      }
+      try { if (!existing) await vault.write({ appId, appSecret: result.client_secret }); }
+      catch {
+        await this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "CREDENTIAL_SAVE_UNKNOWN"; });
+        return false;
+      }
+      return true;
+    };
+    if (!await (this.ports.withIdentityLock ? this.ports.withIdentityLock(save) : save())) {
       await withdrawClosed();
       return this.get(id);
     }
@@ -191,7 +208,7 @@ export class ProvisionRegistration {
   async cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<BotSetupOperation> {
     const op = await this.change(input.operationId, current => {
       if (!input.messageId || current.managerAppId !== input.managerAppId || current.managerOwnerOpenId !== input.ownerOpenId || current.confirmationMessageId !== input.messageId) throw new Error("Invalid cancellation source");
-      if ((current.phase !== "awaiting_confirmation" && current.phase !== "needs_reconciliation") || current.confirmationClosedReason) throw new Error("Confirmation is no longer active");
+      if (!isPendingRegistration(current) || current.confirmationClosedReason) throw new Error("Confirmation is no longer active");
       if (current.phase === "awaiting_confirmation") current.errorCode = "CANCELLED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "cancelled";
     });
@@ -199,7 +216,7 @@ export class ProvisionRegistration {
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
     const op = await this.change(id, current => {
-      if ((current.phase !== "awaiting_confirmation" && current.phase !== "needs_reconciliation") || current.confirmationClosedReason || !current.expiresAt || now.getTime() < Date.parse(current.expiresAt)) throw new Error("Confirmation has not expired");
+      if (!isPendingRegistration(current) || current.confirmationClosedReason || !current.expiresAt || now.getTime() < Date.parse(current.expiresAt)) throw new Error("Confirmation has not expired");
       if (current.phase === "awaiting_confirmation") current.errorCode = "EXPIRED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "expired";
     });

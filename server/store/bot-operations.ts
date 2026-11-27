@@ -4,6 +4,7 @@ import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import { join } from "node:path";
+import { locales } from "../../shared/settings.ts";
 import { WizardSelectionSchema, WizardSnapshotSchema } from "../../shared/provision.ts";
 
 const id = z.string().min(1).max(128);
@@ -20,7 +21,10 @@ export const BotSetupOperationSchema = z.object({
   expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(), creatorUnionId: id.optional(),
   confirmationClosedReason: z.enum(["cancelled", "expired"]).optional(), plannedAgentId: id.optional(),
   agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
-  welcomeUuid: id.optional(), welcomeMessageId: id.optional(), errorCode: z.string().min(1).max(128).optional(),
+  welcomeUuid: id.optional(), welcomeMessageId: id.optional(),
+  welcomeStartedAt: time.optional(), welcomeNextAt: time.optional(), welcomeLocale: z.enum(locales).optional(),
+  confirmationNextAt: z.number().nonnegative().optional(), welcomeFailureReported: z.boolean().optional(),
+  errorCode: z.string().min(1).max(128).optional(),
 }).strict();
 export const BotOperationsSchema = z.object({
   version: z.literal(1), operations: z.record(id, BotSetupOperationSchema),

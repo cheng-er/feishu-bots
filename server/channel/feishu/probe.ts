@@ -18,7 +18,7 @@ function classifyFailure(error: unknown) {
   return typeof code === "number" && code !== 0 ? "FEISHU_REJECTED" : "FEISHU_UNAVAILABLE";
 }
 
-export async function probe(cred: Credentials, deps: FeishuDeps, clock: TimerClock, lifetime: AbortSignal) {
+export async function probe(cred: Credentials, deps: FeishuDeps, clock: TimerClock, lifetime: AbortSignal, requireBot = false) {
   const deadline = new AbortController();
   const signal = AbortSignal.any([deadline.signal, lifetime]);
   const timer = clock.setTimeout(() => deadline.abort(), 10_000);
@@ -27,6 +27,10 @@ export async function probe(cred: Credentials, deps: FeishuDeps, clock: TimerClo
     const info = fields(await client.request({ method: "GET", url: "/open-apis/bot/v3/info" }));
     if (rateLimited(info.code)) throw new UserFacingError("FEISHU_RATE_LIMIT");
     if (info.code !== 0) throw new UserFacingError("FEISHU_REJECTED");
+    if (requireBot) {
+      const id = fields(info.bot ?? fields(info.data).bot).open_id;
+      if (typeof id !== "string" || !id) throw new UserFacingError("FEISHU_REJECTED");
+    }
     return botName(info);
   } catch (error) {
     if (lifetime.aborted) throw new UserFacingError("STOPPED");

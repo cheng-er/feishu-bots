@@ -19,7 +19,7 @@ async function fixture(t, overrides = {}) {
   const appId = 'cli_Rework';
   const input = { credentials: { appId, appSecret: 'secret' }, name: 'bot', description: '', managedBy: { appId: 'cli_Manager', openId: 'manager' } };
   const runtime = { confirmExternalStopped: async () => {}, startVerification: async () => {}, collectForwardUnconfirmed: async () => [], activate: async () => {} };
-  const verifier = { consume: async ({ event }) => event.valid && !event.expired ? { appId, ownerOpenId: 'owner', verificationId: event.verificationId, expiresAt: '2099-01-01T00:00:00.000Z' } : null };
+  const verifier = { verify: async ({ event }) => event.valid && !event.wrongUnion ? { appId, ownerOpenId: 'owner', verificationId: event.verificationId, managerVerifiedAt: '2026-11-26T00:00:00.000Z', assertCurrent() {} } : null };
   const agent = { ensure: async ({ ownerOpenId }) => ({ agentId: 'agent-1', cwd: '/agent', ownerOpenId, boundAt: '2026-11-26T00:00:00Z' }) };
   const ownership = { assignRole: async (id, target, expected) => catalog.update(draft => { assert.deepEqual(draft.apps[id], expected); draft.apps[id].target = target; }) };
   return { root, catalog, secretFor, service, appId, input, runtime, verifier, agent, ownership };
@@ -38,13 +38,13 @@ test('C3-返工1-01 extra credential fields are rejected before any persistent w
   assert.equal(await secretFor(appId).read(), null);
 });
 
-test('C3-返工1-02 another expired challenge cannot advance interrupted activation', async t => {
+test('C3-返工1-02 another event with mismatched union cannot advance interrupted activation', async t => {
   const { catalog, service, appId, input, runtime, verifier, agent, ownership } = await fixture(t);
   await service.createDraft(input); await service.beginHandoff(appId, runtime);
   let activations = 0;
   const deps = { runtime: { ...runtime, activate: async () => { activations++; if (activations === 1) throw new Error('activation uncertain'); } }, verifier, agent, ownership };
   await assert.rejects(service.completeHandoff(appId, { appId, valid: true, verificationId: 'original' }, deps), /activation uncertain/);
-  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, verificationId: 'other', expired: true }, deps));
+  await assert.rejects(service.completeHandoff(appId, { appId, valid: true, verificationId: 'other', wrongUnion: true }, deps));
   assert.equal(activations, 1);
   assert.equal(service.connectionPolicy(appId), 'blocked');
   assert.equal(catalog.get().apps[appId].target.ownerOpenId, 'owner');
@@ -64,26 +64,31 @@ test('C3-返工1-03 forward cutover stores old listener unconfirmed events befor
   assert.deepEqual(service.unconfirmed(appId), pending);
 });
 
-test('C3-返工1-04 challenge recovery requires same authenticated identity, owner and unexpired deadline', async t => {
-  let now = Date.parse('2030-01-01T00:00:00Z');
-  const { service, appId, input, runtime, agent, ownership } = await fixture(t, { now: () => now });
+test('C3-返工1-04 recovery requires the same event, owner and current manager generation', async t => {
+  let current = true;
+  const { service, appId, input, runtime, agent, ownership } = await fixture(t);
   await service.createDraft(input); await service.beginHandoff(appId, runtime);
   let activations = 0, agentCalls = 0;
   const original = { appId, valid: true, verificationId: 'original' };
-  const expiresAt = '2030-01-01T00:01:00.000Z';
+  const managerVerifiedAt = '2030-01-01T00:01:00.000Z';
   const expectedInputs = [];
-  const verifier = { consume: async ({ event, expected }) => { expectedInputs.push(expected); return { appId, ownerOpenId: event.owner ?? 'owner', verificationId: event.verificationId, expiresAt: event.expiresAt ?? expiresAt }; } };
+  const verifier = { verify: async ({ event, expected }) => {
+    expectedInputs.push(expected);
+    return { appId, ownerOpenId: event.owner ?? 'owner', verificationId: event.verificationId,
+      managerVerifiedAt: event.managerVerifiedAt ?? managerVerifiedAt,
+      assertCurrent() { if (!current) throw new Error('Manager identity changed'); } };
+  } };
   const deps = { runtime: { ...runtime, activate: async () => { activations++; if (activations === 1) throw new Error('uncertain'); } }, verifier, ownership, agent: { ensure: async args => { agentCalls++; return agent.ensure(args); } } };
   await assert.rejects(service.completeHandoff(appId, original, deps), /uncertain/);
   await assert.rejects(service.completeHandoff(appId, { ...original, verificationId: 'different' }, deps), /match/);
   await assert.rejects(service.completeHandoff(appId, { ...original, owner: 'other' }, deps), /match/);
-  await assert.rejects(service.completeHandoff(appId, { ...original, expiresAt: '2030-01-01T00:02:00.000Z' }, deps), /match/);
-  assert.deepEqual(expectedInputs[1], { verificationId: 'original', expiresAt });
+  await assert.rejects(service.completeHandoff(appId, { ...original, managerVerifiedAt: '2030-01-01T00:02:00.000Z' }, deps), /match/);
+  assert.deepEqual(expectedInputs[1], { verificationId: 'original', managerVerifiedAt });
   assert.equal(activations, 1);
-  now = Date.parse('2030-01-01T00:01:00Z');
-  await assert.rejects(service.completeHandoff(appId, original, deps), /expired/);
+  current = false;
+  await assert.rejects(service.completeHandoff(appId, original, deps), /Manager identity changed/);
   assert.equal(activations, 1);
-  now -= 1;
+  current = true;
   await service.completeHandoff(appId, original, deps);
   assert.equal(activations, 2);
   assert.equal(agentCalls, 1);
@@ -114,16 +119,18 @@ test('C3-返工1-06 collection failure prevents verification; retry merges evide
   assert.deepEqual(journal.entries[appId].unconfirmed, [pending, late]);
 });
 
-test('C3-返工1-07 expiry during agent setup prevents activation', async t => {
-  let now = Date.parse('2030-01-01T00:00:00Z');
-  const { service, appId, input, runtime, agent, ownership } = await fixture(t, { now: () => now });
+test('C3-返工1-07 manager identity change during agent setup prevents activation', async t => {
+  let current = true;
+  const { service, appId, input, runtime, agent, ownership, catalog } = await fixture(t);
   await service.createDraft(input); await service.beginHandoff(appId, runtime);
   let activated = 0;
-  const verifier = { consume: async () => ({ appId, ownerOpenId: 'owner', verificationId: 'original', expiresAt: '2030-01-01T00:01:00.000Z' }) };
+  const verifier = { verify: async () => ({ appId, ownerOpenId: 'owner', verificationId: 'original',
+    managerVerifiedAt: '2030-01-01T00:01:00.000Z', assertCurrent() { if (!current) throw new Error('Manager identity changed'); } }) };
   const deps = { runtime: { ...runtime, activate: async () => { activated++; } }, verifier, ownership,
-    agent: { ensure: async args => { const target = await agent.ensure(args); now = Date.parse('2030-01-01T00:01:00Z'); return target; } } };
-  await assert.rejects(service.completeHandoff(appId, { appId }, deps), /expired/);
+    agent: { ensure: async args => { const target = await agent.ensure(args); current = false; return target; } } };
+  await assert.rejects(service.completeHandoff(appId, { appId }, deps), /Manager identity changed/);
   assert.equal(activated, 0);
+  assert.equal(catalog.get().apps[appId].target, null);
   assert.equal(service.connectionPolicy(appId), 'blocked');
 });
 
@@ -160,7 +167,7 @@ test('C3-返工1-09 old in-flight journal without proof remains blocked and can 
   await reopened.load();
   try {
     let verifies = 0;
-    await assert.rejects(reopened.completeHandoff(appId, { appId, valid: true, verificationId: 'original' }, { runtime, agent, ownership, verifier: { consume: async () => { verifies++; return null; } } }), /reconciliation/);
+    await assert.rejects(reopened.completeHandoff(appId, { appId, valid: true, verificationId: 'original' }, { runtime, agent, ownership, verifier: { verify: async () => { verifies++; return null; } } }), /reconciliation/);
     assert.equal(verifies, 0);
     assert.equal(reopened.connectionPolicy(appId), 'blocked');
     await reopened.rollback(appId, { stopAndConfirm: async () => {}, collectUnconfirmed: async () => [], restoreExternal: async () => {} });

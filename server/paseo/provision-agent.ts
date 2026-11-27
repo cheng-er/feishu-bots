@@ -37,6 +37,7 @@ export interface ProvisionAgentInput {
   verified: { operationId: string; appId: string; ownerOpenId: string };
   directories: unknown;
   newId?: () => string;
+  assertCurrent?: () => void;
 }
 export type ProvisionAgentResult = { kind: "ready"; target: { agentId: string; cwd: string; ownerOpenId: string } } |
   { kind: "needs_reconciliation" };
@@ -73,6 +74,7 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
       const selected = await validatePresetDirectory(op.cwd);
       if (configured !== selected) throw new Error("Directory configuration changed");
     } else if (directoryKey === AUTO_DIRECTORY_KEY && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
+      input.assertCurrent?.();
       await createAutoDirectory(dirs.autoCreateRoot, op.cwd, op.id, !!op.plannedAgentId);
     } else throw new Error("Directory configuration changed");
   } catch (error) {
@@ -123,5 +125,7 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
 function matches(agent: AgentReadback, op: BotSetupOperation, verified: ProvisionAgentInput["verified"], config: AgentConfig): boolean {
   return agent.id === op.plannedAgentId && agent.cwd === op.cwd && agent.background === true && agent.archived === false &&
     agent.operationId === op.id && agent.appId === verified.appId && agent.ownerOpenId === verified.ownerOpenId &&
-    canonical(agent.config) === canonical(config);
+    agent.config.provider === config.provider &&
+    (config.modeId === undefined || agent.config.modeId === config.modeId) &&
+    (config.thinkingOptionId === undefined || agent.config.thinkingOptionId === config.thinkingOptionId);
 }

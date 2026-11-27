@@ -11,7 +11,7 @@ import { readWizardCatalog } from "../paseo/daemon.ts";
 import { dirname } from "node:path";
 import { within } from "../paseo/deadline.ts";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
-import { ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
+import { isPendingRegistration, ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
 import { createManagementHandler } from "./management-handler.ts";
 import type { ManagementService } from "./management.ts";
 
@@ -241,6 +241,8 @@ type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
   management?: ManagementService;
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
+  withIdentityLock?: RegistrationPorts["withIdentityLock"];
+  assertAppAvailable?: RegistrationPorts["assertAppAvailable"];
   update(messageId: string, card: object): Promise<void>;
   sweepIntervalMs?: number;
 };
@@ -257,6 +259,7 @@ export async function createSetupService(ports: SetupServicePorts) {
   };
   const registration = new ProvisionRegistration({ store: ports.store, locale: ports.locale,
     registerApp: ports.registerApp, secrets: ports.secrets,
+    withIdentityLock: ports.withIdentityLock, assertAppAvailable: ports.assertAppAvailable,
     cards: { send: async (owner, card) => {
       const operation = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && op.phase === "awaiting_confirmation");
       const identity = ports.identity();
@@ -299,7 +302,7 @@ export async function createSetupService(ports: SetupServicePorts) {
     if (stopped) return;
     void manager.expireForms().catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
-      if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
+      if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
         void track(registration.expire(op.id)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireRegistration" }));
       }
@@ -317,6 +320,7 @@ export async function createSetupService(ports: SetupServicePorts) {
   return {
     menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(event.eventKey === "list_bots" && management ? management.menu(event) : manager.menu(event)),
     action: (action: CardAction) => stopped ? Promise.resolve({}) : track(management?.owns(action.messageId) ? management.action(action) : manager.action(action)),
+    registrationPending: (id: string) => registration.pending(id),
     ownsManagementCard: (messageId: string) => management?.owns(messageId) === true,
     async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size) await Promise.allSettled([...tasks]); },
   };

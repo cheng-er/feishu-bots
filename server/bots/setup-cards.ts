@@ -34,6 +34,18 @@ export function setupResultCard({ locale, state }: { locale: Locale; state: "cre
   ] } };
 }
 
+export function setupWelcomeCard(locale: Locale) {
+  return { schema: "2.0", body: { elements: [{ tag: "markdown", content: messages(locale).m3Welcome }] } };
+}
+
+export function setupWelcomeFailureCard(locale: Locale, code: string) {
+  const card = setupResultCard({ locale, state: "failed" });
+  const m = messages(locale);
+  const reason = code === "WELCOME_RECEIPT_UNKNOWN" ? m.m3WelcomeUnconfirmed : m.m3WelcomeRejected;
+  card.body.elements[0].content = `${reason} (${code})`;
+  return card;
+}
+
 const OPEN_MODE: Record<string, string> = { codex:"full-access", claude:"bypassPermissions", antigravity:"full-access", opencode:"build" };
 export function setupWizardCard({locale,formId,revision,step,snapshot,draft}:{ locale: Locale; formId:string; revision:number; step:1|2|3; snapshot:import("../../shared/provision.ts").WizardSnapshot; draft:Partial<import("../../shared/provision.ts").WizardSelection> }) {
   const m=messages(locale); const provider=snapshot.providers.find(p=>p.id===draft.provider); const model=provider?.models.find(x=>x.id===draft.model);

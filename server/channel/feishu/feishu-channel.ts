@@ -714,7 +714,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         const handlers: Parameters<DispatcherLike["register"]>[0] = {
           "im.message.receive_v1": async raw => {
             if (!current()) throw new Error("Feishu channel stopped");
-            if (!matchesApp(raw)) return;
+            if (!matchesApp(raw) || !matchesId(raw, expectedManagerAppId)) return;
             const message = normalizeEvent(raw, this.#openId);
             if (message) await onMessage(message);
           },
@@ -893,6 +893,19 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     if (response.code !== 0 || typeof data.message_id !== "string" || !data.message_id ||
         typeof data.chat_id !== "string" || !data.chat_id) throw new Error("Private card delivery unconfirmed");
     return { messageId: data.message_id, chatId: data.chat_id };
+  }
+
+  async sendGuardedPrivateCard(
+    ownerOpenId: string, card: object, uuid: string, beforePost: () => boolean,
+  ): Promise<GuardedWrite<SendResult>> {
+    return this.#guardedWrite("bot.welcome", beforePost, async client => {
+      const result = await client.im.v1.message.create({
+        params: { receive_id_type: "open_id" },
+        data: { receive_id: ownerOpenId, msg_type: "interactive", content: JSON.stringify(card), uuid,
+          [F7_REQUEST_GUARD]: beforePost },
+      });
+      return classify(result, false, this.#deps.now ?? Date.now);
+    }, classifyFailure);
   }
 
   async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,

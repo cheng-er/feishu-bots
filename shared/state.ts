@@ -239,6 +239,7 @@ export const VerifiedFeishuIdentitySchema = z
   .object({
     appId: AppIdSchema,
     openId: id,
+    unionId: id.optional(),
     verifiedAt: f6Time,
   })
   .strict();
