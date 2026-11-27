@@ -45,6 +45,7 @@ type Ports = {
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
   abandon?(input: { operationId: string; managerAppId: string; ownerOpenId: string }): Promise<unknown>;
   confirmationUrl?(operationId: string): string | undefined;
+  onRegistrationSettled?: (operationId: string) => void;
   randomId?: () => string;
   now?: () => number;
   signal?: AbortSignal;
@@ -771,7 +772,9 @@ export async function createSetupService(ports: SetupServicePorts) {
       return result.messageId;
     }, update: (messageId, card) => ports.update(messageId, card) } });
   const manager = createManagerMenu({ ...ports,
-    start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent())),
+    start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent()).finally(() => {
+      if (!stopped) ports.onRegistrationSettled?.(id);
+    })),
     cancel: input => track(registration.cancel(input, { deferPatchMs: 10_000 })),
     abandon: input => track(registration.abandon(input)),
     confirmationUrl: id => registration.confirmationUrl(id),

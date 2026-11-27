@@ -21,7 +21,7 @@ export const BotSetupOperationSchema = z.object({
   expiresAt: time.optional(), appId: AppIdSchema.optional(), creatorOpenId: id.optional(), creatorUnionId: id.optional(),
   confirmationClosedReason: z.enum(["cancelled", "expired"]).optional(), plannedAgentId: id.optional(),
   agentOwnerOpenId: id.optional(), agentIdempotencyKey: id.optional(),
-  welcomeUuid: id.optional(), welcomeMessageId: id.optional(),
+  welcomeUuid: id.optional(), welcomeMessageId: id.optional(), welcomeChatId: id.optional(),
   welcomeStartedAt: time.optional(), welcomeNextAt: time.optional(), welcomeLocale: z.enum(locales).optional(),
   confirmationNextAt: z.number().nonnegative().optional(), welcomeFailureReported: z.boolean().optional(),
   confirmationWithdrawn: z.object({ messageId: id, reason: z.enum(["cancelled", "expired"]) }).strict().optional(),

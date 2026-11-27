@@ -6,6 +6,7 @@ Feishu Bots connects Feishu group chats and direct messages to local Paseo agent
 
 - Pair a group or direct chat with an agent using a one-time code, and manage your pairings in Paseo.
 - Send text from Feishu to the paired agent and receive its reply as cards in the same chat.
+- Bots created through New Bot setup support sending and receiving images and files directly in the creator's direct chat once setup completes (provided the Feishu app has media permissions); chats without media approval post an explicit notice instead of dropping media silently.
 - Test and save your Feishu app credentials, check the connection, and reconnect from plugin settings.
 - Follow the agent’s progress in a status card, from the queue through completion.
 - See the reply as the agent writes it: the status card shows a live text preview when the Feishu app has `cardkit:card:write`.

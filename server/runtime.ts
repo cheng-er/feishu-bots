@@ -1291,12 +1291,12 @@ export function createRuntime(deps: Dependencies) {
     let command: GCardCommandMatch | undefined;
     let statusRequest: GroupStatusRequest | null = null;
     let statusLimited = false;
-    let queuedMedia = false;
+    let queuedMedia = false, mediaDenied = false;
     let stopRequest: StopRequest | null = null;
     let evictedStop: string | undefined;
     let pendingUnion: OwnerUnionRecord | undefined;
     const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
-    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined;
+    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined; mediaDenied = false;
       if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
@@ -1391,9 +1391,7 @@ export function createRuntime(deps: Dependencies) {
         // G1: media stays disabled unless the operator declaration grants the
         // current binding generation.
         if (!binding || !deps.mediaCapabilities?.approve(binding, appId, "receive_media")) {
-          agent = undefined;
-          return;
-        }
+          agent = undefined; mediaDenied = true; return; }
         queuedMedia = true;
       }
       if (draft.jobs.length === 200) {
@@ -1441,6 +1439,8 @@ export function createRuntime(deps: Dependencies) {
         whenLive(token, active => active.notify(message.chatId, texts().mediaQueued, "media:" + m.messageId));
       }
     }
+    if (mediaDenied && token === generation) { logDiagnostic("G_NOT_AUTHORIZED", { operation: "media.receive" });
+      whenLive(token, active => active.mediaDenied(message.chatId, "media-denied:" + m.messageId)); }
     if (statusRequest && token === generation) void groupStatus.run(statusRequest);
     if (statusLimited) logDiagnostic("G_BUSY", { operation: "status.command" });
     if (outcome) announce(outcome, hint, message, token);
@@ -1848,7 +1848,7 @@ export function createRuntime(deps: Dependencies) {
             config: async () => ({ directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
             send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
             update: async (messageId, card) => { const result = await source.patchCard(messageId, card); if (result.kind !== "sent") throw new Error("Card update unconfirmed"); },
-            registerApp,
+            registerApp, onRegistrationSettled: deps.onProvisionRegistrationSettled,
             withIdentityLock: deps.withIdentityLock,
             assertAppAvailable: deps.assertRegistrationApp,
             secrets: appId => {
@@ -2385,12 +2385,19 @@ type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
 type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
 
+function isRoleGroupChat(data: PluginState, chatId: string): boolean {
+  return data.bindings.some(entry => entry.chatId === chatId) ||
+    (data.roleSessions ?? []).some(entry => entry.chatId === chatId) ||
+    data.groupCreations.some(entry => entry.chatId === chatId);
+}
+
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
   mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale,
   initiallyPaused: boolean, cardLimiter: RateLimiter | undefined, canDispatch: () => boolean,
   extensions?: ReturnType<typeof createExtensions>, injectedClock?: Clock, onDispatchCode?: (next: ErrorCode | null) => void,
+  initiallyHeld = false, onOwnerPrivateChat?: (chatId: string) => void,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2399,6 +2406,7 @@ function createRoleQueue(
   const stopWork = new Set<Promise<void>>();
   const unissuedStops = new Set<string>();
   let paused = initiallyPaused;
+  let dispatchHeld = initiallyHeld;
   let releaseWait: (() => void) | undefined;
   let resumeWait = initiallyPaused ? new Promise<void>(resolve => { releaseWait = resolve; }) : undefined;
   let workerAbort: AbortController | undefined;
@@ -2471,10 +2479,19 @@ function createRoleQueue(
   mediaCleanup = mediaFiles.cleanupDetailed(now()).then(result => {
     if (result.remaining) scheduleMediaCleanup();
   }).catch(() => { if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.media.cleanup" }); });
+  let activeChatId: string | undefined;
   const mediaAttempts = new Map<string, number>();
-  const mediaCurrent = (job: Job) => !!job.media && job.media.appId === appId && working(job) &&
-    bindingStillMatches(job.media, store.get().bindings) &&
-    mediaCapabilities.approve(job.media.binding, appId, "receive_media") !== null;
+  const mediaCurrent = (job: Job) => {
+    if (!job.media || job.media.appId !== appId || !working(job)) return false;
+    const data = store.get();
+    const matches = bindingStillMatches(job.media, data.bindings) ||
+      (!isRoleGroupChat(data, job.chatId) &&
+        job.media.binding.chatId === job.chatId &&
+        job.media.binding.agentId === target.agentId &&
+        job.media.binding.ownerOpenId === target.ownerOpenId &&
+        job.media.binding.boundAt === target.boundAt);
+    return matches && mediaCapabilities.approve(job.media.binding, appId, "receive_media") !== null;
+  };
   const limiter = cardLimiter ?? createRateLimiter(clock);
   const progress = new Map<string, AgentProgress>();
   const approvalBelongs = (approval: Approval) => {
@@ -2638,6 +2655,7 @@ function createRoleQueue(
       await update(legacyResult ? { ...job, legacyResult } : { ...job, dispatch: "failed" });
       return 0;
     }
+    activeChatId = job.chatId;
     const time = now();
     let mediaReceiptChecked = false;
     if (job.media && job.dispatch === "sending" && job.sendStartedAt && job.after && job.requestKey) {
@@ -2858,7 +2876,7 @@ function createRoleQueue(
   }
 
   async function run(workSignal: AbortSignal) {
-    while (!workSignal.aborted && !paused) {
+    while (!workSignal.aborted && !paused && !dispatchHeld) {
       let job = nextJob();
       if (!job) return;
       let retry = 0;
@@ -2911,7 +2929,7 @@ function createRoleQueue(
   }
 
   function kick(force = false) {
-    if (signal.aborted || paused) return;
+    if (signal.aborted || paused || dispatchHeld) return;
     if (worker) {
       if (force || !dispatchBackingOffJobId || nextJob()?.id !== dispatchBackingOffJobId) retryWait?.abort();
       return;
@@ -2920,8 +2938,18 @@ function createRoleQueue(
     worker = run(AbortSignal.any([signal, workerAbort.signal])).finally(() => {
       worker = undefined;
       workerAbort = undefined;
-      if (!signal.aborted && !paused && nextJob()) kick(true);
+      if (!signal.aborted && !paused && !dispatchHeld && nextJob()) kick(true);
     });
+  }
+
+  const deniedMediaNotices = new Set<string>();
+  function notifyDeniedMedia(message: NormalizedMessage) {
+    if (deniedMediaNotices.has(message.messageId)) return;
+    deniedMediaNotices.add(message.messageId);
+    if (deniedMediaNotices.size > 500) deniedMediaNotices.delete(deniedMediaNotices.values().next().value!);
+    logDiagnostic("G_NOT_AUTHORIZED", { operation: "role.media.receive" });
+    notices.mediaDenied(message.chatId, "media-denied:" + message.messageId,
+      () => !signal.aborted && authorized(store.get()));
   }
 
   async function admit(mutate: Parameters<StateStore["update"]>[0]) {
@@ -2939,8 +2967,32 @@ function createRoleQueue(
 
   async function receive(message: NormalizedMessage) {
     if (!canDispatch()) return;
+    if (message.media) {
+      if (message.senderType !== "user" || message.senderOpenId !== target.ownerOpenId) return;
+      const current = store.get();
+      if (!authorized(current)) return;
+      if (message.chatType === "p2p") {
+        if (!isRoleGroupChat(current, message.chatId)) onOwnerPrivateChat?.(message.chatId);
+        const dmBinding: Binding = { chatId: message.chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt };
+        if (!mediaCapabilities.approve(dmBinding, appId, "receive_media")) {
+          notifyDeniedMedia(message);
+          return;
+        }
+      } else {
+        const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
+        if (!binding) return;
+        if (!mediaCapabilities.approve(binding, appId, "receive_media")) {
+          notifyDeniedMedia(message);
+          return;
+        }
+      }
+    } else if (message.chatType === "p2p" && message.senderType === "user" &&
+        message.senderOpenId === target.ownerOpenId && authorized(store.get()) &&
+        !isRoleGroupChat(store.get(), message.chatId)) {
+      onOwnerPrivateChat?.(message.chatId);
+    }
     const text = message.media
-      ? message.chatType === "group" && message.senderType === "user" && message.senderOpenId === target.ownerOpenId ? "media" : null
+      ? "media"
       : roleText(message, target.ownerOpenId, source.botOpenId());
     if (text === null || isGroupStatusCommand(text)) return;
     if (isStopCommand(text)) {
@@ -2972,16 +3024,21 @@ function createRoleQueue(
         return;
       }
     }
-    if (message.media) {
-      const current = store.get();
-      const binding = current.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
-      if (!authorized(current) || !binding || !mediaCapabilities.approve(binding, appId, "receive_media")) return;
-    }
+    let deniedInTx = false;
     await admit(draft => {
+      deniedInTx = false;
       if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
-      const binding = draft.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
-      if (message.media && (!binding || !mediaCapabilities.approve(binding, appId, "receive_media"))) return;
+      const binding = message.chatType === "p2p"
+        ? (!isRoleGroupChat(draft, message.chatId) && message.senderType === "user" &&
+            message.senderOpenId === target.ownerOpenId
+            ? { chatId: message.chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt }
+            : undefined)
+        : draft.bindings.find(row => row.chatId === message.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId);
+      if (message.media && (!binding || !mediaCapabilities.approve(binding, appId, "receive_media"))) {
+        if (binding) deniedInTx = true;
+        return;
+      }
       if (message.chatType === "group") {
         const sessions = draft.roleSessions ??= [];
         if (!sessions.some(entry => entry.chatId === message.chatId)) {
@@ -3003,6 +3060,10 @@ function createRoleQueue(
         ...(message.media && binding ? { media: newInboundMedia(message.media, appId, binding) } : {}),
       });
     });
+    if (deniedInTx) {
+      notifyDeniedMedia(message);
+      return;
+    }
     const created = store.get().jobs.find(job => job.id === message.messageId);
     if (created && allowed(created)) {
       kickStatus(created.id);
@@ -3211,7 +3272,12 @@ function createRoleQueue(
   if (!paused) approvalLane.resume();
   for (const entry of pending) recoverRoleStop(entry);
   return { receive, membership, cardAction, kick,
+    currentChatId: () => activeChatId,
     hasStopIntent: (jobId: string) => stopIntents.has(jobId),
+    setDispatchHold(held: boolean) {
+      dispatchHeld = held;
+      if (!held) kick(true);
+    },
     async pause() {
       if (!paused) {
         paused = true;
@@ -3249,6 +3315,7 @@ function createRoleQueue(
   };
 }
 
+const WELCOME_HOLD_TIMEOUT_MS = 15_000;
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent; uploadFile?: Port["uploadFile"] };
 export type RoleRuntimeDependencies = {
   home: string;
@@ -3256,6 +3323,10 @@ export type RoleRuntimeDependencies = {
   feishuForApp?: (appId: string) => Promise<FeishuDeps>;
   connectRole?: (home: string, options: { clientId: string; signal: AbortSignal }) => Promise<RoleHost>;
   onVerification?: (appId: string, message: NormalizedMessage, signal: AbortSignal) => Promise<void>;
+  onRoleReady?: (appId: string) => void;
+  provisionedPrivateMedia?: (appId: string, target: RoleTarget) => {
+    operationId: string; appId: string; agentId: string; ownerOpenId: string; welcomeChatId?: string;
+  } | null;
   importPolicy?: () => "blocked" | "verification-only" | "active";
   importVerificationEvent?: () => string | undefined;
   onImportVerification?: (message: NormalizedMessage, signal: AbortSignal) => void;
@@ -3285,6 +3356,30 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let fenced = false;
   let stateLoaded = false;
   let quiescing = false;
+  let welcomeHeld = false;
+  let welcomeHoldTimer: unknown;
+  let ownerPrivateChatId: string | undefined;
+  const holdClock: TimerClock = deps.clock ?? systemClock;
+  function clearWelcomeHoldTimer() {
+    if (welcomeHoldTimer !== undefined) {
+      holdClock.clearTimeout(welcomeHoldTimer);
+      welcomeHoldTimer = undefined;
+    }
+  }
+  function applyWelcomeHold(held: boolean) {
+    clearWelcomeHoldTimer();
+    welcomeHeld = held;
+    queue?.setDispatchHold(held);
+    if (held) {
+      welcomeHoldTimer = holdClock.setTimeout(() => {
+        welcomeHoldTimer = undefined;
+        if (!welcomeHeld) return;
+        logDiagnostic("INTERNAL", { operation: "bot.welcomeHoldTimeout" });
+        welcomeHeld = false;
+        queue?.setDispatchHold(false);
+      }, WELCOME_HOLD_TIMEOUT_MS);
+    }
+  }
   let managementStop: { controller: AbortController; work: Promise<void> } | undefined;
   const clientId = "feishu-bots:" + appId;
   const verificationWork = new Set<Promise<void>>();
@@ -3310,26 +3405,60 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     isStopping: () => signalStopped() || !canDispatch(), hasChannel: () => !!channel,
   });
 
+  function roleGroupBindings(data: PluginState, target: RoleTarget): Binding[] {
+    return data.bindings.filter(binding => binding.agentId === target.agentId &&
+      binding.ownerOpenId === target.ownerOpenId && data.roleSessions?.find(session => session.chatId === binding.chatId)?.active !== false);
+  }
+
+  function privateMediaGrant(chatId: string, data: PluginState) {
+    if (!verified || !role.target || state === "stopped" || signalStopped() || isRoleGroupChat(data, chatId)) return null;
+    const identity = data.verifiedFeishuIdentity;
+    if (identity?.appId !== appId || identity.openId !== role.target.ownerOpenId ||
+        identity.verifiedAt !== role.target.boundAt) return null;
+    if (roleBindingGeneration(data, role.target.boundAt, chatId) !== role.target.boundAt) return null;
+    const grant = deps.provisionedPrivateMedia?.(appId, role.target) ?? null;
+    if (!grant) return null;
+    const resolvedPrivateChat = ownerPrivateChatId ??
+      (grant.welcomeChatId && !isRoleGroupChat(data, grant.welcomeChatId) ? grant.welcomeChatId : undefined);
+    if (resolvedPrivateChat && resolvedPrivateChat !== chatId) return null;
+    return grant;
+  }
+
   function readRoleF7Session(): F7SessionSnapshot {
-    const session = readRoleMediaSession();
-    if (session.kind !== "ready") return session;
-    if (!channel) return { kind: "unavailable" };
-    return { kind: "ready", appId: session.appId, generation: session.generation,
-      source: channel, bindings: session.bindings };
+    if (signalStopped()) return { kind: "stopped" };
+    if (state === "not_configured") return { kind: "not_configured" };
+    if (state !== "ready" || !channel || !host?.agent || !role.target || !verified || !canDispatch()) return { kind: "unavailable" };
+    const data = storage.state.get();
+    const identity = data.verifiedFeishuIdentity;
+    if (identity?.appId !== appId || identity.openId !== role.target.ownerOpenId) return { kind: "unavailable" };
+    return { kind: "ready", appId, generation: generationNumber, source: channel, bindings: roleGroupBindings(data, role.target) };
   }
 
   function readRoleMediaSession(): MediaSessionSnapshot {
     if (signalStopped()) return { kind: "stopped" };
     if (state === "not_configured") return { kind: "not_configured" };
     if (state !== "ready" || !channel || !host?.agent || !role.target || !verified || !canDispatch()) return { kind: "unavailable" };
-    const identity = storage.state.get().verifiedFeishuIdentity;
+    const data = storage.state.get();
+    const identity = data.verifiedFeishuIdentity;
     if (identity?.appId !== appId || identity.openId !== role.target.ownerOpenId) return { kind: "unavailable" };
     const active = host.agent;
     const target = role.target;
+    const groupBindings = roleGroupBindings(data, target);
+    const activeChat = queue?.currentChatId?.() ?? [...data.jobs].reverse().find(job =>
+      job.appId === appId && job.agentId === target.agentId && job.ownerOpenId === target.ownerOpenId &&
+      !job.stoppedAt && !job.supersededBy)?.chatId;
+    const grant = deps.provisionedPrivateMedia?.(appId, target) ?? null;
+    const candidatePrivateChat = ownerPrivateChatId ??
+      (grant?.welcomeChatId && !isRoleGroupChat(data, grant.welcomeChatId) ? grant.welcomeChatId : undefined);
+    const privateBinding = candidatePrivateChat && privateMediaGrant(candidatePrivateChat, data)
+      ? { chatId: candidatePrivateChat, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt }
+      : null;
+    const bindings = privateBinding && (
+      activeChat === privateBinding.chatId ||
+      (!activeChat && groupBindings.length === 0)
+    ) ? [privateBinding] : groupBindings;
     return {
-      kind: "ready", appId, generation: generationNumber, source: channel,
-      bindings: storage.state.get().bindings.filter(binding => binding.agentId === target.agentId &&
-        binding.ownerOpenId === target.ownerOpenId && storage.state.get().roleSessions?.find(session => session.chatId === binding.chatId)?.active !== false),
+      kind: "ready", appId, generation: generationNumber, source: channel, bindings,
       snapshot: async (agentId, activeSignal) => {
         if (agentId !== target.agentId) return null;
         if (typeof active.agentInfo === "function") return active.agentInfo(agentId, activeSignal);
@@ -3354,8 +3483,18 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       await storage.state.load();
       stateLoaded = true;
       checkCurrent();
-      const cfg = storage.state.get().verifiedFeishuIdentity;
+      const initialState = storage.state.get();
+      const cfg = initialState.verifiedFeishuIdentity;
       verified = cfg?.appId === appId && (!role.target || cfg.openId === role.target.ownerOpenId);
+      ownerPrivateChatId = undefined;
+      for (let i = initialState.jobs.length - 1; i >= 0; i--) {
+        const job = initialState.jobs[i];
+        if (job.appId === appId && job.agentId === role.target?.agentId &&
+            job.ownerOpenId === role.target?.ownerOpenId && !isRoleGroupChat(initialState, job.chatId)) {
+          ownerPrivateChatId = job.chatId;
+          break;
+        }
+      }
       const credentials = await storage.secrets.read();
       checkCurrent();
       if (!credentials) { state = "not_configured"; return; }
@@ -3409,8 +3548,30 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
       if (target && host.agent) {
-        const capabilities = await (deps.mediaCapabilitiesForApp?.(appId) ?? Promise.resolve(createMediaCapabilities(storage.sidecarRoot)));
-        await capabilities.load();
+        const baseCapabilities = await (deps.mediaCapabilitiesForApp?.(appId) ?? Promise.resolve(createMediaCapabilities(storage.sidecarRoot)));
+        await baseCapabilities.load();
+        const capabilities: MediaCapabilitySource = {
+          load: check => baseCapabilities.load(check),
+          snapshot: () => baseCapabilities.snapshot(),
+          approve(binding, checkAppId, capability) {
+            const declared = baseCapabilities.approve(binding, checkAppId, capability);
+            if (declared) return declared;
+            if (checkAppId !== appId || (capability !== "receive_media" && capability !== "send_file")) return null;
+            const data = storage.state.get();
+            if (!role.target || binding.agentId !== role.target.agentId ||
+                binding.ownerOpenId !== role.target.ownerOpenId || binding.boundAt !== role.target.boundAt) return null;
+            if (!privateMediaGrant(binding.chatId, data)) return null;
+            const bindingId = "provision-dm";
+            const declarationBinding = { agentId: binding.agentId, chatId: binding.chatId, boundAt: binding.boundAt, bindingId };
+            return {
+              declaration: { version: 1, appId, bindings: [declarationBinding], roleSlots: [],
+                capabilities: [{ bindingId, capability: "receive_media" }, { bindingId, capability: "send_file" }],
+                routes: [], producers: [] },
+              declarationBinding,
+              binding,
+            };
+          },
+        };
         const pending = await loadPendingStops(storage.sidecarRoot);
         checkCurrent();
         mediaTool = createMediaAgentTool(storage.sidecarRoot, capabilities, readRoleMediaSession, deps.mediaLocale ?? (() => "en"), () => new Date().toISOString(), signal);
@@ -3440,7 +3601,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           next => {
             if (next === "AGENT_UNAVAILABLE") { if (code === null || code === "AGENT_UNAVAILABLE") code = "AGENT_UNAVAILABLE"; }
             else if (code === "AGENT_UNAVAILABLE") code = null;
-          });
+          }, welcomeHeld, chatId => { ownerPrivateChatId = chatId; });
       }
       const markF6Live = () => {
         if (f6Prepared && state === "ready" && channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
@@ -3503,6 +3664,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         if (next === "ready" && canDispatch()) {
           markF6Live();
           queue?.kick(true); roleNotices?.kick();
+          if (verified) deps.onRoleReady?.(appId);
         }
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : (code === "AGENT_UNAVAILABLE" ? code : null);
       }, async action => {
@@ -3534,6 +3696,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   }
 
   async function close() {
+    applyWelcomeHold(false);
     const socketResult = Promise.allSettled([channel?.stop()]);
     const draining = queue?.drain();
     const stoppingTasks = managementStop?.work.then(() => {}, () => {});
@@ -3588,6 +3751,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
 
   function stop() {
     if (stopWait) return stopWait;
+    applyWelcomeHold(false);
     generation?.abort();
     managementStop?.controller.abort();
     // Initiate socket shutdown immediately, without letting a hung close delay
@@ -3751,12 +3915,16 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       if (signalStopped() && state === "stopped" && next.appId === appId) role = next;
       else throw new Error("Role is still running");
     },
-    sendProvisionWelcome(ownerOpenId: string, card: object, uuid: string, current: () => boolean) {
+    setWelcomeHold(held: boolean) {
+      applyWelcomeHold(held);
+    },
+    sendProvisionWelcome(ownerOpenId: string, card: object, uuid: string, current: () => boolean, onChatId?: (chatId: string) => void) {
       const source = channel;
       const token = generation;
       return source?.sendGuardedPrivateCard(ownerOpenId, card, uuid, () =>
         channel === source && generation === token && !signalStopped() && state === "ready" &&
-        !!queue && !quiescing && role.target?.ownerOpenId === ownerOpenId && current());
+        !!queue && !quiescing && role.target?.ownerOpenId === ownerOpenId && current(),
+        chatId => { ownerPrivateChatId = chatId; onChatId?.(chatId); });
     },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),
@@ -3769,6 +3937,7 @@ interface Dependencies {
   managementAvailable?: () => boolean;
   managementService?: () => ManagementService | undefined;
   setupRegisterApp?: RegisterApp;
+  onProvisionRegistrationSettled?: (operationId: string) => void;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
   ownerUnion?: OwnerUnionStore;
   withIdentityLock?<T>(work: () => Promise<T>): Promise<T>;

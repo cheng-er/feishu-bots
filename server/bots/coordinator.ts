@@ -194,9 +194,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           await confirmImportStopped(appId);
           await startReady(role(appId).connection, () => mayStart() && allowsRoleStart(appId));
         },
-        stop: appId => role(appId).connection.stop(),
-        retire: async appId => { await role(appId).connection.dispose(); },
-        forget: async appId => { roles.delete(appId); appStorage.delete(appId.toLowerCase()); },
+        stop: appId => { releaseWelcomeHold(appId); return role(appId).connection.stop(); },
+        retire: async appId => { releaseWelcomeHold(appId); await role(appId).connection.dispose(); },
+        forget: async appId => { releaseWelcomeHold(appId); roles.delete(appId); appStorage.delete(appId.toLowerCase()); },
         withQuiesced: (appId, work) => {
           const entry = roles.get(appId);
           if (!entry && !catalog.get().apps[appId]) return work();
@@ -237,7 +237,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
   };
   const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, ownerUnion, claimApplication,
-    managementService: () => managementService, withIdentityLock,
+    managementService: () => managementService, withIdentityLock, onProvisionRegistrationSettled: () => triggerRefreshProvisioning(),
     assertLegacyApp: async appId => {
       if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
     },
@@ -266,7 +266,47 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           .catch(() => logDiagnostic("INTERNAL", { operation: "bots.importVerification" }));
       },
     } : {};
-    return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
+    return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale(),
+      onRoleReady: id => {
+        if (disposed || !waitingForRoleReady.delete(id)) return;
+        if (!startupResult?.managementAvailable) { releaseWelcomeHold(id); return; }
+        triggerRefreshProvisioning();
+      },
+      provisionedPrivateMedia: (id, target) => {
+        if (disposed || !startupResult?.managementAvailable) return null;
+        const roleEntry = roles.get(id);
+        const entry = catalog.get().apps[id];
+        if (!entry || entry.origin !== "register" || !entry.enabled || !entry.target || roleEntry?.pendingDisables) return null;
+        if (entry.target.agentId !== target.agentId || entry.target.ownerOpenId !== target.ownerOpenId ||
+            entry.target.boundAt !== target.boundAt) return null;
+        const op = Object.values(operations.get().operations).find(row =>
+          row.phase === "complete" &&
+          !row.confirmationClosedReason &&
+          row.appId === id &&
+          row.managerAppId === entry.managedBy.appId &&
+          row.managerOwnerOpenId === entry.managedBy.openId &&
+          row.cwd === entry.target!.cwd &&
+          row.plannedAgentId === target.agentId &&
+          row.creatorOpenId === target.ownerOpenId &&
+          row.agentOwnerOpenId === target.ownerOpenId);
+        return op ? {
+          operationId: op.id, appId: id, agentId: target.agentId, ownerOpenId: target.ownerOpenId,
+          ...(op.welcomeChatId ? { welcomeChatId: op.welcomeChatId } : {}),
+        } : null;
+      },
+    });
+  }
+  const waitingForRoleReady = new Set<string>();
+  const heldWelcomeApps = new Set<string>();
+  function releaseWelcomeHold(appId: string) {
+    waitingForRoleReady.delete(appId);
+    heldWelcomeApps.delete(appId);
+    roles.get(appId)?.connection.setWelcomeHold(false);
+  }
+  function releaseHeldWelcomes(filter?: (appId: string) => boolean) {
+    for (const id of [...heldWelcomeApps]) {
+      if (!filter || filter(id)) releaseWelcomeHold(id);
+    }
   }
   function migrateRootUnion() {
     return withIdentityLock(() => migrateLegacyOwnerUnion(legacyStorage!.state, ownerUnion, () => {
@@ -565,84 +605,105 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       app.connection.setProvisionTarget(app.record);
     }
 
-    // Opening the WS and receiving its ready event are distinct. The existing
-    // refresh loop revisits the operation after the SDK publishes readiness.
-    if (!needsWelcomeFailureCard(op)) await app.connection.start(mayRun);
-    const ready = () => mayRun() && app.connection.status().connection === "ready" &&
-      app.connection.status().mode === "verified";
-    if (op.phase === "connecting" || op.phase === "sending_welcome") {
-      if (!ready()) return;
-      if (op.welcomeMessageId) {
-        await change(row => { row.phase = "updating_confirmation"; }, mayRun);
-      } else {
-        if (op.phase === "connecting" && !op.welcomeUuid) {
-          await change(row => { Object.assign(row, welcomeIntent(now(), legacy.locale())); row.phase = "sending_welcome"; }, ready);
-        }
-        if (!op.welcomeUuid || !welcomeWindowOpen(op, now())) {
-          if (op.errorCode !== "WELCOME_RECEIPT_UNKNOWN") {
-            await change(row => { row.errorCode = "WELCOME_RECEIPT_UNKNOWN"; }, mayRun);
-          }
+    // Opening the WS and receiving its ready event are distinct; hold user DM
+    // dispatch until welcome succeeds or stops holding so welcome lands first.
+    const holdWelcome = (op.phase === "connecting" || op.phase === "sending_welcome") &&
+      !op.welcomeMessageId && !needsWelcomeFailureCard(op);
+    if (holdWelcome) { heldWelcomeApps.add(appId); app.connection.setWelcomeHold(true); }
+    let keepWelcomeHold = false;
+    try {
+      if (!needsWelcomeFailureCard(op)) await app.connection.start(mayRun);
+      const ready = () => mayRun() && app.connection.status().connection === "ready" &&
+        app.connection.status().mode === "verified";
+      if (op.phase === "connecting" || op.phase === "sending_welcome") {
+        if (!ready()) {
+          keepWelcomeHold = holdWelcome && mayRun();
+          if (mayRun()) waitingForRoleReady.add(appId);
           return;
         }
-        if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
-        const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale()), op.welcomeUuid,
-          () => ready() && welcomeWindowOpen(op, now()));
-        if (result?.kind !== "dispatched" || !mayRun()) return;
-        const receipt = result.result;
-        if (receipt.kind === "rejected") {
-          await change(row => {
-            row.phase = "needs_reconciliation";
-            // A refusal on replay cannot settle an earlier unknown delivery.
-            if (row.errorCode !== "WELCOME_RECEIPT_UNKNOWN") row.errorCode = receipt.code;
-            delete row.welcomeNextAt;
-          }, mayRun);
-        } else if (receipt.kind === "sent") {
-          await change(row => {
-            row.welcomeMessageId = receipt.messageId;
-            row.phase = "updating_confirmation";
-            delete row.welcomeNextAt;
-            delete row.errorCode;
-          }, mayRun);
+        waitingForRoleReady.delete(appId);
+        if (op.welcomeMessageId) {
+          await change(row => { row.phase = "updating_confirmation"; }, mayRun);
         } else {
-          await change(row => {
-            if (receipt.kind === "unknown") row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
-            row.welcomeNextAt = new Date(now() + Math.max(5000, receipt.kind === "rate_limited" ? receipt.retryAfterMs ?? 0 : 0)).toISOString();
-          }, mayRun);
-          return;
+          if (op.phase === "connecting" && !op.welcomeUuid) {
+            await change(row => { Object.assign(row, welcomeIntent(now(), legacy.locale())); row.phase = "sending_welcome"; }, ready);
+          }
+          if (!op.welcomeUuid || !welcomeWindowOpen(op, now())) {
+            if (op.errorCode !== "WELCOME_RECEIPT_UNKNOWN") {
+              await change(row => { row.errorCode = "WELCOME_RECEIPT_UNKNOWN"; }, mayRun);
+            }
+            return;
+          }
+          if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
+          let welcomeChatId: string | undefined;
+          const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale()), op.welcomeUuid,
+            () => ready() && welcomeWindowOpen(op, now()), chatId => { welcomeChatId = chatId; });
+          if (result?.kind !== "dispatched" || !mayRun()) return;
+          const receipt = result.result;
+          if (receipt.kind === "rejected") {
+            await change(row => {
+              row.phase = "needs_reconciliation";
+              // A refusal on replay cannot settle an earlier unknown delivery.
+              if (row.errorCode !== "WELCOME_RECEIPT_UNKNOWN") row.errorCode = receipt.code;
+              delete row.welcomeNextAt;
+            }, mayRun);
+          } else if (receipt.kind === "sent") {
+            await change(row => {
+              row.welcomeMessageId = receipt.messageId;
+              if (welcomeChatId) row.welcomeChatId = welcomeChatId;
+              row.phase = "updating_confirmation";
+              delete row.welcomeNextAt;
+              delete row.errorCode;
+            }, mayRun);
+          } else {
+            await change(row => {
+              if (receipt.kind === "unknown") row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
+              row.welcomeNextAt = new Date(now() + Math.max(5000, receipt.kind === "rate_limited" ? receipt.retryAfterMs ?? 0 : 0)).toISOString();
+            }, mayRun);
+            return;
+          }
         }
       }
-    }
 
-    const reportFailure = needsWelcomeFailureCard(op);
-    if ((!reportFailure && (op.phase !== "updating_confirmation" || !op.welcomeMessageId)) ||
-        !op.confirmationMessageId || (op.confirmationNextAt ?? 0) > now() ||
-        !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
-    const locale = legacy.locale();
-    const card = reportFailure ? setupWelcomeFailureCard(locale, op.errorCode!) : setupResultCard({ locale, state: "created" });
-    const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId, card, mayRun);
-    if (result?.kind !== "dispatched" || !mayRun()) return;
-    const receipt = result.result;
-    if (receipt.kind === "rate_limited") {
-      await change(row => {
-        row.confirmationNextAt = now() + Math.max(5000, receipt.retryAfterMs ?? 0);
-      }, mayRun);
-    } else if (receipt.kind === "sent") {
-      await change(row => {
-        delete row.confirmationNextAt;
-        if (reportFailure) row.welcomeFailureReported = true;
-        else { row.phase = "complete"; delete row.errorCode; }
-      }, mayRun);
-    } else if (!reportFailure && op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
-      await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
+      const reportFailure = needsWelcomeFailureCard(op);
+      if ((!reportFailure && (op.phase !== "updating_confirmation" || !op.welcomeMessageId)) ||
+          !op.confirmationMessageId || (op.confirmationNextAt ?? 0) > now() ||
+          !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
+      const locale = legacy.locale();
+      const card = reportFailure ? setupWelcomeFailureCard(locale, op.errorCode!) : setupResultCard({ locale, state: "created" });
+      const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId, card, mayRun);
+      if (result?.kind !== "dispatched" || !mayRun()) return;
+      const receipt = result.result;
+      if (receipt.kind === "rate_limited") {
+        await change(row => {
+          row.confirmationNextAt = now() + Math.max(5000, receipt.retryAfterMs ?? 0);
+        }, mayRun);
+      } else if (receipt.kind === "sent") {
+        await change(row => {
+          delete row.confirmationNextAt;
+          if (reportFailure) row.welcomeFailureReported = true;
+          else { row.phase = "complete"; delete row.errorCode; }
+        }, mayRun);
+      } else if (!reportFailure && op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
+        await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
+      }
+    } finally {
+      if (!keepWelcomeHold) { heldWelcomeApps.delete(appId); app.connection.setWelcomeHold(false); }
     }
+  }
+
+  function triggerRefreshProvisioning() {
+    if (disposed) return;
+    void refreshProvisioning().catch(() => logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" }));
   }
 
   function refreshProvisioning() {
     return provisioning.run(async () => {
       const startup = await prepare();
-      if (disposed || !startup.managementAvailable) return;
+      if (disposed || !startup.managementAvailable) { releaseHeldWelcomes(); return; }
       const manager = managerIdentity();
-      if (!manager) return;
+      if (!manager) { releaseHeldWelcomes(); return; }
+      const activeHeld = new Set<string>();
       for (const op of Object.values(operations.get().operations)) {
         if (!op.appId || !op.managerVerifiedAt || op.managerAppId !== manager.appId ||
             op.managerOwnerOpenId !== manager.openId || op.managerVerifiedAt !== manager.verifiedAt) continue;
@@ -662,6 +723,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (activationPhases.has(op.phase) || needsWelcomeFailureCard(op)) {
           const app = roles.get(appId);
           if (!app || startup.repair[appId] || !op.creatorOpenId || !op.confirmationMessageId || !sameSource()) continue;
+          activeHeld.add(appId);
           await app.actions.run(async () => {
             await app.storage.state.load();
             if (sameSource()) await activateProvision(op, app, sameSource);
@@ -729,6 +791,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         await app.actions.run(async () => {
           if (!authorized()) return;
           if (op.confirmationMessageId) {
+            activeHeld.add(op.appId!);
             if (sameSource() && !legacy.provisionRegistrationPending?.(op.id)) await activateProvision(op, app!, sameSource);
             return;
           }
@@ -740,6 +803,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         });
         if (disposed) return;
       }
+      releaseHeldWelcomes(id => !activeHeld.has(id));
     });
   }
 
@@ -812,6 +876,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           checkActive();
           draft.apps[appId].enabled = enabled;
         }, checkActive);
+        if (!enabled) releaseWelcomeHold(appId);
         if (disposed) return;
         if (enabled && mayStartExistingRole(appId)) await app.connection.start(() => mayStartExistingRole(appId));
         else if (isImport(appId)) await app.connection.stopAndConfirm();
