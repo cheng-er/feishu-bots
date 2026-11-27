@@ -38,3 +38,5 @@
 |---|---|---|---|
 | 飞书网络被阻断，设置页却显示运行中 | SDK 的 start 发起异步握手后返回。网络错和端点返回 1000040343 都由 SDK 重试，首连时没有 ready 回调 | 监听当前 socket 的就绪、断线和失败回调，首连等待 15 秒再显示网络提示 | F2-C-C1-C3-real-sdk-blocked、internal-error 和 terminal 使用真实 WSClient 与本地 HTTP 桩 |
 | App ID 格式错误，点击重新连接也没有报错 | SDK 检查 App ID 时静默返回，没有连接回调 | 启动、测试和保存前检查长连接格式，旧文件仍可显示和移除 | F2-C-C2-invalid-id-start-test-save 检查 FEISHU_AUTH、请求次数和磁盘内容 |
+
+- 停机前已提交的异步 rename 可能在撤销临时文件的 EBUSY 退避期间完成，这是停机前已受理的写入；未完成清理期间继续持有租约，停机后不再发起新的发布。

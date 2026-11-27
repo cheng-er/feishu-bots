@@ -11,7 +11,17 @@ const retiringKey = Symbol.for("feishu-bots.retiring-state-renames");
 const realm = globalThis as typeof globalThis & { [retiringKey]?: Map<string, string> };
 
 async function revokeSource(destination: string, temporary: string) {
-  await rm(temporary, { force: true });
+  const delays = [50, 100, 200];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rm(temporary, { force: true });
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (attempt >= delays.length || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      await delay(delays[attempt]);
+    }
+  }
   forgetSource(destination, temporary);
 }
 
