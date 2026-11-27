@@ -914,11 +914,16 @@ test("M6b-2-R2-02 pin-needs-configuration corrupt backup EACCES keeps original b
     advancePin(65_000);
     assert.equal(await runtime.gCards.deliver(fixMod.planEvent(1)), "accepted");
     await feishu.invokeMessage(ffMod.messageEvent("pin-bkp-ok-2", "plan", fixMod.binding.chatId, fixMod.ownerOpenId, clock.now()));
+    // Wait for both the backup and the published sidecar: the rename lands before the atomic write.
     await until(async () => {
       advancePin(1000);
       const files = await readdir(root);
-      return files.some(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-"));
-    }, "backup created on retry");
+      if (!files.some(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-"))) return false;
+      try {
+        const published = JSON.parse(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"));
+        return Array.isArray(published.entries) && published.entries.some((e: any) => e.templateId === "coding.plan");
+      } catch { return false; }
+    }, "backup created and sidecar published on retry");
     const backups = (await readdir(root)).filter(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-"));
     assert.equal(backups.length, 1);
     assert.equal(await readFile(join(root, backups[0]), "utf8"), "{broken");
