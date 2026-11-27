@@ -225,7 +225,7 @@ test("P018F-S3-consecutive-failures-exhaust-failDispatch-and-unblock-next-job", 
       await f.emit(msgEvent("m2", "chat"));
 
       for (const [i, waitMs] of BACKOFF_SEQUENCE.entries()) {
-        await f.until(() => tailCalls === i + 1 && f.clock.pending > 0, `wait step ${i}`);
+        await f.until(() => tailCalls === i + 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + waitMs), `wait step ${i}`);
         // Reverse assertion: before reaching the cap, m1 has not failed and m2 has not dispatched.
         assert.equal(f.replies().length, 0, "must not fail before reaching DISPATCH_MAX_ATTEMPTS");
         assert.equal(f.paseo.calls.length, 0);
@@ -508,7 +508,7 @@ test("P018F-S8-stop-and-interrupt-never-emit-spurious-failure-reply", async t =>
     f.paseo.finish = "timeout";
 
     await f.emit(msgEvent("m1"));
-    await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0, "m1 waiting");
+    await f.until(() => f.paseo.waits === 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 2000), "m1 waiting");
 
     let m2TailFails = 0;
     const origTail = f.paseo.tail;
@@ -525,11 +525,14 @@ test("P018F-S8-stop-and-interrupt-never-emit-spurious-failure-reply", async t =>
       f.clock.advance(waitMs);
     }
 
-    await f.until(async () => {
-      const saved = await f.state();
-      return saved.jobs.find(j => j.id === "m2")?.dispatch === "failed";
-    }, "m2 marked dispatch failed");
+    // Avoid polling readFile("state.json") concurrently with atomicWrite rename on Windows;
+    // m1's second finalReply poll timer only schedules once m2's failDispatch update has settled.
+    await f.until(
+      () => m2TailFails === BACKOFF_SEQUENCE.length + 1 && f.paseo.waits === 2 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 4000),
+      "m2 marked dispatch failed",
+    );
     const mid = await f.state();
+    assert.equal(mid.jobs.find(j => j.id === "m2")?.dispatch, "failed", "m2 marked dispatch failed");
     assert.equal(mid.jobs.find(j => j.id === "m1")?.supersededBy, undefined);
 
     // m1 was NOT superseded and completes normally; m2 then delivers its failure reply!
@@ -708,16 +711,16 @@ test("P018F-role-queue-dispatches-with-backoff-and-recovers-or-fails-cleanly", a
     });
 
   assert.deepEqual(await lark.emit(ev("r1")), { acked: true });
-  await until(() => tailCalls === 1 && clock.pending > 0, "role tail 1");
+  await until(() => tailCalls === 1 && clock.hasTimerAt(Date.parse(clock.now()) + 1000), "role tail 1");
   // Admitting r2 must NOT abort r1's dispatch backoff wait; r1 runs full BACKOFF_SEQUENCE.
   assert.deepEqual(await lark.emit(ev("r2")), { acked: true });
   for (const [i, waitMs] of BACKOFF_SEQUENCE.entries()) {
-    await until(() => tailCalls === i + 1 && clock.pending > 0, `role tail ${i + 1}`);
+    await until(() => tailCalls === i + 1 && clock.hasTimerAt(Date.parse(clock.now()) + waitMs), `role tail ${i + 1}`);
     clock.advance(waitMs);
   }
-  await until(() => sendingSnapCalls === 1 && clock.pending > 0, "r2 send error 1");
+  await until(() => sendingSnapCalls === 1 && clock.hasTimerAt(Date.parse(clock.now()) + 1000), "r2 send error 1");
   clock.advance(1000);
-  await until(() => sendingSnapCalls === 2 && clock.pending > 0, "r2 send error 2");
+  await until(() => sendingSnapCalls === 2 && clock.hasTimerAt(Date.parse(clock.now()) + 3000), "r2 send error 2");
   clock.advance(3000);
   await until(() => lark.sent.length === 2, "both r1 failure and r2 reply sent");
 
@@ -906,7 +909,7 @@ test("P018F-RV1-Major2-role-queue-repro-b2-c2-status-and-clock", async t => {
 
     for (const [i, waitMs] of BACKOFF_SEQUENCE.entries()) {
       const end = performance.now() + 3000;
-      while ((tailCalls < i + 1 || clock.pending === 0) && performance.now() < end) { clock.advance(0); await tick(); }
+      while ((tailCalls < i + 1 || !clock.hasTimerAt(Date.parse(clock.now()) + waitMs)) && performance.now() < end) { clock.advance(0); await tick(); }
       clock.advance(waitMs);
     }
     const end = performance.now() + 4000;
@@ -1063,7 +1066,7 @@ test("P018F-RV1-Major3-M4-same-job-recovery-resets-count-and-clears-reserve-leak
     const warnings = st.mock.method(console, "warn", () => {});
     f.paseo.finish = "timeout";
     await f.emit(msgEvent("d1"));
-    await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0);
+    await f.until(() => f.paseo.waits === 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 2000));
 
     let snapCalls = 0;
     const origSnap = f.paseo.snapshot;
@@ -1078,23 +1081,23 @@ test("P018F-RV1-Major3-M4-same-job-recovery-resets-count-and-clears-reserve-leak
     });
 
     await f.emit(msgEvent("d2"));
-    await f.until(() => snapCalls === 1 && f.clock.pending > 0);
+    await f.until(() => snapCalls === 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 4000));
     // d1's finalReply poll is 4000ms (>= 1000ms reserve backoff), so advancing 4000ms hits snapCalls=2.
     f.clock.advance(4000);
-    await f.until(() => snapCalls === 2 && f.clock.pending > 0);
+    await f.until(() => snapCalls === 2 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
     // Next d1 finalReply poll is 5000ms (>= 3000ms reserve backoff), hits snapCalls=3.
     f.clock.advance(5000);
-    await f.until(() => snapCalls === 3 && f.clock.pending > 0);
+    await f.until(() => snapCalls === 3 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
     // Next d1 finalReply poll is 5000ms (>= 5000ms reserve backoff), hits snapCalls=4 (10000ms backoff!).
     f.clock.advance(5000);
-    await f.until(() => snapCalls === 4 && f.clock.pending > 0);
+    await f.until(() => snapCalls === 4 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
     // Minor-1: at +5000ms, d1 finalReply polls again, but reserveInterrupt MUST skip because 10000ms backoff hasn't elapsed!
     f.clock.advance(5000);
-    await f.until(() => f.paseo.waits >= 5 && f.clock.pending > 0);
+    await f.until(() => f.paseo.waits >= 5 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
     assert.equal(snapCalls, 4, "Minor-1: reserveInterrupt must honor 10000ms backoff across finalReply polls");
     f.clock.advance(5000);
-    // At +10000ms, snapCalls=5 succeeds (busy: false -> clears count), then d2 runs pending step -> snapCalls=6!
-    await f.until(() => snapCalls >= 6 && f.clock.pending > 0);
+    // At +10000ms, snapCalls=5 succeeds (busy: true -> clears count), then d2 runs pending step -> snapCalls=6!
+    await f.until(() => snapCalls >= 6 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 1000));
     const diag = dispatchWarnings(warnings);
     assert.deepEqual(diag.map(d => d.attempt), [1, 2, 3, 4, 1]);
 
