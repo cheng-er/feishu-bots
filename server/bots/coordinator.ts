@@ -49,6 +49,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   let provisioningTimer: ReturnType<typeof setInterval> | undefined;
   let releaseRoot: Release | undefined;
   let legacyStorage: Storage | undefined;
+  let ownershipView: AgentOwnership | undefined;
   let startupResult: Awaited<ReturnType<typeof loadStartup>> | undefined;
   let managementService: ManagementService | undefined;
   let preparation: Promise<Awaited<ReturnType<typeof loadStartup>>> | undefined;
@@ -164,13 +165,14 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         catch { logDiagnostic("INTERNAL", { operation: "bots.managementClose" }); }
       }
     }
+    if (result.managementAvailable && operationsLoaded && !disposed) ownershipView = ownership;
     return result;
   }
 
   const prepare = () => preparation ??= initialize();
   const roleOwned = (agentId: string) => {
-    if (!startupResult?.managementAvailable || disposed) return true;
-    return Object.values(catalog.get().apps).some(role => role.target?.agentId === agentId);
+    if (!startupResult?.managementAvailable || !ownershipView || disposed) return true;
+    return ownershipView.isRoleOwned(agentId);
   };
   const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication,
     managementService: () => managementService });

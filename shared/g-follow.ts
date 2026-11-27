@@ -63,7 +63,7 @@ export type FollowRejectReason =
   | "not_loaded" | "stopped" | "session" | "app" | "version" | "producer" | "type" | "payload"
   | "expired" | "unknown_slot" | "follow_disabled" | "rollback" | "conflict" | "previous"
   | "same_agent" | "duplicate_event_conflict" | "binding" | "occupied" | "duplicate_target"
-  | "target" | "unavailable" | "state";
+  | "target" | "ROLE_OWNED" | "unavailable" | "state";
 
 export type FollowPlanBinding = {
   chatId: string;

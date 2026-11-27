@@ -109,7 +109,7 @@ export function createTransferController(deps: TransferControllerDeps) {
           : outcome({ status: "confirmed" }, label);
       case "rejected":
         return outcome({ status: "rejected", code: state.code, retryAfterMs: state.retryAfterMs }, null,
-          refusal !== undefined ? deps.texts().transferFailed : undefined);
+          refusal !== undefined && refusal !== "ROLE_OWNED" ? deps.texts().transferFailed : undefined);
       case "uncertain": return outcome(UNCERTAIN, null);
       case "queued": return outcome({ status: "queued" }, null);
       // The caller settles an abandoned intent before returning.

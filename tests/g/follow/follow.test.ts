@@ -430,9 +430,11 @@ test("G5-08 pure decision does not mutate the input state", () => {
 
 
 test("M5c follow rejects an already role-owned target without state changes", async () => {
-  const h = harness(baseState(), { roleOwned: id => id === "agent-b" });
+  let inspections = 0;
+  const h = harness(baseState(), { roleOwned: id => id === "agent-b", inspect: async () => { inspections++; return { archived: false }; } });
   const before = h.store.raw();
-  assert.equal((await h.controller.apply(event())).status, "rejected");
+  assert.deepEqual(await h.controller.apply(event()), { status: "rejected", code: "G_NOT_AUTHORIZED", reason: "ROLE_OWNED" });
+  assert.equal(inspections, 0);
   assert.deepEqual(h.store.raw(), before);
   assert.equal(h.notes.length, 0);
 });
@@ -444,7 +446,7 @@ test("M5c follow rejects when target becomes role-owned during inspection", asyn
     inspect: async () => { occupied = true; return { archived: false }; },
   });
   const before = h.store.raw();
-  assert.equal((await h.controller.apply(event())).status, "rejected");
+  assert.deepEqual(await h.controller.apply(event()), { status: "rejected", code: "G_NOT_AUTHORIZED", reason: "ROLE_OWNED" });
   assert.deepEqual(h.store.raw(), before);
   assert.equal(h.notes.length, 0);
 });
@@ -457,7 +459,7 @@ test("M5c follow rejects ownership acquired at publication", async () => {
     beforePublish: () => { occupied = true; },
   });
   const before = h.store.raw();
-  assert.equal((await h.controller.apply(event())).status, "rejected");
+  assert.deepEqual(await h.controller.apply(event()), { status: "rejected", code: "G_NOT_AUTHORIZED", reason: "ROLE_OWNED" });
   assert.deepEqual(h.store.raw(), before);
   assert.equal(h.notes.length, 0);
 });

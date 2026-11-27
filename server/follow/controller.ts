@@ -162,7 +162,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     }
     if (first.kind !== "apply") return settle(first);
 
-    if (deps.roleOwned?.(first.plan.newAgentId)) return rejected("G_NOT_AUTHORIZED", "target");
+    if (deps.roleOwned?.(first.plan.newAgentId)) return rejected("G_NOT_AUTHORIZED", "ROLE_OWNED");
 
     try {
       const target = await deps.inspect(first.plan.newAgentId);
@@ -175,7 +175,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
       return rejected("PASEO_UNAVAILABLE", "unavailable");
     }
 
-    if (deps.roleOwned?.(first.plan.newAgentId)) return rejected("G_NOT_AUTHORIZED", "target");
+    if (deps.roleOwned?.(first.plan.newAgentId)) return rejected("G_NOT_AUTHORIZED", "ROLE_OWNED");
     const afterInspect = sessionFailure(session);
     if (afterInspect) return rejected(afterInspect, "session");
     if (store() !== activeStore) return rejected("STOPPED", "session");
@@ -183,6 +183,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
     let applied: FollowPlan | null = null;
     let concurrent: FollowDecision | null = null;
     let aborted: ErrorCode | null = null;
+    let roleBlocked = false;
     try {
       await activeStore.update(draft => {
         const failure = sessionFailure(session);
@@ -198,7 +199,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
           concurrent = fresh;
           throw ABORT;
         }
-        if (deps.roleOwned?.(fresh.plan.newAgentId)) { aborted = "G_NOT_AUTHORIZED"; throw ABORT; }
+        if (deps.roleOwned?.(fresh.plan.newAgentId)) { roleBlocked = true; aborted = "G_NOT_AUTHORIZED"; throw ABORT; }
         applyFollowPlan(draft, fresh.plan, deps.clock.now());
         for (const moved of fresh.plan.bindings) {
           const binding = bindingFor(draft, moved.chatId);
@@ -210,13 +211,14 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
       }, () => {
         const failure = sessionFailure(session);
         if (failure || deps.roleOwned?.(first.plan.newAgentId)) {
+          roleBlocked = !failure;
           aborted = failure ?? "G_NOT_AUTHORIZED";
           throw ABORT;
         }
       });
     } catch (error) {
       if (error === ABORT) {
-        if (aborted) return rejected(aborted, "session");
+        if (aborted) return rejected(aborted, roleBlocked ? "ROLE_OWNED" : "session");
         if (concurrent) return settle(concurrent);
       }
       logDiagnostic("INTERNAL", { operation: "follow.state" });
@@ -452,7 +454,7 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
           return "settled";
         }
         const outcome = await apply(event);
-        if (outcome.status === "rejected" && (outcome.reason === "target" || outcome.reason === "unavailable") &&
+        if (outcome.status === "rejected" && (outcome.reason === "target" || outcome.reason === "ROLE_OWNED" || outcome.reason === "unavailable") &&
             event.binding !== null && event.binding !== undefined && deps.notifyBlocked &&
             isCurrentBinding(event.binding) && !sessionFailure(event.session ?? null)) {
           const key = "follow-blocked:" + event.appId + ":" + event.producerId + ":" + event.eventId;

@@ -391,9 +391,12 @@ test("G3-08d simultaneous target and receipt failures report the target error on
 
 test("M5c transfer rejects an already role-owned target with no effect", async () => {
   const h = harness({ roleOwned: id => id === ASSISTANT.agentId });
+  let snapshots = 0; h.port.snapshotEntered = () => { snapshots++; };
   const before = h.store.get();
   const out = await h.run();
-  assert.equal(out.result.status, "rejected");
+  assert.deepEqual(out.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
+  assert.equal(snapshots, 0);
+  assert.equal(h.store.updateCount, 0);
   assert.equal(h.port.sends.length, 0);
   assert.equal(h.cards.sent.length, 0);
   assert.deepEqual(h.store.get(), before);
@@ -405,7 +408,8 @@ test("M5c transfer rejects when target becomes role-owned during inspection", as
   h.port.snapshotEntered = () => { occupied = true; };
   const before = h.store.get();
   const out = await h.run();
-  assert.equal(out.result.status, "rejected");
+  assert.deepEqual(out.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
+  assert.equal(h.store.updateCount, 0);
   assert.equal(h.port.sends.length, 0);
   assert.equal(h.cards.sent.length, 0);
   assert.deepEqual(h.store.get(), before);
@@ -418,7 +422,7 @@ test("M5c transfer rejects ownership acquired at publication", async () => {
   h.store.beforePublish = () => { occupied = true; };
   const before = h.store.get();
   const out = await h.run();
-  assert.equal(out.result.status, "rejected");
+  assert.deepEqual(out.result, { status: "rejected", code: "G_NOT_AUTHORIZED", retryAfterMs: null });
   assert.equal(h.port.sends.length, 0);
   assert.deepEqual(h.store.get(), before);
 });
@@ -450,6 +454,7 @@ test("M5c role ownership after intent settles once and replays after restart", a
   const restarted = harness({ store, roleOwned: () => false });
   const replay = await restarted.run();
   assert.deepEqual(replay.result, result.result);
+  assert.equal(replay.text, result.text);
   assert.equal(restarted.port.sends.length, 0);
   assert.equal(restarted.cards.sent.length, 0);
   assert.deepEqual(store.get().gTransferRequests, expected);
