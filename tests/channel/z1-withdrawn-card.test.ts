@@ -9,6 +9,7 @@ import { createSetupService } from "../../server/bots/manager-menu.ts";
 import { acceptProvision } from "../../server/bots/provision.ts";
 import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { ProvisionRegistration } from "../../server/channel/feishu/register-app.ts";
+import { systemClock } from "../../server/paseo/deadline.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
@@ -553,15 +554,97 @@ test("Z1-返工1-Timing4 late registration success after fast inline cancel pres
 
 test("Z1-返工1-Timing5 slow cancel + late success + concurrent in-flight sweep deduplicates to 1 PATCH total", async t => {
   const f = await createTimingFixture(t, { active: true });
-  f.holdNextStoreUpdate(2100);
-  const response: any = await f.invokeCancel("out-2");
+
+  // Drive both the 2500ms cardActionHandler callback budget and the 2100ms (>2000ms) slow store write
+  // on a shared virtual clock so host I/O jitter cannot race the 400ms wall-clock margin.
+  let vNow = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  let budgetTimerId: number | null = null;
+  let budgetMsSeen = 0;
+  let budgetCleared = false;
+  const vSetTimeout = (fn: () => void, ms: number) => {
+    const id = nextTimerId++;
+    timers.set(id, { at: vNow + ms, fn });
+    if (ms === 2500) {
+      budgetTimerId = id;
+      budgetMsSeen = ms;
+    }
+    return id;
+  };
+  const vClearTimeout = (handle: unknown) => {
+    if (handle === budgetTimerId) budgetCleared = true;
+    timers.delete(handle as number);
+  };
+  const advanceVirtual = (ms: number) => {
+    vNow += ms;
+    for (;;) {
+      let due: [number, { at: number; fn: () => void }] | undefined;
+      for (const entry of timers.entries()) {
+        if (entry[1].at <= vNow && (!due || entry[1].at < due[1].at)) due = entry;
+      }
+      if (!due) break;
+      timers.delete(due[0]);
+      due[1].fn();
+    }
+  };
+
+  const origSetTimeout = systemClock.setTimeout;
+  const origClearTimeout = systemClock.clearTimeout;
+  const restoreClock = () => {
+    systemClock.setTimeout = origSetTimeout;
+    systemClock.clearTimeout = origClearTimeout;
+  };
+  t.after(restoreClock);
+
+  const origUpdate = f.store.update.bind(f.store);
+  const holdEntered = Promise.withResolvers<void>();
+  let holdReleased = false;
+  let heldOnce = false;
+  f.store.update = async (...args) => {
+    if (!heldOnce) {
+      heldOnce = true;
+      await new Promise<void>(resolve => {
+        vSetTimeout(() => {
+          holdReleased = true;
+          resolve();
+        }, 2100);
+        holdEntered.resolve();
+      });
+    }
+    return origUpdate(...args);
+  };
+
+  let response: any;
+  systemClock.setTimeout = vSetTimeout;
+  systemClock.clearTimeout = vClearTimeout;
+  try {
+    const responsePromise = f.invokeCancel("out-2");
+    await holdEntered.promise;
+    assert.equal(budgetMsSeen, 2500, "cardActionHandler must schedule the 2500ms callback budget");
+
+    // Past the old 2000ms threshold: 2100ms slow write is still pending and 2500ms budget has not expired.
+    advanceVirtual(2000);
+    assert.equal(holdReleased, false, "2100ms slow write must still be pending past 2000ms");
+    assert.equal(budgetCleared, false);
+
+    // At 2100ms (< 2500ms budget): release slow write while virtual time remains inside budget during real fsync.
+    advanceVirtual(100);
+    assert.equal(holdReleased, true);
+    response = await responsePromise;
+    assert.equal(budgetCleared, true, "callback must finish inside the 2500ms budget");
+  } finally {
+    restoreClock();
+    f.store.update = origUpdate;
+  }
+
   assert.equal(response?.card?.type, "raw");
   const closedAt = f.getNow();
   assert.equal(f.fake.patched.length, 0, "no PATCH before callback finishes");
 
   f.advance(40);
   f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
-  for (let i = 0; i < 50 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  for (let i = 0; i < 200 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
   assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
   assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
   await delay(40);
@@ -582,7 +665,7 @@ test("Z1-返工1-Timing5 slow cancel + late success + concurrent in-flight sweep
   await delay(40);
   assert.equal(calls, 1, "must not launch a second PATCH while first PATCH is in-flight");
   release.resolve();
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  for (let i = 0; i < 200 && f.fake.patched.length < 1; i++) await delay(10);
   await delay(40);
   assert.equal(calls, 1);
   assert.equal(f.fake.patched.length, 1);
@@ -931,7 +1014,7 @@ test("Z1-返工3-S6 confirmationWithdrawn persist failures log diagnostics and r
   assert.equal(f.fake.patched.length, 1, "restarted service must not re-PATCH once confirmationWithdrawn is persisted");
 });
 
-test("Z1-返工3-S7 process crash between successful PATCH and persistence allows at most 1 identical re-PATCH after restart", async t => {
+test("Z1-返工3-S7 process crash between successful PATCH and persistence allows at most 1 re-PATCH after restart (identical when locale unchanged)", async t => {
   const f = await createTimingFixture(t, { active: false });
   const response: any = await f.invokeCancel("confirm");
   assert.equal(response?.card?.type, "raw");
@@ -954,6 +1037,7 @@ test("Z1-返工3-S7 process crash between successful PATCH and persistence allow
   assert.equal(f.store.get().operations.op1.confirmationWithdrawn, undefined);
 
   // Simulate process crash & restart with healthy disk before persistence ever succeeded.
+  // Per ruling, re-PATCH renders using the current locale; with locale unchanged, card body matches the first PATCH.
   f.store.update = realUpdate;
   await f.restartSetup();
   for (let i = 0; i < 60 && !f.store.get().operations.op1.confirmationWithdrawn; i++) await delay(10);
@@ -961,11 +1045,42 @@ test("Z1-返工3-S7 process crash between successful PATCH and persistence allow
 
   assert.equal(f.fake.patched.length, 2, "crash before persistence allows at most 1 re-PATCH after restart");
   assert.equal(f.fake.patched[1].messageId, f.fake.patched[0].messageId);
-  assert.deepEqual(f.fake.patched[1].card, f.fake.patched[0].card, "re-PATCH card body must be identical to the first PATCH");
+  assert.deepEqual(f.fake.patched[1].card, f.fake.patched[0].card, "with unchanged locale, re-PATCH card body must match the first PATCH");
   assert.deepEqual(f.store.get().operations.op1.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
 
   // Once persisted after restart, another restart emits 0 more PATCHes.
   await f.restartSetup();
   await delay(60);
   assert.equal(f.fake.patched.length, 2);
+});
+
+test("Z1-续接1-S4b expired REGISTRATION_UNKNOWN with existing appId triggers 0 recover() calls across periodic sweeps", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const originalRecover = ProvisionRegistration.prototype.recover;
+  let recoverCalls = 0;
+  ProvisionRegistration.prototype.recover = function (id, ...rest) {
+    if (id === "op1") recoverCalls++;
+    return originalRecover.call(this, id, ...rest);
+  };
+  const restoreRecover = () => { ProvisionRegistration.prototype.recover = originalRecover; };
+  t.after(restoreRecover);
+
+  try {
+    await f.store.update(d => {
+      const op = d.operations.op1;
+      op.appId = "cli_0000000000000044";
+      op.phase = "needs_reconciliation";
+      op.errorCode = "REGISTRATION_UNKNOWN";
+      op.confirmationClosedReason = "cancelled";
+      op.confirmationWithdrawn = { messageId: "confirm", reason: "cancelled" };
+      op.expiresAt = new Date(f.getNow() - 5_000).toISOString();
+    });
+
+    await delay(100);
+    assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
+    assert.equal(f.fake.patched.length, 0);
+    assert.equal(recoverCalls, 0, "periodic sweep must not invoke recover() for an operation that already has appId");
+  } finally {
+    restoreRecover();
+  }
 });
