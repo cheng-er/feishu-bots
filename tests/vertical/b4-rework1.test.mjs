@@ -9,9 +9,9 @@ import { createManagerMenu } from "../../server/bots/manager-menu.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
-import { setTimeout as delay } from "node:timers/promises";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
+import { waitUntil } from "../helpers/wait.ts";
 
 const appId = "cli_0000000000000001";
 const catalog = [{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Auto"}],models:[{id:"model",label:"Model",thinkingOptions:[]}]}];
@@ -60,10 +60,10 @@ test("B4-RV-01 legacy login survives a setup recovery write failure", async t =>
   assert.equal(coordinator.legacy.status().state, "running");
   await fake.invoke(wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner" } },
     message: { message_id: "legacy-msg", chat_id: "group", chat_type: "group", create_time: "1767225600000", message_type: "text", content: '{"text":"hello"}' } }));
-  for (let i = 0; i < 200 && !host.calls.length; i++) await delay(10);
+  await waitUntil(() => host.calls.length > 0, "B4-RV-01 legacy message dispatched to host");
   assert.equal(host.calls.length, 1);
   const hasReply = () => fake.sent.some(item => item.chatId === "group" && JSON.stringify(item.card).includes("reply"));
-  for (let i = 0; i < 200 && !hasReply(); i++) await delay(10);
+  await waitUntil(hasReply, "B4-RV-01 legacy reply sent after recovery failure");
   assert.ok(hasReply(), "legacy reply is sent after recovery failure");
   await coordinator.dispose();
   const reopened = new BotOperationsStore({ root });
@@ -132,7 +132,7 @@ test("B4-RV-03 setup callback acknowledges durable acceptance before SDK work be
   const response = await invoke(2,{modeId:"auto"});
   assert.equal(response.toast?.type, "info");
   assert.equal(calls, 0, "SDK work must begin after the callback resolves");
-  for (let i = 0; i < 100 && !calls; i++) await delay(10);
+  await waitUntil(() => calls > 0, "B4-RV-03 SDK work starts after callback resolves");
   assert.equal(calls, 1);
 });
 

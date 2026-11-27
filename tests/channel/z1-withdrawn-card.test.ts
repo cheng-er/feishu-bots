@@ -14,6 +14,7 @@ import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
 import { FakeLark, wireCardAction } from "../fakes/fake-lark.ts";
+import { waitUntil } from "../helpers/wait.ts";
 
 const cardsApi = setupCards as Record<string, any>;
 const credentials = { appId: "cli_0000000000000001", appSecret: "test" };
@@ -210,7 +211,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     const s3 = await fake.invoke({ ...step(2, {}), event: { ...step(2, {}).event, action: { ...step(2, {}).event.action, form_value: { modeId: "auto" } } } }) as any;
     assert.equal(s3.toast.type, "info");
     await linked;
-    for (let i = 0; i < 50 && store.get().operations.op1?.confirmationMessageId !== "out-2"; i++) await delay(10);
+    await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-2", "Z1-05 confirmationMessageId persisted as out-2");
     assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
     assert.equal(fake.patched.length, 0);
 
@@ -220,6 +221,7 @@ for (const locale of ["zh-CN", "en"] as const) {
         { openId: "owner", chatId: "chat-1", messageId: "out-2", eventId: "evt-cancel" },
       ),
     );
+    await waitUntil(() => store.get().operations.op1.phase === "cancelled", "Z1-05 cancelled phase persisted");
     await delay(60); // Let sweep tick several times to prove no redundant patch fires.
 
     assert.equal(callbackResult?.toast?.type, "info");
@@ -297,7 +299,7 @@ for (const locale of ["zh-CN", "en"] as const) {
       await rm(root, { recursive: true, force: true });
     });
 
-    for (let i = 0; i < 50 && patched.length < 2; i++) await delay(10);
+    await waitUntil(() => patched.length >= 2, "Z1-06 restart sweep withdraws both closed operations");
     assert.equal(patched.length, 2);
 
     const byId = new Map(patched.map(item => [item.messageId, item.card]));
@@ -418,7 +420,7 @@ async function createTimingFixture(
       await fake.invoke(raw);
     }
     await linkReady.promise;
-    for (let i = 0; i < 50 && store.get().operations.op1?.confirmationMessageId !== "out-2"; i++) await delay(5);
+    await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-2", "fixture confirmationMessageId persisted as out-2");
     assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
   }
 
@@ -475,7 +477,7 @@ test("Z1-返工1-Timing1 slow cancel inside 2500ms sends 0 PATCH before 10s and 
   assert.equal(f.fake.patched.length, 0, "must not PATCH before 10s window expires");
 
   f.setNow(closedAt + 10_000);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "Timing1 confirmation PATCH after 10s gate");
   assert.equal(f.fake.patched.length, 1);
   assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
   assert.equal(hasInteractiveAction(f.fake.patched[0].card), false);
@@ -499,7 +501,7 @@ test("Z1-返工1-Timing2 timeout >2500ms returns empty response, sends 0 PATCH b
   assert.equal(f.fake.patched.length, 0);
 
   f.setNow(closedAt + 10_000);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "Timing2 confirmation PATCH after 10s gate");
   assert.equal(f.fake.patched.length, 1);
   assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
   await delay(40);
@@ -522,7 +524,7 @@ test("Z1-返工1-Timing3 missed inline card recovers via single PATCH >=10s and 
   assert.equal(f.fake.patched.length, 0, "restarted sweep must honor persisted closedAt + 10s");
 
   f.setNow(closedAt + 10_000);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "Timing3 confirmation PATCH after 10s gate across restart");
   assert.equal(f.fake.patched.length, 1);
   assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
   await delay(40);
@@ -538,14 +540,17 @@ test("Z1-返工1-Timing4 late registration success after fast inline cancel pres
 
   f.advance(10);
   f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
-  for (let i = 0; i < 50 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  await waitUntil(
+    () => f.store.get().operations.op1.phase === "needs_reconciliation" && Boolean(f.store.get().operations.op1.appId) && f.getSavedSecret() !== null,
+    "Timing4 late registration credentials and needs_reconciliation persisted",
+  );
   assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
   assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
   await delay(40);
   assert.equal(f.fake.patched.length, 0, "late registration must obey shared earliest PATCH time (closedAt + 10s)");
 
   f.setNow(closedAt + 10_000);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "Timing4 confirmation PATCH after 10s gate");
   assert.equal(f.fake.patched.length, 1);
   assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
   await delay(40);
@@ -644,7 +649,10 @@ test("Z1-返工1-Timing5 slow cancel + late success + concurrent in-flight sweep
 
   f.advance(40);
   f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
-  for (let i = 0; i < 200 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  await waitUntil(
+    () => f.store.get().operations.op1.phase === "needs_reconciliation" && Boolean(f.store.get().operations.op1.appId) && f.getSavedSecret() !== null,
+    "Timing5 late registration credentials and needs_reconciliation persisted",
+  );
   assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
   assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
   await delay(40);
@@ -665,7 +673,7 @@ test("Z1-返工1-Timing5 slow cancel + late success + concurrent in-flight sweep
   await delay(40);
   assert.equal(calls, 1, "must not launch a second PATCH while first PATCH is in-flight");
   release.resolve();
-  for (let i = 0; i < 200 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "Timing5 in-flight PATCH completed");
   await delay(40);
   assert.equal(calls, 1);
   assert.equal(f.fake.patched.length, 1);
@@ -684,7 +692,7 @@ test("Z1-返工1-SweepRetry sweep retries after transient PATCH failure and stop
   });
 
   f.setNow(closedAt + 10_000);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "SweepRetry succeeded after transient PATCH failure");
   await delay(50);
   assert.equal(attempts, 2);
   assert.equal(f.fake.patched.length, 1);
@@ -698,7 +706,10 @@ test("Z1-返工2-01 persisted confirmationWithdrawn blocks duplicate PATCH acros
   assert.ok(opBefore.confirmationNextAt);
 
   f.setNow(opBefore.confirmationNextAt);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(
+    () => f.fake.patched.length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工2-01 PATCH and confirmationWithdrawn persisted",
+  );
   assert.equal(f.fake.patched.length, 1);
 
   await f.restartSetup();
@@ -722,13 +733,16 @@ test("Z1-返工2-02 failed confirmation PATCH retries on next sweep tick while r
   });
 
   f.setNow(deadline);
-  for (let i = 0; i < 60 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1, "Z1-返工2-02 failed PATCH retried and succeeded while registration active");
   assert.equal(attempts, 2, "sweep must retry failed PATCH immediately on next tick even with active registration");
   assert.equal(f.fake.patched.length, 1);
 
   // Release late registration after retry already succeeded: credentials persist and no extra PATCH fires.
   f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
-  for (let i = 0; i < 50 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  await waitUntil(
+    () => f.store.get().operations.op1.phase === "needs_reconciliation" && Boolean(f.store.get().operations.op1.appId) && f.getSavedSecret() !== null,
+    "Z1-返工2-02 late registration persisted credentials",
+  );
   assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
   await delay(40);
   assert.equal(attempts, 2);
@@ -746,13 +760,17 @@ test("Z1-返工2-03 once confirmationClosedReason is set, recover() after REGIST
   assert.equal(response?.card?.type, "raw");
   const deadline = f.store.get().operations.op1.confirmationNextAt!;
   f.setNow(deadline);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(
+    () => f.fake.patched.length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工2-03 cancelled PATCH and confirmationWithdrawn persisted",
+  );
   assert.equal(f.fake.patched.length, 1);
   assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
 
   // Advance past original expiresAt; sweep calls recover(), finalizing phase to expired while keeping cancelled reason, REGISTRATION_UNKNOWN, confirmationWithdrawn, and emitting 0 extra PATCH.
   f.advance(2_000);
-  await delay(80);
+  await waitUntil(() => f.store.get().operations.op1.phase === "expired", "Z1-返工2-03 sweep recover finalized phase to expired");
+  await delay(40);
   const op = f.store.get().operations.op1;
   assert.equal(op.confirmationClosedReason, "cancelled");
   assert.equal(op.phase, "expired");
@@ -790,11 +808,14 @@ test("Z1-返工3-S1 cancelled REGISTRATION_UNKNOWN without appId finalizes to ex
   assert.equal(response?.card?.type, "raw");
   const deadline = f.store.get().operations.op1.confirmationNextAt!;
   f.setNow(deadline);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(
+    () => f.fake.patched.length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工3-S1 cancelled PATCH and confirmationWithdrawn persisted",
+  );
   assert.equal(f.fake.patched.length, 1);
 
   f.setNow(expiresAt + 1_000);
-  for (let i = 0; i < 50 && f.store.get().operations.op1.phase !== "expired"; i++) await delay(10);
+  await waitUntil(() => f.store.get().operations.op1.phase === "expired", "Z1-返工3-S1 sweep finalized phase to expired");
   await delay(50);
 
   const afterSweep = f.store.get().operations.op1;
@@ -856,7 +877,10 @@ test("Z1-返工3-S2 cancelled REGISTRATION_UNKNOWN before expiresAt stays untouc
   assert.equal(response?.card?.type, "raw");
   const deadline = f.store.get().operations.op1.confirmationNextAt!;
   f.setNow(deadline);
-  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(
+    () => f.fake.patched.length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工3-S2 cancelled PATCH and confirmationWithdrawn persisted",
+  );
   assert.equal(f.fake.patched.length, 1);
 
   f.setNow(expiresAt - 1);
@@ -883,7 +907,10 @@ test("Z1-返工3-S3 in-flight cancelled registration completing after expiresAt 
   assert.ok(opBefore.expiresAt);
 
   f.setNow(opBefore.confirmationNextAt);
-  for (let i = 0; i < 50 && f.fake.patched.filter(p => p.messageId === "out-2").length < 1; i++) await delay(10);
+  await waitUntil(
+    () => f.fake.patched.filter(p => p.messageId === "out-2").length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工3-S3 out-2 PATCH and confirmationWithdrawn persisted",
+  );
   assert.equal(f.fake.patched.filter(p => p.messageId === "out-2").length, 1);
 
   // Advance past expiresAt while registration is still in flight: must NOT finalize to expired.
@@ -894,7 +921,10 @@ test("Z1-返工3-S3 in-flight cancelled registration completing after expiresAt 
 
   // Late registration succeeds after expiry.
   f.lateResult.resolve({ client_id: "cli_0000000000000022", client_secret: "late-secret", user_info: { open_id: "creator" } });
-  for (let i = 0; i < 50 && f.store.get().operations.op1.appId !== "cli_0000000000000022"; i++) await delay(10);
+  await waitUntil(
+    () => f.store.get().operations.op1.appId === "cli_0000000000000022" && f.store.get().operations.op1.phase === "needs_reconciliation" && f.getSavedSecret() !== null,
+    "Z1-返工3-S3 late registration persisted appId, secret, and needs_reconciliation",
+  );
   await delay(60);
 
   const opAfter = f.store.get().operations.op1;
@@ -937,9 +967,12 @@ test("Z1-返工3-S5 uncancelled awaiting_confirmation expiry sets phase=expired,
   const fActive = await createTimingFixture(t, { active: true, abortOnSignal: true });
   const expiresAt = Date.parse(fActive.store.get().operations.op1.expiresAt!);
   fActive.setNow(expiresAt + 1_000);
-  for (let i = 0; i < 60 && (fActive.store.get().operations.op1.phase !== "expired" || fActive.fake.patched.filter(p => p.messageId === "out-2").length < 1); i++) {
-    await delay(10);
-  }
+  await waitUntil(
+    () => fActive.store.get().operations.op1.phase === "expired" &&
+      fActive.fake.patched.filter(p => p.messageId === "out-2").length >= 1 &&
+      Boolean(fActive.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工3-S5 Path A phase=expired, out-2 PATCH, and confirmationWithdrawn persisted",
+  );
   await delay(50);
 
   const activeOp = fActive.store.get().operations.op1;
@@ -961,7 +994,10 @@ test("Z1-返工3-S5 uncancelled awaiting_confirmation expiry sets phase=expired,
     op.expiresAt = new Date(fDisk.getNow() - 1_000).toISOString();
   });
   await fDisk.restartSetup();
-  for (let i = 0; i < 50 && fDisk.fake.patched.length < 1; i++) await delay(10);
+  await waitUntil(
+    () => fDisk.fake.patched.length >= 1 && Boolean(fDisk.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工3-S5 Path B expired PATCH and confirmationWithdrawn persisted",
+  );
   await delay(50);
 
   const diskOp = fDisk.store.get().operations.op1;
@@ -995,7 +1031,7 @@ test("Z1-返工3-S6 confirmationWithdrawn persist failures log diagnostics and r
   t.after(() => { console.warn = origWarn; });
 
   f.setNow(deadline);
-  for (let i = 0; i < 100 && !f.store.get().operations.op1.confirmationWithdrawn; i++) await delay(10);
+  await waitUntil(() => Boolean(f.store.get().operations.op1.confirmationWithdrawn), "Z1-返工3-S6 confirmationWithdrawn persisted after 3 transient failures");
   await delay(60);
 
   assert.equal(f.fake.patched.length, 1, "must NOT re-PATCH in the same process when only persistence fails");
@@ -1032,7 +1068,7 @@ test("Z1-返工3-S7 process crash between successful PATCH and persistence allow
   t.after(() => { console.warn = origWarn; });
 
   f.setNow(deadline);
-  for (let i = 0; i < 60 && (f.fake.patched.length < 1 || persistAttempts < 1); i++) await delay(10);
+  await waitUntil(() => f.fake.patched.length >= 1 && persistAttempts >= 1, "Z1-返工3-S7 first PATCH sent and persist attempt rejected");
   assert.equal(f.fake.patched.length, 1);
   assert.equal(f.store.get().operations.op1.confirmationWithdrawn, undefined);
 
@@ -1040,7 +1076,7 @@ test("Z1-返工3-S7 process crash between successful PATCH and persistence allow
   // Per ruling, re-PATCH renders using the current locale; with locale unchanged, card body matches the first PATCH.
   f.store.update = realUpdate;
   await f.restartSetup();
-  for (let i = 0; i < 60 && !f.store.get().operations.op1.confirmationWithdrawn; i++) await delay(10);
+  await waitUntil(() => Boolean(f.store.get().operations.op1.confirmationWithdrawn), "Z1-返工3-S7 post-restart re-PATCH and confirmationWithdrawn persisted");
   await delay(60);
 
   assert.equal(f.fake.patched.length, 2, "crash before persistence allows at most 1 re-PATCH after restart");

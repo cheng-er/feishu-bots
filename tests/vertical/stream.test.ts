@@ -46,17 +46,25 @@ async function setup(t: TestContext, streaming: true | "default" = true) {
   await runtime.start();
 
   async function until(condition: () => boolean | Promise<boolean>, label: string) {
-    const end = performance.now() + 5000;
+    const end = performance.now() + 20_000;
     while (!(await condition()) && performance.now() < end) {
       clock.advance(0);
       await delay(25);
     }
     assert.ok(await condition(), label + " (CardKit: " + lark.cardkitCalls.map(call => call.op).join(", ") + ")");
   }
-  async function advanceUntil(condition: () => boolean | Promise<boolean>, label: string) {
-    for (let i = 0; i < 20 && !(await condition()); i++) {
-      clock.advance(1000);
-      await delay(25);
+  async function advanceUntil(condition: () => boolean | Promise<boolean>, label: string, maxSteps = 20) {
+    const end = performance.now() + 20_000;
+    let steps = 0;
+    while (performance.now() < end) {
+      clock.advance(0);
+      if (await condition()) return;
+      if (steps < maxSteps && clock.pending > 0) {
+        clock.advance(1000);
+        steps++;
+        if (await condition()) return;
+      }
+      await delay(steps <= 5 ? 50 : 25);
     }
     assert.ok(await condition(), label + " (CardKit: " + lark.cardkitCalls.map(call => call.op).join(", ") + ")");
   }

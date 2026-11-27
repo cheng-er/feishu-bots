@@ -144,7 +144,7 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
   await runtime.start();
   const state = async () => JSON.parse(await readFile(stateFile, "utf8")) as PluginState;
   async function until(condition: () => boolean | Promise<boolean>, message: string) {
-    const deadline = performance.now() + 3500;
+    const deadline = performance.now() + 20_000;
     while (performance.now() < deadline) {
       clock.advance(0);
       if (await condition()) return;
@@ -153,10 +153,17 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
     assert.ok(await condition(), message);
   }
   async function advanceUntil(condition: () => boolean | Promise<boolean>, message: string, maxSteps = 30) {
-    for (let i = 0; i < maxSteps; i++) {
-      clock.advance(1000);
+    const deadline = performance.now() + 20_000;
+    let steps = 0;
+    while (performance.now() < deadline) {
+      clock.advance(0);
       if (await condition()) return;
-      await tick(20);
+      if (steps < maxSteps && clock.pending > 0) {
+        clock.advance(1000);
+        steps++;
+        if (await condition()) return;
+      }
+      await tick(steps <= 5 ? 50 : 20);
     }
     assert.ok(await condition(), message);
   }

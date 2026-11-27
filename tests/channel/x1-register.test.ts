@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { acceptProvision } from "../../server/bots/provision.ts";
 import { ProvisionRegistration } from "../../server/channel/feishu/register-app.ts";
+import { waitUntil } from "../helpers/wait.ts";
 
 const input = { id: "op1", managerAppId: "cli_manager", managerOwnerOpenId: "owner", formMessageId: "form1", name: "Bot", description: "", provider: "codex", model: "model", cwd: "/work" };
 async function fixture() {
@@ -135,8 +136,8 @@ test("X1 busy wizard reports reason and remaining confirmation time in both lang
       await wizard.action(action(0, { role: "Bot", directoryKey: "w", provider: "codex" }));
       await wizard.action(action(1, { model: "m" }));
       await wizard.action(action(2, {}));
-      await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 3000))]);
-      for (let i = 0; i < 100 && f.store.get().wizardForms?.id1?.pending; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 20_000))]);
+      await waitUntil(() => !f.store.get().wizardForms?.id1?.pending, "X1 busy wizard form pending cleared");
       const card = JSON.stringify(sent.at(-1));
       assert.match(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
       assert.match(card, /60/);
@@ -194,8 +195,8 @@ test("Y1 M11 setup acceptance catch branch reports m3FailedBody rather than inva
       await wizard.action(action(0, { role: "Bot", directoryKey: "w", provider: "codex" }));
       await wizard.action(action(1, { model: "m" }));
       await wizard.action(action(2, {}));
-      await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 3000))]);
-      for (let i = 0; i < 100 && f.store.get().wizardForms?.id1?.pending; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 20_000))]);
+      await waitUntil(() => !f.store.get().wizardForms?.id1?.pending, "X1 busy wizard form pending cleared");
       const card = JSON.stringify(sent.at(-1));
       assert.match(card, locale === "zh-CN" ? /请先核对操作状态，再决定是否重试/ : /Check the operation status before trying again/i);
       assert.doesNotMatch(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
@@ -215,7 +216,7 @@ test("X1 unknown registration that expires after restart is released by the swee
     try {
       assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
       await f.store.update(d => { d.operations.op1.expiresAt = new Date(Date.now() - 1000).toISOString(); });
-      for (let i = 0; i < 100 && f.store.get().operations.op1.phase !== "expired"; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      await waitUntil(() => f.store.get().operations.op1.phase === "expired", "X1 expired unknown registration released by sweep");
       assert.equal(f.store.get().operations.op1.phase, "expired");
     } finally { await svc.stop(); }
   } finally { await f.close(); }

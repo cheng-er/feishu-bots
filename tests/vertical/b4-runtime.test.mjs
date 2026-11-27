@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { registerHooks } from "node:module";
 
@@ -10,6 +9,7 @@ import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeLark, wireEvent, wireCardAction } from "../fakes/fake-lark.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
+import { waitUntil } from "../helpers/wait.ts";
 const fakeCatalog = [{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Auto"}],models:[{id:"model",label:"Model",thinkingOptions:[]}]}];
 globalThis[Symbol.for("b6.runtime.catalog")] = async () => fakeCatalog;
 const loader=registerHooks({resolve(specifier,context,next){if(specifier==="../paseo/daemon.ts"&&context.parentURL?.includes("/server/bots/manager-menu.ts"))return {url:"data:text/javascript,export const readWizardCatalog=(...args)=>globalThis[Symbol.for('b6.runtime.catalog')](...args)",shortCircuit:true};return next(specifier,context);}});
@@ -45,6 +45,6 @@ test("B4-09 runtime routes owner menu and form into the registration service", a
   assert.equal((await invoke(0,{role:"B4",directoryKey:"w",provider:"codex"})).card.type,"raw");
   assert.equal((await invoke(1,{model:"model"})).card.type,"raw");
   assert.equal((await invoke(2,{modeId:"auto"})).toast.type,"info");
-  for (let i = 0; i < 200 && sent.length < 2; i++) await delay(10);
+  await waitUntil(() => sent.length >= 2, "B4-09 confirmation card sent after form submit");
   assert.equal(calls, 1); assert.equal(sent.length, 2);
 });
