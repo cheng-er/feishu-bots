@@ -136,10 +136,70 @@ test("X1 busy wizard reports reason and remaining confirmation time in both lang
       await wizard.action(action(1, { model: "m" }));
       await wizard.action(action(2, {}));
       await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 3000))]);
+      for (let i = 0; i < 100 && f.store.get().wizardForms?.id1?.pending; i++) await new Promise(resolve => setTimeout(resolve, 10));
       const card = JSON.stringify(sent.at(-1));
       assert.match(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
       assert.match(card, /60/);
-      assert.doesNotMatch(card, locale === "zh-CN" ? /所选配置已不可用/ : /selected.*unavailable/i);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /所选配置已不可用/ : /no longer available/i);
+    } finally { await wizard.stop(); await f.close(); }
+  }
+});
+
+test("Y1 M7a ProvisionRegistration.recover keeps expired CREDENTIAL_SAVE_UNKNOWN in needs_reconciliation", async () => {
+  const f = await fixture();
+  try {
+    await f.store.update(draft => {
+      const op = draft.operations.op1;
+      op.phase = "needs_reconciliation";
+      op.errorCode = "CREDENTIAL_SAVE_UNKNOWN";
+      op.appId = "cli_new";
+      op.expiresAt = "2026-01-01T00:00:00.000Z";
+    });
+    const svc = new ProvisionRegistration({
+      store: f.store, locale: "en", now: () => new Date("2026-01-01T00:05:00.000Z"),
+      secrets: () => { throw new Error("unexpected credentials"); },
+      cards: { send: async () => "confirm1", update: async () => {} },
+      registerApp: async () => { throw new Error("unexpected registration"); },
+    });
+    const recovered = await svc.recover("op1");
+    assert.equal(recovered.phase, "needs_reconciliation");
+    assert.equal(recovered.errorCode, "CREDENTIAL_SAVE_UNKNOWN");
+    assert.equal(recovered.confirmationClosedReason, undefined);
+    assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
+    assert.equal((await acceptProvision(f.store, { ...input, id: "op2", formMessageId: "form2" })).kind, "busy");
+  } finally { await f.close(); }
+});
+
+test("Y1 M11 setup acceptance catch branch reports m3FailedBody rather than invalid selection or busy text", async () => {
+  const { createManagerMenu } = await import("../../server/bots/manager-menu.ts");
+  for (const locale of ["zh-CN", "en"] as const) {
+    const f = await fixture(); const root = f.store.getRoot();
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    await f.store.update(d => { delete d.operations.op1; });
+    const sent: object[] = []; let finished!: () => void; const feedback = new Promise<void>(resolve => { finished = resolve; });
+    let id = 0;
+    const wizard = createManagerMenu({
+      appId: "cli_manager", locale, store: f.store, now: () => now,
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "time" }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }] } }),
+      catalog: async () => [{ provider: "codex", label: "Codex", enabled: true, status: "ready", modes: [], models: [{ id: "m", label: "Model", isDefault: true, thinkingOptions: [] }] }],
+      send: async (_owner, card) => { sent.push(card); if (sent.length > 1) finished(); return { messageId: "msg", chatId: "private" }; },
+      start: async () => { throw new Error("unexpected start failure"); },
+      cancel: async () => {},
+      randomId: () => `id${++id}`,
+    });
+    try {
+      await wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+      const action = (revision: number, formValue: object) => ({ operatorOpenId: "owner", chatId: "private", messageId: "msg", value: { action: "new_bot_submit", formId: "id1", revision, direction: "next" }, formValue });
+      await wizard.action(action(0, { role: "Bot", directoryKey: "w", provider: "codex" }));
+      await wizard.action(action(1, { model: "m" }));
+      await wizard.action(action(2, {}));
+      await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 3000))]);
+      for (let i = 0; i < 100 && f.store.get().wizardForms?.id1?.pending; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      const card = JSON.stringify(sent.at(-1));
+      assert.match(card, locale === "zh-CN" ? /请先核对操作状态，再决定是否重试/ : /Check the operation status before trying again/i);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /所选配置已不可用/ : /no longer available/i);
     } finally { await wizard.stop(); await f.close(); }
   }
 });
