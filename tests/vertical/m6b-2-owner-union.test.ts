@@ -586,6 +586,25 @@ test("M6b-2-R1-04 full representative root scenarios keep on-disk root state.jso
     return JSON.parse(await readFile(join(root, "state.json"), "utf8")).jobs.some((j: any) => j.id === "gate-grp-qa" && j.reply?.state === "sent");
   }, "group Q&A replied");
 
+  // Official pairing flow creates a real group binding persisted to root state.json.
+  const pairGroup = await (bots.legacy as any).pairing.create("agent-gate-paired");
+  await lark.invoke({
+    ...g4Message("gate-pair-msg", pairGroup.pairCode, "oc_gate_paired", g4Owner, clock.now()),
+    header: { event_id: "ev-pair-grp", event_type: "im.message.receive_v1", app_id: g4AppId },
+  });
+  await until(
+    async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")).bindings.some((b: any) => b.chatId === "oc_gate_paired" && b.agentId === "agent-gate-paired"),
+    "official group pairing created binding",
+  );
+  await lark.invoke({
+    ...g4Message("gate-paired-qa", "hello paired group", "oc_gate_paired", g4Owner, clock.now()),
+    header: { event_id: "ev-paired-qa", event_type: "im.message.receive_v1", app_id: g4AppId },
+  });
+  await until(async () => {
+    clock.advance(1000);
+    return JSON.parse(await readFile(join(root, "state.json"), "utf8")).jobs.some((j: any) => j.id === "gate-paired-qa" && j.reply?.state === "sent");
+  }, "paired group replied");
+
   // 2) Approval + /stop
   paseo.finish = "permission";
   paseo.pendingPermissionsByAgent.set(grpAgent, [
@@ -701,7 +720,8 @@ test("M6b-2-R1-04 full representative root scenarios keep on-disk root state.jso
 
   // Strict 5b6fe20 schema MUST parse final on-disk root state.json with zero errors!
   const finalRootState = JSON.parse(await readFile(join(root, "state.json"), "utf8"));
-  assert.ok(finalRootState.bindings.length === 2);
+  assert.equal(finalRootState.bindings.length, 3);
+  assert.ok(finalRootState.bindings.some((b: any) => b.chatId === "oc_gate_paired" && b.agentId === "agent-gate-paired"));
   assert.ok(finalRootState.approvals.length >= 1);
   assert.ok((finalRootState.stopRequests ?? []).length >= 1);
   assert.ok(finalRootState.jobs.some((j: any) => j.media));
@@ -712,4 +732,319 @@ test("M6b-2-R1-04 full representative root scenarios keep on-disk root state.jso
   const pinSidecar = JSON.parse(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"));
   assert.deepEqual(pinSidecar.entries.map((e: any) => e.templateId).sort(), ["coding.plan", "coding.roadmap"]);
   Legacy5b6fe20StateSchema.parse(finalRootState);
+});
+
+async function withBackupRenameHook<T>(
+  pattern: string,
+  failPredicate: (target: string, count: number) => boolean,
+  fn: (tag: string, counts: { backupAttempts: number }) => Promise<T>,
+): Promise<T> {
+  const counts = { backupAttempts: 0 };
+  const hookKey = Symbol.for("feishu.m6b2.r2.backupRename");
+  Reflect.set(globalThis, hookKey, async (origRename: (from: string, to: string) => Promise<void>, from: string, to: string) => {
+    if (String(to).includes(pattern)) {
+      counts.backupAttempts += 1;
+      if (failPredicate(String(to), counts.backupAttempts)) {
+        throw Object.assign(new Error(`EACCES: backup rename blocked (${to})`), { code: "EACCES" });
+      }
+    }
+    return origRename(from, to);
+  });
+  const tag = `v=r2backup-${Math.random().toString(36).slice(2)}`;
+  const shim = [
+    `import * as realFs from "node:fs/promises";`,
+    `export * from "node:fs/promises";`,
+    `const fn = (...args) => globalThis[Symbol.for("feishu.m6b2.r2.backupRename")](realFs.rename, ...args);`,
+    `export const rename = fn;`,
+    `export default { ...realFs, rename: fn };`,
+  ].join("\n");
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "node:fs/promises" && context.parentURL?.includes(tag) && (
+        context.parentURL.includes("/server/store/owner-union.ts") ||
+        context.parentURL.includes("/server/store/pin-config.ts")
+      )) {
+        return { url: "data:text/javascript," + encodeURIComponent(shim), shortCircuit: true };
+      }
+      if (context.parentURL?.includes(tag) && specifier.startsWith(".") && !specifier.endsWith(".json")) {
+        const cleanParent = context.parentURL.split("?")[0];
+        const resolved = new URL(specifier, cleanParent);
+        resolved.search = tag;
+        return { url: resolved.href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    return await fn(tag, counts);
+  } finally {
+    hook.deregister();
+    Reflect.deleteProperty(globalThis, hookKey);
+  }
+}
+
+test("M6b-2-R2-01 owner-union corrupt backup EACCES keeps original bytes intact across failed DM and heals on retry", async t => {
+  const root = await mkdtemp(join(tmpdir(), "m6b2-r2-owner-bkp-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  await seedLegacyRoot(root, { appId: managerId, openId: "manager-owner", verifiedAt: now });
+  await writeFile(join(root, "owner-union.v1.json"), "{", "utf8");
+
+  let denyBackup = true;
+  await withBackupRenameHook("owner-union.v1.json.corrupt-", () => denyBackup, async (tag, counts) => {
+    const [coordMod, rtMod, larkMod, paseoMod, deadlineMod] = await Promise.all([
+      import(`../../server/bots/coordinator.ts?${tag}`),
+      import(`../../server/runtime.ts?${tag}`),
+      import(`../fakes/fake-lark.ts?${tag}`),
+      import(`../fakes/fake-paseo.ts?${tag}`),
+      import(`../../server/paseo/deadline.ts?${tag}`),
+    ]);
+    const legacy = new larkMod.FakeLark();
+    const bots = coordMod.createBotCoordinator({
+      root, home: root, feishu: legacy.deps,
+      claimApplication: async () => async () => {},
+      connect: async () => new paseoMod.FakePaseo({ ...deadlineMod.systemClock, now: () => now }),
+      statusCards: false,
+    }, rtMod.createRuntime);
+    t.after(() => bots.dispose());
+    await bots.start();
+    await until(() => bots.status(managerId)?.connection === "ready", "manager ready despite corrupt backup EACCES");
+
+    // Corrupt bytes remain verbatim after failed startup backup; zero .corrupt-* created.
+    assert.equal(await readFile(join(root, "owner-union.v1.json"), "utf8"), "{");
+    assert.equal((await readdir(root)).filter(f => f.startsWith("owner-union.v1.json.corrupt-")).length, 0);
+
+    // Owner DM 1 tries write -> retries backup (still EACCES) -> MUST NOT overwrite original bytes, yet DM still replies.
+    await legacy.emit(dmEvent(managerId, "dm-bkp-fail-1", "manager-owner", "u-after-bkp", "question 1", "oc_dm_owner"));
+    await until(
+      async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")).jobs.some((j: any) => j.id === "dm-bkp-fail-1" && j.reply?.state === "sent"),
+      "DM replies while backup is still blocked",
+    );
+    assert.equal(await readFile(join(root, "owner-union.v1.json"), "utf8"), "{");
+    assert.equal((await readdir(root)).filter(f => f.startsWith("owner-union.v1.json.corrupt-")).length, 0);
+    assert.ok(counts.backupAttempts >= 2);
+
+    // Unblock backup rename -> Owner DM 2 backs up first, then writes valid owner-union.v1.json.
+    denyBackup = false;
+    await legacy.emit(dmEvent(managerId, "dm-bkp-ok-2", "manager-owner", "u-after-bkp", "question 2", "oc_dm_owner"));
+    await until(
+      async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")).jobs.some((j: any) => j.id === "dm-bkp-ok-2" && j.reply?.state === "sent"),
+      "second DM replies after backup unblocked",
+    );
+    const backups = (await readdir(root)).filter(f => f.startsWith("owner-union.v1.json.corrupt-"));
+    assert.equal(backups.length, 1);
+    assert.equal(await readFile(join(root, backups[0]), "utf8"), "{");
+    assert.deepEqual(JSON.parse(await readFile(join(root, "owner-union.v1.json"), "utf8")), {
+      appId: managerId, openId: "manager-owner", verifiedAt: now, unionId: "u-after-bkp",
+    });
+  });
+});
+
+test("M6b-2-R2-02 pin-needs-configuration corrupt backup EACCES keeps original bytes intact until backup succeeds", async t => {
+  const home = await mkdtemp(join(tmpdir(), "m6b2-r2-pin-bkp-"));
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const root = join(home, "plugin-data", "feishu-bots");
+  await mkdir(join(root, "extensions"), { recursive: true });
+  await writeFile(join(root, "pin-needs-configuration.v1.json"), "{broken", "utf8");
+
+  let denyBackup = true;
+  await withBackupRenameHook("pin-needs-configuration.v1.json.corrupt-", () => denyBackup, async (tag, counts) => {
+    const [rtMod, secMod, ssMod, clkMod, psMod, setMod, prefMod, ffMod, fixMod] = await Promise.all([
+      import(`../../server/runtime.ts?${tag}`),
+      import(`../../server/store/secret-store.ts?${tag}`),
+      import(`../../server/store/state-store.ts?${tag}`),
+      import(`../fakes/fake-clock.ts?${tag}`),
+      import(`../fakes/fake-paseo.ts?${tag}`),
+      import(`../fakes/fake-settings.ts?${tag}`),
+      import(`../../shared/settings.ts?${tag}`),
+      import(`../g/cards/fake-feishu.ts?${tag}`),
+      import(`../g/cards/fixtures.ts?${tag}`),
+    ]);
+    await writeFile(join(root, "extensions", "interactive-cards.v1.json"), JSON.stringify({
+      ...fixMod.declaration,
+      cards: [
+        fixMod.declaration.cards[0],
+        { ...fixMod.declaration.cards[1], pin: true },
+        fixMod.declaration.cards[2],
+      ],
+    }), "utf8");
+    await writeFile(join(root, "extensions", "capabilities.v1.json"), JSON.stringify({
+      version: 1, appId: fixMod.appId,
+      bindings: [{ bindingId: "coding", agentId: fixMod.binding.agentId, chatId: fixMod.binding.chatId, boundAt: fixMod.binding.boundAt }],
+      roleSlots: [], capabilities: [{ bindingId: "coding", capability: "interactive_cards" }], routes: [], producers: [],
+    }), "utf8");
+    await secMod.writeAppSecret(root, { appId: fixMod.appId, appSecret: "fixture" });
+    const seed = new ssMod.StateStore({ root });
+    await seed.load();
+    await seed.update((draft: any) => { draft.bindings = [{ ...fixMod.binding }]; });
+    await seed.close();
+
+    let monotonic = 0;
+    t.mock.method(performance, "now", () => monotonic);
+    const clock = new clkMod.FakeClock();
+    const advancePin = (ms: number) => { monotonic += ms; clock.advance(ms); };
+    const feishu = new ffMod.FakeG4Feishu(clock, await (await import(`../../server/channel/feishu/runtime-loader.ts?${tag}`)).loadLark());
+    const runtime = rtMod.createRuntime({
+      root, home,
+      preferences: new setMod.FakeSettings().registerSettings(prefMod.preferences),
+      connect: async () => new psMod.FakePaseo(clock),
+      feishu: feishu.deps,
+      clock, approvals: true, statusCards: false,
+    });
+    t.after(() => runtime.dispose());
+    await runtime.start();
+    await until(() => runtime.status().state === "running", "runtime started despite pin backup EACCES");
+
+    assert.equal(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"), "{broken");
+    assert.equal((await readdir(root)).filter(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-")).length, 0);
+
+    // Rejection 1 tries sidecar write -> backup fails EACCES -> MUST preserve "{broken" byte-for-byte.
+    feishu.pinListCode = 99991672;
+    assert.equal(await runtime.gCards.deliver(fixMod.roadmapEvent(1)), "accepted");
+    await feishu.invokeMessage(ffMod.messageEvent("pin-bkp-fail-1", "roadmap", fixMod.binding.chatId, fixMod.ownerOpenId, clock.now()));
+    await until(async () => {
+      advancePin(1000);
+      return JSON.parse(await readFile(join(root, "state.json"), "utf8")).gCardInstances?.some((c: any) => c.templateId === "coding.roadmap" && c.pin === "unconfirmed");
+    }, "root state still settles unconfirmed when pin backup fails");
+    assert.equal(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"), "{broken");
+    assert.equal((await readdir(root)).filter(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-")).length, 0);
+    assert.ok(counts.backupAttempts >= 2);
+
+    // Unblock backup -> Rejection 2 backs up "{broken" first, then writes valid sidecar.
+    denyBackup = false;
+    advancePin(65_000);
+    assert.equal(await runtime.gCards.deliver(fixMod.planEvent(1)), "accepted");
+    await feishu.invokeMessage(ffMod.messageEvent("pin-bkp-ok-2", "plan", fixMod.binding.chatId, fixMod.ownerOpenId, clock.now()));
+    await until(async () => {
+      advancePin(1000);
+      const files = await readdir(root);
+      return files.some(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-"));
+    }, "backup created on retry");
+    const backups = (await readdir(root)).filter(f => f.startsWith("pin-needs-configuration.v1.json.corrupt-"));
+    assert.equal(backups.length, 1);
+    assert.equal(await readFile(join(root, backups[0]), "utf8"), "{broken");
+    const pinAfter = JSON.parse(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"));
+    assert.ok(pinAfter.entries.some((e: any) => e.templateId === "coding.plan"));
+  });
+});
+
+test("M6b-2-R2-03 owner-union startup migration EACCES keeps root unionId, allows running + DM, and migrates on next start", async t => {
+  const root = await mkdtemp(join(tmpdir(), "m6b2-r2-own-mig-fail-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  await seedLegacyRoot(root, { appId: managerId, openId: "manager-owner", verifiedAt: now, unionId: "u-legacy-stay" });
+
+  const { OwnerUnionStore } = await import("../../server/store/owner-union.ts");
+  const origWrite = OwnerUnionStore.prototype.write;
+  let denyWrite = true;
+  t.mock.method(OwnerUnionStore.prototype, "write", async function (this: InstanceType<typeof OwnerUnionStore>, record: any, guard?: () => void) {
+    if (denyWrite) throw Object.assign(new Error("EACCES: owner migration write denied"), { code: "EACCES" });
+    return origWrite.call(this, record, guard);
+  });
+
+  const legacy1 = new FakeLark();
+  const bots1 = createBotCoordinator(makeDeps(root, legacy1), createRuntime);
+  try {
+    await bots1.start();
+    await until(() => bots1.status(managerId)?.connection === "ready", "manager starts cleanly despite owner migration failure");
+    assert.equal(bots1.legacy.status().state, "running");
+
+    // Root unionId stays intact and owner-union.v1.json does not exist yet.
+    assert.equal(JSON.parse(await readFile(join(root, "state.json"), "utf8")).verifiedFeishuIdentity.unionId, "u-legacy-stay");
+    await assert.rejects(readFile(join(root, "owner-union.v1.json"), "utf8"), { code: "ENOENT" });
+
+    // Compatibility DM still dispatches and replies.
+    await legacy1.emit(dmEvent(managerId, "dm-mig-fail-1", "manager-owner", "u-legacy-stay", "hello while pending", "oc_dm_owner"));
+    await until(
+      async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")).jobs.some((j: any) => j.id === "dm-mig-fail-1" && j.reply?.state === "sent"),
+      "DM replies while owner migration is pending",
+    );
+  } finally {
+    await bots1.dispose();
+  }
+
+  // Next startup with EACCES cleared completes migration cleanly.
+  denyWrite = false;
+  const legacy2 = new FakeLark();
+  const bots2 = createBotCoordinator(makeDeps(root, legacy2), createRuntime);
+  t.after(() => bots2.dispose());
+  await bots2.start();
+  await until(() => bots2.status(managerId)?.connection === "ready", "manager ready after migration retry");
+
+  const rootAfter = JSON.parse(await readFile(join(root, "state.json"), "utf8"));
+  assert.equal("unionId" in rootAfter.verifiedFeishuIdentity, false);
+  Legacy5b6fe20StateSchema.parse(rootAfter);
+  assert.deepEqual(JSON.parse(await readFile(join(root, "owner-union.v1.json"), "utf8")), {
+    appId: managerId, openId: "manager-owner", verifiedAt: now, unionId: "u-legacy-stay",
+  });
+});
+
+test("M6b-2-R2-04 pin startup migration EACCES keeps root pin field, allows running + DM, and migrates on next start", async t => {
+  const root = await mkdtemp(join(tmpdir(), "m6b2-r2-pin-mig-fail-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const { writeAppSecret } = await import("../../server/store/secret-store.ts");
+  await writeAppSecret(root, { appId: managerId, appSecret: "fixture" });
+  const seed = new StateStore({ root });
+  await seed.load();
+  await seed.update(draft => {
+    draft.bindings.push({ chatId: "oc_dm_pin_mig", agentId: "agent-dm", ownerOpenId: "manager-owner", boundAt: now });
+    draft.gCardInstances = [{
+      appId: managerId, agentId: "agent-dm", chatId: "oc_dm_pin_mig", boundAt: now,
+      ownerOpenId: "manager-owner", templateId: "coding.roadmap", instanceKey: "overview", messageId: "om_1",
+      revision: 1, contentVersion: 1, view: "overview",
+      views: [{ key: "overview", sections: [{ key: "s1", items: ["x"] }] }],
+      hash: "a".repeat(64), terminal: false, token: "a".repeat(32), lastAction: null,
+      pin: "needs_configuration", manualUnpinVersion: null, patch: "ok",
+      notice: { reason: "pinUncertain", version: 1 }, pending: null, updatedAt: now,
+    }];
+  });
+  await seed.close();
+
+  const { PinConfigStore } = await import("../../server/store/pin-config.ts");
+  const origSet = PinConfigStore.prototype.set;
+  let denySet = true;
+  t.mock.method(PinConfigStore.prototype, "set", async function (this: InstanceType<typeof PinConfigStore>, entry: any, needed: boolean, guard?: () => void) {
+    if (denySet) throw Object.assign(new Error("EACCES: pin migration write denied"), { code: "EACCES" });
+    return origSet.call(this, entry, needed, guard);
+  });
+
+  const lark1 = new FakeLark();
+  const runtime1 = createRuntime({
+    root, home: root, feishu: lark1.deps,
+    claimApplication: async () => async () => {},
+    connect: async () => new FakePaseo({ ...systemClock, now: () => now }),
+    statusCards: false,
+  });
+  try {
+    await runtime1.start();
+    await until(() => runtime1.status().state === "running", "runtime stays running despite pin migration EACCES");
+
+    assert.equal(JSON.parse(await readFile(join(root, "state.json"), "utf8")).gCardInstances[0].pin, "needs_configuration");
+    await assert.rejects(readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"), { code: "ENOENT" });
+
+    await lark1.emit(dmEvent(managerId, "dm-pin-mig-fail", "manager-owner", "u-pin", "still alive", "oc_dm_pin_mig"));
+    await until(
+      async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")).jobs.some((j: any) => j.id === "dm-pin-mig-fail" && j.reply?.state === "sent"),
+      "DM replies while pin migration is pending",
+    );
+  } finally {
+    await runtime1.dispose();
+  }
+
+  // Next startup retries migration -> writes pin sidecar and converts root state to "unconfirmed".
+  denySet = false;
+  const runtime2 = createRuntime({
+    root, home: root, feishu: new FakeLark().deps,
+    claimApplication: async () => async () => {},
+    connect: async () => new FakePaseo({ ...systemClock, now: () => now }),
+    statusCards: false,
+  });
+  t.after(() => runtime2.dispose());
+  await runtime2.start();
+  await until(() => runtime2.status().state === "running", "runtime running after pin migration retry");
+
+  const rootAfter = JSON.parse(await readFile(join(root, "state.json"), "utf8"));
+  assert.equal(rootAfter.gCardInstances[0].pin, "unconfirmed");
+  Legacy5b6fe20StateSchema.parse(rootAfter);
+  const sidecarAfter = JSON.parse(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8"));
+  assert.equal(sidecarAfter.entries.length, 1);
+  assert.equal(sidecarAfter.entries[0].instanceKey, "overview");
 });

@@ -5,8 +5,9 @@ import { UserFacingError } from "../core/errors.ts";
 import type { NormalizedMessage } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence, StoreCorruptError } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
+import { CorruptSidecarTracker } from "./sidecar-backup.ts";
 import type { StateStore } from "./state-store.ts";
 
 export const OWNER_UNION_FILE = "owner-union.v1.json";
@@ -31,6 +32,7 @@ export class OwnerUnionStore {
   private readonly path: string;
   private readonly chain = new WriteChain();
   private readonly fence: StateWriteFence;
+  private readonly corrupt: CorruptSidecarTracker;
   private state: OwnerUnionRecord | null = null;
   private loaded = false;
 
@@ -38,27 +40,16 @@ export class OwnerUnionStore {
     this.root = root;
     this.path = join(root, OWNER_UNION_FILE);
     this.fence = new StateWriteFence(this.path);
-  }
-
-  private async backupCorrupt(): Promise<void> {
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    try {
-      await rename(this.path, `${this.path}.corrupt-${stamp}`);
-    } catch {
-      logDiagnostic("INTERNAL", { operation: "ownerUnion.backup" });
-    }
+    this.corrupt = new CorruptSidecarTracker(this.path, "ownerUnion", rename);
   }
 
   private async reload(): Promise<void> {
     await this.fence.beforeLoad();
     try {
       this.state = await readJsonStrict(this.path, OwnerUnionSchema);
+      this.corrupt.clear();
     } catch (error) {
-      if (error instanceof UserFacingError && error.code === "STOPPED") throw error;
-      logDiagnostic(error instanceof StoreCorruptError ? "STORE_CORRUPT" : "INTERNAL", {
-        operation: "ownerUnion.load",
-      });
-      await this.backupCorrupt();
+      await this.corrupt.handleCorruptLoad(error);
       this.state = null;
     }
     this.loaded = true;
@@ -93,9 +84,11 @@ export class OwnerUnionStore {
   write(record: OwnerUnionRecord, beforePublish?: () => void): Promise<OwnerUnionRecord> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
+      const wasLoaded = this.loaded;
       if (!this.loaded) await this.reload();
       const next = OwnerUnionSchema.parse(record);
       beforePublish?.();
+      await this.corrupt.ensureBackedUpBeforeOverwrite(wasLoaded);
       await ensureDir(this.root);
       await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
       this.fence.assertOpen();
@@ -184,7 +177,13 @@ export async function migrateLegacyOwnerUnion(
     verifiedAt: identity.verifiedAt,
     unionId: identity.unionId,
   };
-  await ownerUnion.write(record, guard);
+  try {
+    await ownerUnion.write(record, guard);
+  } catch (error) {
+    if (error instanceof UserFacingError && error.code === "STOPPED") throw error;
+    logDiagnostic("INTERNAL", { operation: "ownerUnion.migrate" });
+    return;
+  }
   await stateStore.update(draft => {
     guard?.();
     const current = draft.verifiedFeishuIdentity;
