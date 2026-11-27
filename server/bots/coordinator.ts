@@ -268,14 +268,26 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     } : {};
     return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale(),
       onRoleReady: id => {
-        if (disposed || !startupResult?.managementAvailable) return;
-        if (Object.values(operations.get().operations).some(row =>
-          row.appId === id && (row.phase === "verifying_owner" || activationPhases.has(row.phase)))) {
-          triggerRefreshProvisioning();
-        }
+        if (disposed || !waitingForRoleReady.delete(id) || !startupResult?.managementAvailable) return;
+        triggerRefreshProvisioning();
+      },
+      provisionedPrivateMedia: (id, target) => {
+        if (disposed || !startupResult?.managementAvailable) return null;
+        const entry = catalog.get().apps[id];
+        if (!entry || entry.origin !== "register" || !entry.enabled || !entry.target) return null;
+        if (entry.target.agentId !== target.agentId || entry.target.ownerOpenId !== target.ownerOpenId ||
+            entry.target.boundAt !== target.boundAt) return null;
+        const op = Object.values(operations.get().operations).find(row =>
+          row.phase === "complete" &&
+          row.appId === id &&
+          row.plannedAgentId === target.agentId &&
+          row.creatorOpenId === target.ownerOpenId &&
+          row.agentOwnerOpenId === target.ownerOpenId);
+        return op ? { operationId: op.id, appId: id, agentId: target.agentId, ownerOpenId: target.ownerOpenId } : null;
       },
     });
   }
+  const waitingForRoleReady = new Set<string>();
   function migrateRootUnion() {
     return withIdentityLock(() => migrateLegacyOwnerUnion(legacyStorage!.state, ownerUnion, () => {
       if (disposed) throw new UserFacingError("STOPPED");
@@ -586,8 +598,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       if (op.phase === "connecting" || op.phase === "sending_welcome") {
         if (!ready()) {
           keepWelcomeHold = holdWelcome && mayRun();
+          if (mayRun()) waitingForRoleReady.add(appId);
           return;
         }
+        waitingForRoleReady.delete(appId);
         if (op.welcomeMessageId) {
           await change(row => { row.phase = "updating_confirmation"; }, mayRun);
         } else {

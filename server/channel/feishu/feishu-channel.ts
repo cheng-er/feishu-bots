@@ -897,6 +897,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
 
   async sendGuardedPrivateCard(
     ownerOpenId: string, card: object, uuid: string, beforePost: () => boolean,
+    onChatId?: (chatId: string) => void,
   ): Promise<GuardedWrite<SendResult>> {
     return this.#guardedWrite("bot.welcome", beforePost, async client => {
       const result = await client.im.v1.message.create({
@@ -904,7 +905,12 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         data: { receive_id: ownerOpenId, msg_type: "interactive", content: JSON.stringify(card), uuid,
           [F7_REQUEST_GUARD]: beforePost },
       });
-      return classify(result, false, this.#deps.now ?? Date.now);
+      const classified = classify(result, false, this.#deps.now ?? Date.now);
+      if (classified.kind === "sent") {
+        const chatId = fields(fields(responseBody(result).body).data).chat_id;
+        if (typeof chatId === "string" && chatId) onChatId?.(chatId);
+      }
+      return classified;
     }, classifyFailure);
   }
 
