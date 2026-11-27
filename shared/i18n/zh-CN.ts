@@ -1,6 +1,7 @@
 import type { en } from "./en.ts";
 
 export const zhCN = { title: "飞书机器人", status: "未连接",
+  toolInjectionLabel: "agent 工具", toolInjectionUnknown: "未知", toolInjectionDisabled: "agent 工具不可用：请在 Paseo 设置里打开 MCP 注入",
   b6Provider: "厂商", b6Model: "模型", b6Thinking: "思考强度", b6Mode: "权限模式", b6Next: "下一步", b6Back: "上一步", b6Create: "创建",
   b6Checking: "正在核对所选配置。", b6Invalid: "所选配置已不可用，请重新选择。", b6Restart: "重新选择",
   // M3 新建机器人

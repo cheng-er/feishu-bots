@@ -17,7 +17,7 @@ export const status = defineRpc({
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), state: z.enum(["stopped", "not_configured", "starting", "running", "error"]),
       code: z.enum(errorCodes).nullable(), bindings: z.number().int().nonnegative(),
-      pendingJobs: z.number().int().nonnegative() }).strict(),
+      pendingJobs: z.number().int().nonnegative(), toolInjection: z.enum(["enabled", "disabled", "unknown"]).optional() }).strict(),
     failure,
   ]),
 });

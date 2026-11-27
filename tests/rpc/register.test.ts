@@ -11,6 +11,34 @@ import { registerRpc, registerPairing, registerStatus } from "../../server/rpc/r
 
 const running = { state: "running", code: null, bindings: 1, pendingJobs: 0 } as const;
 
+test("工具补完-状态读取反映 MCP 注入开关和未知状态", async () => {
+  for (const [config, expected] of [
+    [{ mcp: { enabled: true, injectIntoAgents: true } }, "enabled"],
+    [{ mcp: { enabled: false, injectIntoAgents: true } }, "disabled"],
+    [{ mcp: { enabled: true, injectIntoAgents: false } }, "disabled"],
+    [null, "unknown"],
+  ] as const) {
+    const server = fakeServer();
+    let reads = 0;
+    const get = async () => { reads++; if (!config) throw new Error("unavailable"); return { config }; };
+    // The status adapter must read again on every request, not cache startup state.
+    registerStatus(server, () => running);
+    const [{ callback }] = server.registrations;
+    for (let i = 0; i < 2; i++) assert.equal(status.output.parse(await callback({}, { paseo: { config: { get } } })).toolInjection, expected);
+    assert.equal(reads, 2);
+  }
+});
+
+test("工具补完-关闭后的迟到配置读取不返回状态", async () => {
+  const server = fakeServer();
+  let finish!: (value: unknown) => void;
+  const cleanup = registerStatus(server, () => running, () => new Promise(resolve => { finish = resolve; }));
+  const result = server.registrations[0].callback({});
+  cleanup();
+  finish({ mcp: { enabled: true, injectIntoAgents: true } });
+  assert.deepEqual(await result, { ok: false, code: "STOPPED" });
+});
+
 function fakeServer() {
   const registrations: { contract: unknown; callback: Function }[] = [];
   return { registrations, handle(contract: unknown, callback: Function) {

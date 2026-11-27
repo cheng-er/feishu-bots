@@ -1,4 +1,5 @@
 export const en = { title: "Feishu Bots", status: "Not connected",
+  toolInjectionLabel: "Agent tools", toolInjectionUnknown: "Unknown", toolInjectionDisabled: "Agent tools unavailable: enable MCP injection in Paseo settings",
   b6Provider: "Provider", b6Model: "Model", b6Thinking: "Thinking effort", b6Mode: "Permission mode", b6Next: "Next", b6Back: "Back", b6Create: "Create",
   b6Checking: "Checking the selection.", b6Invalid: "This selection is no longer available. Please choose again.", b6Restart: "Choose again",
   // M3 新建机器人

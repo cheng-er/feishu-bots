@@ -47,11 +47,27 @@ export function registerAgents(server: Pick<PluginServerContext, "handle">) {
   return () => lifetime.abort();
 }
 
-export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus) {
+export async function readToolInjection(readConfig: () => Promise<unknown>): Promise<"enabled" | "disabled" | "unknown"> {
+  try {
+    const value = await readConfig() as { mcp?: { enabled?: unknown; injectIntoAgents?: unknown } } | null;
+    const mcp = value?.mcp;
+    if (mcp?.enabled === false || mcp?.injectIntoAgents === false) return "disabled";
+    if (mcp?.enabled === true && mcp?.injectIntoAgents === true) return "enabled";
+  } catch { /* An unavailable daemon config is unknown, not a status failure. */ }
+  return "unknown";
+}
+
+export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus,
+  readConfig?: () => Promise<unknown>) {
   let active = true;
-  registerRpc(server, status, () => {
+  registerRpc(server, status, (_input, context) => {
     if (!active) throw new UserFacingError("STOPPED");
-    return { ok: true, ...readStatus() };
+    const reader = readConfig ?? (context?.paseo ? async () => (await context.paseo.config.get()).config : undefined);
+    if (!reader) return { ok: true, ...readStatus() };
+    return readToolInjection(reader).then(toolInjection => {
+      if (!active) throw new UserFacingError("STOPPED");
+      return { ok: true as const, ...readStatus(), toolInjection };
+    });
   });
   return () => { active = false; };
 }

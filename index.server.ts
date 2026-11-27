@@ -1,12 +1,14 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { preferences } from "./shared/settings.ts";
-import { registerAgents, registerBotStatus, registerCredentials, registerF6, registerPairing, registerStatus } from "./server/rpc/register.ts";
+import { readToolInjection, registerAgents, registerBotStatus, registerCredentials, registerF6, registerPairing, registerStatus } from "./server/rpc/register.ts";
 
 import { dirname } from "node:path";
 import { createRuntime } from "./server/runtime.ts";
 import { createBotCoordinator } from "./server/bots/coordinator.ts";
 import { dataRoot } from "./server/store/paths.ts";
 import { logDiagnostic } from "./server/diag/log.ts";
+import { connectLocalDaemon } from "./server/paseo/daemon.ts";
+import { within } from "./server/paseo/deadline.ts";
 import { createF7AgentTool } from "./server/f7/agent-tool.ts";
 import { createTransferTool } from "./server/transfer/tool.ts";
 import { createNoticeAgentTool } from "./server/notices/tool.ts";
@@ -19,6 +21,14 @@ import type { GEventConsumption, GEventDelivery } from "./shared/g-events.ts";
 
 export default function contribute(server: PluginServerContext) {
   const root = dataRoot();
+  const startupCheck = new AbortController();
+  void (async () => {
+    const connection = await connectLocalDaemon(dirname(dirname(root)), { signal: startupCheck.signal });
+    try {
+      const state = await readToolInjection(async () => (await within(connection.api.config.get(), 8000, startupCheck.signal)).config);
+      if (!startupCheck.signal.aborted && state === "disabled") logDiagnostic("INTERNAL", { operation: "mcp.injectionDisabled" });
+    } finally { await connection.close(); }
+  })().catch(() => { /* Config remains unknown until a status read succeeds. */ });
   const mediaCapabilities = createMediaCapabilities(root);
   void mediaCapabilities.load().catch(() => logDiagnostic("INTERNAL", { operation: "media.capabilities" }));
   const budget = createSharedCardBudget();
@@ -78,6 +88,7 @@ export default function contribute(server: PluginServerContext) {
   }
   void bots.start().catch(() => logDiagnostic("INTERNAL"));
   return () => {
+    startupCheck.abort();
     f7.stop();
     transfer.stop();
     const stoppingMedia = media.stop().catch(() => logDiagnostic("INTERNAL", { operation: "media.stop" }));
