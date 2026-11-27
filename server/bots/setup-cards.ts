@@ -37,9 +37,7 @@ export function setupResultCard({ locale, state }: { locale: Locale; state: "cre
 /** Terminal replacement card sent when a confirmation link is cancelled or expired, keeping schema/config parity and removing all interactive buttons. */
 export function setupWithdrawnCard({ locale, reason }: { locale: Locale; reason: "cancelled" | "expired" }) {
   const m = messages(locale);
-  // Compose from existing i18n tokens here because shared/i18n/* is outside Z1's allowed file boundary and check:rules forbids CJK literals under server/.
-  const cancelledTitle = locale === "zh-CN" ? `${m.m3Created[0]}${m.m3Cancel}` : "Cancelled";
-  const title = reason === "expired" ? m.expired : cancelledTitle;
+  const title = reason === "expired" ? m.expired : m.m3Cancelled;
   return {
     schema: "2.0" as const,
     config: { update_multi: true },

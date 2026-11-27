@@ -7,7 +7,7 @@ import { messages } from "../i18n.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { BotOperationsStore } from "../store/bot-operations.ts";
 import { acceptProvision, discardUnstartedProvision, prepareWizardProvision } from "./provision.ts";
-import { setupWizardCard, setupWizardInvalidCard } from "./setup-cards.ts";
+import { setupWithdrawnCard, setupWizardCard, setupWizardInvalidCard } from "./setup-cards.ts";
 import { readWizardCatalog } from "../paseo/daemon.ts";
 import { dirname } from "node:path";
 import { within } from "../paseo/deadline.ts";
@@ -110,7 +110,7 @@ export function createManagerMenu(ports: Ports) {
     if(input.value.action==="new_bot_cancel"&&typeof input.value.operationId==="string") {
       const op=ports.store.get().operations[input.value.operationId];
       if(!op||op.managerAppId!==ports.appId||op.managerOwnerOpenId!==input.operatorOpenId||!op.managerVerifiedAt||!authorized(input.operatorOpenId,op.managerVerifiedAt)||op.formChatId!==input.chatId||op.confirmationMessageId!==input.messageId) return denied();
-      try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3ConfirmationClosed}}; }
+      try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3ConfirmationClosed},card:{type:"raw",data:setupWithdrawnCard({locale:ports.locale,reason:"cancelled"})}}; }
       catch {logDiagnostic("INTERNAL",{operation:"bot.cancelRegistration"});return denied();}
     }
     if(input.value.action!=="new_bot_submit"||typeof input.value.formId!=="string") return denied();
@@ -310,7 +310,13 @@ export async function createSetupService(ports: SetupServicePorts) {
     } } });
   const manager = createManagerMenu({ ...ports,
     start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent())),
-    cancel: input => track(registration.cancel(input)),
+    cancel: input => track((async () => {
+      const startedAt = Date.now();
+      const op = await registration.cancel(input, { withdraw: false });
+      // Suppress the sweep patch only when cancel settles comfortably inside cardActionHandler's 2500ms response budget.
+      if (Date.now() - startedAt < 2000) withdrawn.add(input.messageId);
+      return op;
+    })()),
   });
   const management = ports.management ? createManagementHandler({ ...ports, service: ports.management }) : undefined;
   for (const op of Object.values(ports.store.get().operations)) {
@@ -344,7 +350,8 @@ export async function createSetupService(ports: SetupServicePorts) {
       const messageId = op.confirmationMessageId;
       if (op.managerAppId === ports.appId && op.confirmationClosedReason && messageId && !withdrawn.has(messageId) && !updating.has(messageId)) {
         updating.add(messageId);
-        const card = { schema: "2.0", body: { elements: [{ tag: "markdown", content: messages(ports.locale).m3ConfirmationClosed }] } };
+        const reason = op.confirmationClosedReason === "expired" ? "expired" : "cancelled";
+        const card = setupWithdrawnCard({ locale: ports.locale, reason });
         void track(ports.update(messageId, card)).then(() => withdrawn.add(messageId), () => {
           logDiagnostic("INTERNAL", { operation: "bot.withdrawConfirmation" });
         }).finally(() => updating.delete(messageId));

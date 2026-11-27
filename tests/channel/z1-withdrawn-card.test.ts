@@ -3,15 +3,28 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import * as setupCards from "../../server/bots/setup-cards.ts";
+import { createSetupService } from "../../server/bots/manager-menu.ts";
 import { acceptProvision } from "../../server/bots/provision.ts";
 import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { ProvisionRegistration } from "../../server/channel/feishu/register-app.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
+import { en } from "../../shared/i18n/en.ts";
+import { zhCN } from "../../shared/i18n/zh-CN.ts";
 import { FakeLark, wireCardAction } from "../fakes/fake-lark.ts";
 
 const cardsApi = setupCards as Record<string, any>;
 const credentials = { appId: "cli_0000000000000001", appSecret: "test" };
+const verifiedAt = "2026-01-01T00:00:00Z";
+const catalog = [{
+  provider: "codex",
+  label: "Codex",
+  enabled: true,
+  status: "ready",
+  modes: [{ id: "auto", label: "Auto" }],
+  models: [{ id: "model", label: "Model", thinkingOptions: [] }],
+}];
 
 function hasInteractiveAction(card: unknown): boolean {
   const json = JSON.stringify(card);
@@ -60,6 +73,13 @@ test("Z1-01 confirmation, result, and withdrawn cards share schema 2.0 update_mu
   }
 });
 
+test("Z1-04 i18n packs define formal m3Cancelled and expired keys in both languages", () => {
+  assert.equal((zhCN as Record<string, unknown>).m3Cancelled, "已取消");
+  assert.equal((en as Record<string, unknown>).m3Cancelled, "Cancelled");
+  assert.equal(zhCN.expired, "已过期");
+  assert.equal(en.expired, "Expired");
+});
+
 for (const locale of ["zh-CN", "en"] as const) {
   for (const reason of ["cancelled", "expired"] as const) {
     test(`Z1-02 ${reason} withdraws original confirmation card with matching ${locale} status and update_multi`, async () => {
@@ -106,8 +126,6 @@ for (const locale of ["zh-CN", "en"] as const) {
           await svc.expire("op1", new Date("2026-01-01T00:02:00Z"));
         }
         await running;
-        // Wait briefly for deferred cancel withdrawal microtask if scheduled after cancel return.
-        for (let i = 0; i < 20 && updated.length === 0; i++) await new Promise(r => setTimeout(r, 10));
         assert.equal(updated.length, 1);
         const card = updated[0].card;
         assert.equal(card.schema, "2.0");
@@ -126,137 +144,171 @@ for (const locale of ["zh-CN", "en"] as const) {
   }
 }
 
-test("Z1-03 FeishuChannel card.action.trigger toast response does not revert cancelled confirmation card patch", async t => {
-  const root = await mkdtemp(join(tmpdir(), "z1-ch-"));
-  const store = new BotOperationsStore({ root });
-  await store.load();
-  await acceptProvision(store, {
-    id: "op1",
-    managerAppId: credentials.appId,
-    managerOwnerOpenId: "owner",
-    formMessageId: "form1",
-    formChatId: "chat-1",
-    name: "Bot",
-    description: "",
-    provider: "codex",
-    model: "model",
-    cwd: "/work",
-  });
+for (const locale of ["zh-CN", "en"] as const) {
+  test(`Z1-05 ${locale} FeishuChannel + createSetupService new_bot_cancel returns toast + inline withdrawn card with zero patch calls`, async t => {
+    const root = await mkdtemp(join(tmpdir(), "z1-inline-"));
+    const store = new BotOperationsStore({ root });
+    await store.load();
 
-  const fake = new FakeLark();
-  const visibleCards = new Map<string, any>();
-  const snapshotsBeforeCallback = new Map<string, any>();
-  let inFlightMessageId: string | null = null;
-  let patchSettledDuringCallback = false;
+    const fake = new FakeLark();
+    const channel = new FeishuChannel(credentials, fake.deps);
+    let ready!: () => void;
+    const linked = new Promise<void>(resolve => { ready = resolve; });
 
-  const baseCreateClient = fake.deps.createClient;
-  const channel = new FeishuChannel(credentials, {
-    ...fake.deps,
-    createClient: (cred, signal, purpose) => {
-      const client = baseCreateClient(cred, signal, purpose);
-      const origCreate = client.im.v1.message.create;
-      const origPatch = client.im.v1.message.patch;
-      client.im.v1.message.create = async args => {
-        const res: any = await origCreate(args);
-        if (res?.code === 0 && res?.data?.message_id) {
-          visibleCards.set(res.data.message_id, JSON.parse(args.data.content));
-        }
-        return res;
-      };
-      client.im.v1.message.patch = async args => {
-        // Real Feishu OpenAPI HTTP patch latency (~25ms in fake) returns { code: 0 },
-        // while callback finalization without a `card` payload reverts any patch that already committed.
-        await new Promise(r => setTimeout(r, 25));
-        const res: any = await origPatch(args);
-        if (res?.code === 0) {
-          visibleCards.set(args.path.message_id, JSON.parse(args.data.content));
-          if (inFlightMessageId === args.path.message_id) {
-            patchSettledDuringCallback = true;
-          }
-        }
-        return res;
-      };
-      return client;
-    },
-  });
-  t.after(async () => {
-    await channel.stop();
-    await store.close();
-    await rm(root, { recursive: true, force: true });
-  });
-
-  let ready!: () => void;
-  const linked = new Promise<void>(resolve => { ready = resolve; });
-  const svc = new ProvisionRegistration({
-    store,
-    locale: "zh-CN",
-    secrets: () => ({ read: async () => null, write: async () => {} }),
-    cards: {
-      send: async (_openId, card) => {
+    const setup = await createSetupService({
+      appId: credentials.appId,
+      locale,
+      store,
+      identity: () => ({ appId: credentials.appId, openId: "owner", verifiedAt }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }] } }),
+      catalog: async () => catalog,
+      send: async (_owner, card) => {
         const res = await channel.sendCard("chat-1", card);
         assert.equal(res.kind, "sent");
-        return res.messageId;
+        return { messageId: res.messageId, chatId: "chat-1" };
       },
       update: async (messageId, card) => {
         const res = await channel.patchCard(messageId, card);
         assert.equal(res.kind, "sent");
       },
-    },
-    registerApp: async opts => {
-      await opts.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 3600 });
-      ready();
-      return await new Promise((_, reject) => {
-        opts.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-      });
-    },
-  });
-
-  await channel.start(
-    async () => {},
-    undefined,
-    undefined,
-    async action => {
-      const value = action.value as Record<string, unknown>;
-      if (value?.action === "new_bot_cancel" && typeof value.operationId === "string") {
-        await svc.cancel({
-          operationId: value.operationId,
-          managerAppId: credentials.appId,
-          ownerOpenId: action.operatorOpenId,
-          messageId: action.messageId,
+      secrets: () => ({ read: async () => null, write: async () => {} }),
+      registerApp: async opts => {
+        await opts.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 3600 });
+        ready();
+        return await new Promise((_, reject) => {
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
         });
-        return { toast: { type: "info", content: "确认入口已关闭，创建结果待核对。" } };
-      }
-      return {};
-    },
-  );
+      },
+      randomId: () => "op1",
+      sweepIntervalMs: 15,
+    });
 
-  const running = svc.start("op1");
-  await linked;
-  const msgId = store.get().operations.op1.confirmationMessageId!;
-  assert.equal(msgId, "out-1");
-  assert.equal(visibleCards.get(msgId)?.config?.update_multi, true);
+    t.after(async () => {
+      await setup.stop();
+      await channel.stop();
+      await store.close();
+      await rm(root, { recursive: true, force: true });
+    });
 
-  inFlightMessageId = msgId;
-  snapshotsBeforeCallback.set(msgId, structuredClone(visibleCards.get(msgId)));
-  const callbackResult: any = await fake.invoke(
-    wireCardAction({ action: "new_bot_cancel", operationId: "op1" }, { openId: "owner", chatId: "chat-1", messageId: msgId }),
-  );
-  inFlightMessageId = null;
-  // Replicate real Feishu server behavior: when card.action.trigger responds with { toast } and no `card`,
-  // any patch that finished before the callback response reverts back to the pre-callback card.
-  if (patchSettledDuringCallback && !callbackResult?.card) {
-    visibleCards.set(msgId, snapshotsBeforeCallback.get(msgId));
-  }
-  await running;
-  for (let i = 0; i < 30 && hasInteractiveAction(visibleCards.get(msgId)); i++) {
-    await new Promise(r => setTimeout(r, 15));
-  }
+    await channel.start(
+      async () => {},
+      undefined,
+      undefined,
+      action => setup.action(action),
+    );
 
-  const finalCard = visibleCards.get(msgId);
-  assert.equal(callbackResult?.toast?.type, "info");
-  assert.equal(patchSettledDuringCallback, false, "patch must not settle before card.action.trigger returns toast");
-  assert.equal(finalCard.schema, "2.0");
-  assert.equal(finalCard.config?.update_multi, true);
-  assert.match(finalCard.header?.title?.content ?? "", /已取消/);
-  assert.equal(hasInteractiveAction(finalCard), false);
-});
+    await setup.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+    const step = (revision: number, formValue: unknown) => wireCardAction(
+      { action: "new_bot_submit", formId: "op1", revision, direction: "next" },
+      { openId: "owner", chatId: "chat-1", messageId: "out-1", eventId: `evt-s-${revision}` },
+    );
+    const s1 = await fake.invoke({ ...step(0, {}), event: { ...step(0, {}).event, action: { ...step(0, {}).event.action, form_value: { role: "Bot", directoryKey: "work", provider: "codex" } } } }) as any;
+    assert.equal(s1.card.type, "raw");
+    const s2 = await fake.invoke({ ...step(1, {}), event: { ...step(1, {}).event, action: { ...step(1, {}).event.action, form_value: { model: "model" } } } }) as any;
+    assert.equal(s2.card.type, "raw");
+    const s3 = await fake.invoke({ ...step(2, {}), event: { ...step(2, {}).event, action: { ...step(2, {}).event.action, form_value: { modeId: "auto" } } } }) as any;
+    assert.equal(s3.toast.type, "info");
+    await linked;
+    for (let i = 0; i < 50 && store.get().operations.op1?.confirmationMessageId !== "out-2"; i++) await delay(10);
+    assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
+    assert.equal(fake.patched.length, 0);
+
+    const callbackResult: any = await fake.invoke(
+      wireCardAction(
+        { action: "new_bot_cancel", operationId: "op1" },
+        { openId: "owner", chatId: "chat-1", messageId: "out-2", eventId: "evt-cancel" },
+      ),
+    );
+    await delay(60); // Let sweep tick several times to prove no redundant patch fires.
+
+    assert.equal(callbackResult?.toast?.type, "info");
+    assert.equal(callbackResult?.card?.type, "raw");
+    const inlineCard = callbackResult?.card?.data;
+    assert.equal(inlineCard?.schema, "2.0");
+    assert.equal(inlineCard?.config?.update_multi, true);
+    assert.equal(inlineCard?.header?.template, "grey");
+    assert.equal(inlineCard?.header?.title?.content, locale === "zh-CN" ? "已取消" : "Cancelled");
+    assert.equal(hasInteractiveAction(inlineCard), false);
+    assert.equal(fake.patched.length, 0, "new_bot_cancel inline response must not trigger an extra patch");
+    assert.equal(store.get().operations.op1.confirmationClosedReason, "cancelled");
+    assert.equal(store.get().operations.op1.phase, "cancelled");
+  });
+}
+
+for (const locale of ["zh-CN", "en"] as const) {
+  test(`Z1-06 ${locale} restart sweep withdraws closed operations using setupWithdrawnCard per confirmationClosedReason`, async t => {
+    const root = await mkdtemp(join(tmpdir(), "z1-sweep-"));
+    const store = new BotOperationsStore({ root });
+    await store.load();
+    await store.update(d => {
+      d.operations.opCancel = {
+        id: "opCancel",
+        managerAppId: credentials.appId,
+        managerOwnerOpenId: "owner",
+        managerVerifiedAt: verifiedAt,
+        formMessageId: "form1",
+        formChatId: "private",
+        confirmationMessageId: "confirm-cancel",
+        confirmationClosedReason: "cancelled",
+        phase: "needs_reconciliation",
+        name: "Bot1",
+        description: "",
+        provider: "codex",
+        model: "model",
+        cwd: root,
+      };
+      d.operations.opExpire = {
+        id: "opExpire",
+        managerAppId: credentials.appId,
+        managerOwnerOpenId: "owner",
+        managerVerifiedAt: verifiedAt,
+        formMessageId: "form2",
+        formChatId: "private",
+        confirmationMessageId: "confirm-expired",
+        confirmationClosedReason: "expired",
+        phase: "needs_reconciliation",
+        name: "Bot2",
+        description: "",
+        provider: "codex",
+        model: "model",
+        cwd: root,
+      };
+    });
+
+    const patched: { messageId: string; card: any }[] = [];
+    const setup = await createSetupService({
+      appId: credentials.appId,
+      locale,
+      store,
+      identity: () => ({ appId: credentials.appId, openId: "owner", verifiedAt }),
+      config: async () => ({ directories: {} }),
+      catalog: async () => catalog,
+      send: async () => ({ messageId: "unused", chatId: "private" }),
+      update: async (messageId, card) => { patched.push({ messageId, card }); },
+      secrets: () => ({ read: async () => null, write: async () => {} }),
+      registerApp: async () => { throw new Error("must not register"); },
+      sweepIntervalMs: 10,
+    });
+
+    t.after(async () => {
+      await setup.stop();
+      await store.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    for (let i = 0; i < 50 && patched.length < 2; i++) await delay(10);
+    assert.equal(patched.length, 2);
+
+    const byId = new Map(patched.map(item => [item.messageId, item.card]));
+    const cancelCard = byId.get("confirm-cancel");
+    const expireCard = byId.get("confirm-expired");
+    for (const card of [cancelCard, expireCard]) {
+      assert.equal(card?.schema, "2.0");
+      assert.equal(card?.config?.update_multi, true);
+      assert.equal(card?.header?.template, "grey");
+      assert.equal(hasInteractiveAction(card), false);
+    }
+    assert.equal(cancelCard.header.title.content, locale === "zh-CN" ? "已取消" : "Cancelled");
+    assert.equal(expireCard.header.title.content, locale === "zh-CN" ? "已过期" : "Expired");
+  });
+}

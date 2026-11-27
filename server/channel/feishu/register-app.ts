@@ -223,7 +223,7 @@ export class ProvisionRegistration {
     }
     return op;
   }
-  async cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<BotSetupOperation> {
+  async cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }, opts?: { withdraw?: boolean }): Promise<BotSetupOperation> {
     const op = await this.change(input.operationId, current => {
       if (!input.messageId || current.managerAppId !== input.managerAppId || current.managerOwnerOpenId !== input.ownerOpenId || current.confirmationMessageId !== input.messageId) throw new Error("Invalid cancellation source");
       if (!isPendingRegistration(current) || current.confirmationClosedReason) throw new Error("Confirmation is no longer active");
@@ -231,11 +231,7 @@ export class ProvisionRegistration {
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "cancelled";
     });
     this.controllers.get(input.operationId)?.abort();
-    // Do not await the HTTP patch inside card.action.trigger: returning { toast } after patch commits causes Feishu to revert the card.
-    void this.withdraw(input.operationId, input.messageId).catch(() => {
-      logDiagnostic("INTERNAL", { operation: "bot.withdrawConfirmation", operationId: input.operationId });
-    });
-    await Promise.resolve();
+    if (opts?.withdraw !== false) await this.withdraw(input.operationId, input.messageId);
     return op;
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
