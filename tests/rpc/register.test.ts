@@ -44,8 +44,13 @@ test("工具补完-返工1-R3 挂起配置在预算内降级且迟到结果不�
   const server = fakeServer();
   const first = Promise.withResolvers<unknown>();
   let reads = 0;
-  const context = { paseo: { config: { get: () =>
-    ++reads === 1 ? first.promise : Promise.resolve({ config: { mcp: { enabled: false, injectIntoAgents: true } } }) } } };
+  // Read 1 hangs past the budget, read 2 is disabled, read 3 is unavailable.
+  const context = { paseo: { config: { get: () => {
+    reads++;
+    if (reads === 1) return first.promise;
+    if (reads === 2) return Promise.resolve({ config: { mcp: { enabled: false, injectIntoAgents: true } } });
+    return Promise.reject(new Error("unavailable"));
+  } } } };
   const cleanup = registerStatus(server, () => running);
   const response = server.registrations[0].callback({}, context);
   let done = false;
@@ -55,12 +60,20 @@ test("工具补完-返工1-R3 挂起配置在预算内降级且迟到结果不�
   assert.equal(done, false);
   t.mock.timers.tick(1);
   const timed = await Promise.race([response, new Promise(resolve => setImmediate(() => resolve("pending")))]);
-  assert.deepEqual(timed, { ok: true, ...running, toolInjection: "unknown" });
-  const next = await server.registrations[0].callback({}, context);
-  assert.deepEqual(next, { ok: true, ...running, toolInjection: "disabled" });
+  const degraded = { ok: true, ...running, toolInjection: "unknown" };
+  assert.deepEqual(timed, degraded);
+  // Settle the late read first, then compare against fresh literals: the returned object must not be
+  // rewritten in place, and the late value must not leak into the next read.
   first.resolve({ config: { mcp: { enabled: true, injectIntoAgents: true } } });
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(await response, timed);
+  assert.deepEqual(timed, degraded);
+  assert.deepEqual(await response, degraded);
+  const next = await server.registrations[0].callback({}, context);
+  assert.deepEqual(next, { ok: true, ...running, toolInjection: "disabled" });
+  // An unavailable fresh read stays unknown; no earlier or late value may stand in for it.
+  const third = await server.registrations[0].callback({}, context);
+  assert.deepEqual(third, degraded);
+  assert.equal(reads, 3);
   cleanup();
 });
 
@@ -76,7 +89,8 @@ test("工具补完-返工1-R3 停机立即取消挂起配置读取", async () =>
     if (rejectLate) pending.reject(new Error("late failure"));
     else pending.resolve({ config: { mcp: { enabled: true, injectIntoAgents: true } } });
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(await response, stopped);
+    assert.deepEqual(stopped, { ok: false, code: "STOPPED" });
+    assert.deepEqual(await response, { ok: false, code: "STOPPED" });
   }
 });
 
