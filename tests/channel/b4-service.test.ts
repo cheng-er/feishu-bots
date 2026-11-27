@@ -9,7 +9,7 @@ import { createSetupService } from "../../server/bots/manager-menu.ts";
 const at="2026-01-01T00:00:00Z";
 const catalog=[{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[{id:"auto",label:"Auto"}],models:[{id:"model",label:"Model",thinkingOptions:[]}]}];
 async function select(service:any,msg:string,key:string){const a=(revision:number,formValue:unknown)=>({operatorOpenId:"owner",chatId:"private",messageId:msg,value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
- assert.equal((await service.action(a(0,{role:"Bot",directoryKey:key,provider:"codex"}))).card.type,"raw");assert.equal((await service.action(a(1,{model:"model"}))).card.type,"raw");return service.action(a(2,{modeId:"auto"}));}
+ assert.equal((await service.action(a(0,{role:"Bot",directoryKey:key,providerModel:JSON.stringify(["codex","model"])}))).card.type,"raw");return service.action(a(1,{modeId:"auto"}));}
 
 test("B4-08 menu to SDK sends confirmation and stores returned credentials once",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b4-service-")),store=new BotOperationsStore({root});await store.load();let finish!:(v:any)=>void,calls=0,credential:any;const gate=new Promise(r=>{finish=r;}),sent:any[]=[],patched:any[]=[];

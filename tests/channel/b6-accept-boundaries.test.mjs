@@ -40,13 +40,12 @@ async function fixture(t) {
 
 test("AUD-04 final validation cannot accept after crossing expiry",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-  await f.act(1,{model:"custom2"});
+  await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
   const gate=Promise.withResolvers();
   f.state.latestGate=gate.promise;
   f.state.current=30*60_000-1;
   try {
-    assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");
+    assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
     f.state.current++;
   } finally { gate.resolve(); }
   await f.drain();
@@ -55,8 +54,7 @@ test("AUD-04 final validation cannot accept after crossing expiry",async t=>{
 
 test("AUD-08 revocation while acceptance is queued leaves no durable operation",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-  await f.act(1,{model:"custom2"});
+  await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
   const entered=Promise.withResolvers();
   const release=Promise.withResolvers();
   const finished=Promise.withResolvers();
@@ -71,7 +69,7 @@ test("AUD-08 revocation while acceptance is queued leaves no durable operation",
     } finally { finished.resolve(); }
   };
   try {
-    assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");
+    assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
     await entered.promise;
     f.state.stamp="owner-generation-2";
   } finally { release.resolve(); }

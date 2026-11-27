@@ -1897,7 +1897,7 @@ export function createRuntime(deps: Dependencies) {
           deps.approvals === true || activeSetup ? (action: CardAction) => {
             const value = action.value;
             if (activeSetup && (activeSetup.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
-                (value.action === "new_bot_submit" || value.action === "new_bot_cancel"))) return activeSetup.action(action);
+                (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt"))) return activeSetup.action(action);
             return cardAction(action, token);
           } : undefined,
           undefined,

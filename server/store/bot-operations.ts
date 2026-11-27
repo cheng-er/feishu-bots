@@ -35,6 +35,17 @@ export const BotOperationsSchema = z.object({
     step: z.union([z.literal(1),z.literal(2),z.literal(3),z.literal(4)]),
     revision: z.number().int().nonnegative(), draft: WizardSelectionSchema.partial(), pending: z.boolean(), closed: z.boolean().optional(), withdrawn: z.boolean().optional(),
   }).strict()).optional(),
+  wizardPrompts: z.record(id, z.object({
+    appId: AppIdSchema,
+    owner: id,
+    verifiedAt: time,
+    messageId: id,
+    chatId: id,
+    expiresAt: z.number(),
+    targetKind: z.enum(["form", "operation"]),
+    targetId: id,
+    closed: z.boolean().optional(),
+  }).strict()).optional(),
 }).strict().superRefine((state, ctx) => {
   for (const [key, operation] of Object.entries(state.operations)) {
     if (key !== operation.id) ctx.addIssue({ code: "custom", message: "Operation ID does not match key", path: ["operations", key] });

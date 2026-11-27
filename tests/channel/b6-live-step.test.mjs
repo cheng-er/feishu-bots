@@ -40,9 +40,8 @@ async function fixture(t) {
 
 test("AUD-03 intermediate step rejects a model removed after opening",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
   f.state.providers=[{...fixtureCatalog[0],models:[fixtureCatalog[0].models[1]]},fixtureCatalog[1]];
-  const response=await f.act(1,{model:"custom1"});
+  const response=await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom1"])});
   assert.equal(Object.keys(f.store.get().operations).length,0);
   assert.match(JSON.stringify(response.card?.data),/"direction":"restart"/);
 });

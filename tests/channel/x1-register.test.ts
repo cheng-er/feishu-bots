@@ -121,7 +121,7 @@ test("X1 busy wizard reports reason and remaining confirmation time in both lang
   for (const locale of ["zh-CN", "en"] as const) {
     const f = await fixture(); const root = f.store.getRoot();
     const now = Date.parse("2026-01-01T00:00:00Z");
-    await f.store.update(d => { d.operations.op1.phase = "awaiting_confirmation"; d.operations.op1.expiresAt = "2026-01-01T00:01:00.000Z"; });
+    await f.store.update(d => { d.operations.op1.phase = "awaiting_confirmation"; d.operations.op1.expiresAt = "2026-01-01T00:01:00.000Z"; d.operations.op1.managerOwnerOpenId = "other-owner"; });
     const sent: object[] = []; let finished!: () => void; const feedback = new Promise<void>(resolve => { finished = resolve; });
     let id = 0;
     const wizard = createManagerMenu({ appId: "cli_manager", locale, store: f.store, now: () => now,
@@ -133,9 +133,8 @@ test("X1 busy wizard reports reason and remaining confirmation time in both lang
     try {
       await wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
       const action = (revision: number, formValue: object) => ({ operatorOpenId: "owner", chatId: "private", messageId: "msg", value: { action: "new_bot_submit", formId: "id1", revision, direction: "next" }, formValue });
-      await wizard.action(action(0, { role: "Bot", directoryKey: "w", provider: "codex" }));
-      await wizard.action(action(1, { model: "m" }));
-      await wizard.action(action(2, {}));
+      await wizard.action(action(0, { role: "Bot", directoryKey: "w", providerModel: JSON.stringify(["codex", "m"]) }));
+      await wizard.action(action(1, {}));
       await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 20_000))]);
       await waitUntil(() => !f.store.get().wizardForms?.id1?.pending, "X1 busy wizard form pending cleared");
       const card = JSON.stringify(sent.at(-1));
@@ -192,9 +191,8 @@ test("Y1 M11 setup acceptance catch branch reports m3FailedBody rather than inva
     try {
       await wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
       const action = (revision: number, formValue: object) => ({ operatorOpenId: "owner", chatId: "private", messageId: "msg", value: { action: "new_bot_submit", formId: "id1", revision, direction: "next" }, formValue });
-      await wizard.action(action(0, { role: "Bot", directoryKey: "w", provider: "codex" }));
-      await wizard.action(action(1, { model: "m" }));
-      await wizard.action(action(2, {}));
+      await wizard.action(action(0, { role: "Bot", directoryKey: "w", providerModel: JSON.stringify(["codex", "m"]) }));
+      await wizard.action(action(1, {}));
       await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 20_000))]);
       await waitUntil(() => !f.store.get().wizardForms?.id1?.pending, "X1 busy wizard form pending cleared");
       const card = JSON.stringify(sent.at(-1));

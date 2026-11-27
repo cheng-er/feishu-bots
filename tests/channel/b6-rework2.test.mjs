@@ -19,11 +19,11 @@ async function fixture(t, { realHandoff = false } = {}) {
   const store = new BotOperationsStore({ root });
   await store.load();
   const starts = [], patches = [];
-  const state = { now: 0, verifiedAt: "v1", patch: async () => {} };
+  const state = { now: 0, verifiedAt: "v1", owner: "owner", patch: async () => {} };
   let sequence = 0, sent = 0;
   const ports = {
     appId: "cli_manager", locale: "en", store, now: () => state.now,
-    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: state.verifiedAt }),
+    identity: () => ({ appId: "cli_manager", openId: state.owner, verifiedAt: state.verifiedAt }),
     config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }] } }),
     catalog: async () => [{
       provider: "codex", label: "Codex", enabled: true, status: "ready",
@@ -47,15 +47,14 @@ async function fixture(t, { realHandoff = false } = {}) {
     await store.close();
     await fs.rm(root, { recursive: true, force: true });
   });
-  const open = () => wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const open = (owner = state.owner) => wizard.menu({ eventKey: "new_bot", operatorOpenId: owner });
   await open();
   const act = (revision, formValue) => wizard.action({
     operatorOpenId: "owner", chatId: "private", messageId: "msg1",
     value: { action: "new_bot_submit", formId: "id1", revision, direction: "next" }, formValue,
   });
   async function selectModel() {
-    await act(0, { role: "Bot", directoryKey: "w", provider: "codex" });
-    await act(1, { model: "m" });
+    await act(0, { role: "Bot", directoryKey: "w", providerModel: JSON.stringify(["codex", "m"]) });
   }
   const onPublish = (phase, run) => {
     const mock = t.mock.method(syncFs, "renameSync", (from, to) => {
@@ -91,7 +90,7 @@ for (const [number, invalidation] of [["01", "expiry"], ["02", "verification gen
         entered.resolve(before);
       });
     });
-    assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
+    assert.equal((await f.act(1, { modeId: "auto" })).toast.type, "info");
     assert.deepEqual(await entered.promise, {});
     await f.store.drain();
     await nextTurn();
@@ -102,7 +101,8 @@ for (const [number, invalidation] of [["01", "expiry"], ["02", "verification gen
 
 test("B6-返工2-03 failed PATCH neither starves other cards nor queues overlapping sweeps", async t => {
   const f = await fixture(t);
-  await f.open();
+  f.state.owner = "owner2";
+  await f.open("owner2");
   f.state.now = ttl;
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   f.state.patch = async messageId => {
@@ -137,7 +137,7 @@ test("B6-返工2-04 an expired acceptance does not retry atomic replacement", as
     entered.resolve();
     throw Object.assign(new Error("File busy"), { code: "EBUSY" });
   });
-  assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
+  assert.equal((await f.act(1, { modeId: "auto" })).toast.type, "info");
   await entered.promise;
   await f.store.drain();
   await nextTurn();
@@ -162,7 +162,7 @@ for (const [number, invalidation] of [["05", "expiry"], ["06", "verification gen
         entered.resolve(before);
       });
     });
-    assert.equal((await f.act(2, { modeId: "auto" })).toast.type, "info");
+    assert.equal((await f.act(1, { modeId: "auto" })).toast.type, "info");
     assert.equal((await entered.promise).id2?.phase, "starting");
     await f.store.drain();
     await nextTurn();
@@ -178,7 +178,7 @@ test('polish4 timeouts reuse an outstanding catalog query across retries', {time
   f.ports.catalog=async()=>{calls++;return gate.promise;};
   const wizard=createManagerMenu(f.ports);
   t.after(async()=>{gate.resolve([]);await wizard.stop();});
-  const event={operatorOpenId:'owner',chatId:'private',messageId:'msg1',value:{action:'new_bot_submit',formId:'id1',revision:0,direction:'next'},formValue:{role:'Bot',directoryKey:'w',provider:'codex'}};
+  const event={operatorOpenId:'owner',chatId:'private',messageId:'msg1',value:{action:'new_bot_submit',formId:'id1',revision:0,direction:'next'},formValue:{role:'Bot',directoryKey:'w',providerModel:JSON.stringify(['codex','m'])}};
   assert.equal((await wizard.action(event)).toast.type,'error');
   assert.equal((await wizard.action(event)).toast.type,'error');
   assert.equal(calls,1);
@@ -188,7 +188,8 @@ test('polish4 retain bounded withdrawn history while preserving other forms', as
   const f=await fixture(t); const form=f.store.get().wizardForms.id1;
   await f.store.update(d=>{for(let i=0;i<102;i++) d.wizardForms['old'+i]={...form,expiresAt:i,closed:true,withdrawn:true}; d.wizardForms.unwithdrawn={...form,expiresAt:0,closed:true,withdrawn:false};});
   const wizard=createManagerMenu(f.ports); t.after(()=>wizard.stop());
-  await wizard.menu({eventKey:'new_bot',operatorOpenId:'owner'});
+  f.state.owner='owner2';
+  await wizard.menu({eventKey:'new_bot',operatorOpenId:'owner2'});
   const forms=f.store.get().wizardForms;
   assert.equal(Object.values(forms).filter(x=>x.withdrawn).length,100);
   assert.equal(forms.old0,undefined); assert.equal(forms.old1,undefined);

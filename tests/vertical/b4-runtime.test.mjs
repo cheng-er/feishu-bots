@@ -40,11 +40,10 @@ test("B4-09 runtime routes owner menu and form into the registration service", a
   const menu = wireEvent({ event_key: "new_bot", operator: { operator_id: { open_id: "owner" } } }, "application.bot.menu_v6");
   await fake.invoke({ ...menu, header: { ...menu.header, app_id: appId } });
   assert.equal(sent.length, 1);
-  const formId = sent[0].body.elements[0].elements[3].behaviors[0].value.formId;
+  const formId = sent[0].body.elements[0].elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
   const invoke = async (revision,formValue) => {const action=wireCardAction({action:"new_bot_submit",formId,revision,direction:"next"},{chatId:"private",messageId:"msg1"});action.header.app_id=appId;action.event.action.form_value=formValue;return fake.invoke(action);};
-  assert.equal((await invoke(0,{role:"B4",directoryKey:"w",provider:"codex"})).card.type,"raw");
-  assert.equal((await invoke(1,{model:"model"})).card.type,"raw");
-  assert.equal((await invoke(2,{modeId:"auto"})).toast.type,"info");
+  assert.equal((await invoke(0,{role:"B4",directoryKey:"w",providerModel:JSON.stringify(["codex","model"])})).card.type,"raw");
+  assert.equal((await invoke(1,{modeId:"auto"})).toast.type,"info");
   await waitUntil(() => sent.length >= 2, "B4-09 confirmation card sent after form submit");
   assert.equal(calls, 1); assert.equal(sent.length, 2);
 });

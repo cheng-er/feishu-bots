@@ -41,11 +41,10 @@ test("B6-16 runtime accepts new setup even if obsolete profiles fail", async t =
   await fake.invoke({ ...menu, header: { ...menu.header, app_id: appId } });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].body.elements[0].tag, "form");
-  const formId = sent[0].body.elements[0].elements[3].behaviors[0].value.formId;
+  const formId = sent[0].body.elements[0].elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
   const invoke = async (revision,formValue) => {const action=wireCardAction({action:"new_bot_submit",formId,revision,direction:"next"},{chatId:"private",messageId:"msg1"});action.header.app_id=appId;action.event.action.form_value=formValue;return fake.invoke(action);};
-  assert.equal((await invoke(0,{role:"B4",directoryKey:"w",provider:"codex"})).card.type,"raw");
-  assert.equal((await invoke(1,{model:"model"})).card.type,"raw");
-  assert.equal((await invoke(2,{modeId:"auto"})).toast.type,"info");
+  assert.equal((await invoke(0,{role:"B4",directoryKey:"w",providerModel:JSON.stringify(["codex","model"])})).card.type,"raw");
+  assert.equal((await invoke(1,{modeId:"auto"})).toast.type,"info");
   await waitUntil(() => sent.length >= 2, "B6-16 confirmation card sent despite profile failure");
   assert.equal(calls, 1); assert.equal(sent.length, 2);
 });

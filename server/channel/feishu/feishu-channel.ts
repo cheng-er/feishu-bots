@@ -727,7 +727,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
             const envelope = fields(raw);
             const data = Object.keys(fields(envelope.event)).length ? fields(envelope.event) : envelope;
             const value = fields(fields(data.action).value);
-            const managerAction = value.action === "new_bot_submit" || value.action === "new_bot_cancel";
+            const managerAction = value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt";
             return matchesApp(raw) && (!managerAction || matchesId(raw, expectedManagerAppId)) ? handleCard(raw) : Promise.resolve({});
           };
         }

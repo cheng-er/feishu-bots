@@ -204,12 +204,10 @@ for (const locale of ["zh-CN", "en"] as const) {
       { action: "new_bot_submit", formId: "op1", revision, direction: "next" },
       { openId: "owner", chatId: "chat-1", messageId: "out-1", eventId: `evt-s-${revision}` },
     );
-    const s1 = await fake.invoke({ ...step(0, {}), event: { ...step(0, {}).event, action: { ...step(0, {}).event.action, form_value: { role: "Bot", directoryKey: "work", provider: "codex" } } } }) as any;
+    const s1 = await fake.invoke({ ...step(0, {}), event: { ...step(0, {}).event, action: { ...step(0, {}).event.action, form_value: { role: "Bot", directoryKey: "work", providerModel: JSON.stringify(["codex", "model"]) } } } }) as any;
     assert.equal(s1.card.type, "raw");
-    const s2 = await fake.invoke({ ...step(1, {}), event: { ...step(1, {}).event, action: { ...step(1, {}).event.action, form_value: { model: "model" } } } }) as any;
-    assert.equal(s2.card.type, "raw");
-    const s3 = await fake.invoke({ ...step(2, {}), event: { ...step(2, {}).event, action: { ...step(2, {}).event.action, form_value: { modeId: "auto" } } } }) as any;
-    assert.equal(s3.toast.type, "info");
+    const s2 = await fake.invoke({ ...step(1, {}), event: { ...step(1, {}).event, action: { ...step(1, {}).event.action, form_value: { modeId: "auto" } } } }) as any;
+    assert.equal(s2.toast.type, "info");
     await linked;
     await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-2", "Z1-05 confirmationMessageId persisted as out-2");
     assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
@@ -408,8 +406,7 @@ async function createTimingFixture(
   if (opts.active) {
     await setup.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
     for (const [revision, form_value] of [
-      { role: "Bot", directoryKey: "work", provider: "codex" },
-      { model: "model" },
+      { role: "Bot", directoryKey: "work", providerModel: JSON.stringify(["codex", "model"]) },
       { modeId: "auto" },
     ].entries()) {
       const raw = wireCardAction(

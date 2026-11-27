@@ -41,15 +41,14 @@ async function fixture(t) {
 
 test("AUD-02 model default is isDefault and Grok does not require thinking or permissions",async t=>{
   const f=await fixture(t);
-  const second=await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-  const model=second.card.data.body.elements[0].elements.find(item=>item.name==="model");
-  assert.equal(model.initial_option,"custom2");
-  await f.act(1,{},"back");
-  await f.act(2,{role:"Bot",directoryKey:"w",provider:"grok"});
-  const third=await f.act(3,{model:"grok1"});
-  const fields=third.card.data.body.elements[0].elements.map(item=>item.name);
+  const pm=f.sent[0].body.elements[0].elements.find(item=>item.name==="providerModel");
+  assert.equal(pm.initial_option,JSON.stringify(["codex","custom2"]));
+  const second=await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["grok","grok1"])});
+  const elements=second.card.data.body.elements[0].elements;
+  assert.equal(elements.some(item=>item.tag==="select_static"),false);
+  const fields=elements.find(item=>item.tag==="column_set").columns.flatMap(c=>c.elements).map(item=>item.name);
   assert.deepEqual(fields,["back","next"]);
-  assert.equal((await f.act(4,{})).toast.type,"info");
+  assert.equal((await f.act(1,{})).toast.type,"info");
   await f.drain();
   assert.equal(f.started.length,1);
   const operation=f.store.get().operations.id2;
@@ -61,29 +60,27 @@ test("AUD-02 model default is isDefault and Grok does not require thinking or pe
 
 test("AUD-03 intermediate step rejects a model removed after opening",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
   f.state.providers=[{...fixtureCatalog[0],models:[fixtureCatalog[0].models[1]]},fixtureCatalog[1]];
-  const response=await f.act(1,{model:"custom1"});
+  const response=await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom1"])});
   assert.equal(Object.keys(f.store.get().operations).length,0);
   assert.match(JSON.stringify(response.card?.data),/"direction":"restart"/);
 });
 
 test("B6-返工1-03 new unshown model cannot be forged into an old step",async t=>{
- const f=await fixture(t);await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
+ const f=await fixture(t);
  f.state.providers=[{...fixtureCatalog[0],models:[...fixtureCatalog[0].models,{id:"new-model",label:"New",thinkingOptions:[]}]},fixtureCatalog[1]];
- const response=await f.act(1,{model:"new-model"});assert.match(JSON.stringify(response.card?.data),/restart/);
+ const response=await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","new-model"])});assert.match(JSON.stringify(response.card?.data),/restart/);
  assert.deepEqual(Object.keys(f.store.get().operations),[]);assert.equal(f.started.length,0);
 });
 
 test("AUD-04 final validation cannot accept after crossing expiry",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-  await f.act(1,{model:"custom2"});
+  await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
   const gate=Promise.withResolvers();
   f.state.latestGate=gate.promise;
   f.state.current=30*60_000-1;
   try {
-    assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");
+    assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
     f.state.current++;
   } finally { gate.resolve(); }
   await f.drain();
@@ -125,12 +122,11 @@ test("B6-返工1-04b failed withdrawal remains closed and retries original messa
 test("AUD-06 revoked and renewed verification generation during live lookup cannot accept",async t=>{
   for (const stamp of ["", "owner-generation-2"]) {
     const f=await fixture(t);
-    await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-    await f.act(1,{model:"custom2"});
+    await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
     const gate=Promise.withResolvers();
     f.state.latestGate=gate.promise;
     try {
-      assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");
+      assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
       f.state.stamp=stamp;
     } finally { gate.resolve(); }
     await f.drain();
@@ -142,10 +138,9 @@ test("AUD-06 revoked and renewed verification generation during live lookup cann
 
 test("AUD-07 directory change before acceptance prevents registration",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-  await f.act(1,{model:"custom2"});
+  await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
   f.state.directories={version:1,directories:[{key:"w",name:"Changed",path:f.root}]};
-  assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");
+  assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
   await f.drain();
   assert.deepEqual(Object.keys(f.store.get().operations),[]);
   assert.equal(f.started.length,0);
@@ -156,8 +151,7 @@ test("AUD-07 directory change before acceptance prevents registration",async t=>
 
 test("AUD-08 revocation while acceptance is queued leaves no durable operation",async t=>{
   const f=await fixture(t);
-  await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});
-  await f.act(1,{model:"custom2"});
+  await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
   const entered=Promise.withResolvers();
   const release=Promise.withResolvers();
   const finished=Promise.withResolvers();
@@ -172,7 +166,7 @@ test("AUD-08 revocation while acceptance is queued leaves no durable operation",
     } finally { finished.resolve(); }
   };
   try {
-    assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");
+    assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
     await entered.promise;
     f.state.stamp="owner-generation-2";
   } finally { release.resolve(); }
@@ -182,10 +176,10 @@ test("AUD-08 revocation while acceptance is queued leaves no durable operation",
 });
 
 test("B6-返工1-01 queued acceptance crossing the deadline creates nothing",async t=>{
- const f=await fixture(t);await f.act(0,{role:"Bot",directoryKey:"w",provider:"codex"});await f.act(1,{model:"custom2"});
+ const f=await fixture(t);await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
  const entered=Promise.withResolvers(),release=Promise.withResolvers(),finished=Promise.withResolvers();const update=f.store.update.bind(f.store);let n=0;
  f.store.update=async mutator=>{if(++n!==2)return update(mutator);entered.resolve();try{await release.promise;return await update(mutator);}finally{finished.resolve();}};
  f.state.current=30*60_000-1;
- try{assert.equal((await f.act(2,{modeId:"auto"})).toast.type,"info");await entered.promise;f.state.current++;}finally{release.resolve();}
+ try{assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");await entered.promise;f.state.current++;}finally{release.resolve();}
  await finished.promise;await f.drain();assert.deepEqual(Object.keys(f.store.get().operations),[]);assert.deepEqual(f.started,[]);
 });

@@ -127,9 +127,8 @@ test("B4-RV-03 setup callback acknowledges durable acceptance before SDK work be
   t.after(async () => { gate.resolve(); await service.stop(); await store.close(); await rm(root, { recursive: true, force: true }); });
   await service.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
   const invoke = async (revision, formValue) => { const raw=wireCardAction({ action:"new_bot_submit",formId:"id",revision,direction:"next" },{chatId:"private",messageId:"form"});raw.event.action.form_value=formValue;return cardActionHandler(service.action)(raw); };
-  assert.equal((await invoke(0,{role:"Bot",directoryKey:"w",provider:"codex"})).card.type,"raw");
-  assert.equal((await invoke(1,{model:"model"})).card.type,"raw");
-  const response = await invoke(2,{modeId:"auto"});
+  assert.equal((await invoke(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","model"])})).card.type,"raw");
+  const response = await invoke(1,{modeId:"auto"});
   assert.equal(response.toast?.type, "info");
   assert.equal(calls, 0, "SDK work must begin after the callback resolves");
   await waitUntil(() => calls > 0, "B4-RV-03 SDK work starts after callback resolves");

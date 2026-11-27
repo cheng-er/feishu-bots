@@ -18,11 +18,11 @@ test("B6-01 wizard shows available providers and provider-dependent defaults", (
   const snapshot = api.createWizardSnapshot(providers, dirs);
   assert.deepEqual(snapshot.providers.map((p:any)=>p.id), ["codex","claude"]);
   const first = ui.setupWizardCard({locale:"en",formId:"form",revision:0,step:1,snapshot,draft:{}});
-  const firstJson=JSON.stringify(first); assert.match(firstJson,/Codex/); assert.match(firstJson,/Claude/); assert.doesNotMatch(firstJson,/Offline|Disabled|C:\\\\Work/);
-  const second = ui.setupWizardCard({locale:"en",formId:"form",revision:1,step:2,snapshot,draft:{provider:"codex"}});
-  assert.match(JSON.stringify(second),/Model One/); assert.match(JSON.stringify(second),/m1/);
-  const third = ui.setupWizardCard({locale:"en",formId:"form",revision:2,step:3,snapshot,draft:{provider:"codex",model:"m1"}});
-  const elements=third.body.elements[0].elements;
+  const firstJson=JSON.stringify(first); assert.match(firstJson,/Codex/); assert.match(firstJson,/Claude/); assert.match(firstJson,/Model One/); assert.doesNotMatch(firstJson,/Offline|Disabled|C:\\\\Work/);
+  const pm=first.body.elements[0].elements.find((e:any)=>e.name==="providerModel");
+  assert.equal(pm.initial_option,JSON.stringify(["codex","m1"]));
+  const second = ui.setupWizardCard({locale:"en",formId:"form",revision:1,step:2,snapshot,draft:{role:"Bot",directoryKey:"work",provider:"codex",model:"m1"}});
+  const elements=second.body.elements[0].elements;
   assert.equal(elements.find((e:any)=>e.name==="thinkingOptionId").initial_option,"high");
   assert.equal(elements.find((e:any)=>e.name==="modeId").initial_option,"full-access");
 });

@@ -1,13 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { ROLE_TENANT_SCOPES } from "../../shared/role-scopes.ts";
-import { createWizardSnapshot, validateWizardSelection, type WizardSnapshot, type WizardSelection } from "../../shared/provision.ts";
+import {
+  createWizardSnapshot,
+  decodeProviderModel,
+  validateWizardSelection,
+  type WizardSnapshot,
+  type WizardSelection,
+} from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { messages } from "../i18n.ts";
 import { logDiagnostic } from "../diag/log.ts";
-import type { BotOperationsStore } from "../store/bot-operations.ts";
+import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operations.ts";
 import { acceptProvision, discardUnstartedProvision, prepareWizardProvision } from "./provision.ts";
-import { setupWithdrawnCard, setupWizardCard, setupWizardInvalidCard } from "./setup-cards.ts";
+import {
+  setupConfirmationCard,
+  setupIncompletePromptCard,
+  setupOperationStatusCard,
+  setupWithdrawnCard,
+  setupWizardCard,
+  setupWizardInvalidCard,
+} from "./setup-cards.ts";
 import { readWizardCatalog } from "../paseo/daemon.ts";
 import { dirname } from "node:path";
 import { within } from "../paseo/deadline.ts";
@@ -30,18 +43,27 @@ type Ports = {
   update?(messageId: string, card: object): Promise<void>;
   start(operationId: string, isCurrent: () => boolean): Promise<unknown>;
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
+  abandon?(input: { operationId: string; managerAppId: string; ownerOpenId: string }): Promise<unknown>;
+  confirmationUrl?(operationId: string): string | undefined;
   randomId?: () => string;
   now?: () => number;
   signal?: AbortSignal;
 };
 type Form = { owner:string; verifiedAt:string; messageId:string; chatId:string; snapshot:WizardSnapshot; expiresAt:number; operationId:string; step:1|2|3|4; revision:number; draft:Partial<WizardSelection>; pending:boolean; closed?:boolean; withdrawn?:boolean };
+type Prompt = { owner:string; verifiedAt:string; messageId:string; chatId:string; expiresAt:number; targetKind:"form"|"operation"; targetId:string; closed?:boolean };
 const withdrawnFormLimit = 100;
+const terminalPhases = new Set(["complete", "cancelled", "expired"]);
+const isTerminalOp = (op: BotSetupOperation) => terminalPhases.has(op.phase);
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
   const forms = new Map<string, Form>(Object.entries(ports.store.get().wizardForms ?? {})
     .filter(([, form]) => form.appId === ports.appId)
     .map(([id, { appId: _appId, ...form }]) => [id, form]));
+  const prompts = new Map<string, Prompt>(Object.entries(ports.store.get().wizardPrompts ?? {})
+    .filter(([, prompt]) => prompt.appId === ports.appId)
+    .map(([id, { appId: _appId, ...prompt }]) => [id, prompt]));
+
   const save = async (id: string, form: Form, closing = false) => {
     const saved = structuredClone(form);
     const assertCurrent = () => {
@@ -63,6 +85,32 @@ export function createManagerMenu(ports: Ports) {
     if (persisted.wizardForms?.[id]) forms.set(id, saved);
     else forms.delete(id);
   };
+
+  const savePrompt = async (id: string, prompt: Prompt, closing = false) => {
+    const saved = structuredClone(prompt);
+    const assertCurrent = () => {
+      if (closing ? isStopped() : (!isStopped() && authorized(prompt.owner, prompt.verifiedAt) && now() < prompt.expiresAt)) {
+        return;
+      }
+      throw new Error("Prompt expired or authorization changed");
+    };
+    const persisted = await ports.store.update(state => {
+      assertCurrent();
+      state.wizardPrompts ??= {};
+      state.wizardPrompts[id] = { appId: ports.appId, ...saved };
+      const stale = Object.entries(state.wizardPrompts)
+        .filter(([, entry]) => entry.appId === ports.appId && (entry.closed || entry.expiresAt <= now()))
+        .sort(([a, x], [b, y]) => x.expiresAt - y.expiresAt || a.localeCompare(b));
+      for (const [key] of stale.slice(0, -withdrawnFormLimit)) delete state.wizardPrompts[key];
+    }, assertCurrent);
+    assertCurrent();
+    for (const [key, entry] of prompts) {
+      if ((entry.closed || entry.expiresAt <= now()) && !persisted.wizardPrompts?.[key]) prompts.delete(key);
+    }
+    if (persisted.wizardPrompts?.[id]) prompts.set(id, saved);
+    else prompts.delete(id);
+  };
+
   const tasks = new Set<Promise<unknown>>();
   const validating = new Set<string>();
   const abort = new AbortController();
@@ -84,85 +132,502 @@ export function createManagerMenu(ports: Ports) {
   const readCatalog = singleFlight(catalog), readConfig = singleFlight(() => ports.config());
   const snapshot = async () => { const [options, config] = await within(Promise.all([readCatalog(),readConfig()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
+  const staleCard = (withdraw = false): CardActionResponse => ({
+    toast: { type: "error", content: texts.m3FormInvalid },
+    ...(withdraw ? { card: { type: "raw" as const, data: closedCard() } } : {}),
+  });
   const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
   const closedCard = () => ({schema:"2.0",body:{elements:[{tag:"markdown",content:texts.m3ConfirmationClosed}]}});
   const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
   const isCurrent = (form: Form) => !isStopped() && authorized(form.owner, form.verifiedAt) && now() < form.expiresAt;
-  const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step as 1|2|3,snapshot:form.snapshot,draft:form.draft});
-  const closeForm = async (id:string, form:Form):Promise<CardActionResponse> => {
+  const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step === 3 ? 2 : form.step as 1|2,snapshot:form.snapshot,draft:form.draft});
+  const closeForm = async (id:string, form:Form, toastInvalid = false):Promise<CardActionResponse> => {
     if(!form.closed){form.closed=true;form.pending=false;await save(id,form,true);}
-    return {card:{type:"raw",data:closedCard()}};
+    return toastInvalid ? staleCard(true) : {card:{type:"raw",data:closedCard()}};
   };
-  async function menu(event:{eventKey:string;operatorOpenId:string}):Promise<void> {
-    if(stopped||event.eventKey!=="new_bot"||!authorized(event.operatorOpenId)) return;
-    const verifiedAt=ports.identity()!.verifiedAt; let data:WizardSnapshot;
-    try { data=await snapshot(); if(!data.providers.length||(!data.directories.directories.length&&!data.directories.autoCreateRoot)) throw new Error("Setup options unavailable"); }
-    catch { logDiagnostic("INTERNAL",{operation:"bot.setupConfig"}); if(!stopped&&authorized(event.operatorOpenId,verifiedAt)) await ports.send(event.operatorOpenId,{schema:"2.0",header:{title:{tag:"plain_text",content:texts.m3Failed},template:"red"},body:{elements:[{tag:"markdown",content:texts.m3SetupUnavailable}]}});return; }
-    const formId=randomId();if(forms.has(formId)) throw new Error("Duplicate form identity");
-    const form:Form={owner:event.operatorOpenId,verifiedAt,messageId:"",chatId:"",snapshot:data,expiresAt:now()+30*60_000,operationId:randomId(),step:1,revision:0,draft:{},pending:false};
-    if(stopped||!authorized(form.owner,verifiedAt)) return;
-    const delivery=await ports.send(form.owner,card(formId,form));
-    if(!delivery.messageId||!delivery.chatId||stopped||!authorized(form.owner,verifiedAt)) throw new Error("Form delivery unavailable");
-    form.messageId=delivery.messageId;form.chatId=delivery.chatId;await save(formId,form);forms.set(formId,form);
+
+  function findIncomplete(owner: string):
+    | { kind: "operation"; id: string; name?: string; operation: BotSetupOperation }
+    | { kind: "form"; id: string; name?: string; form: Form }
+    | null {
+    const storeState = ports.store.get();
+    const activeOp = Object.values(storeState.operations).find(
+      op => op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && !isTerminalOp(op),
+    );
+    if (activeOp) {
+      return { kind: "operation", id: activeOp.id, name: activeOp.name, operation: activeOp };
+    }
+    for (const [formId, entry] of Object.entries(storeState.wizardForms ?? {})) {
+      if (entry.appId !== ports.appId || entry.owner !== owner || entry.closed || entry.withdrawn || now() >= entry.expiresAt) continue;
+      if (!authorized(entry.owner, entry.verifiedAt)) continue;
+      const linkedOp = storeState.operations[entry.operationId];
+      if (linkedOp && isTerminalOp(linkedOp)) continue;
+      const { appId: _appId, ...form } = entry;
+      return { kind: "form", id: formId, name: entry.draft.role, form };
+    }
+    return null;
   }
+
+  const ownerLanes = new Map<string, Promise<unknown>>();
+  function inOwnerLane<T>(owner: string, run: () => Promise<T>): Promise<T> {
+    const previous = ownerLanes.get(owner) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(run);
+    ownerLanes.set(owner, current);
+    void current.finally(() => { if (ownerLanes.get(owner) === current) ownerLanes.delete(owner); }).catch(() => {});
+    return current;
+  }
+
+  const lanes = new Map<string, Promise<unknown>>();
+  function inFormLane<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = lanes.get(key) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(run);
+    lanes.set(key, current);
+    void current.finally(() => { if (lanes.get(key) === current) lanes.delete(key); }).catch(() => {});
+    return current;
+  }
+
+  async function sendIncompletePrompt(owner: string, verifiedAt: string, target: NonNullable<ReturnType<typeof findIncomplete>>) {
+    const promptId = randomId();
+    if (prompts.has(promptId)) throw new Error("Duplicate prompt identity");
+    const prompt: Prompt = {
+      owner,
+      verifiedAt,
+      messageId: "",
+      chatId: "",
+      expiresAt: now() + 30 * 60_000,
+      targetKind: target.kind,
+      targetId: target.id,
+    };
+    if (stopped || !authorized(owner, verifiedAt)) return;
+    const delivery = await ports.send(owner, setupIncompletePromptCard({ locale: ports.locale, promptId, name: target.name }));
+    if (!delivery.messageId || !delivery.chatId || stopped || !authorized(owner, verifiedAt)) {
+      throw new Error("Prompt delivery unavailable");
+    }
+    prompt.messageId = delivery.messageId;
+    prompt.chatId = delivery.chatId;
+    await savePrompt(promptId, prompt);
+  }
+
+  function menu(event: { eventKey: string; operatorOpenId: string }): Promise<void> {
+    if (stopped || event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return Promise.resolve();
+    return inOwnerLane(event.operatorOpenId, async () => {
+      if (stopped || event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return;
+      const verifiedAt = ports.identity()!.verifiedAt;
+      const incomplete = findIncomplete(event.operatorOpenId);
+      if (incomplete) {
+        await sendIncompletePrompt(event.operatorOpenId, verifiedAt, incomplete);
+        return;
+      }
+      let data: WizardSnapshot;
+      try {
+        data = await snapshot();
+        if (!data.providers.length || (!data.directories.directories.length && !data.directories.autoCreateRoot)) {
+          throw new Error("Setup options unavailable");
+        }
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "bot.setupConfig" });
+        if (!stopped && authorized(event.operatorOpenId, verifiedAt)) {
+          await ports.send(event.operatorOpenId, {
+            schema: "2.0",
+            header: { title: { tag: "plain_text", content: texts.m3Failed }, template: "red" },
+            body: { elements: [{ tag: "markdown", content: texts.m3SetupUnavailable }] },
+          });
+        }
+        return;
+      }
+      if (stopped || !authorized(event.operatorOpenId, verifiedAt)) return;
+      const postAwaitIncomplete = findIncomplete(event.operatorOpenId);
+      if (postAwaitIncomplete) {
+        await sendIncompletePrompt(event.operatorOpenId, verifiedAt, postAwaitIncomplete);
+        return;
+      }
+      const formId = randomId();
+      if (forms.has(formId)) throw new Error("Duplicate form identity");
+      const form: Form = {
+        owner: event.operatorOpenId,
+        verifiedAt,
+        messageId: "",
+        chatId: "",
+        snapshot: data,
+        expiresAt: now() + 30 * 60_000,
+        operationId: randomId(),
+        step: 1,
+        revision: 0,
+        draft: {},
+        pending: false,
+      };
+      const delivery = await ports.send(form.owner, card(formId, form));
+      if (!delivery.messageId || !delivery.chatId || stopped || !authorized(form.owner, verifiedAt)) {
+        throw new Error("Form delivery unavailable");
+      }
+      form.messageId = delivery.messageId;
+      form.chatId = delivery.chatId;
+      await save(formId, form);
+    });
+  }
+
+  async function abandonOperation(op: BotSetupOperation, owner: string): Promise<boolean> {
+    if (op.appId || op.plannedAgentId || !["starting", "awaiting_confirmation", "needs_reconciliation"].includes(op.phase)) {
+      return false;
+    }
+    if (ports.abandon) {
+      await ports.abandon({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: owner });
+      return true;
+    }
+    if (op.confirmationMessageId) {
+      await ports.cancel({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: owner, messageId: op.confirmationMessageId });
+      return true;
+    }
+    return false;
+  }
+
+  async function createFreshFormOnPrompt(input: CardAction, promptId: string, prompt: Prompt, oldFormId?: string): Promise<CardActionResponse> {
+    let latest: WizardSnapshot;
+    try {
+      latest = await within(snapshot(), 1200, abort.signal);
+      if (!latest.providers.length || (!latest.directories.directories.length && !latest.directories.autoCreateRoot)) {
+        throw new Error("Setup options unavailable");
+      }
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "bot.setupConfig" });
+      return {
+        toast: { type: "error", content: texts.m3SetupUnavailable },
+        card: {
+          type: "raw",
+          data: {
+            schema: "2.0",
+            header: { title: { tag: "plain_text", content: texts.m3Failed }, template: "red" },
+            body: { elements: [{ tag: "markdown", content: texts.m3SetupUnavailable }] },
+          },
+        },
+      };
+    }
+    if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) return staleCard(true);
+    const newFormId = randomId();
+    if (forms.has(newFormId)) throw new Error("Duplicate form identity");
+    const newForm: Form = {
+      owner: prompt.owner,
+      verifiedAt: prompt.verifiedAt,
+      messageId: input.messageId,
+      chatId: input.chatId,
+      snapshot: latest,
+      expiresAt: now() + 30 * 60_000,
+      operationId: randomId(),
+      step: 1,
+      revision: 0,
+      draft: {},
+      pending: false,
+    };
+    const oldForm = oldFormId ? forms.get(oldFormId) : undefined;
+    const oldMessageId = oldForm?.messageId;
+    const closedForms: [string, Form][] = [];
+    for (const [fId, entry] of forms) {
+      if (entry.owner === prompt.owner && !entry.closed) {
+        const copy = structuredClone(entry);
+        copy.closed = true;
+        copy.pending = false;
+        copy.withdrawn = true;
+        closedForms.push([fId, copy]);
+      }
+    }
+    const assertValid = () => {
+      if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) throw new Error("Authorization changed");
+    };
+    const persisted = await ports.store.update(state => {
+      assertValid();
+      state.wizardForms ??= {};
+      state.wizardPrompts ??= {};
+      for (const [fId, copy] of closedForms) {
+        state.wizardForms[fId] = { appId: ports.appId, ...copy };
+      }
+      state.wizardForms[newFormId] = { appId: ports.appId, ...structuredClone(newForm) };
+      for (const [pId, pEntry] of Object.entries(state.wizardPrompts)) {
+        if (pEntry.appId === ports.appId && pEntry.owner === prompt.owner && !pEntry.closed) {
+          pEntry.closed = true;
+        }
+      }
+      if (state.wizardPrompts[promptId]) state.wizardPrompts[promptId].closed = true;
+    }, assertValid);
+    assertValid();
+    for (const [fId, copy] of closedForms) forms.set(fId, copy);
+    if (persisted.wizardForms?.[newFormId]) forms.set(newFormId, newForm);
+    for (const [pId, pEntry] of prompts) {
+      if (pEntry.owner === prompt.owner && !pEntry.closed) pEntry.closed = true;
+    }
+    if (oldMessageId && oldMessageId !== input.messageId) {
+      void ports.update?.(oldMessageId, closedCard()).catch(() => {});
+    }
+    return { toast: { type: "info", content: texts.m3AbandonedRestarted }, card: { type: "raw", data: card(newFormId, newForm) } };
+  }
+
+  async function resumeOperationCard(input: CardAction, promptId: string, prompt: Prompt, op: BotSetupOperation): Promise<CardActionResponse> {
+    const closeOwnerPrompts = async (updateOpMessageId?: string) => {
+      const assertValid = () => {
+        if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) throw new Error("Authorization changed");
+      };
+      await ports.store.update(state => {
+        assertValid();
+        state.wizardPrompts ??= {};
+        if (state.wizardPrompts[promptId]) state.wizardPrompts[promptId].closed = true;
+        for (const pEntry of Object.values(state.wizardPrompts)) {
+          if (pEntry.appId === ports.appId && pEntry.owner === prompt.owner && pEntry.targetId === op.id && !pEntry.closed) {
+            pEntry.closed = true;
+          }
+        }
+        if (updateOpMessageId && state.operations[op.id] && state.operations[op.id].phase === "awaiting_confirmation") {
+          state.operations[op.id].confirmationMessageId = updateOpMessageId;
+        }
+      }, assertValid);
+      for (const pEntry of prompts.values()) {
+        if (pEntry.owner === prompt.owner && pEntry.targetId === op.id) pEntry.closed = true;
+      }
+      prompt.closed = true;
+    };
+
+    if (op.phase === "awaiting_confirmation" && op.expiresAt) {
+      const url = ports.confirmationUrl?.(op.id);
+      const remaining = Math.ceil((Date.parse(op.expiresAt) - now()) / 1000);
+      if (url && Number.isSafeInteger(remaining) && remaining > 0) {
+        const oldConfMsgId = op.confirmationMessageId;
+        await closeOwnerPrompts(input.messageId);
+        if (oldConfMsgId && oldConfMsgId !== input.messageId) {
+          void ports.update?.(oldConfMsgId, closedCard()).catch(() => {});
+        }
+        return {
+          toast: { type: "info", content: texts.m3Resumed },
+          card: { type: "raw", data: setupConfirmationCard({ locale: ports.locale, operationId: op.id, url, expiresInSeconds: remaining }) },
+        };
+      }
+    }
+    await closeOwnerPrompts();
+    return {
+      toast: { type: "info", content: texts.m3Resumed },
+      card: {
+        type: "raw",
+        data: setupOperationStatusCard({
+          locale: ports.locale,
+          name: op.name,
+          kind: op.phase === "needs_reconciliation" ? "needs_attention" : "in_progress",
+        }),
+      },
+    };
+  }
+
+  async function handlePromptAction(input: CardAction): Promise<CardActionResponse> {
+    if (stopped || !object(input.value) || !authorized(input.operatorOpenId)) return denied();
+    const promptId = typeof input.value.promptId === "string" ? input.value.promptId : "";
+    const choice = input.value.choice;
+    if (!promptId || (choice !== "resume" && choice !== "abandon")) return staleCard(false);
+    const storedPrompt = prompts.get(promptId);
+    const prompt = storedPrompt && structuredClone(storedPrompt);
+    if (!prompt || prompt.owner !== input.operatorOpenId || !authorized(prompt.owner, prompt.verifiedAt) ||
+        prompt.messageId !== input.messageId || prompt.chatId !== input.chatId) {
+      return staleCard(true);
+    }
+    if (prompt.closed || prompt.expiresAt <= now()) {
+      if (!prompt.closed) {
+        prompt.closed = true;
+        await savePrompt(promptId, prompt, true);
+      }
+      return staleCard(true);
+    }
+
+    if (choice === "resume") {
+      if (prompt.targetKind === "operation") {
+        const op = ports.store.get().operations[prompt.targetId];
+        if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId || isTerminalOp(op)) {
+          prompt.closed = true;
+          await savePrompt(promptId, prompt, true);
+          return staleCard(true);
+        }
+        return resumeOperationCard(input, promptId, prompt, op);
+      }
+      return inFormLane(prompt.targetId, async () => {
+        const storedForm = forms.get(prompt.targetId);
+        const form = storedForm && structuredClone(storedForm);
+        if (!form || form.owner !== input.operatorOpenId || !authorized(form.owner, form.verifiedAt) ||
+            form.closed || form.withdrawn || form.expiresAt <= now()) {
+          prompt.closed = true;
+          await savePrompt(promptId, prompt, true);
+          return staleCard(true);
+        }
+        const linkedOp = ports.store.get().operations[form.operationId];
+        if (linkedOp) {
+          if (isTerminalOp(linkedOp)) {
+            prompt.closed = true;
+            await savePrompt(promptId, prompt, true);
+            return staleCard(true);
+          }
+          return resumeOperationCard(input, promptId, prompt, linkedOp);
+        }
+        if (form.pending && form.step === 4 && validating.has(prompt.targetId)) {
+          return checking();
+        }
+        let invalidAfterRefresh = false;
+        if (form.step === 1 || form.step === 2 || form.step === 3) {
+          try {
+            const latest = await within(snapshot(), 1200, abort.signal);
+            if (!isStopped() && authorized(form.owner, form.verifiedAt) && now() < form.expiresAt) {
+              const dirChanged = JSON.stringify(latest.directories) !== JSON.stringify(form.snapshot.directories);
+              const providerValid = !form.draft.provider || latest.providers.some(p => p.id === form.draft.provider &&
+                (!form.draft.model || p.models.some(m => m.id === form.draft.model)));
+              if (dirChanged || ((form.step === 2 || form.step === 3) && !providerValid)) {
+                form.snapshot = latest;
+                invalidAfterRefresh = true;
+              } else {
+                form.snapshot = latest;
+              }
+            }
+          } catch {
+            // Keep existing snapshot if live read temporarily times out during resume.
+          }
+        }
+        if (isStopped() || !authorized(form.owner, form.verifiedAt) || now() >= form.expiresAt) {
+          prompt.closed = true;
+          await savePrompt(promptId, prompt, true);
+          return staleCard(true);
+        }
+        const oldMessageId = form.messageId;
+        form.messageId = input.messageId;
+        form.chatId = input.chatId;
+        form.revision++;
+        if (form.step === 3) form.step = 2;
+        if (form.step === 4 && form.pending) form.pending = false;
+        const assertValid = () => {
+          if (!isCurrent(form)) throw new Error("Form expired or authorization changed");
+        };
+        await ports.store.update(state => {
+          assertValid();
+          state.wizardForms ??= {};
+          state.wizardPrompts ??= {};
+          state.wizardForms[prompt.targetId] = { appId: ports.appId, ...structuredClone(form) };
+          if (state.wizardPrompts[promptId]) state.wizardPrompts[promptId].closed = true;
+          for (const pEntry of Object.values(state.wizardPrompts)) {
+            if (pEntry.appId === ports.appId && pEntry.owner === form.owner && pEntry.targetId === prompt.targetId && !pEntry.closed) {
+              pEntry.closed = true;
+            }
+          }
+        }, assertValid);
+        forms.set(prompt.targetId, form);
+        for (const pEntry of prompts.values()) {
+          if (pEntry.owner === form.owner && pEntry.targetId === prompt.targetId) pEntry.closed = true;
+        }
+        prompt.closed = true;
+        if (oldMessageId && oldMessageId !== input.messageId) {
+          void ports.update?.(oldMessageId, closedCard()).catch(() => {});
+        }
+        if (invalidAfterRefresh || form.step === 4) {
+          return {
+            toast: { type: "info", content: texts.m3Resumed },
+            card: { type: "raw", data: setupWizardInvalidCard({ locale: ports.locale, formId: prompt.targetId, revision: form.revision }) },
+          };
+        }
+        return {
+          toast: { type: "info", content: texts.m3Resumed },
+          card: { type: "raw", data: card(prompt.targetId, form) },
+        };
+      });
+    }
+
+    // choice === "abandon"
+    if (prompt.targetKind === "operation") {
+      const op = ports.store.get().operations[prompt.targetId];
+      if (op && !isTerminalOp(op)) {
+        if (op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId) return denied();
+        const abandoned = await abandonOperation(op, input.operatorOpenId);
+        if (!abandoned) return { toast: { type: "error", content: texts.m3CannotAbandonActive } };
+      }
+      return createFreshFormOnPrompt(input, promptId, prompt);
+    }
+    return inFormLane(prompt.targetId, async () => {
+      const oldForm = forms.get(prompt.targetId);
+      if (oldForm) {
+        const linkedOp = ports.store.get().operations[oldForm.operationId];
+        if (linkedOp && !isTerminalOp(linkedOp)) {
+          const abandoned = await abandonOperation(linkedOp, input.operatorOpenId);
+          if (!abandoned) return { toast: { type: "error", content: texts.m3CannotAbandonActive } };
+        }
+      }
+      return createFreshFormOnPrompt(input, promptId, prompt, prompt.targetId);
+    });
+  }
+
   async function handleAction(input:CardAction):Promise<CardActionResponse> {
     if(stopped||!object(input.value)||!authorized(input.operatorOpenId)) return denied();
     if(input.value.action==="new_bot_cancel"&&typeof input.value.operationId==="string") {
       const op=ports.store.get().operations[input.value.operationId];
-      if(!op||op.managerAppId!==ports.appId||op.managerOwnerOpenId!==input.operatorOpenId||!op.managerVerifiedAt||!authorized(input.operatorOpenId,op.managerVerifiedAt)||op.formChatId!==input.chatId||op.confirmationMessageId!==input.messageId) return denied();
+      if(!op||op.managerAppId!==ports.appId||op.managerOwnerOpenId!==input.operatorOpenId||!op.managerVerifiedAt||!authorized(input.operatorOpenId,op.managerVerifiedAt)||op.formChatId!==input.chatId||op.confirmationMessageId!==input.messageId) return staleCard(false);
+      if(!isPendingRegistration(op)||op.confirmationClosedReason) return staleCard(false);
       try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3ConfirmationClosed},card:{type:"raw",data:setupWithdrawnCard({locale:ports.locale,reason:"cancelled"})}}; }
       catch {logDiagnostic("INTERNAL",{operation:"bot.cancelRegistration"});return denied();}
+    }
+    if(input.value.action==="new_bot_prompt") {
+      return inOwnerLane(input.operatorOpenId, () => handlePromptAction(input));
     }
     if(input.value.action!=="new_bot_submit"||typeof input.value.formId!=="string") return denied();
     const id=input.value.formId, storedForm=forms.get(id), form=storedForm && structuredClone(storedForm);
     const existing=Object.values(ports.store.get().operations).find(op=>op.managerAppId===ports.appId&&op.managerOwnerOpenId===input.operatorOpenId&&op.formMessageId===input.messageId);
-    if(existing) return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
-    if(!form||form.owner!==input.operatorOpenId||!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId) return denied();
+    if(existing) {
+      if(isTerminalOp(existing)) return staleCard(true);
+      return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
+    }
+    if(!form) return staleCard(false);
+    if(form.owner!==input.operatorOpenId) return denied();
+    if(!authorized(form.owner,form.verifiedAt)||form.messageId!==input.messageId||form.chatId!==input.chatId) {
+      return staleCard(form.chatId===input.chatId && authorized(form.owner, form.verifiedAt));
+    }
     if(form.closed||form.expiresAt<=now()) {
-      return closeForm(id,form);
+      return closeForm(id,form,true);
     }
     if(form.pending&&form.step===4&&input.value.direction==="next"&&input.value.revision===form.revision-1) {
       if (validating.has(id)) return checking();
       form.pending=false;form.revision++;await save(id,form);
       return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
     }
-    if(input.value.revision!==form.revision||form.pending) return denied();
+    if(input.value.revision!==form.revision||form.pending) return staleCard(false);
     const raw=object(input.formValue)?input.formValue:{};
     const direction=input.value.direction;
     const shown=form.snapshot;
-    if ((direction==="next" && form.step<3) || direction==="restart" || direction==="back") {
+    if ((direction==="next" && form.step<2) || direction==="restart" || direction==="back") {
       let latest: WizardSnapshot;
       try { latest=await within(snapshot(),1200,abort.signal); }
       catch { return denied(); }
-      if(stopped||!authorized(form.owner,form.verifiedAt)) return denied();
-      if(now()>=form.expiresAt) return closeForm(id,form);
+      if(stopped||!authorized(form.owner,form.verifiedAt)) return staleCard(true);
+      if(now()>=form.expiresAt) return closeForm(id,form,true);
       if(direction!=="restart" && (JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories) ||
-          (direction==="back" && form.step===3 && !latest.providers.some(p=>p.id===form.draft.provider)))) {
+          (direction==="back" && (form.step===2 || form.step===3) && !latest.providers.some(p=>p.id===form.draft.provider)))) {
         form.snapshot=latest;form.revision++;await save(id,form);
         return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
       }
       form.snapshot=latest;
     }
     if(direction==="restart") {form.step=1;form.draft={};form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
-    if(direction==="back"&&form.step>1&&form.step<4) {form.step=(form.step-1) as 1|2;form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
+    if(direction==="back"&&(form.step===2||form.step===3)) {form.step=1;form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
     if(direction!=="next"||form.step===4) return denied();
     const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
     if(form.step===1) {
-      if(typeof raw.role!=="string"||!raw.role.trim()||raw.role.trim().length>200||/[\u0000-\u001f\u007f]/.test(raw.role)||typeof raw.directoryKey!=="string"||typeof raw.provider!=="string") return fail();
+      const pm=decodeProviderModel(raw.providerModel);
+      if(typeof raw.role!=="string"||!raw.role.trim()||raw.role.trim().length>200||/[\u0000-\u001f\u007f]/.test(raw.role)||typeof raw.directoryKey!=="string"||!pm) return fail();
       const directory=form.snapshot.directories.directories.some(d=>d.key===raw.directoryKey)||(raw.directoryKey==="__auto__"&&!!form.snapshot.directories.autoCreateRoot);
-      const provider=form.snapshot.providers.find(p=>p.id===raw.provider);
-      if(!directory||!provider||!provider.models.length||!shown.providers.some(p=>p.id===raw.provider)) return fail();
-      form.draft={role:raw.role.trim(),directoryKey:raw.directoryKey,provider:raw.provider};form.step=2;form.revision++;await save(id,form);
-      return {card:{type:"raw",data:card(id,form)}};
-    }
-    if(form.step===2) {
-      const provider=form.snapshot.providers.find(p=>p.id===form.draft.provider);
-      if(typeof raw.model!=="string"||!provider?.models.some(m=>m.id===raw.model)||!shown.providers.find(p=>p.id===form.draft.provider)?.models.some(m=>m.id===raw.model)) return fail();
-      form.draft={...form.draft,model:raw.model,thinkingOptionId:undefined,modeId:undefined};form.step=3;form.revision++;await save(id,form);
+      const provider=form.snapshot.providers.find(p=>p.id===pm.provider);
+      const model=provider?.models.find(m=>m.id===pm.model);
+      const shownModel=shown.providers.find(p=>p.id===pm.provider)?.models.some(m=>m.id===pm.model);
+      if(!directory||!provider||!model||!shownModel) return fail();
+      const samePm=form.draft.provider===pm.provider&&form.draft.model===pm.model;
+      form.draft={
+        role:raw.role.trim(),
+        directoryKey:raw.directoryKey,
+        provider:pm.provider,
+        model:pm.model,
+        ...(samePm&&form.draft.thinkingOptionId?{thinkingOptionId:form.draft.thinkingOptionId}:{}),
+        ...(samePm&&form.draft.modeId?{modeId:form.draft.modeId}:{}),
+      };
+      form.step=2;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
     const selection={...form.draft,...(typeof raw.thinkingOptionId==="string"?{thinkingOptionId:raw.thinkingOptionId}:{}),...(typeof raw.modeId==="string"?{modeId:raw.modeId}:{})};
     if(!validateWizardSelection(selection,form.snapshot).ok) return fail();
+    if(!shown.providers.find(p=>p.id===form.draft.provider)?.models.some(m=>m.id===form.draft.model)) return fail();
     form.pending=true;form.step=4;form.revision++;await save(id,form);
     validating.add(id);
     const current = () => isCurrent(form);
@@ -222,15 +687,10 @@ export function createManagerMenu(ports: Ports) {
       { tag: "markdown", content: texts.b6Checking },
     ] } } } };
   }
-  const lanes = new Map<string, Promise<unknown>>();
-  function inFormLane<T>(key: string, run: () => Promise<T>): Promise<T> {
-    const previous = lanes.get(key) ?? Promise.resolve();
-    const current = previous.catch(() => {}).then(run);
-    lanes.set(key, current);
-    void current.finally(() => { if (lanes.get(key) === current) lanes.delete(key); }).catch(() => {});
-    return current;
-  }
   function action(input: CardAction): Promise<CardActionResponse> {
+    if (object(input.value) && input.value.action === "new_bot_prompt") {
+      return inOwnerLane(input.operatorOpenId, () => handlePromptAction(input));
+    }
     const key = object(input.value) && typeof input.value.formId === "string" ? input.value.formId : "";
     return inFormLane(key, () => handleAction(input));
   }
@@ -267,9 +727,18 @@ export function createManagerMenu(ports: Ports) {
     sweep = sweepExpiredForms().finally(() => { sweep = undefined; });
     return sweep;
   }
-  return {menu,action,expireForms,async stop(){stopped=true;abort.abort();await Promise.allSettled([...lanes.values(),...tasks,sweep]);}};
+  return {
+    menu,
+    action,
+    expireForms,
+    async stop() {
+      stopped = true;
+      abort.abort();
+      await Promise.allSettled([...ownerLanes.values(), ...lanes.values(), ...tasks, sweep]);
+    },
+  };
 }
-type SetupServicePorts = Omit<Ports, "start" | "cancel"> & {
+type SetupServicePorts = Omit<Ports, "start" | "cancel" | "abandon" | "confirmationUrl"> & {
   management?: ManagementService;
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
@@ -304,6 +773,8 @@ export async function createSetupService(ports: SetupServicePorts) {
   const manager = createManagerMenu({ ...ports,
     start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent())),
     cancel: input => track(registration.cancel(input, { deferPatchMs: 10_000 })),
+    abandon: input => track(registration.abandon(input)),
+    confirmationUrl: id => registration.confirmationUrl(id),
   });
   const management = ports.management ? createManagementHandler({ ...ports, service: ports.management }) : undefined;
   for (const op of Object.values(ports.store.get().operations)) {

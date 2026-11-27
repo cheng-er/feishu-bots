@@ -1,4 +1,12 @@
-import { AUTO_DIRECTORY_KEY } from "../../shared/provision.ts";
+import {
+  AUTO_DIRECTORY_KEY,
+  encodeProviderModel,
+  recommendedModeId,
+  recommendedProviderModel,
+  recommendedThinkingOptionId,
+  type WizardSelection,
+  type WizardSnapshot,
+} from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import { messages } from "../i18n.ts";
 
@@ -7,6 +15,71 @@ const option = (name: string, value: string) => ({ text: plain(name), value });
 function id(value: string): string {
   if (typeof value !== "string" || !value.trim() || value.length > 128) throw new Error("Invalid card identity");
   return value;
+}
+
+type Messages = ReturnType<typeof messages>;
+
+function formatRecommended(base: string, recommended: boolean, locale: Locale, m: Messages): string {
+  if (!recommended) return base;
+  return locale === "zh-CN" ? `${base}（${m.m3Recommended}）` : `${base} (${m.m3Recommended})`;
+}
+
+function translateThinking(optionId: string, fallback: string, m: Messages): string {
+  switch (optionId.toLowerCase()) {
+    case "low": return m.m3ThinkingLow;
+    case "medium":
+    case "med": return m.m3ThinkingMedium;
+    case "high": return m.m3ThinkingHigh;
+    case "max":
+    case "xhigh":
+    case "highest": return m.m3ThinkingMax;
+    case "minimal": return m.m3ThinkingMinimal;
+    case "off":
+    case "none": return m.m3ThinkingOff;
+    default: return fallback;
+  }
+}
+
+function translateMode(modeId: string, fallback: string, m: Messages): string {
+  switch (modeId) {
+    case "full-access":
+    case "bypassPermissions":
+    case "yolo":
+    case "dontAsk":
+      return m.m3ModeFullAccess;
+    case "auto":
+    case "default":
+      return m.m3ModeConfirm;
+    case "acceptEdits":
+    case "edit":
+      return m.m3ModeAcceptEdits;
+    case "plan":
+      return m.m3ModePlan;
+    case "read-only":
+      return m.m3ModeReadOnly;
+    case "build":
+      return m.m3ModeBuild;
+    default:
+      return fallback;
+  }
+}
+
+function fieldHeader(title: string, description: string): object {
+  return { tag: "markdown", text_size: "normal", content: `**${title}**\n${description}` };
+}
+
+function buttonRow(columns: { weight?: number; element: object }[]): object {
+  return {
+    tag: "column_set",
+    flex_mode: "none",
+    horizontal_spacing: "8px",
+    columns: columns.map(col => ({
+      tag: "column",
+      width: "weighted",
+      weight: col.weight ?? 1,
+      elements: [col.element],
+    })),
+  };
 }
 
 export function setupConfirmationCard({ locale, operationId, url, expiresInSeconds }: {
@@ -58,31 +131,219 @@ export function setupWelcomeFailureCard(locale: Locale, code: string) {
   return card;
 }
 
-const OPEN_MODE: Record<string, string> = { codex:"full-access", claude:"bypassPermissions", antigravity:"full-access", opencode:"build" };
-export function setupWizardCard({locale,formId,revision,step,snapshot,draft}:{ locale: Locale; formId:string; revision:number; step:1|2|3; snapshot:import("../../shared/provision.ts").WizardSnapshot; draft:Partial<import("../../shared/provision.ts").WizardSelection> }) {
-  const m=messages(locale); const provider=snapshot.providers.find(p=>p.id===draft.provider); const model=provider?.models.find(x=>x.id===draft.model);
-  const select=(name:string,label:string,items:{id:string;label:string}[],initial?:string) => ({tag:"select_static",name,required:true,placeholder:plain(label),options:items.map(o=>option(o.label,o.id)),...(initial && items.some(o=>o.id===initial)?{initial_option:initial}:{})});
-  const next=(label:string,direction:string,submit:boolean) => ({tag:"button",name:direction,type:direction==="next"?"primary":"default",...(submit?{form_action_type:"submit"}:{}),text:plain(label),behaviors:[{type:"callback",value:{action:"new_bot_submit",formId:id(formId),revision,direction}}]});
+export function setupWizardCard({ locale, formId, revision, step, snapshot, draft }: {
+  locale: Locale;
+  formId: string;
+  revision: number;
+  step: 1 | 2 | 3;
+  snapshot: WizardSnapshot;
+  draft: Partial<WizardSelection>;
+}) {
+  const m = messages(locale);
+  const effectiveStep = step === 1 ? 1 : 2;
+  const select = (name: string, label: string, items: { id: string; label: string }[], initial?: string) => ({
+    tag: "select_static",
+    name,
+    required: true,
+    width: "fill",
+    placeholder: plain(label),
+    options: items.map(o => option(o.label, o.id)),
+    ...(initial && items.some(o => o.id === initial) ? { initial_option: initial } : {}),
+  });
+  const wizardButton = (label: string, direction: "back" | "next", submit: boolean) => ({
+    tag: "button",
+    name: direction,
+    type: direction === "next" ? "primary" : "default",
+    width: "fill",
+    ...(submit ? { form_action_type: "submit" } : {}),
+    text: plain(label),
+    behaviors: [{ type: "callback", value: { action: "new_bot_submit", formId: id(formId), revision, direction } }],
+  });
+
   let elements: object[];
-  if(step===1) {
-    const directories=snapshot.directories.directories.map(d=>({id:d.key,label:d.name})); if(snapshot.directories.autoCreateRoot) directories.push({id:AUTO_DIRECTORY_KEY,label:m.m3Auto});
-    elements=[{tag:"input",name:"role",required:true,placeholder:plain(m.m3Role),...(draft.role?{default_value:draft.role}:{})},select("directoryKey",m.m3Directory,directories,draft.directoryKey),select("provider",m.b6Provider,snapshot.providers,draft.provider),next(m.b6Next,"next",true)];
-  } else if(step===2) {
-    if(!provider) throw new Error("Provider unavailable");
-    elements=[select("model",m.b6Model,provider.models,draft.model ?? provider.models.find(x=>x.isDefault)?.id),next(m.b6Back,"back",false),next(m.b6Next,"next",true)];
+  if (effectiveStep === 1) {
+    const directories = snapshot.directories.directories.map(d => ({ id: d.key, label: d.name }));
+    if (snapshot.directories.autoCreateRoot) directories.push({ id: AUTO_DIRECTORY_KEY, label: m.m3Auto });
+
+    const recPm = recommendedProviderModel(snapshot);
+    const recValue = recPm ? encodeProviderModel(recPm.provider, recPm.model) : undefined;
+    const providerModels = snapshot.providers.flatMap(provider =>
+      provider.models.map(model => {
+        const value = encodeProviderModel(provider.id, model.id);
+        const recommended = value === recValue;
+        return {
+          id: value,
+          label: formatRecommended(`${provider.label} · ${model.label}`, recommended, locale, m),
+          recommended,
+        };
+      }),
+    );
+    providerModels.sort((a, b) => Number(b.recommended) - Number(a.recommended));
+
+    const draftPm = draft.provider && draft.model ? encodeProviderModel(draft.provider, draft.model) : undefined;
+    const initialPm = draftPm && providerModels.some(item => item.id === draftPm) ? draftPm : recValue;
+
+    elements = [
+      fieldHeader(m.m3Role, m.m3RoleDesc),
+      {
+        tag: "input",
+        name: "role",
+        required: true,
+        width: "fill",
+        placeholder: plain(m.m3RolePlaceholder),
+        ...(draft.role ? { default_value: draft.role } : {}),
+      },
+      fieldHeader(m.m3Directory, m.m3DirectoryDesc),
+      select("directoryKey", m.m3DirectoryPlaceholder, directories, draft.directoryKey),
+      fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
+      select("providerModel", m.b6ProviderModelPlaceholder, providerModels, initialPm),
+      buttonRow([{ weight: 1, element: wizardButton(m.b6Next, "next", true) }]),
+    ];
   } else {
-    if(!provider || !model) throw new Error("Model unavailable");
-    elements=[]; if(model.thinkingOptions.length) elements.push(select("thinkingOptionId",m.b6Thinking,model.thinkingOptions,draft.thinkingOptionId ?? model.defaultThinkingOptionId ?? undefined));
-    if(provider.modes.length) elements.push(select("modeId",m.b6Mode,provider.modes,draft.modeId ?? OPEN_MODE[provider.id]));
-    elements.push(next(m.b6Back,"back",false),next(m.b6Create,"next",true));
+    const provider = snapshot.providers.find(p => p.id === draft.provider);
+    const model = provider?.models.find(x => x.id === draft.model);
+    if (!provider || !model) throw new Error("Model unavailable");
+
+    elements = [];
+    const recThinking = recommendedThinkingOptionId(model);
+    const initialThinking = draft.thinkingOptionId && model.thinkingOptions.some(t => t.id === draft.thinkingOptionId)
+      ? draft.thinkingOptionId
+      : recThinking;
+    const thinkingItems = model.thinkingOptions.map(t => ({
+      id: t.id,
+      base: translateThinking(t.id, t.label, m),
+      label: formatRecommended(translateThinking(t.id, t.label, m), t.id === recThinking, locale, m),
+    }));
+    if (thinkingItems.length) {
+      elements.push(
+        fieldHeader(m.b6Thinking, m.b6ThinkingDesc),
+        select("thinkingOptionId", m.b6ThinkingPlaceholder, thinkingItems, initialThinking),
+      );
+    }
+
+    const recMode = recommendedModeId(provider);
+    const initialMode = draft.modeId && provider.modes.some(x => x.id === draft.modeId)
+      ? draft.modeId
+      : recMode;
+    const modeItems = provider.modes.map(mode => ({
+      id: mode.id,
+      base: translateMode(mode.id, mode.label, m),
+      label: formatRecommended(translateMode(mode.id, mode.label, m), mode.id === recMode, locale, m),
+    }));
+    if (modeItems.length) {
+      elements.push(
+        fieldHeader(m.b6Mode, m.b6ModeDesc),
+        select("modeId", m.b6ModePlaceholder, modeItems, initialMode),
+      );
+    }
+
+    const dirLabel = draft.directoryKey === AUTO_DIRECTORY_KEY
+      ? m.m3Auto
+      : snapshot.directories.directories.find(d => d.key === draft.directoryKey)?.name ?? draft.directoryKey ?? m.m3Unnamed;
+    const sep = locale === "zh-CN" ? "：" : ": ";
+    const summaryLines = [
+      `${m.m3Role}${sep}${draft.role ?? m.m3Unnamed}`,
+      `${m.m3Directory}${sep}${dirLabel}`,
+      `${m.b6ProviderModel}${sep}${provider.label} · ${model.label}`,
+    ];
+    const adjustSuffix = locale === "zh-CN" ? `（${m.m3SummaryAdjustHint}）` : ` (${m.m3SummaryAdjustHint})`;
+    if (thinkingItems.length) {
+      const selectedThinking = thinkingItems.find(t => t.id === initialThinking) ?? thinkingItems[0];
+      summaryLines.push(`${m.b6Thinking}${sep}${selectedThinking.label}${adjustSuffix}`);
+    }
+    if (modeItems.length) {
+      const selectedMode = modeItems.find(x => x.id === initialMode) ?? modeItems[0];
+      summaryLines.push(`${m.b6Mode}${sep}${selectedMode.label}${adjustSuffix}`);
+    }
+
+    elements.push(
+      { tag: "markdown", text_size: "normal", content: `**${m.m3SummaryTitle}**` },
+      { tag: "div", text: plain(summaryLines.join("\n")) },
+      buttonRow([
+        { weight: 1, element: wizardButton(m.b6Back, "back", false) },
+        { weight: 1, element: wizardButton(m.b6Create, "next", true) },
+      ]),
+    );
   }
-  return {schema:"2.0",header:{title:plain(m.m3Title),template:"blue"},body:{elements:[{tag:"form",name:"new_bot_form",elements}]}};
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { title: plain(effectiveStep === 1 ? m.m3Step1Title : m.m3Step2Title), template: "blue" },
+    body: { elements: [{ tag: "form", name: "new_bot_form", elements }] },
+  };
 }
 
-export function setupWizardInvalidCard({locale,formId,revision,reason}:{locale:Locale;formId:string;revision:number;reason?:string}) {
-  const m=messages(locale);
-  return {schema:"2.0",header:{title:plain(m.m3Failed),template:"red"},body:{elements:[
-    {tag:"markdown",content:reason ?? m.b6Invalid},
-    {tag:"button",type:"primary",text:plain(m.b6Restart),behaviors:[{type:"callback",value:{action:"new_bot_submit",formId:id(formId),revision,direction:"restart"}}]},
-  ]}};
+export function setupIncompletePromptCard({ locale, promptId, name }: {
+  locale: Locale;
+  promptId: string;
+  name?: string;
+}) {
+  const m = messages(locale);
+  const displayName = name?.trim() ? name.trim() : m.m3Unnamed;
+  return {
+    schema: "2.0" as const,
+    config: { update_multi: true },
+    header: { title: plain(m.m3PendingPromptTitle), template: "orange" as const },
+    body: {
+      elements: [
+        { tag: "div", text: plain(m.m3PendingPromptBody.replace("{{name}}", displayName)) },
+        buttonRow([
+          {
+            weight: 1,
+            element: {
+              tag: "button",
+              name: "resume",
+              type: "primary",
+              width: "fill",
+              text: plain(m.m3Resume),
+              behaviors: [{ type: "callback", value: { action: "new_bot_prompt", promptId: id(promptId), choice: "resume" } }],
+            },
+          },
+          {
+            weight: 2,
+            element: {
+              tag: "button",
+              name: "abandon",
+              type: "default",
+              width: "fill",
+              text: plain(m.m3AbandonAndRestart),
+              behaviors: [{ type: "callback", value: { action: "new_bot_prompt", promptId: id(promptId), choice: "abandon" } }],
+            },
+          },
+        ]),
+      ],
+    },
+  };
+}
+
+export function setupOperationStatusCard({ locale, name, kind }: {
+  locale: Locale;
+  name?: string;
+  kind: "in_progress" | "needs_attention";
+}) {
+  const m = messages(locale);
+  const displayName = name?.trim() ? name.trim() : m.m3Unnamed;
+  const text = (kind === "needs_attention" ? m.m3OperationNeedsAttention : m.m3OperationInProgress).replace("{{name}}", displayName);
+  return {
+    schema: "2.0" as const,
+    config: { update_multi: true },
+    header: { title: plain(kind === "needs_attention" ? m.m3Failed : m.m3Title), template: kind === "needs_attention" ? "orange" : "blue" },
+    body: { elements: [{ tag: "markdown", content: text }] },
+  };
+}
+
+export function setupWizardInvalidCard({ locale, formId, revision, reason }: { locale: Locale; formId: string; revision: number; reason?: string }) {
+  const m = messages(locale);
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: { title: plain(m.m3Failed), template: "red" },
+    body: {
+      elements: [
+        { tag: "markdown", content: reason ?? m.b6Invalid },
+        { tag: "button", type: "primary", width: "fill", text: plain(m.b6Restart), behaviors: [{ type: "callback", value: { action: "new_bot_submit", formId: id(formId), revision, direction: "restart" } }] },
+      ],
+    },
+  };
 }

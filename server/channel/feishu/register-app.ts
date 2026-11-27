@@ -36,10 +36,20 @@ function applicationCreatedCard(locale: Locale) {
 export class ProvisionRegistration {
   private readonly running = new Map<string, Promise<BotSetupOperation>>();
   private readonly controllers = new Map<string, AbortController>();
+  private readonly confirmationUrls = new Map<string, { url: string; expiresAtMs: number }>();
   // Share the actual update outcome across callbacks, late completions, and sweeps per message.
   private readonly withdrawals = new Map<string, { reason: "cancelled" | "expired"; promise?: Promise<void>; patched: boolean; persisted: boolean; inFlight: boolean }>();
   private readonly ports: RegistrationPorts;
   constructor(ports: RegistrationPorts) { this.ports = ports; }
+  confirmationUrl(id: string): string | undefined {
+    const entry = this.confirmationUrls.get(id);
+    if (!entry) return undefined;
+    if ((this.ports.now?.() ?? new Date()).getTime() >= entry.expiresAtMs) {
+      this.confirmationUrls.delete(id);
+      return undefined;
+    }
+    return entry.url;
+  }
   private async withdraw(id: string, messageId: string): Promise<void> {
     const op = this.get(id);
     const reason = op.confirmationClosedReason === "expired" ? "expired" : op.confirmationClosedReason === "cancelled" ? "cancelled" : null;
@@ -70,7 +80,7 @@ export class ProvisionRegistration {
     const pending = this.running.get(id); if (pending) return pending;
     const controller = new AbortController();
     this.controllers.set(id, controller);
-    const work = this.execute(id, controller.signal, isCurrent).finally(() => { this.running.delete(id); this.controllers.delete(id); });
+    const work = this.execute(id, controller.signal, isCurrent).finally(() => { this.running.delete(id); this.controllers.delete(id); this.confirmationUrls.delete(id); });
     this.running.set(id, work); return work;
   }
   private async execute(id: string, signal: AbortSignal, isCurrent?: () => boolean): Promise<BotSetupOperation> {
@@ -177,7 +187,9 @@ export class ProvisionRegistration {
   }
   private async linkReady(id: string, info: { url: string; expireIn: number }): Promise<void> {
     const card = setupConfirmationCard({ locale: this.ports.locale, operationId: id, url: info.url, expiresInSeconds: info.expireIn });
-    const expiresAt = new Date((this.ports.now?.() ?? new Date()).getTime() + info.expireIn * 1000).toISOString();
+    const expiresAtMs = (this.ports.now?.() ?? new Date()).getTime() + info.expireIn * 1000;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    this.confirmationUrls.set(id, { url: info.url, expiresAtMs });
     const op = await this.change(id, current => {
       if (current.phase !== "needs_reconciliation" || current.errorCode !== "REGISTRATION_PENDING") throw new Error("Confirmation is no longer available");
       current.phase = "awaiting_confirmation"; current.expiresAt = expiresAt;
@@ -236,9 +248,30 @@ export class ProvisionRegistration {
         current.confirmationNextAt = (this.ports.now?.() ?? new Date()).getTime() + opts.deferPatchMs;
       }
     });
+    this.confirmationUrls.delete(input.operationId);
     this.controllers.get(input.operationId)?.abort();
     if (!opts?.deferPatchMs || opts.deferPatchMs <= 0) await this.withdraw(input.operationId, input.messageId);
     return op;
+  }
+  async abandon(input: { operationId: string; managerAppId: string; ownerOpenId: string }): Promise<BotSetupOperation> {
+    const isRunning = this.running.has(input.operationId);
+    const op = await this.change(input.operationId, current => {
+      if (current.managerAppId !== input.managerAppId || current.managerOwnerOpenId !== input.ownerOpenId) throw new Error("Invalid cancellation source");
+      if (current.appId || current.plannedAgentId || !["starting", "awaiting_confirmation", "needs_reconciliation"].includes(current.phase)) {
+        throw new Error("Operation cannot be abandoned");
+      }
+      if (current.phase === "awaiting_confirmation") current.errorCode = "CANCELLED_PENDING";
+      current.confirmationClosedReason ??= "cancelled";
+      current.phase = isRunning ? "needs_reconciliation" : "cancelled";
+    });
+    this.confirmationUrls.delete(input.operationId);
+    this.controllers.get(input.operationId)?.abort();
+    if (op.confirmationMessageId) await this.withdraw(input.operationId, op.confirmationMessageId);
+    const pending = this.running.get(input.operationId);
+    if (pending) {
+      await Promise.race([pending.catch(() => {}), new Promise<void>(resolve => setTimeout(resolve, 800).unref())]);
+    }
+    return this.get(input.operationId);
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
     const op = await this.change(id, current => {

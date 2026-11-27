@@ -42,7 +42,7 @@ test("AUD-01 real dispatcher rejects a cross-provider model, then accepts a vali
   const menu = wireEvent({ event_key: "new_bot", operator: { operator_id: { open_id: "owner" } } }, "application.bot.menu_v6");
   await fake.invoke({ ...menu, header: { ...menu.header, app_id: appId } });
   assert.equal(sent.length, 1);
-  const formId = sent[0].body.elements[0].elements[3].behaviors[0].value.formId;
+  const formId = sent[0].body.elements[0].elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
   const invoke = async (revision, formValue, direction = "next") => {
     const action = wireCardAction({action:"new_bot_submit",formId,revision,direction},{chatId:"private",messageId:"msg1"});
     action.header.app_id=appId;
@@ -50,9 +50,7 @@ test("AUD-01 real dispatcher rejects a cross-provider model, then accepts a vali
     return fake.invoke(action);
   };
   assert.match(JSON.stringify(sent[0]), /Claude/);
-  const modelCard = await invoke(0,{role:"B6 review",directoryKey:"w",provider:"codex"});
-  assert.match(JSON.stringify(modelCard.card.data), /"value":"model"/);
-  const rejected = await invoke(1,{model:"claude-only"});
+  const rejected = await invoke(0,{role:"B6 review",directoryKey:"w",providerModel:JSON.stringify(["codex","claude-only"])});
   assert.equal(rejected.card.type,"raw");
   assert.match(JSON.stringify(rejected.card.data), /"direction":"restart"/);
   assert.equal(calls,0);
@@ -61,10 +59,10 @@ test("AUD-01 real dispatcher rejects a cross-provider model, then accepts a vali
   await auditStore.load();
   assert.equal(Object.keys(auditStore.get().operations).length,0);
   await auditStore.close();
-  assert.equal((await invoke(2,{},"restart")).card.type,"raw");
-  assert.equal((await invoke(3,{role:"B6 review",directoryKey:"w",provider:"codex"})).card.type,"raw");
-  assert.equal((await invoke(4,{model:"model"})).card.type,"raw");
-  assert.equal((await invoke(5,{provider:"claude",model:"claude-only",modeId:"auto"})).toast.type,"info");
+  assert.equal((await invoke(1,{},"restart")).card.type,"raw");
+  const step2 = await invoke(2,{role:"B6 review",directoryKey:"w",providerModel:JSON.stringify(["codex","model"])});
+  assert.equal(step2.card.type,"raw");
+  assert.equal((await invoke(3,{provider:"claude",model:"claude-only",modeId:"auto"})).toast.type,"info");
   for (let i=0; i<200 && calls===0; i++) await delay(10);
   assert.equal(calls,1);
   const verified = new BotOperationsStore({root});

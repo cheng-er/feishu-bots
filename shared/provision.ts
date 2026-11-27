@@ -58,6 +58,65 @@ export function createWizardSnapshot(input: unknown, dirs: unknown) {
   unique(providers); for (const p of providers) { unique(p.modes); unique(p.models); for (const m of p.models) unique(m.thinkingOptions); }
   return { providers, directories: BotDirsConfigSchema.parse(dirs) };
 }
+export const OPEN_MODE: Record<string, string> = {
+  codex: "full-access",
+  claude: "bypassPermissions",
+  antigravity: "full-access",
+  opencode: "build",
+};
+
+export function encodeProviderModel(provider: string, model: string): string {
+  return JSON.stringify([provider, model]);
+}
+
+export function decodeProviderModel(raw: unknown): { provider: string; model: string } | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
+    const [provider, model] = parsed;
+    if (typeof provider !== "string" || !provider || typeof model !== "string" || !model) return null;
+    return { provider, model };
+  } catch {
+    return null;
+  }
+}
+
+export function isPreferredRecommendedModel(providerId: string, model: { id: string; label: string }): boolean {
+  return providerId === "antigravity" &&
+    (model.id === "gemini-4-hydrogen" || /gemini[\s_-]*4[\s_-]*hydrogen/i.test(model.label));
+}
+
+export function recommendedProviderModel(snapshot: WizardSnapshot): { provider: string; model: string } | null {
+  for (const provider of snapshot.providers) {
+    const preferred = provider.models.find(model => isPreferredRecommendedModel(provider.id, model));
+    if (preferred) return { provider: provider.id, model: preferred.id };
+  }
+  const antigravity = snapshot.providers.find(p => p.id === "antigravity" && p.models.length > 0);
+  if (antigravity) {
+    const model = antigravity.models.find(m => m.isDefault) ?? antigravity.models[0];
+    return { provider: antigravity.id, model: model.id };
+  }
+  for (const provider of snapshot.providers) {
+    const def = provider.models.find(m => m.isDefault);
+    if (def) return { provider: provider.id, model: def.id };
+  }
+  const first = snapshot.providers.find(p => p.models.length > 0);
+  return first ? { provider: first.id, model: first.models[0].id } : null;
+}
+
+export function recommendedThinkingOptionId(
+  model: WizardSnapshot["providers"][number]["models"][number],
+): string | undefined {
+  if (model.thinkingOptions.some(t => t.id === "high")) return "high";
+  return model.defaultThinkingOptionId ?? undefined;
+}
+
+export function recommendedModeId(provider: WizardSnapshot["providers"][number]): string | undefined {
+  const candidate = OPEN_MODE[provider.id];
+  return candidate && provider.modes.some(m => m.id === candidate) ? candidate : undefined;
+}
+
 export function validateWizardSelection(value: unknown, snapshot: WizardSnapshot) {
   const parsed = WizardSelectionSchema.safeParse(value);
   if (!parsed.success) return { ok:false as const };
