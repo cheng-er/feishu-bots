@@ -315,7 +315,7 @@ for (const locale of ["zh-CN", "en"] as const) {
 
 async function createTimingFixture(
   t: { after(fn: () => Promise<void>): void },
-  opts: { active: boolean; locale?: "zh-CN" | "en"; initialNowMs?: number },
+  opts: { active: boolean; locale?: "zh-CN" | "en"; initialNowMs?: number; abortOnSignal?: boolean },
 ) {
   const root = await mkdtemp(join(tmpdir(), "z1-rw1-"));
   const store = new BotOperationsStore({ root });
@@ -374,6 +374,9 @@ async function createTimingFixture(
       },
       secrets: () => ({ read: async () => null, write: async value => { savedSecret = value; } }),
       registerApp: async sdkOpts => {
+        if (opts.abortOnSignal) {
+          sdkOpts.signal?.addEventListener("abort", () => lateResult.reject(new Error("aborted")), { once: true });
+        }
         await sdkOpts.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 3600 });
         linkReady.resolve();
         return lateResult.promise;
@@ -664,12 +667,305 @@ test("Z1-返工2-03 once confirmationClosedReason is set, recover() after REGIST
   assert.equal(f.fake.patched.length, 1);
   assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
 
-  // Advance past original expiresAt; sweep calls recover(), which must NOT change cancelled -> expired or re-PATCH.
+  // Advance past original expiresAt; sweep calls recover(), finalizing phase to expired while keeping cancelled reason, REGISTRATION_UNKNOWN, confirmationWithdrawn, and emitting 0 extra PATCH.
   f.advance(2_000);
   await delay(80);
   const op = f.store.get().operations.op1;
   assert.equal(op.confirmationClosedReason, "cancelled");
-  assert.equal(op.phase, "needs_reconciliation");
+  assert.equal(op.phase, "expired");
   assert.equal(op.errorCode, "REGISTRATION_UNKNOWN");
+  assert.deepEqual(op.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
   assert.equal(f.fake.patched.length, 1, "expired recovery must not re-PATCH an already cancelled confirmation");
+});
+
+function acceptNext(store: BotOperationsStore, op: Record<string, any>, id = "next-op") {
+  return acceptProvision(store, {
+    id,
+    managerAppId: op.managerAppId,
+    managerOwnerOpenId: op.managerOwnerOpenId,
+    managerVerifiedAt: op.managerVerifiedAt,
+    formMessageId: `${id}-form`,
+    formChatId: op.formChatId,
+    name: "Next Bot",
+    description: op.description,
+    provider: op.provider,
+    model: op.model,
+    cwd: op.cwd,
+  });
+}
+
+test("Z1-返工3-S1 cancelled REGISTRATION_UNKNOWN without appId finalizes to expired after expiresAt via sweep and startup recover, unblocking new provision", async t => {
+  // Path A: sweep finalizes after expiresAt and restart preserves final state without extra PATCH.
+  const f = await createTimingFixture(t, { active: false });
+  const expiresAt = f.getNow() + 11_000;
+  await f.store.update(d => {
+    d.operations.op1.errorCode = "REGISTRATION_UNKNOWN";
+    d.operations.op1.expiresAt = new Date(expiresAt).toISOString();
+  });
+
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  const deadline = f.store.get().operations.op1.confirmationNextAt!;
+  f.setNow(deadline);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+
+  f.setNow(expiresAt + 1_000);
+  for (let i = 0; i < 50 && f.store.get().operations.op1.phase !== "expired"; i++) await delay(10);
+  await delay(50);
+
+  const afterSweep = f.store.get().operations.op1;
+  assert.equal(afterSweep.phase, "expired");
+  assert.equal(afterSweep.confirmationClosedReason, "cancelled");
+  assert.equal(afterSweep.errorCode, "REGISTRATION_UNKNOWN");
+  assert.deepEqual(afterSweep.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+  assert.equal(f.fake.patched.length, 1, "sweep finalization must not re-PATCH original card");
+
+  const acceptedBeforeRestart = await acceptNext(f.store, afterSweep, "next-op-1");
+  assert.equal(acceptedBeforeRestart.kind, "accepted");
+
+  // Clean up accepted test op so post-restart acceptance also checks op1 directly.
+  await f.store.update(d => { delete d.operations["next-op-1"]; });
+  await f.restartSetup();
+  await delay(60);
+
+  const afterRestart = f.store.get().operations.op1;
+  assert.equal(afterRestart.phase, "expired");
+  assert.equal(afterRestart.confirmationClosedReason, "cancelled");
+  assert.equal(afterRestart.errorCode, "REGISTRATION_UNKNOWN");
+  assert.deepEqual(afterRestart.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+  assert.equal(f.fake.patched.length, 1, "restart after finalization must not re-PATCH");
+
+  const acceptedAfterRestart = await acceptNext(f.store, afterRestart, "next-op-2");
+  assert.equal(acceptedAfterRestart.kind, "accepted");
+
+  // Path B: startup recover() finalizes directly when disk already has expired cancelled REGISTRATION_UNKNOWN.
+  const f2 = await createTimingFixture(t, { active: false });
+  await f2.store.update(d => {
+    const op = d.operations.op1;
+    op.phase = "needs_reconciliation";
+    op.errorCode = "REGISTRATION_UNKNOWN";
+    op.confirmationClosedReason = "cancelled";
+    op.confirmationWithdrawn = { messageId: "confirm", reason: "cancelled" };
+    op.expiresAt = new Date(f2.getNow() - 1_000).toISOString();
+  });
+  await f2.restartSetup();
+  await delay(50);
+  const recovered = f2.store.get().operations.op1;
+  assert.equal(recovered.phase, "expired");
+  assert.equal(recovered.confirmationClosedReason, "cancelled");
+  assert.equal(recovered.errorCode, "REGISTRATION_UNKNOWN");
+  assert.deepEqual(recovered.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+  assert.equal(f2.fake.patched.length, 0, "startup recover must not PATCH already-withdrawn card");
+  const acceptedStartup = await acceptNext(f2.store, recovered, "next-op-startup");
+  assert.equal(acceptedStartup.kind, "accepted");
+});
+
+test("Z1-返工3-S2 cancelled REGISTRATION_UNKNOWN before expiresAt stays untouched with 0 extra PATCH", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const expiresAt = f.getNow() + 60_000;
+  await f.store.update(d => {
+    d.operations.op1.errorCode = "REGISTRATION_UNKNOWN";
+    d.operations.op1.expiresAt = new Date(expiresAt).toISOString();
+  });
+
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  const deadline = f.store.get().operations.op1.confirmationNextAt!;
+  f.setNow(deadline);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+
+  f.setNow(expiresAt - 1);
+  await delay(60);
+  await f.restartSetup();
+  await delay(60);
+
+  const op = f.store.get().operations.op1;
+  assert.equal(op.phase, "needs_reconciliation");
+  assert.equal(op.confirmationClosedReason, "cancelled");
+  assert.equal(op.errorCode, "REGISTRATION_UNKNOWN");
+  assert.deepEqual(op.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+  assert.equal(f.fake.patched.length, 1, "must not emit extra PATCH before expiresAt");
+  const acceptance = await acceptNext(f.store, op, "next-op-before-expiry");
+  assert.equal(acceptance.kind, "busy");
+});
+
+test("Z1-返工3-S3 in-flight cancelled registration completing after expiresAt preserves appId/credentials in needs_reconciliation with 1 confirmation PATCH", async t => {
+  const f = await createTimingFixture(t, { active: true });
+  const response: any = await f.invokeCancel("out-2");
+  assert.equal(response?.card?.type, "raw");
+  const opBefore = f.store.get().operations.op1;
+  assert.ok(opBefore.confirmationNextAt);
+  assert.ok(opBefore.expiresAt);
+
+  f.setNow(opBefore.confirmationNextAt);
+  for (let i = 0; i < 50 && f.fake.patched.filter(p => p.messageId === "out-2").length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.filter(p => p.messageId === "out-2").length, 1);
+
+  // Advance past expiresAt while registration is still in flight: must NOT finalize to expired.
+  f.setNow(Date.parse(opBefore.expiresAt) + 5_000);
+  await delay(60);
+  assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
+  assert.equal(f.store.get().operations.op1.confirmationClosedReason, "cancelled");
+
+  // Late registration succeeds after expiry.
+  f.lateResult.resolve({ client_id: "cli_0000000000000022", client_secret: "late-secret", user_info: { open_id: "creator" } });
+  for (let i = 0; i < 50 && f.store.get().operations.op1.appId !== "cli_0000000000000022"; i++) await delay(10);
+  await delay(60);
+
+  const opAfter = f.store.get().operations.op1;
+  assert.equal(opAfter.appId, "cli_0000000000000022");
+  assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000022", appSecret: "late-secret" });
+  assert.equal(opAfter.phase, "needs_reconciliation");
+  assert.equal(opAfter.confirmationClosedReason, "cancelled");
+  assert.deepEqual(opAfter.confirmationWithdrawn, { messageId: "out-2", reason: "cancelled" });
+  assert.equal(f.fake.patched.filter(p => p.messageId === "out-2").length, 1, "original confirmation card must be PATCHed only once");
+});
+
+test("Z1-返工3-S4 cancelled REGISTRATION_UNKNOWN with existing appId is NOT finalized to expired after expiresAt", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  await f.store.update(d => {
+    const op = d.operations.op1;
+    op.appId = "cli_0000000000000044";
+    op.phase = "needs_reconciliation";
+    op.errorCode = "REGISTRATION_UNKNOWN";
+    op.confirmationClosedReason = "cancelled";
+    op.confirmationWithdrawn = { messageId: "confirm", reason: "cancelled" };
+    op.expiresAt = new Date(f.getNow() - 5_000).toISOString();
+  });
+
+  await delay(60);
+  await f.restartSetup();
+  await delay(60);
+
+  const op = f.store.get().operations.op1;
+  assert.equal(op.phase, "needs_reconciliation");
+  assert.equal(op.appId, "cli_0000000000000044");
+  assert.equal(op.confirmationClosedReason, "cancelled");
+  assert.equal(op.errorCode, "REGISTRATION_UNKNOWN");
+  assert.equal(f.fake.patched.length, 0);
+  const acceptance = await acceptNext(f.store, op, "next-op-with-appid");
+  assert.equal(acceptance.kind, "busy");
+});
+
+test("Z1-返工3-S5 uncancelled awaiting_confirmation expiry sets phase=expired, closedReason=expired, and withdraws card once", async t => {
+  // Path A: active registration aborts on expiry sweep.
+  const fActive = await createTimingFixture(t, { active: true, abortOnSignal: true });
+  const expiresAt = Date.parse(fActive.store.get().operations.op1.expiresAt!);
+  fActive.setNow(expiresAt + 1_000);
+  for (let i = 0; i < 60 && (fActive.store.get().operations.op1.phase !== "expired" || fActive.fake.patched.filter(p => p.messageId === "out-2").length < 1); i++) {
+    await delay(10);
+  }
+  await delay(50);
+
+  const activeOp = fActive.store.get().operations.op1;
+  assert.equal(activeOp.phase, "expired");
+  assert.equal(activeOp.confirmationClosedReason, "expired");
+  assert.deepEqual(activeOp.confirmationWithdrawn, { messageId: "out-2", reason: "expired" });
+  const activeConfirmPatches = fActive.fake.patched.filter(p => p.messageId === "out-2");
+  assert.equal(activeConfirmPatches.length, 1);
+  assert.equal((activeConfirmPatches[0].card as any).header?.title?.content, "Expired");
+  assert.equal(hasInteractiveAction(activeConfirmPatches[0].card), false);
+
+  // Path B: persisted awaiting_confirmation recovered after expiresAt on restart.
+  const fDisk = await createTimingFixture(t, { active: false });
+  await fDisk.store.update(d => {
+    const op = d.operations.op1;
+    op.phase = "awaiting_confirmation";
+    delete op.confirmationClosedReason;
+    delete op.errorCode;
+    op.expiresAt = new Date(fDisk.getNow() - 1_000).toISOString();
+  });
+  await fDisk.restartSetup();
+  for (let i = 0; i < 50 && fDisk.fake.patched.length < 1; i++) await delay(10);
+  await delay(50);
+
+  const diskOp = fDisk.store.get().operations.op1;
+  assert.equal(diskOp.phase, "expired");
+  assert.equal(diskOp.confirmationClosedReason, "expired");
+  assert.deepEqual(diskOp.confirmationWithdrawn, { messageId: "confirm", reason: "expired" });
+  assert.equal(fDisk.fake.patched.length, 1);
+  assert.equal((fDisk.fake.patched[0].card as any).header?.title?.content, "Expired");
+  assert.equal(hasInteractiveAction(fDisk.fake.patched[0].card), false);
+  const acceptance = await acceptNext(fDisk.store, diskOp, "next-op-after-expire");
+  assert.equal(acceptance.kind, "accepted");
+});
+
+test("Z1-返工3-S6 confirmationWithdrawn persist failures log diagnostics and retry disk write without extra PATCH, then survive restart", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  const deadline = f.store.get().operations.op1.confirmationNextAt!;
+
+  const realUpdate = f.store.update.bind(f.store);
+  let persistAttempts = 0;
+  f.store.update = (...args) => {
+    persistAttempts++;
+    if (persistAttempts <= 3) return Promise.reject(new Error(`injected persist failure #${persistAttempts}`));
+    return realUpdate(...args);
+  };
+
+  const warnings: unknown[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args); };
+  t.after(() => { console.warn = origWarn; });
+
+  f.setNow(deadline);
+  for (let i = 0; i < 100 && !f.store.get().operations.op1.confirmationWithdrawn; i++) await delay(10);
+  await delay(60);
+
+  assert.equal(f.fake.patched.length, 1, "must NOT re-PATCH in the same process when only persistence fails");
+  assert.equal(persistAttempts, 4, "must retry persisting confirmationWithdrawn across consecutive failed ticks until it succeeds");
+  assert.deepEqual(f.store.get().operations.op1.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+
+  const persistDiags = warnings.filter(
+    args => args[0] === "[feishu-bots]" && args[1] === "INTERNAL" && (args[2] as any)?.operation === "bot.persistWithdrawal",
+  );
+  assert.equal(persistDiags.length, 3, "each failed confirmationWithdrawn write must emit a diagnostic");
+
+  // After persistence succeeds, restart must emit 0 additional PATCHes.
+  f.store.update = realUpdate;
+  await f.restartSetup();
+  await delay(70);
+  assert.equal(f.fake.patched.length, 1, "restarted service must not re-PATCH once confirmationWithdrawn is persisted");
+});
+
+test("Z1-返工3-S7 process crash between successful PATCH and persistence allows at most 1 identical re-PATCH after restart", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  const deadline = f.store.get().operations.op1.confirmationNextAt!;
+
+  const realUpdate = f.store.update.bind(f.store);
+  let persistAttempts = 0;
+  f.store.update = () => {
+    persistAttempts++;
+    return Promise.reject(new Error("simulated crash before marker persisted"));
+  };
+
+  const origWarn = console.warn;
+  console.warn = () => {};
+  t.after(() => { console.warn = origWarn; });
+
+  f.setNow(deadline);
+  for (let i = 0; i < 60 && (f.fake.patched.length < 1 || persistAttempts < 1); i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+  assert.equal(f.store.get().operations.op1.confirmationWithdrawn, undefined);
+
+  // Simulate process crash & restart with healthy disk before persistence ever succeeded.
+  f.store.update = realUpdate;
+  await f.restartSetup();
+  for (let i = 0; i < 60 && !f.store.get().operations.op1.confirmationWithdrawn; i++) await delay(10);
+  await delay(60);
+
+  assert.equal(f.fake.patched.length, 2, "crash before persistence allows at most 1 re-PATCH after restart");
+  assert.equal(f.fake.patched[1].messageId, f.fake.patched[0].messageId);
+  assert.deepEqual(f.fake.patched[1].card, f.fake.patched[0].card, "re-PATCH card body must be identical to the first PATCH");
+  assert.deepEqual(f.store.get().operations.op1.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+
+  // Once persisted after restart, another restart emits 0 more PATCHes.
+  await f.restartSetup();
+  await delay(60);
+  assert.equal(f.fake.patched.length, 2);
 });
