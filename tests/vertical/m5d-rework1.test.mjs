@@ -33,7 +33,7 @@ async function until(effect, description) {
   assert.fail(description);
 }
 
-async function fixture(t, { union = "shared", archived = false, finalReply, sibling = false, restore } = {}) {
+async function fixture(t, { union = "shared", archived = false, finalReply, sibling = false, restore, seedImport, beforeRoleSnapshot } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m5d-rework1-"));
   const app = new FakeLark(), manager = new FakeLark(), other = new FakeLark();
   const legacy = new FakePaseo(new FakeClock());
@@ -47,6 +47,7 @@ async function fixture(t, { union = "shared", archived = false, finalReply, sibl
     state.bindings.push({ chatId: "legacy-group", agentId: "v1-agent", ownerOpenId: "manager-owner", boundAt: now });
   });
   await seed.close();
+  await seedImport?.(root);
   if (sibling) {
     // An independently configured pre-M5d role has no handoff journal dependency.
     const storage = assembleStorage(root, siblingId);
@@ -75,7 +76,11 @@ async function fixture(t, { union = "shared", archived = false, finalReply, sibl
     connectRole: async () => ({
       connected: () => true, close: async () => {},
       agent: { receiptsSupported: async () => true, agentInfo: async () => ({ archived, cwd: root }),
-        snapshot: async () => ({ archived: false, busy: false }), tail: async () => ({ epoch: "fixture", seq: 0 }),
+        snapshot: async () => {
+          await beforeRoleSnapshot?.(root);
+          return { archived: false, busy: false };
+        },
+        tail: async () => ({ epoch: "fixture", seq: 0 }),
         submitted: async () => "absent",
         send: async (agentId, text) => { sends.push({ agentId, text }); return "accepted"; },
         finalReply: finalReply ?? (async () => ({ kind: "reply", text: "fixture reply" })),
@@ -107,6 +112,41 @@ async function fixture(t, { union = "shared", archived = false, finalReply, sibl
     return bots;
   } };
 }
+
+test("集成2-04 active journal publication resumes F6 and G6 after the formal socket is prepared", async t => {
+  const directory = "apps/" + appId;
+  let formalStartup;
+  const f = await fixture(t, {
+    async seedImport(root) {
+      const storage = assembleStorage(root, appId);
+      const id = "10000000-0000-4000-8000-000000000109";
+      await storage.state.update(state => {
+        state.f6AppId = appId;
+        state.groupCreations.push({ id, uuid: id, appId, agentId: "fixed", openId: "app-owner",
+          name: "fixture", chatId: null, external: false, state: "creating", code: null,
+          createdAt: now, updatedAt: now, revision: 1, createAttempts: 1, retryNotBefore: null });
+      });
+      await storage.close();
+      const notices = await readFile(new URL("../fixtures/m5b-g6-bc29dea-notices.json", import.meta.url), "utf8");
+      await writeFile(join(root, directory, "notices.json"),
+        notices.replaceAll("cli_0000000000000222", appId).replaceAll("agent1", "fixed"));
+    },
+    async beforeRoleSnapshot(root) {
+      const state = JSON.parse(await readFile(join(root, directory, "state.json"), "utf8"));
+      const notices = JSON.parse(await readFile(join(root, directory, "notices.json"), "utf8"));
+      formalStartup = { group: state.groupCreations[0].state, notice: notices.items[0]?.status };
+    },
+  });
+  await f.activate();
+  assert.deepEqual(formalStartup, { group: "creating", notice: "sending" });
+  await until(async () => (await f.read(directory + "/state.json")).groupCreations[0].state === "needs_reconciliation",
+    "active import must resume F6");
+  await until(async () => (await f.read(directory + "/notices.json")).requests[0].result === "uncertain",
+    "active import must resume G6");
+  assert.equal(f.app.createdChats.length, 0);
+  assert.equal(f.app.memberLookups.length, 0);
+  assert.equal((await f.read(directory + "/notices.json")).items.length, 0);
+});
 
 test("M5d-返工1-01 P1a closes and releases the verification socket when agent validation fails", async t => {
   const f = await fixture(t, { archived: true });

@@ -2364,8 +2364,8 @@ type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" 
 function createRoleQueue(
   appId: string, target: RoleTarget, store: StateStore, agent: RoleAgent,
   source: FeishuChannel, signal: AbortSignal, sidecarRoot: string, pending: PendingStop[],
-  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale, initiallyPaused: boolean, cardLimiter?: RateLimiter,
-  canDispatch: () => boolean,
+  mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale,
+  initiallyPaused: boolean, cardLimiter: RateLimiter | undefined, canDispatch: () => boolean,
   extensions?: ReturnType<typeof createExtensions>,
 ) {
   let worker: Promise<void> | undefined;
@@ -3180,6 +3180,8 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let roleNotices: ReturnType<typeof createNoticeManager> | undefined;
   let noticeTool: ReturnType<typeof createNoticeAgentTool> | undefined;
   let roleExtensions: ReturnType<typeof createExtensions> | undefined;
+  let resumeRoleFeatures: (() => Promise<void>) | undefined;
+  const canDispatch = () => !deps.importPolicy || deps.importPolicy() === "active";
   const roleF6 = createF6Controller({
     fenceWrites: true,
     clock: { ...systemClock, now: () => new Date().toISOString() },
@@ -3191,7 +3193,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       const identity = storage.state.get().verifiedFeishuIdentity;
       return identity?.appId === appId && identity.openId === role.target.ownerOpenId;
     },
-    isStopping: () => signalStopped(), hasChannel: () => !!channel,
+    isStopping: () => signalStopped() || !canDispatch(), hasChannel: () => !!channel,
   });
 
   function readRoleF7Session(): F7SessionSnapshot {
@@ -3223,13 +3225,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     };
   }
   function signalStopped() { return !generation || generation.signal.aborted || state === "stopped"; }
-  const canDispatch = () => !deps.importPolicy || deps.importPolicy() === "active";
-
   async function open(signal: AbortSignal, mayStart: () => boolean) {
     let started = false;
     const current = () => !signal.aborted && (started || mayStart());
     const checkCurrent = () => {
       if (!current()) throw new UserFacingError("STOPPED");
+    };
+    const roleActive = () => current() && canDispatch();
+    const checkActive = () => {
+      if (!roleActive()) throw new UserFacingError("STOPPED");
     };
     let failure: ErrorCode = "INTERNAL";
     try {
@@ -3259,14 +3263,20 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       checkCurrent();
       release = await deps.claimApplication(appId);
       checkCurrent();
-      if (verified && role.target) {
-        const target = role.target;
+      const target = verified ? role.target : null;
+      if (target) {
         if (storage.state.get().groupCreations.some(op => ["creating", "checking_member", "needs_reconciliation"].includes(op.state) &&
             (op.appId !== appId || op.agentId !== target.agentId || op.openId !== target.ownerOpenId))) {
           throw new UserFacingError("G_NOT_AUTHORIZED");
         }
-        await roleF6.onSessionStart(generationNumber, storage.state, appId, current);
       }
+      let f6Prepared = false;
+      const prepareF6 = async () => {
+        if (!target || f6Prepared) return;
+        await roleF6.onSessionStart(generationNumber, storage.state, appId, roleActive);
+        f6Prepared = true;
+      };
+      if (roleActive()) await prepareF6();
       checkCurrent();
       failure = "PASEO_UNAVAILABLE";
       if (deps.connectRole) host = await deps.connectRole(deps.home, { clientId, signal });
@@ -3275,7 +3285,6 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         host = { ...connection, agent: createAgentPort(connection) };
       }
       checkCurrent();
-      const target = verified ? role.target : null;
       if (target) {
         if (!host.agent || !await host.agent.receiptsSupported()) throw new UserFacingError("PASEO_UNAVAILABLE");
         checkCurrent();
@@ -3294,9 +3303,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         f7Tool = createF7AgentTool(storage.sidecarRoot, readRoleF7Session, deps.mediaLocale ?? (() => "en"), deps.cardBudget);
         const extension = createExtensions({ root: storage.sidecarRoot,
           store: () => ({ get: () => storage.state.get(), update: mutator => storage.state.update(draft => {
-            if (signal.aborted) throw new UserFacingError("STOPPED");
+            checkActive();
             mutator(draft);
-          }, () => { if (signal.aborted) throw new UserFacingError("STOPPED"); }) }),
+          }, checkActive) }),
           readSession: readRoleF7Session, texts: () => messages(deps.mediaLocale?.() ?? "en"),
           clock: { now: () => new Date().toISOString() }, nowMs: () => performance.now(),
           random: () => randomBytes(16).toString("hex"), ...(deps.cardBudget ? { budget: deps.cardBudget } : {}),
@@ -3315,6 +3324,20 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         queue = createRoleQueue(appId, target, storage.state, host.agent, channel, signal, storage.sidecarRoot,
           pending, capabilities, host.uploadFile, deps.statusCards !== false, deps.mediaLocale ?? (() => "en"), quiescing, deps.cardLimiter, canDispatch, extension);
       }
+      const markF6Live = () => {
+        if (f6Prepared && state === "ready" && channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
+          { snapshot: host.agent.snapshot.bind(host.agent), connected: host.connected.bind(host) }, appId, signal);
+      };
+      let featureStartup: Promise<void> | undefined;
+      resumeRoleFeatures = async () => {
+        if (!roleActive()) return;
+        return featureStartup ??= (async () => {
+          if (!f6Prepared) await prepareF6();
+          if (!roleActive()) return;
+          markF6Live();
+          await roleNotices?.resume();
+        })();
+      };
       await channel.start(async message => {
         if (!current() || state !== "ready") return;
         if (!canDispatch()) {
@@ -3328,10 +3351,10 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           const snapshot = storage.state.get();
           const checked = attemptIdentityChallenge(snapshot, appId, message, new Date().toISOString(), hashIdentityCode);
           if (checked.state !== snapshot) await storage.state.update(draft => {
-            checkCurrent();
+            checkActive();
             const fresh = attemptIdentityChallenge(draft, appId, message, new Date().toISOString(), hashIdentityCode);
             if (fresh.state !== draft) Object.assign(draft, fresh.state);
-          }, checkCurrent);
+          }, checkActive);
           return;
         }
         if (queue) return queue.receive(message);
@@ -3349,30 +3372,29 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           op.appId === appId && op.chatId === event.chatId && op.state === "checking_member")) {
           let cancel: string | null = null;
           await storage.state.update(draft => {
-            checkCurrent();
+            checkActive();
             cancel = roleF6.onBotRemoved(draft, appId, event.chatId, new Date().toISOString());
-          }, checkCurrent);
+          }, checkActive);
+          if (!roleActive()) return;
           if (cancel) roleF6.cancelOperation(cancel);
         }
         await queue?.membership(event);
       }, next => {
         if (!current()) return;
         state = next;
-        if (next === "ready") {
-          if (channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
-            { snapshot: host.agent.snapshot.bind(host.agent), connected: host.connected.bind(host) }, appId, signal);
+        if (next === "ready" && canDispatch()) {
+          markF6Live();
           queue?.kick(); roleNotices?.kick();
         }
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : null;
       }, async action => {
-        if (!current() || state !== "ready" || !canDispatch()) return {};
+        if (!roleActive() || state !== "ready") return {};
         const result = await roleExtensions?.action(action, appId);
-        return result ?? await queue?.cardAction(action) ?? {};
+        if (result) return result;
+        return roleActive() && state === "ready" ? await queue?.cardAction(action) ?? {} : {};
       }, appId, undefined, undefined, current);
       checkCurrent();
-      if (channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
-        { snapshot: host.agent.snapshot.bind(host.agent), connected: host.connected.bind(host) }, appId, signal);
-      if (roleNotices) await roleNotices.resume();
+      await resumeRoleFeatures();
       checkCurrent();
       started = true;
     } catch (error) {
@@ -3422,6 +3444,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     queue = undefined;
     roleNotices = undefined;
     roleExtensions = undefined;
+    resumeRoleFeatures = undefined;
     roleF6.onSessionReset();
     await storage.drain();
     await release?.();
@@ -3555,7 +3578,12 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     } },
     start, stop,
     async stopAndConfirm() { await stop(); await stopping; },
-    kick: () => queue?.resume(),
+    kick: () => {
+      if (!canDispatch()) return;
+      queue?.resume();
+      // The formal import socket can be ready before the active journal entry is published.
+      void resumeRoleFeatures?.().catch(() => logDiagnostic("INTERNAL", { operation: "role.features.resume" }));
+    },
     async unconfirmed() {
       if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
       const data = storage.state.get();

@@ -45,7 +45,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false, pinFailure = false } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false, pinFailure = false, importPolicy, importVerificationEvent } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -87,10 +87,11 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       await store.state.update(state => {
         state.f6AppId = appId;
         state.verifiedFeishuIdentity = { appId, openId: "owner" + n, verifiedAt: now };
-        if (f6 === "foreign" && n === 1) {
+        if ((f6 === "foreign" || f6 === "recover") && n === 1) {
           const id="10000000-0000-4000-8000-000000000099";
-          state.groupCreations.push({id,uuid:id,appId,agentId:"foreign-agent",openId:"owner1",name:"foreign",chatId:"old-group",external:false,
-            state:"checking_member",code:null,createdAt:now,updatedAt:now,revision:1,createAttempts:1,retryNotBefore:null});
+          state.groupCreations.push({id,uuid:id,appId,agentId:f6 === "foreign" ? "foreign-agent" : "agent1",openId:"owner1",
+            name:"fixture",chatId:f6 === "foreign" ? "old-group" : null,external:false,
+            state:f6 === "foreign" ? "checking_member" : "creating",code:null,createdAt:now,updatedAt:now,revision:1,createAttempts:1,retryNotBefore:null});
         }
         if (media) state.bindings.push({ chatId: "group", ownerOpenId: "owner" + n, agentId: "agent" + n, boundAt: now });
       });
@@ -126,7 +127,8 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
       await writeFile(join(directory, "interactive-cards.v1.json"), JSON.stringify({version:1,cards:[template]}));
       await writeFile(join(directory, "capabilities.v1.json"), JSON.stringify({version:1,appId,
         bindings:[{bindingId:"shared",agentId:"agent"+n,chatId:"group",boundAt:now}],roleSlots:[],
-        capabilities:n===0 || g4 === "both" ? [{bindingId:"shared",capability:"interactive_cards"}]:[],routes:[],
+        capabilities:n===0 || g4 === "both" ? [{bindingId:"shared",capability:"interactive_cards"},
+          ...(g6 ? [{bindingId:"shared",capability:"notify"}] : [])]:[],routes:[],
         producers:[{producerId:"scheduler",destinations:[{destinationAlias:"card-sync",type:"card-data",target:{bindingId:"shared"}}]}]}));
     }
   }
@@ -134,6 +136,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     legacy: compatibility ? { layout: "root" } : null, apps: rows }));
   coordinator = createBotCoordinator({
     root, home: root, feishu: larks[0].deps, connect: async () => compat, ...(noCards ? { statusCards: false } : {}),
+    importPolicy, importVerificationEvent,
     ...(g4 || f6 || oldNotice ? {claimApplication:async()=>async()=>{}} : {}),
     mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && (media === "both" || id === apps[0]) && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
     feishuForApp: async id => {
@@ -1517,4 +1520,109 @@ test("M5b-R1-03 missing pin permission is visible only for the affected role", a
   assert.equal((await persisted(0)).gCardInstances[0].notice ?? null, null, "role must not record the compatibility warning");
   assert.equal((await persisted(1)).gCardInstances[0].notice ?? null, null, "the other role must not record a warning");
   assert.deepEqual(larks.map(lark => lark.sent.length), [1, 1]);
+});
+
+for (const policy of ["blocked", "verification-only"]) {
+  test(`集成2-01 ${policy} startup leaves F6 and G6 recovery records untouched`, async t => {
+    const { coordinator, larks, persisted, root } = await fixture(t, {
+      f6: "recover", oldNotice: true, media: "both", g6: "both", importPolicy: () => policy,
+    });
+    assert.equal(coordinator.status(apps[1]).connection, "ready");
+    const notices = await readFile(join(root, "apps", apps[1], "notices.json"), "utf8");
+    assert.deepEqual({
+      operation: (await persisted(1)).groupCreations[0].state,
+      notices: JSON.parse(notices),
+      calls: [larks[1].createdChats.length, larks[1].memberLookups.length, larks[1].sent.length],
+    }, {
+      operation: "creating",
+      notices: JSON.parse(await readFile(new URL("../fixtures/m5b-g6-bc29dea-notices.json", import.meta.url), "utf8")),
+      calls: [0, 0, 0],
+    });
+  });
+}
+
+test("集成2-02 blocked and verification-only prevent role F6, F7/G4 actions and G6 notifications", async t => {
+  let policy = "active";
+  let verificationEvent;
+  const monotonic = performance.now.bind(performance);
+  let offset = 0;
+  t.mock.method(performance, "now", () => monotonic() + offset);
+  const { coordinator, root, larks: [lark], hosts: [host], persisted } = await fixture(t, {
+    f6: true, f7: true, g4: "interactive", g6: true, media: "both",
+    importPolicy: () => policy, importVerificationEvent: () => verificationEvent,
+  });
+  const f6 = coordinator.f6For(apps[0]);
+  const challenge = await f6.startIdentity();
+  const f7 = coordinator.f7ToolsFor("agent0")[0];
+  const notice = coordinator.noticeToolsFor("agent0")[0];
+  assert.ok(f7 && notice);
+  const context = { agent: { id: "agent0", background: false }, signal: new AbortController().signal };
+  const cardInput = { cardId: "shared.card", requestId: "10000000-0000-4000-8000-000000000101",
+    sections: [{ key: "summary", items: ["fixture"] }] };
+  const noticeInput = { requestId: "10000000-0000-4000-8000-000000000102", text: "fixture notice" };
+  const directory = join(root, "apps", apps[0], "events");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "roadmap.json"), JSON.stringify({
+    producerId: "scheduler", eventId: "role-policy-roadmap", type: "card-data", version: 1,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(), destinationAlias: "card-sync", payload: roadmapEvent(1).payload,
+  }));
+  await until(async () => (await persisted(0)).gCardData?.length === 1, 9000);
+  await lark.emit(event(0, "open-policy-card", { mentions: [mention(ids[0], "@_t")], text: "@_t roadmap" }));
+  await until(async () => (await persisted(0)).gCardInstances?.[0]?.pin === "pinned", 5000);
+  const action = wireCardAction(buttonValue(lark.sent[0].card), { openId: "owner0", chatId: "group", messageId: "out-1" });
+  const stateBefore = await persisted(0);
+  const noticePath = join(root, "apps", apps[0], "notices.json");
+  const noticeBefore = await readFile(noticePath, "utf8").catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  offset += 60000;
+  for (const denied of ["blocked", "verification-only"]) {
+    policy = denied;
+    await lark.invoke(event(0, denied, { type: "p2p", text: challenge.codeText }));
+    await lark.invokeMembership("im.chat.member.bot.deleted_v1", denied, "group");
+    assert.deepEqual(await lark.invoke(action), {});
+    assert.equal((await f7.execute(cardInput, context)).structuredContent.ok, false);
+    assert.equal((await notice.execute(noticeInput, context)).structuredContent.status, "rejected");
+    assert.deepEqual(coordinator.f7ToolsFor("agent0"), []);
+    assert.deepEqual(coordinator.noticeToolsFor("agent0"), []);
+    assert.deepEqual(await persisted(0), stateBefore);
+    assert.equal(lark.sent.length, 1);
+    assert.deepEqual(host.sends, []);
+    await assert.rejects(f6.startIdentity(), { code: "STOPPED" });
+  }
+  if (noticeBefore === null) await assert.rejects(readFile(noticePath), { code: "ENOENT" });
+  else assert.equal(await readFile(noticePath, "utf8"), noticeBefore);
+
+  policy = "active";
+  verificationEvent = "import-proof";
+  await lark.invoke(event(0, verificationEvent, { type: "p2p", text: challenge.codeText }));
+  assert.deepEqual(await persisted(0), stateBefore);
+  await lark.invoke(event(0, "consume-f6", { type: "p2p", text: challenge.codeText }));
+  assert.equal((await persisted(0)).feishuIdentityChallenge, null);
+  assert.equal((await lark.invoke(action)).toast?.type, "info");
+  await until(async () => (await persisted(0)).gCardActions?.[0]?.state === "sent", 5000);
+  offset += 60000;
+  assert.deepEqual((await f7.execute(cardInput, context)).structuredContent, { ok: true });
+  offset += 60000;
+  assert.equal((await notice.execute(noticeInput, context)).structuredContent.status, "queued");
+  await until(async () => JSON.parse(await readFile(noticePath, "utf8")).requests[0]?.result === "confirmed");
+  assert.deepEqual(lark.sent.map(message => message.chatId), ["group", "group", "group", "group"]);
+});
+
+test("集成2-03 import policy is checked again before publishing a consumed F6 challenge", async t => {
+  let policy = "active";
+  const { coordinator, larks: [lark], persisted, root } = await fixture(t, {
+    f6: true, importPolicy: () => policy,
+  });
+  const challenge = await coordinator.f6For(apps[0]).startIdentity();
+  const stateBefore = await persisted(0);
+  const destination = join(root, "apps", apps[0], "state.json");
+  const { entered, resume } = pauseTemporaryClose(t, path => path.startsWith(destination + "."));
+  const delivery = lark.emit(event(0, "late-f6", { type: "p2p", text: challenge.codeText }));
+  await entered;
+  policy = "blocked";
+  resume();
+  assert.deepEqual(await delivery, { acked: false });
+  assert.deepEqual(await persisted(0), stateBefore);
 });
