@@ -1,9 +1,11 @@
+import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { OwnerUnionSchema, type OwnerUnionRecord, type PluginState } from "../../shared/state.ts";
 import { UserFacingError } from "../core/errors.ts";
 import type { NormalizedMessage } from "../core/types.ts";
+import { logDiagnostic } from "../diag/log.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, StoreCorruptError } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import type { StateStore } from "./state-store.ts";
 
@@ -38,9 +40,27 @@ export class OwnerUnionStore {
     this.fence = new StateWriteFence(this.path);
   }
 
+  private async backupCorrupt(): Promise<void> {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    try {
+      await rename(this.path, `${this.path}.corrupt-${stamp}`);
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "ownerUnion.backup" });
+    }
+  }
+
   private async reload(): Promise<void> {
     await this.fence.beforeLoad();
-    this.state = await readJsonStrict(this.path, OwnerUnionSchema);
+    try {
+      this.state = await readJsonStrict(this.path, OwnerUnionSchema);
+    } catch (error) {
+      if (error instanceof UserFacingError && error.code === "STOPPED") throw error;
+      logDiagnostic(error instanceof StoreCorruptError ? "STORE_CORRUPT" : "INTERNAL", {
+        operation: "ownerUnion.load",
+      });
+      await this.backupCorrupt();
+      this.state = null;
+    }
     this.loaded = true;
   }
 
@@ -137,7 +157,12 @@ export async function persistOwnerUnion(
     }
   };
   guard();
-  await ownerUnion.write(candidate, guard);
+  try {
+    await ownerUnion.write(candidate, guard);
+  } catch (error) {
+    if (error instanceof UserFacingError && error.code === "STOPPED") throw error;
+    logDiagnostic("INTERNAL", { operation: "ownerUnion.write" });
+  }
 }
 
 /**

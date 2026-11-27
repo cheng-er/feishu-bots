@@ -9,6 +9,7 @@ import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { preferences } from "../../shared/settings.ts";
 import type { PluginState } from "../../shared/state.ts";
+import { PluginStateSchema as Legacy5b6fe20StateSchema } from "../fixtures/m6b-5b6fe20-state.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
@@ -75,6 +76,21 @@ async function setup(t: TestContext) {
     home, root, clock, paseo, feishu, runtime,
     advance(ms: number) { monotonic += ms; clock.advance(ms); },
     state: async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState,
+    pinStatus: async (index = 0) => {
+      const st = JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
+      const inst = st.gCardInstances?.[index];
+      if (!inst) return undefined;
+      try {
+        const cfg = JSON.parse(await readFile(join(root, "pin-needs-configuration.v1.json"), "utf8")) as {
+          entries?: Array<{ appId: string; agentId: string; chatId: string; boundAt: string; templateId: string; instanceKey: string }>;
+        };
+        if (cfg.entries?.some(e =>
+          e.appId === inst.appId && e.agentId === inst.agentId && e.chatId === inst.chatId &&
+          e.boundAt === inst.boundAt && e.templateId === inst.templateId && e.instanceKey === inst.instanceKey
+        )) return "needs_configuration";
+      } catch {}
+      return inst.pin;
+    },
     waitFor: (condition: () => boolean | Promise<boolean>, label: string) =>
       until(condition, label, () => clock.advance(1000)),
   };
@@ -212,7 +228,9 @@ test("M5b-R1-02 pin permission rejections are separate from unknown results", as
       assert.equal(await f.runtime.gCards.deliver(roadmapEvent(1)), "accepted");
       await f.feishu.invokeMessage(messageEvent(`r1-${mode}`, "roadmap", binding.chatId, ownerOpenId, f.clock.now()));
       await f.waitFor(async () => { const pin = (await f.state()).gCardInstances?.[0]?.pin; return pin !== undefined && pin !== "none"; }, "pin settled");
-      assert.equal((await f.state()).gCardInstances?.[0]?.pin, mode === "timeout" ? "unconfirmed" : "needs_configuration");
+      assert.equal((await f.state()).gCardInstances?.[0]?.pin, "unconfirmed");
+      Legacy5b6fe20StateSchema.parse(await f.state());
+      assert.equal(await f.pinStatus(0), mode === "timeout" ? "unconfirmed" : "needs_configuration");
     });
   }
 });

@@ -72,6 +72,7 @@ import { createMediaCapabilities, type MediaCapabilitySource } from "./media/cap
 import { createMediaAgentTool } from "./media/agent-tool.ts";
 import type { Locale } from "../shared/settings.ts";
 import { captureOwnerUnionCandidate, migrateLegacyOwnerUnion, OwnerUnionStore, persistOwnerUnion } from "./store/owner-union.ts";
+import { migrateLegacyRootPinConfig, PinConfigStore } from "./store/pin-config.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
@@ -87,7 +88,6 @@ type TurnObserver = {
   watch?: Awaited<ReturnType<NonNullable<AgentPort["observeTurn"]>>>;
   retry?: unknown;
 };
-
 const MEDIA_MAX_ATTEMPTS = 5;
 const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
@@ -2152,9 +2152,21 @@ export function createRuntime(deps: Dependencies) {
   }
   async function migrateRootUnion(current: () => boolean) {
     if (!current()) return;
-    const runMigrate = () => migrateLegacyOwnerUnion(store, ownerUnion, () => {
-      if (!current()) throw new UserFacingError("STOPPED");
-    });
+    const runMigrate = async () => {
+      await migrateLegacyOwnerUnion(store, ownerUnion, () => {
+        if (!current()) throw new UserFacingError("STOPPED");
+      });
+      if ((store.get().gCardInstances ?? []).some(entry => entry.pin === "needs_configuration")) {
+        const pinConfig = new PinConfigStore({ root: deps.root });
+        try {
+          await migrateLegacyRootPinConfig(store, pinConfig, () => {
+            if (!current()) throw new UserFacingError("STOPPED");
+          });
+        } finally {
+          await pinConfig.close();
+        }
+      }
+    };
     await (deps.withIdentityLock ? deps.withIdentityLock(runMigrate) : runMigrate());
   }
   const prefs = watchPreferences(deps.preferences);
