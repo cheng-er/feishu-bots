@@ -488,6 +488,7 @@ test("G2-05 a retried stop notice stops after the binding is removed", async t =
 test("G2-01 a stop received before socket startup completes runs exactly once", async t => {
   const f = await setup(t, { jobs: [activeJob()], initialSocketStop: true });
   await f.message("early-stop", "停止");
+  await f.waitFor(() => f.stopNotices().length === 1, "early stop notice");
   await delay(40);
   assert.deepEqual(f.port.cancels, [agentId]);
   assert.equal(f.stopNotices().length, 1);
