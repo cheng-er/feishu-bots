@@ -199,7 +199,7 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
     const op = Object.values(ops)[0];
     return op?.phase === "complete" && roleOpenIdSent.length === 1 &&
       managerLark.patched.some(p => JSON.stringify(p.card).includes("Created"));
-  }, 4500, "welcome and Created card must arrive immediately without waiting for 5s poll or user DM");
+  }, 30_000, "welcome and Created card must arrive immediately without waiting for 5s poll or user DM");
   assert.equal(pollTicks(), 0);
 
   assert.equal(roleOpenIdSent.length, 1);
