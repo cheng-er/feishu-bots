@@ -42,7 +42,10 @@ export function createMediaAgentTool(
 
   const tool = defineAgentTool({
     name: G_TOOL_NAMES.sendFile,
-    description: "Send one ordinary file below the agent's working directory to its linked Feishu group. " +
+    description: "Send one ordinary file from this agent's working directory to its linked Feishu group (the owner's own bound group). " +
+      "The destination is fixed by the plugin and cannot be specified by the model. " +
+      "The plugin verifies the group's send_file permission, owner-only sender authorization, and working directory path boundaries, rejecting the call if any check fails. " +
+      "When the owner asks in this linked group to send a file from the working directory, calling this tool is normal and expected. " +
       "Relative path only; reuse the request ID for the same file.",
     input: GSendFileInputSchema,
     async execute(input, context) {
