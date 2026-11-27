@@ -246,15 +246,6 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
       `${m.m3Directory}${sep}${dirLabel}`,
       `${m.b6ProviderModel}${sep}${provider.label} · ${model.label}`,
     ];
-    const adjustSuffix = locale === "zh-CN" ? `（${m.m3SummaryAdjustHint}）` : ` (${m.m3SummaryAdjustHint})`;
-    if (thinkingItems.length) {
-      const selectedThinking = thinkingItems.find(t => t.id === initialThinking) ?? thinkingItems[0];
-      summaryLines.push(`${m.b6Thinking}${sep}${selectedThinking.label}${adjustSuffix}`);
-    }
-    if (modeItems.length) {
-      const selectedMode = modeItems.find(x => x.id === initialMode) ?? modeItems[0];
-      summaryLines.push(`${m.b6Mode}${sep}${selectedMode.label}${adjustSuffix}`);
-    }
 
     elements.push(
       { tag: "markdown", text_size: "normal", content: `**${m.m3SummaryTitle}**` },

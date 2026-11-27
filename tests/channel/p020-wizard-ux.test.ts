@@ -221,6 +221,8 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   assert.match(recommendedPm.text.content, /Antigravity.*Gemini 4 Hydrogen.*推荐/);
   assert.equal(pmSelect.initial_option, recommendedPm.value);
 
+  assert.equal(pmSelect.options.filter((o: any) => /推荐/.test(o.text.content)).length, 1);
+
   const step2 = cardsApi.setupWizardCard({
     locale: "zh-CN",
     formId: "form-1",
@@ -252,18 +254,43 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
       ["max", "最高"],
     ],
   );
+  assert.equal(thinking.options.filter((o: any) => /推荐/.test(o.text.content)).length, 1);
 
   assert.equal(mode.initial_option, "full-access");
   const modeAuto = mode.options.find((o: any) => o.value === "auto");
   const modeOpen = mode.options.find((o: any) => o.value === "full-access");
-  assert.match(modeAuto.text.content, /确认.*审批/);
-  assert.match(modeOpen.text.content, /完全放行.*推荐/);
+  assert.equal(modeAuto.text.content, "每次操作前确认 · 会弹审批卡");
+  assert.equal(modeOpen.text.content, "完全放行 · 不弹审批（推荐）");
+  assert.equal(mode.options.filter((o: any) => /推荐/.test(o.text.content)).length, 1);
 
   const step2Json = JSON.stringify(step2);
-  assert.match(step2Json, /测试小助/);
-  assert.match(step2Json, /项目目录/);
-  assert.match(step2Json, /Antigravity.*Gemini 4 Hydrogen/);
+  assert.doesNotMatch(step2Json, /）（|\)\(/, "Must not stack adjacent parentheses in labels");
+  assert.match(step2Json, /第 1 步已填/);
+  const summaryDiv = step2Nodes.find(n => n.tag === "div" && typeof (n.text as any)?.content === "string" && (n.text as any).content.includes("测试小助")) as any;
+  assert.ok(summaryDiv, "Step 2 must render Step 1 summary div");
+  const summaryText = summaryDiv.text.content as string;
+  assert.match(summaryText, /机器人名字：测试小助/);
+  assert.match(summaryText, /工作目录：项目目录/);
+  assert.match(summaryText, /厂商与模型：Antigravity · Gemini 4 Hydrogen/);
+  assert.doesNotMatch(summaryText, /思考强度|权限模式|推荐|可在上方/);
   assert.doesNotMatch(step2Json, /secret-path|secret-root/);
+
+  // English mode wording also avoids stacked parentheses and summary excludes Step 2 controls
+  const step2En = cardsApi.setupWizardCard({
+    locale: "en",
+    formId: "form-1",
+    revision: 1,
+    step: 2,
+    snapshot,
+    draft: { role: "DevBot", directoryKey: "work", provider: "antigravity", model: "gemini-4-hydrogen" },
+  });
+  const step2EnJson = JSON.stringify(step2En);
+  assert.doesNotMatch(step2EnJson, /\)\s*\(/, "English options must not stack parentheses");
+  assert.match(step2EnJson, /Ask before actions · approval cards/);
+  assert.match(step2EnJson, /Full access · no approval prompts \(Recommended\)/);
+  assert.match(step2EnJson, /Step 1 summary/);
+  const summaryEn = collectNodes(step2En).find(n => n.tag === "div" && typeof (n.text as any)?.content === "string" && (n.text as any).content.includes("DevBot")) as any;
+  assert.doesNotMatch(summaryEn.text.content, /Thinking|Permission|Recommended|adjustable/);
 
   const step2BtnRow = findColumnSets(step2).find(cs => cs.columns?.some((c: any) => c.elements?.some((e: any) => e.tag === "button")));
   assert.ok(step2BtnRow, "Step 2 buttons must be placed in a column_set row");
