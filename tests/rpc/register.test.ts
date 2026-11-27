@@ -39,6 +39,47 @@ test("工具补完-关闭后的迟到配置读取不返回状态", async () => {
   assert.deepEqual(await result, { ok: false, code: "STOPPED" });
 });
 
+test("工具补完-返工1-R3 挂起配置在预算内降级且迟到结果不覆盖", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const server = fakeServer();
+  const first = Promise.withResolvers<unknown>();
+  let reads = 0;
+  const context = { paseo: { config: { get: () =>
+    ++reads === 1 ? first.promise : Promise.resolve({ config: { mcp: { enabled: false, injectIntoAgents: true } } }) } } };
+  const cleanup = registerStatus(server, () => running);
+  const response = server.registrations[0].callback({}, context);
+  let done = false;
+  void response.then(() => { done = true; });
+  t.mock.timers.tick(1499);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(done, false);
+  t.mock.timers.tick(1);
+  const timed = await Promise.race([response, new Promise(resolve => setImmediate(() => resolve("pending")))]);
+  assert.deepEqual(timed, { ok: true, ...running, toolInjection: "unknown" });
+  const next = await server.registrations[0].callback({}, context);
+  assert.deepEqual(next, { ok: true, ...running, toolInjection: "disabled" });
+  first.resolve({ config: { mcp: { enabled: true, injectIntoAgents: true } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await response, timed);
+  cleanup();
+});
+
+test("工具补完-返工1-R3 停机立即取消挂起配置读取", async () => {
+  for (const rejectLate of [false, true]) {
+    const server = fakeServer();
+    const pending = Promise.withResolvers<unknown>();
+    const cleanup = registerStatus(server, () => running);
+    const response = server.registrations[0].callback({}, { paseo: { config: { get: () => pending.promise } } });
+    cleanup();
+    const stopped = await Promise.race([response, new Promise(resolve => setImmediate(() => resolve("pending")))]);
+    assert.deepEqual(stopped, { ok: false, code: "STOPPED" });
+    if (rejectLate) pending.reject(new Error("late failure"));
+    else pending.resolve({ config: { mcp: { enabled: true, injectIntoAgents: true } } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await response, stopped);
+  }
+});
+
 function fakeServer() {
   const registrations: { contract: unknown; callback: Function }[] = [];
   return { registrations, handle(contract: unknown, callback: Function) {

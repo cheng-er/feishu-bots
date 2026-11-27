@@ -51,16 +51,17 @@ export function registerAgents(server: Pick<PluginServerContext, "handle">) {
 export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus,
   readConfig?: () => Promise<unknown>) {
   let active = true;
+  const lifetime = new AbortController();
   registerRpc(server, status, (_input, context) => {
     if (!active) throw new UserFacingError("STOPPED");
     const reader = readConfig ?? (context?.paseo ? async () => (await context.paseo.config.get()).config : undefined);
     if (!reader) return { ok: true, ...readStatus() };
-    return readToolInjection(reader).then(toolInjection => {
+    return readToolInjection(reader, { timeoutMs: 1500, signal: lifetime.signal }).then(toolInjection => {
       if (!active) throw new UserFacingError("STOPPED");
       return { ok: true as const, ...readStatus(), toolInjection };
     });
   });
-  return () => { active = false; };
+  return () => { active = false; lifetime.abort(); };
 }
 
 export function registerPairing(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["pairing"]) {
