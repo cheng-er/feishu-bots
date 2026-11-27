@@ -520,7 +520,8 @@ test("P018F-S8-stop-and-interrupt-never-emit-spurious-failure-reply", async t =>
 
     await f.emit(msgEvent("m2"));
     for (const [i, waitMs] of BACKOFF_SEQUENCE.entries()) {
-      await f.until(() => m2TailFails === i + 1 && f.clock.pending > 0);
+      // m1 keeps its own progress timer pending, so wait for m2's exact backoff timer.
+      await f.until(() => m2TailFails === i + 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + waitMs));
       f.clock.advance(waitMs);
     }
 
