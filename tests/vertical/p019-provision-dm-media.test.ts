@@ -211,7 +211,7 @@ test("P019-续接1-01 completed provisioned bot accepts owner DM image/file and 
   let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
   t.after(async () => {
     await coordinator?.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   coordinator = createBotCoordinator({
@@ -305,7 +305,7 @@ test("P019-续接1-02 creator DM media grant does not open non-owner DM or undec
   let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
   t.after(async () => {
     await coordinator?.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   coordinator = createBotCoordinator({
@@ -422,7 +422,7 @@ test("P019-续接1-02b provisioned bot with explicit group capabilities.v1.json 
   let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
   t.after(async () => {
     await coordinator?.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   coordinator = createBotCoordinator({
@@ -520,7 +520,7 @@ test("P019-续接1-03 incomplete phase stays unauthorized with explicit notice, 
       assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
     } finally {
       await coordinator.dispose();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 
@@ -604,7 +604,7 @@ test("P019-续接1-03 incomplete phase stays unauthorized with explicit notice, 
       assert.equal((afterDelete.structuredContent as { status: string }).status, "rejected");
     } finally {
       await coordinator.dispose();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 
@@ -653,7 +653,7 @@ test("P019-续接1-03 incomplete phase stays unauthorized with explicit notice, 
       assert.equal(coordinator.mediaToolsFor("role-agent-1").length, 0);
     } finally {
       await coordinator.dispose();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 
@@ -710,7 +710,7 @@ test("P019-续接1-03 incomplete phase stays unauthorized with explicit notice, 
       assert.equal(coordinator.mediaToolsFor("role-agent-1").length, 0);
     } finally {
       await coordinator.dispose();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 });

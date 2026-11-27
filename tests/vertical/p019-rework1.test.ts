@@ -100,7 +100,7 @@ test("REPRO-2 manager disconnect while role WS is connecting releases welcomeHel
       },
     }),
   }, createRuntime);
-  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
 
   await coordinator.start();
   assert.equal(coordinator.status(roleAppId)?.connection, "connecting");
@@ -155,7 +155,7 @@ test("REPRO-2b manager verifiedAt change releases welcomeHeld so DM dispatches",
       return storage;
     },
   }));
-  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
 
   await coordinator.start();
   assert.equal(coordinator.status(roleAppId)?.connection, "connecting");
@@ -207,7 +207,7 @@ test("REPRO-3 management disable and re-enable clears welcomeHeld even if manage
       },
     }),
   }, createRuntime);
-  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
 
   await coordinator.start();
   assert.equal(coordinator.status(roleAppId)?.connection, "connecting");
@@ -294,7 +294,7 @@ test("HOLD-TIMEOUT hung welcome auto-releases welcomeHeld after hold timeout so 
   t.after(async () => {
     hangWelcome.resolve();
     await coordinator.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   await coordinator.start();
@@ -451,7 +451,7 @@ test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisab
       await waitUntil(() => roleLark.sent.filter(s => s.chatId === "oc_role_grp").length === 2, 1500, "role after cooldown notice");
     } finally {
       await coordinator.dispose();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 });
@@ -574,7 +574,7 @@ test("M7/M5 killers and Minor #4/#5: group without roleSessions stays denied, ca
       },
     }),
   }, createRuntime);
-  t.after(async () => { await c2.dispose(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await c2.dispose(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   await c2.start();
   await waitUntil(() => c2.status(roleAppId)?.connection === "ready", 2000, "second boot ready");
 
@@ -721,7 +721,7 @@ test("Minor #5 restart right after welcome without any prior user DM immediately
       },
     }),
   }, createRuntime);
-  t.after(async () => { await c2.dispose(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await c2.dispose(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
   await c2.start();
   await waitUntil(() => c2.status(roleAppId)?.connection === "ready", 2000, "second boot ready");
 

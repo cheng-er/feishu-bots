@@ -117,7 +117,7 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
     await coordinator?.dispose();
     loader.deregister();
     Reflect.deleteProperty(globalThis, Symbol.for("p019.catalog"));
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   coordinator = createBotCoordinator({
@@ -275,7 +275,7 @@ test("P019-A2 delayed role WS onReady sends welcome immediately and before an ea
   let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
   t.after(async () => {
     await coordinator?.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   coordinator = createBotCoordinator({
@@ -426,7 +426,7 @@ test("P019-B2 role bot bound group and private chat notify visibly on ungranted 
   let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
   t.after(async () => {
     await coordinator?.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   coordinator = createBotCoordinator({
