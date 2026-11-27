@@ -9,7 +9,7 @@ import type { Credentials } from "../../store/secret-store.ts";
 type Card = ReturnType<typeof setupConfirmationCard> | ReturnType<typeof setupResultCard> | object;
 type RegisterResult = { client_id: string; client_secret: string; user_info?: { open_id?: string; union_id?: string } };
 export type RegisterApp = (options: { source: string; createOnly: true; appPreset: { name: string; desc: string };
-  onQRCodeReady: (info: { url: string; expireIn: number }) => Promise<void> }) => Promise<RegisterResult>;
+  signal?: AbortSignal; onQRCodeReady: (info: { url: string; expireIn: number }) => Promise<void> }) => Promise<RegisterResult>;
 export interface RegistrationPorts {
   store: BotOperationsStore;
   registerApp: RegisterApp;
@@ -36,6 +36,7 @@ function applicationCreatedCard(locale: Locale) {
 // A single instance is owned by the runtime. Durable phase is the cross-instance guard.
 export class ProvisionRegistration {
   private readonly running = new Map<string, Promise<BotSetupOperation>>();
+  private readonly controllers = new Map<string, AbortController>();
   // Share the actual update outcome while this registration is in flight.
   private readonly withdrawals = new Map<string, { messageId: string; promise: Promise<void> }>();
   private readonly ports: RegistrationPorts;
@@ -68,10 +69,12 @@ export class ProvisionRegistration {
   pending(id: string): boolean { return this.running.has(id); }
   start(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
     const pending = this.running.get(id); if (pending) return pending;
-    const work = this.execute(id, isCurrent).finally(() => { this.running.delete(id); this.withdrawals.delete(id); });
+    const controller = new AbortController();
+    this.controllers.set(id, controller);
+    const work = this.execute(id, controller.signal, isCurrent).finally(() => { this.running.delete(id); this.controllers.delete(id); this.withdrawals.delete(id); });
     this.running.set(id, work); return work;
   }
-  private async execute(id: string, isCurrent?: () => boolean): Promise<BotSetupOperation> {
+  private async execute(id: string, signal: AbortSignal, isCurrent?: () => boolean): Promise<BotSetupOperation> {
     const assertCurrent = isCurrent && (() => {
       if (!isCurrent()) throw new Error("Setup expired or authorization changed before registration");
     });
@@ -107,7 +110,7 @@ export class ProvisionRegistration {
       if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
     };
     try {
-      result = await this.ports.registerApp({ source: "feishu-bots", createOnly: true,
+      result = await this.ports.registerApp({ source: "feishu-bots", createOnly: true, signal,
         appPreset: { name: op.name, desc: op.description }, onQRCodeReady });
     } catch {
       await this.change(id, current => {
@@ -215,6 +218,7 @@ export class ProvisionRegistration {
       if (current.phase === "awaiting_confirmation") current.errorCode = "CANCELLED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "cancelled";
     });
+    this.controllers.get(input.operationId)?.abort();
     await this.withdraw(input.operationId, input.messageId); return op;
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
@@ -223,6 +227,7 @@ export class ProvisionRegistration {
       if (current.phase === "awaiting_confirmation") current.errorCode = "EXPIRED_PENDING";
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "expired";
     });
+    this.controllers.get(id)?.abort();
     if (op.confirmationMessageId) await this.withdraw(id, op.confirmationMessageId);
     return op;
   }

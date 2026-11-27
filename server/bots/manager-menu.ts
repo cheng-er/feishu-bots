@@ -16,7 +16,7 @@ import { createManagementHandler } from "./management-handler.ts";
 import type { ManagementService } from "./management.ts";
 
 export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, signal: AbortSignal): RegisterApp {
-  return options => sdk.registerApp({ ...options, signal,
+  return options => sdk.registerApp({ ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal,
     addons: { events: { items: { tenant: ["im.message.receive_v1"] } }, callbacks: { items: ["card.action.trigger"] } } });
 }
 

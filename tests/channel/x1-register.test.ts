@@ -41,3 +41,55 @@ for (const phase of ["complete", "cancelled", "expired"] as const) {
     } finally { await f.close(); }
   });
 }
+
+test("X1 cancellation aborts the registration call and permits another creation", async () => {
+  const f = await fixture();
+  try {
+    let ready!: () => void; const linked = new Promise<void>(resolve => { ready = resolve; });
+    let observed: AbortSignal | undefined;
+    const svc = new ProvisionRegistration({ store: f.store, locale: "en", secrets: () => { throw new Error("unexpected credentials"); },
+      cards: { send: async () => "confirm1", update: async () => {} },
+      registerApp: async options => {
+        observed = options.signal;
+        await options.onQRCodeReady({ url: "https://example.test", expireIn: 60 }); ready();
+        return await new Promise((_resolve, reject) => { options.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }); });
+      } });
+    const running = svc.start("op1"); await linked;
+    await svc.cancel({ operationId: "op1", managerAppId: "cli_manager", ownerOpenId: "owner", messageId: "confirm1" });
+    assert.equal(observed?.aborted, true);
+    assert.equal((await running).phase, "cancelled");
+    assert.equal((await acceptProvision(f.store, { ...input, id: "op2", formMessageId: "form2" })).kind, "accepted");
+  } finally { await f.close(); }
+});
+
+test("X1 credentials arriving with cancellation are preserved", async () => {
+  const f = await fixture();
+  try {
+    let ready!: () => void, finish!: (value: { client_id: string; client_secret: string }) => void;
+    const linked = new Promise<void>(resolve => { ready = resolve; });
+    let saved: unknown;
+    const svc = new ProvisionRegistration({ store: f.store, locale: "en",
+      secrets: () => ({ read: async () => null, write: async value => { saved = value; } }),
+      cards: { send: async () => "confirm1", update: async () => {} },
+      registerApp: async options => { await options.onQRCodeReady({ url: "https://example.test", expireIn: 60 }); ready(); return await new Promise(resolve => { finish = resolve; }); } });
+    const running = svc.start("op1"); await linked;
+    await svc.cancel({ operationId: "op1", managerAppId: "cli_manager", ownerOpenId: "owner", messageId: "confirm1" });
+    finish({ client_id: "cli_new", client_secret: "test-secret" });
+    const result = await running;
+    assert.equal(result.appId, "cli_new");
+    assert.deepEqual(saved, { appId: "cli_new", appSecret: "test-secret" });
+  } finally { await f.close(); }
+});
+
+test("X1 SDK adapter combines lifecycle and operation abort signals", async () => {
+  const { createRegistrationAdapter } = await import("../../server/bots/manager-menu.ts");
+  for (const abort of ["lifecycle", "operation"] as const) {
+    const lifecycle = new AbortController(), operation = new AbortController();
+    let forwarded: AbortSignal | undefined;
+    const adapter = createRegistrationAdapter({ registerApp: async options => { forwarded = options.signal; return { client_id: "cli_new", client_secret: "test-secret" } as any; } } as any, lifecycle.signal);
+    await adapter({ source: "test", createOnly: true, appPreset: { name: "Bot", desc: "" }, signal: operation.signal, onQRCodeReady: async () => {} });
+    assert.equal(forwarded?.aborted, false);
+    (abort === "lifecycle" ? lifecycle : operation).abort();
+    assert.equal(forwarded?.aborted, true);
+  }
+});
