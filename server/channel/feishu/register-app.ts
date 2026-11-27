@@ -1,7 +1,7 @@
 import { AppIdSchema } from "../../../shared/state.ts";
 import type { Locale } from "../../../shared/settings.ts";
 import { discardUnstartedProvision } from "../../bots/provision.ts";
-import { setupConfirmationCard, setupResultCard } from "../../bots/setup-cards.ts";
+import { setupConfirmationCard, setupResultCard, setupWithdrawnCard } from "../../bots/setup-cards.ts";
 import { messages } from "../../i18n.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
@@ -25,8 +25,6 @@ export const isPendingRegistration = (op: BotSetupOperation) =>
   (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
   !op.plannedAgentId && op.errorCode !== "AGENT_DIRECTORY_KEY_MISSING";
 
-const withdrawnCard = (locale: Locale) => ({ schema: "2.0", body: { elements: [{ tag: "markdown", content:
-  messages(locale).m3ConfirmationClosed }] } });
 function applicationCreatedCard(locale: Locale) {
   const card = setupResultCard({ locale, state: "created" });
   card.header.title.content = messages(locale).m3ApplicationCreated;
@@ -45,7 +43,8 @@ export class ProvisionRegistration {
   private async withdraw(id: string, messageId: string): Promise<void> {
     let entry = this.withdrawals.get(id);
     if (!entry || entry.messageId !== messageId) {
-      const promise = Promise.resolve().then(() => this.ports.cards.update(messageId, withdrawnCard(this.ports.locale)));
+      const reason = this.get(id).confirmationClosedReason === "expired" ? "expired" : "cancelled";
+      const promise = Promise.resolve().then(() => this.ports.cards.update(messageId, setupWithdrawnCard({ locale: this.ports.locale, reason })));
       entry = { messageId, promise };
       this.withdrawals.set(id, entry);
     }
@@ -231,7 +230,12 @@ export class ProvisionRegistration {
       current.phase = "needs_reconciliation"; current.confirmationClosedReason = "cancelled";
     });
     this.controllers.get(input.operationId)?.abort();
-    await this.withdraw(input.operationId, input.messageId); return op;
+    // Do not await the HTTP patch inside card.action.trigger: returning { toast } after patch commits causes Feishu to revert the card.
+    void this.withdraw(input.operationId, input.messageId).catch(() => {
+      logDiagnostic("INTERNAL", { operation: "bot.withdrawConfirmation", operationId: input.operationId });
+    });
+    await Promise.resolve();
+    return op;
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {
     const op = await this.change(id, current => {

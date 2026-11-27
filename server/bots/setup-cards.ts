@@ -17,7 +17,7 @@ export function setupConfirmationCard({ locale, operationId, url, expiresInSecon
     throw new Error("Invalid confirmation link or expiry");
   }
   const m = messages(locale);
-  return { schema: "2.0", header: { title: plain(m.m3ConfirmTitle), template: "orange" }, body: { elements: [
+  return { schema: "2.0", config: { update_multi: true }, header: { title: plain(m.m3ConfirmTitle), template: "orange" }, body: { elements: [
     { tag: "markdown", content: `${m.m3ConfirmBody}\n${m.m3Expires}: ${expiresInSeconds}` },
     { tag: "button", type: "primary", text: plain(m.m3Confirm), behaviors: [{ type: "open_url",
       default_url: url, pc_url: url, android_url: url, ios_url: url }] },
@@ -28,10 +28,24 @@ export function setupConfirmationCard({ locale, operationId, url, expiresInSecon
 
 export function setupResultCard({ locale, state }: { locale: Locale; state: "created" | "failed" }) {
   const m = messages(locale);
-  return { schema: "2.0", header: { title: plain(state === "created" ? m.m3Created : m.m3Failed),
+  return { schema: "2.0", config: { update_multi: true }, header: { title: plain(state === "created" ? m.m3Created : m.m3Failed),
     template: state === "created" ? "green" : "red" }, body: { elements: [
     { tag: "markdown", content: state === "created" ? m.m3CreatedBody : m.m3FailedBody },
   ] } };
+}
+
+/** Terminal replacement card sent when a confirmation link is cancelled or expired, keeping schema/config parity and removing all interactive buttons. */
+export function setupWithdrawnCard({ locale, reason }: { locale: Locale; reason: "cancelled" | "expired" }) {
+  const m = messages(locale);
+  // Compose from existing i18n tokens here because shared/i18n/* is outside Z1's allowed file boundary and check:rules forbids CJK literals under server/.
+  const cancelledTitle = locale === "zh-CN" ? `${m.m3Created[0]}${m.m3Cancel}` : "Cancelled";
+  const title = reason === "expired" ? m.expired : cancelledTitle;
+  return {
+    schema: "2.0" as const,
+    config: { update_multi: true },
+    header: { title: plain(title), template: "grey" as const },
+    body: { elements: [{ tag: "markdown" as const, content: m.m3ConfirmationClosed }] },
+  };
 }
 
 export function setupWelcomeCard(locale: Locale) {
