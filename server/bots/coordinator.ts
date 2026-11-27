@@ -194,9 +194,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           await confirmImportStopped(appId);
           await startReady(role(appId).connection, () => mayStart() && allowsRoleStart(appId));
         },
-        stop: appId => role(appId).connection.stop(),
-        retire: async appId => { await role(appId).connection.dispose(); },
-        forget: async appId => { roles.delete(appId); appStorage.delete(appId.toLowerCase()); },
+        stop: appId => { releaseWelcomeHold(appId); return role(appId).connection.stop(); },
+        retire: async appId => { releaseWelcomeHold(appId); await role(appId).connection.dispose(); },
+        forget: async appId => { releaseWelcomeHold(appId); roles.delete(appId); appStorage.delete(appId.toLowerCase()); },
         withQuiesced: (appId, work) => {
           const entry = roles.get(appId);
           if (!entry && !catalog.get().apps[appId]) return work();
@@ -268,26 +268,46 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     } : {};
     return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale(),
       onRoleReady: id => {
-        if (disposed || !waitingForRoleReady.delete(id) || !startupResult?.managementAvailable) return;
+        if (disposed || !waitingForRoleReady.delete(id)) return;
+        if (!startupResult?.managementAvailable) { releaseWelcomeHold(id); return; }
         triggerRefreshProvisioning();
       },
       provisionedPrivateMedia: (id, target) => {
         if (disposed || !startupResult?.managementAvailable) return null;
+        const roleEntry = roles.get(id);
         const entry = catalog.get().apps[id];
-        if (!entry || entry.origin !== "register" || !entry.enabled || !entry.target) return null;
+        if (!entry || entry.origin !== "register" || !entry.enabled || !entry.target || roleEntry?.pendingDisables) return null;
         if (entry.target.agentId !== target.agentId || entry.target.ownerOpenId !== target.ownerOpenId ||
             entry.target.boundAt !== target.boundAt) return null;
         const op = Object.values(operations.get().operations).find(row =>
           row.phase === "complete" &&
+          !row.confirmationClosedReason &&
           row.appId === id &&
+          row.managerAppId === entry.managedBy.appId &&
+          row.managerOwnerOpenId === entry.managedBy.openId &&
+          row.cwd === entry.target!.cwd &&
           row.plannedAgentId === target.agentId &&
           row.creatorOpenId === target.ownerOpenId &&
           row.agentOwnerOpenId === target.ownerOpenId);
-        return op ? { operationId: op.id, appId: id, agentId: target.agentId, ownerOpenId: target.ownerOpenId } : null;
+        return op ? {
+          operationId: op.id, appId: id, agentId: target.agentId, ownerOpenId: target.ownerOpenId,
+          ...(op.welcomeChatId ? { welcomeChatId: op.welcomeChatId } : {}),
+        } : null;
       },
     });
   }
   const waitingForRoleReady = new Set<string>();
+  const heldWelcomeApps = new Set<string>();
+  function releaseWelcomeHold(appId: string) {
+    waitingForRoleReady.delete(appId);
+    heldWelcomeApps.delete(appId);
+    roles.get(appId)?.connection.setWelcomeHold(false);
+  }
+  function releaseHeldWelcomes(filter?: (appId: string) => boolean) {
+    for (const id of [...heldWelcomeApps]) {
+      if (!filter || filter(id)) releaseWelcomeHold(id);
+    }
+  }
   function migrateRootUnion() {
     return withIdentityLock(() => migrateLegacyOwnerUnion(legacyStorage!.state, ownerUnion, () => {
       if (disposed) throw new UserFacingError("STOPPED");
@@ -589,7 +609,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     // dispatch until welcome succeeds or stops holding so welcome lands first.
     const holdWelcome = (op.phase === "connecting" || op.phase === "sending_welcome") &&
       !op.welcomeMessageId && !needsWelcomeFailureCard(op);
-    if (holdWelcome) app.connection.setWelcomeHold(true);
+    if (holdWelcome) { heldWelcomeApps.add(appId); app.connection.setWelcomeHold(true); }
     let keepWelcomeHold = false;
     try {
       if (!needsWelcomeFailureCard(op)) await app.connection.start(mayRun);
@@ -615,8 +635,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
             return;
           }
           if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
+          let welcomeChatId: string | undefined;
           const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale()), op.welcomeUuid,
-            () => ready() && welcomeWindowOpen(op, now()));
+            () => ready() && welcomeWindowOpen(op, now()), chatId => { welcomeChatId = chatId; });
           if (result?.kind !== "dispatched" || !mayRun()) return;
           const receipt = result.result;
           if (receipt.kind === "rejected") {
@@ -629,6 +650,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           } else if (receipt.kind === "sent") {
             await change(row => {
               row.welcomeMessageId = receipt.messageId;
+              if (welcomeChatId) row.welcomeChatId = welcomeChatId;
               row.phase = "updating_confirmation";
               delete row.welcomeNextAt;
               delete row.errorCode;
@@ -666,7 +688,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
       }
     } finally {
-      if (!keepWelcomeHold) app.connection.setWelcomeHold(false);
+      if (!keepWelcomeHold) { heldWelcomeApps.delete(appId); app.connection.setWelcomeHold(false); }
     }
   }
 
@@ -678,9 +700,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   function refreshProvisioning() {
     return provisioning.run(async () => {
       const startup = await prepare();
-      if (disposed || !startup.managementAvailable) return;
+      if (disposed || !startup.managementAvailable) { releaseHeldWelcomes(); return; }
       const manager = managerIdentity();
-      if (!manager) return;
+      if (!manager) { releaseHeldWelcomes(); return; }
+      const activeHeld = new Set<string>();
       for (const op of Object.values(operations.get().operations)) {
         if (!op.appId || !op.managerVerifiedAt || op.managerAppId !== manager.appId ||
             op.managerOwnerOpenId !== manager.openId || op.managerVerifiedAt !== manager.verifiedAt) continue;
@@ -700,6 +723,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         if (activationPhases.has(op.phase) || needsWelcomeFailureCard(op)) {
           const app = roles.get(appId);
           if (!app || startup.repair[appId] || !op.creatorOpenId || !op.confirmationMessageId || !sameSource()) continue;
+          activeHeld.add(appId);
           await app.actions.run(async () => {
             await app.storage.state.load();
             if (sameSource()) await activateProvision(op, app, sameSource);
@@ -767,6 +791,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         await app.actions.run(async () => {
           if (!authorized()) return;
           if (op.confirmationMessageId) {
+            activeHeld.add(op.appId!);
             if (sameSource() && !legacy.provisionRegistrationPending?.(op.id)) await activateProvision(op, app!, sameSource);
             return;
           }
@@ -778,6 +803,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         });
         if (disposed) return;
       }
+      releaseHeldWelcomes(id => !activeHeld.has(id));
     });
   }
 
@@ -850,7 +876,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           checkActive();
           draft.apps[appId].enabled = enabled;
         }, checkActive);
-        if (!enabled) app.connection.setWelcomeHold(false);
+        if (!enabled) releaseWelcomeHold(appId);
         if (disposed) return;
         if (enabled && mayStartExistingRole(appId)) await app.connection.start(() => mayStartExistingRole(appId));
         else if (isImport(appId)) await app.connection.stopAndConfirm();

@@ -4,9 +4,12 @@ import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import { messages } from "../i18n.ts";
 
+export const MEDIA_DENIED_INTERVAL_MS = 60_000;
+
 export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: TimerClock & { now(): string }, live: () => boolean, texts: () => ReturnType<typeof messages> = messages) {
   const session = new AbortController();
   const hints = new Map<string, number>();
+  const mediaDenials = new Map<string, number>();
   const inflight = new Set<Promise<void>>();
 
   async function send(chatId: string, text: string, key: string, current?: () => boolean) {
@@ -43,9 +46,17 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
     if (hints.size > 500) hints.delete(hints.keys().next().value!);
     notify(chatId, texts().unboundHint, key);
   }
-  return { notify, hint, stop() {
+  function mediaDenied(chatId: string, key: string, current?: () => boolean) {
+    const now = Date.parse(clock.now());
+    if (now - (mediaDenials.get(chatId) ?? -Infinity) < MEDIA_DENIED_INTERVAL_MS) return;
+    mediaDenials.set(chatId, now);
+    if (mediaDenials.size > 500) mediaDenials.delete(mediaDenials.keys().next().value!);
+    notify(chatId, texts().mediaDisabled, key, current);
+  }
+  return { notify, hint, mediaDenied, stop() {
     session.abort();
     hints.clear();
+    mediaDenials.clear();
     return Promise.all(inflight);
   } };
 }
