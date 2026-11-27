@@ -163,8 +163,20 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
   await managerLark.invoke({ ...menu, header: { ...menu.header, app_id: managerAppId } });
   await waitUntil(() => managerOpenIdSent.length === 1, 1500, "wizard form sent");
 
-  const formCard = managerOpenIdSent[0].card as { body: { elements: Array<{ elements: Array<{ behaviors: Array<{ value: { formId: string } }> }> }> } };
-  const formId = formCard.body.elements[0].elements[3].behaviors[0].value.formId;
+  const formCard = managerOpenIdSent[0].card as {
+    body: {
+      elements: Array<{
+        tag?: string;
+        elements?: Array<{
+          tag?: string;
+          columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }>;
+        }>;
+      }>;
+    };
+  };
+  const submitColumnSet = formCard.body.elements[0]?.elements?.find((el) => el.tag === "column_set");
+  const formId = submitColumnSet?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value?.formId ?? "";
+  assert.ok(formId.length > 0, "wizard formId should be present in submit column_set");
   const submit = async (revision: number, formValue: Record<string, string>) => {
     const action = wireCardAction({ action: "new_bot_submit", formId, revision, direction: "next" }, {
       openId: "manager-owner", chatId: "mgr-dm", messageId: "mgr-1",
@@ -174,9 +186,8 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
     return managerLark.invoke(action);
   };
 
-  await submit(0, { role: "TestBot", directoryKey: "w", provider: "antigravity" });
-  await submit(1, { model: "gemini-4-hydrogen" });
-  await submit(2, { thinkingOptionId: "high", modeId: "full-access" });
+  await submit(0, { role: "TestBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) });
+  await submit(1, { thinkingOptionId: "high", modeId: "full-access" });
   await waitUntil(() => managerOpenIdSent.length === 2, 1500, "confirmation card sent");
 
   // User confirms creation in Feishu Open Platform without sending any DM to the new bot.
@@ -480,4 +491,236 @@ test("P019-B2 role bot bound group and private chat notify visibly on ungranted 
   const roleState = JSON.parse(await readFile(join(root, "apps", roleAppId, "state.json"), "utf8"));
   assert.equal(roleState.jobs.length, 0);
   assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+});
+
+test("P020+P019 cross-check: abandon aborts pending confirmation without phantom welcome and never breaks heldWelcomeApps after confirmation", async t => {
+  const root = await mkdtemp(join(tmpdir(), "p020-p019-cross-"));
+  const fakeCatalog = [{
+    provider: "antigravity", label: "Antigravity", enabled: true, status: "ready",
+    modes: [{ id: "full-access", label: "Full access" }],
+    models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", isDefault: true, thinkingOptions: [{ id: "high", label: "High" }], defaultThinkingOptionId: "high" }],
+  }];
+  Reflect.set(globalThis, Symbol.for("p019.catalog"), async () => fakeCatalog);
+  const loader = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "../paseo/daemon.ts" && context.parentURL?.includes("/server/bots/manager-menu.ts")) {
+        return {
+          url: "data:text/javascript,export const readWizardCatalog=(...args)=>globalThis[Symbol.for('p019.catalog')](...args)",
+          shortCircuit: true,
+        };
+      }
+      return next(specifier, context);
+    },
+  });
+  const { createBotCoordinator } = await import("../../server/bots/coordinator.ts");
+  const { createRuntime } = await import("../../server/runtime.ts");
+
+  const legacyStorage = assembleStorage(root);
+  await legacyStorage.secrets.write({ appId: managerAppId, appSecret: "manager-secret" });
+  await legacyStorage.state.update(draft => {
+    draft.f6AppId = managerAppId;
+    draft.verifiedFeishuIdentity = { appId: managerAppId, openId: "manager-owner", verifiedAt };
+  });
+  await legacyStorage.close();
+  await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({
+    version: 1,
+    directories: [{ key: "w", name: "Work", path: root }],
+  }));
+
+  const managerLark = new FakeLark();
+  const roleLark = new FakeLark();
+  roleLark.autoReady = false;
+  const managerOpenIdSent: { messageId: string; receiveId: string; card: Record<string, unknown> }[] = [];
+  const roleOpenIdSent: { receiveId: string; card: Record<string, unknown>; uuid: string }[] = [];
+  const order: string[] = [];
+
+  const wrapManager = (base: typeof managerLark.deps): typeof managerLark.deps => ({
+    ...base,
+    createClient(cred, signal, purpose) {
+      const client = base.createClient(cred, signal, purpose);
+      const create = client.im.v1.message.create;
+      client.im.v1.message.create = async req => {
+        if (req.params.receive_id_type !== "open_id") return create(req);
+        const messageId = `mgr-${managerOpenIdSent.length + 1}`;
+        managerOpenIdSent.push({ messageId, receiveId: req.data.receive_id, card: JSON.parse(req.data.content) });
+        return { code: 0, data: { message_id: messageId, chat_id: "mgr-dm" } };
+      };
+      return client;
+    },
+  });
+  const wrapRole = (base: typeof roleLark.deps): typeof roleLark.deps => ({
+    ...base,
+    createClient(cred, signal, purpose) {
+      const client = base.createClient(cred, signal, purpose);
+      const create = client.im.v1.message.create;
+      client.im.v1.message.create = async req => {
+        if (req.params.receive_id_type !== "open_id") return create(req);
+        await delay(50);
+        order.push("welcome");
+        roleOpenIdSent.push({ receiveId: req.data.receive_id, card: JSON.parse(req.data.content), uuid: req.data.uuid });
+        return { code: 0, data: { message_id: `role-w-${roleOpenIdSent.length}`, chat_id: "role-dm" } };
+      };
+      return client;
+    },
+  });
+
+  const agentCreated = new Map<string, Record<string, unknown>>();
+  const firstPending = Promise.withResolvers<never>();
+  firstPending.promise.catch(() => {});
+  let regAttempts = 0;
+  let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
+  t.after(async () => {
+    firstPending.reject(new Error("cleanup"));
+    await coordinator?.dispose();
+    loader.deregister();
+    Reflect.deleteProperty(globalThis, Symbol.for("p019.catalog"));
+    await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+
+  coordinator = createBotCoordinator({
+    root, home: root, clock: new FakeClock(), statusCards: false,
+    feishu: wrapManager(managerLark.deps),
+    feishuForApp: async appId => wrapRole((appId === roleAppId ? roleLark : managerLark).deps),
+    claimApplication: async () => async () => {},
+    connect: async () => new FakePaseo(new FakeClock()),
+    managementAvailable: () => coordinator!.managementAvailable(),
+    setupRegisterApp: async options => {
+      regAttempts++;
+      await options.onQRCodeReady({ url: `https://example.test/confirm-${regAttempts}`, expireIn: 120 });
+      if (regAttempts === 1) {
+        options.signal?.addEventListener("abort", () => firstPending.reject(new Error("aborted")), { once: true });
+        return firstPending.promise;
+      }
+      return { client_id: roleAppId, client_secret: "role-secret", user_info: { open_id: "creator" } };
+    },
+    provisionAgentHost: async () => ({
+      close: async () => {},
+      host: {
+        read: async id => {
+          const found = agentCreated.get(id);
+          return found ? { kind: "found", agent: found as never } : { kind: "absent" };
+        },
+        create: async req => {
+          agentCreated.set(req.agentId, { ...req, id: req.agentId, archived: false });
+        },
+      },
+    }),
+    connectRole: async () => ({
+      connected: () => true,
+      close: async () => {},
+      agent: {
+        receiptsSupported: async () => true,
+        snapshot: async () => ({ archived: false, busy: false }),
+        tail: async () => ({ epoch: "e", seq: 0 }),
+        send: async () => { order.push("agent_send"); return "accepted"; },
+        permissions: async () => [],
+        finalReply: async () => ({ kind: "reply", text: "ok" }),
+      },
+    }),
+  }, createRuntime);
+
+  const pollTicks = await startWithout5sPoll(coordinator);
+  const readOps = async () => JSON.parse(await readFile(join(root, "bot-operations.v1.json"), "utf8")).operations as Record<string, { id: string; phase: string; appId?: string }>;
+  const getFormId = (card: Record<string, unknown>) => {
+    const elements = ((card as { body?: { elements?: Array<{ tag?: string; elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }> }> }> } }).body?.elements?.[0]?.elements ?? []);
+    const colSet = elements.find(el => el.tag === "column_set");
+    const formId = colSet?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value?.formId ?? "";
+    assert.ok(formId.length > 0, "formId must exist in column_set");
+    return formId;
+  };
+  const findPromptBtn = (card: Record<string, unknown>, choice: "resume" | "abandon") => {
+    const raw = JSON.stringify(card);
+    const matches = [...raw.matchAll(/"value":(\{"action":"new_bot_prompt"[^}]+\})/g)];
+    for (const m of matches) {
+      const val = JSON.parse(m[1]) as { action: string; promptId: string; choice: string };
+      if (val.choice === choice) return val;
+    }
+    assert.fail(`missing prompt button for choice=${choice}`);
+  };
+  const submitStep = async (formId: string, revision: number, messageId: string, formValue: Record<string, string>) => {
+    const action = wireCardAction({ action: "new_bot_submit", formId, revision, direction: "next" }, {
+      openId: "manager-owner", chatId: "mgr-dm", messageId,
+    });
+    action.header.app_id = managerAppId;
+    action.event.action.form_value = formValue;
+    return managerLark.invoke(action) as Promise<{ toast?: { type: string; content: string }; card?: { data: Record<string, unknown> } }>;
+  };
+  const openNewBotMenu = async () => {
+    const menu = wireEvent({ event_key: "new_bot", operator: { operator_id: { open_id: "manager-owner" } } }, "application.bot.menu_v6");
+    await managerLark.invoke({ ...menu, header: { ...menu.header, app_id: managerAppId } });
+  };
+
+  // 1. Start first operation and leave it in awaiting_confirmation
+  await openNewBotMenu();
+  await waitUntil(() => managerOpenIdSent.length === 1, 1500, "first wizard form sent");
+  const form1Id = getFormId(managerOpenIdSent[0].card);
+  await submitStep(form1Id, 0, managerOpenIdSent[0].messageId, {
+    role: "CancelledBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]),
+  });
+  await submitStep(form1Id, 1, managerOpenIdSent[0].messageId, { thinkingOptionId: "high", modeId: "full-access" });
+  await waitUntil(() => managerOpenIdSent.length === 2, 1500, "first confirmation card sent");
+  await waitUntil(async () => Object.values(await readOps()).some(op => op.phase === "awaiting_confirmation"), 1500, "op1 awaiting_confirmation");
+
+  // 2. Click new_bot -> prompt -> abandon while awaiting_confirmation
+  await openNewBotMenu();
+  await waitUntil(() => managerOpenIdSent.length === 3, 1500, "prompt card sent for awaiting_confirmation op");
+  const prompt1 = managerOpenIdSent[2];
+  const abandonVal1 = findPromptBtn(prompt1.card, "abandon");
+  const clickAbandon1 = wireCardAction(abandonVal1, { openId: "manager-owner", chatId: "mgr-dm", messageId: prompt1.messageId });
+  clickAbandon1.header.app_id = managerAppId;
+  const abandonRes1 = await managerLark.invoke(clickAbandon1) as { card?: { data: Record<string, unknown> } };
+  assert.ok(abandonRes1.card?.data, "abandon must return fresh form card");
+  const form2Id = getFormId(abandonRes1.card!.data);
+
+  await waitUntil(async () => Object.values(await readOps()).some(op => op.phase === "cancelled"), 2000, "op1 reaches cancelled after abandon + onRegistrationSettled");
+  assert.equal(roleOpenIdSent.length, 0, "abandoned op must never send a welcome card");
+  assert.equal(agentCreated.size, 0, "abandoned op must never provision an agent");
+  assert.equal(coordinator.status(roleAppId), undefined, "abandoned op must not start a role connection");
+
+  // 3. Submit fresh form -> platform confirms immediately -> heldWelcomeApps active before role WS onReady
+  await submitStep(form2Id, 0, prompt1.messageId, {
+    role: "ActiveBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]),
+  });
+  await submitStep(form2Id, 1, prompt1.messageId, { thinkingOptionId: "high", modeId: "full-access" });
+
+  await waitUntil(async () => {
+    const ops = Object.values(await readOps());
+    return ops.some(op => op.appId === roleAppId && op.phase === "connecting") &&
+      coordinator!.status(roleAppId)?.connection === "connecting";
+  }, 4500, "op2 reaches connecting while role WS is held before onReady");
+
+  // 4. Trigger new_bot -> prompt -> abandon while connecting / waiting for welcome:
+  // must refuse abandon cleanly and MUST NOT release welcomeHold or disrupt completion
+  const sentBeforePrompt2 = managerOpenIdSent.length;
+  await openNewBotMenu();
+  await waitUntil(() => managerOpenIdSent.length > sentBeforePrompt2, 1500, "prompt card sent for connecting op");
+  const prompt2 = managerOpenIdSent.at(-1)!;
+  const abandonVal2 = findPromptBtn(prompt2.card, "abandon");
+  const clickAbandon2 = wireCardAction(abandonVal2, { openId: "manager-owner", chatId: "mgr-dm", messageId: prompt2.messageId });
+  clickAbandon2.header.app_id = managerAppId;
+  const abandonRes2 = await managerLark.invoke(clickAbandon2) as { toast?: { type: string } };
+  assert.equal(abandonRes2.toast?.type, "error", "abandon must be blocked once appId/connecting stage reached");
+  assert.deepEqual(order, [], "blocked abandon must not dispatch anything before role onReady");
+
+  // 5. Role WS becomes ready followed immediately by an early DM -> heldWelcomeApps keeps DM behind welcome, op2 completes
+  roleLark.sockets.at(-1)!.onReady?.();
+  const earlyDm = wireEvent({
+    sender: { sender_type: "user", sender_id: { open_id: "creator" } },
+    message: {
+      message_id: "dm-during-hold", chat_id: "role-dm", chat_type: "p2p", message_type: "text",
+      content: JSON.stringify({ text: "hi" }), mentions: [], create_time: String(Date.now()),
+    },
+  });
+  earlyDm.header.app_id = roleAppId;
+  await roleLark.emit(earlyDm);
+
+  await waitUntil(async () => {
+    const ops = Object.values(await readOps());
+    return ops.some(op => op.appId === roleAppId && op.phase === "complete") &&
+      order.includes("welcome") && order.includes("agent_send");
+  }, 3000, "welcome and queued DM complete once role onReady arrives");
+
+  assert.deepEqual(order, ["welcome", "agent_send"]);
+  assert.equal(roleOpenIdSent.length, 1);
+  assert.equal(pollTicks(), 0);
 });
