@@ -168,3 +168,10 @@ test("F2-B-R1-G9-save-clears-secret-state-and-field", async () => {
   assert.equal(calls[0][0],"credentials.save"); assert.equal(display,"");
   assert.equal(render("Connection").find(props=>props.label==="save").disabled,true);
 });
+
+test("X2-02 settings renders the complete role scope list", () => {
+  const {render} = surface();
+  render("Connection").find(p => p.accessibilityRole === "button" && p.accessibilityState)?.onPress();
+  const row = render("Connection").find(p => p.label === "permissions");
+  assert.equal(row?.hint, "im:message.group_msg · im:message.p2p_msg:readonly · im:message:send_as_bot · im:chat:readonly · im:resource · im:chat:create");
+});

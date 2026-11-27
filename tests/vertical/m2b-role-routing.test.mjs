@@ -1626,3 +1626,22 @@ test("集成2-03 import policy is checked again before publishing a consumed F6 
   assert.deepEqual(await delivery, { acked: false });
   assert.deepEqual(await persisted(0), stateBefore);
 });
+
+test("X2-03 bare group image is read only for the owner with matching binding and grant", async t => {
+  const { larks, persisted, resourceReads } = await fixture(t, { media: true, hold: true });
+  const image = (i, id, sender, chat) => {
+    const raw = wireEvent({sender:{sender_type:"user",sender_id:{open_id:sender}},message:{message_type:"image",message_id:id,chat_id:chat,chat_type:"group",content:JSON.stringify({image_key:"fictional-image-key"}),mentions:[],create_time:String(Date.now())}});
+    return {...raw,header:{...raw.header,app_id:apps[i]}};
+  };
+  await larks[0].emit(image(0,"other-image","stranger","group"));
+  await larks[0].emit(image(0,"unbound-image","owner0","other-group"));
+  await larks[1].emit(image(1,"ungranted-image","owner1","group"));
+  assert.deepEqual(resourceReads.map(x=>x.length),[0,0]);
+  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),[]);
+  assert.deepEqual((await persisted(1)).jobs.map(j=>j.id),[]);
+  await larks[0].emit(image(0,"owner-image","owner0","group"));
+  await until(()=>resourceReads[0].length===1);
+  assert.equal(resourceReads[0][0].path.message_id,"owner-image");
+  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),["owner-image"]);
+  assert.deepEqual(resourceReads[1],[]);
+});
