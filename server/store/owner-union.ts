@@ -1,5 +1,7 @@
 import { join } from "node:path";
 import { OwnerUnionSchema, type OwnerUnionRecord, type PluginState } from "../../shared/state.ts";
+import { UserFacingError } from "../core/errors.ts";
+import type { NormalizedMessage } from "../core/types.ts";
 import { WriteChain } from "./chain.ts";
 import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
 import { ensureDir } from "./paths.ts";
@@ -59,6 +61,15 @@ export class OwnerUnionStore {
     return matchOwnerUnion(this.state, identity);
   }
 
+  attach(
+    identity: PluginState["verifiedFeishuIdentity"],
+    expectedAppId?: string | null,
+  ): PluginState["verifiedFeishuIdentity"] {
+    if (!identity || identity.appId !== expectedAppId) return null;
+    const unionId = this.match(identity);
+    return unionId ? { ...identity, unionId } : identity;
+  }
+
   write(record: OwnerUnionRecord, beforePublish?: () => void): Promise<OwnerUnionRecord> {
     return this.chain.run(async () => {
       this.fence.assertOpen();
@@ -80,6 +91,53 @@ export class OwnerUnionStore {
   drain(): Promise<void> {
     return this.chain.drain();
   }
+}
+
+export function captureOwnerUnionCandidate(
+  ownerUnion: OwnerUnionStore,
+  appId: string,
+  message: Pick<NormalizedMessage, "chatType" | "senderType" | "senderOpenId" | "senderUnionId">,
+  owner: PluginState["verifiedFeishuIdentity"],
+): OwnerUnionRecord | undefined {
+  if (
+    owner?.appId === appId &&
+    owner.openId === message.senderOpenId &&
+    message.chatType === "p2p" &&
+    message.senderType === "user" &&
+    message.senderUnionId &&
+    ownerUnion.match(owner) === null
+  ) {
+    return {
+      appId: owner.appId,
+      openId: owner.openId,
+      verifiedAt: owner.verifiedAt,
+      unionId: message.senderUnionId,
+    };
+  }
+  return undefined;
+}
+
+export async function persistOwnerUnion(
+  stateStore: StateStore,
+  ownerUnion: OwnerUnionStore,
+  candidate: OwnerUnionRecord | undefined,
+  isCurrent: () => boolean,
+): Promise<void> {
+  if (!candidate) return;
+  const guard = () => {
+    if (!isCurrent()) throw new UserFacingError("STOPPED");
+    const current = stateStore.get().verifiedFeishuIdentity;
+    if (
+      !current ||
+      current.appId !== candidate.appId ||
+      current.openId !== candidate.openId ||
+      current.verifiedAt !== candidate.verifiedAt
+    ) {
+      throw new UserFacingError("STOPPED");
+    }
+  };
+  guard();
+  await ownerUnion.write(candidate, guard);
 }
 
 /**

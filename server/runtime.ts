@@ -25,7 +25,7 @@ import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
-import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type PluginState } from "../shared/state.ts";
+import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type OwnerUnionRecord, type PluginState } from "../shared/state.ts";
 import {
   executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
   type StopAgent, type StopResult,
@@ -71,8 +71,7 @@ import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
 import { createMediaCapabilities, type MediaCapabilitySource } from "./media/capabilities.ts";
 import { createMediaAgentTool } from "./media/agent-tool.ts";
 import type { Locale } from "../shared/settings.ts";
-import { migrateLegacyOwnerUnion, OwnerUnionStore } from "./store/owner-union.ts";
-import type { OwnerUnionRecord } from "../shared/state.ts";
+import { captureOwnerUnionCandidate, migrateLegacyOwnerUnion, OwnerUnionStore, persistOwnerUnion } from "./store/owner-union.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
@@ -91,7 +90,6 @@ type TurnObserver = {
 
 const MEDIA_MAX_ATTEMPTS = 5;
 const MEDIA_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
-
 const TERMINAL_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere", "failed", "dropped"]);
 
 function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pendingIds: Set<string>): number {
@@ -113,8 +111,7 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 }
 
 export function createRuntime(deps: Dependencies) {
-  let store = new StateStore({ root: deps.root });
-  let ownerUnion = deps.ownerUnion ?? new OwnerUnionStore({ root: deps.root });
+  let store = new StateStore({ root: deps.root }), ownerUnion = deps.ownerUnion ?? new OwnerUnionStore({ root: deps.root });
   let releaseApp: (() => Promise<void>) | undefined;
   let connectionState: ConnectionState | "stopped" = "stopped";
   const storage = deps.prepareStorage;
@@ -1297,42 +1294,10 @@ export function createRuntime(deps: Dependencies) {
     let queuedMedia = false;
     let stopRequest: StopRequest | null = null;
     let evictedStop: string | undefined;
-    let pendingOwnerUnion: OwnerUnionRecord | undefined;
-    const captureOwner = (draft: PluginState) => {
-      const owner = draft.verifiedFeishuIdentity;
-      if (
-        deps.withIdentityLock &&
-        owner?.appId === appId &&
-        owner.openId === m.senderOpenId &&
-        m.chatType === "p2p" &&
-        m.senderType === "user" &&
-        m.senderUnionId &&
-        ownerUnion.match(owner) === null
-      ) {
-        pendingOwnerUnion = {
-          appId: owner.appId,
-          openId: owner.openId,
-          verifiedAt: owner.verifiedAt,
-          unionId: m.senderUnionId,
-        };
-      }
-    };
-    const guardOwnerUnionWrite = (expected: OwnerUnionRecord) => {
-      if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
-      const current = store.get().verifiedFeishuIdentity;
-      if (
-        !current ||
-        current.appId !== expected.appId ||
-        current.openId !== expected.openId ||
-        current.verifiedAt !== expected.verifiedAt
-      ) {
-        throw new UserFacingError("STOPPED");
-      }
-    };
-    const receiveUpdate = async () => {
-      await store.update(draft => {
-        pendingOwnerUnion = undefined;
-        if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
+    let pendingUnion: OwnerUnionRecord | undefined;
+    const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
+    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined;
+      if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
         row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
@@ -1447,13 +1412,7 @@ export function createRuntime(deps: Dependencies) {
       job.appId = appId;
       job.ownerOpenId = binding?.ownerOpenId;
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
-      });
-      if (pendingOwnerUnion) {
-        const record = pendingOwnerUnion;
-        guardOwnerUnionWrite(record);
-        await ownerUnion.write(record, () => guardOwnerUnionWrite(record));
-      }
-    };
+    }); await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
     if (stopRequest !== null) {
@@ -1773,10 +1732,8 @@ export function createRuntime(deps: Dependencies) {
       if (!current()) return;
       await store.load();
       if (!current()) return;
-      const runMigrate = () => migrateLegacyOwnerUnion(store, ownerUnion, () => {
-        if (!current()) throw new UserFacingError("STOPPED");
-      });
-      await (deps.withIdentityLock ? deps.withIdentityLock(runMigrate) : runMigrate());
+      await migrateRootUnion(current);
+      if (!current()) return;
       if (!current()) return;
       const pendingStops = await loadPendingStops(deps.root);
       if (!current()) return;
@@ -2084,10 +2041,7 @@ export function createRuntime(deps: Dependencies) {
     if (stopping) return stopping.then(start);
     if (state === "error" && releaseApp) return stop().then(start);
     if (!startup || state === "error") {
-      if (!storage && session.signal.aborted) {
-        store = new StateStore({ root: deps.root });
-        if (!deps.ownerUnion) ownerUnion = new OwnerUnionStore({ root: deps.root });
-      }
+      if (!storage && session.signal.aborted) store = new StateStore({ root: deps.root }); if (!deps.ownerUnion && session.signal.aborted) ownerUnion = new OwnerUnionStore({ root: deps.root });
       session = new AbortController();
       loaded = false;
       followDeclaration = { status: "disabled" };
@@ -2195,6 +2149,13 @@ export function createRuntime(deps: Dependencies) {
     startup = undefined;
     state = failure ? "error" : "stopped";
     code = failure ?? null;
+  }
+  async function migrateRootUnion(current: () => boolean) {
+    if (!current()) return;
+    const runMigrate = () => migrateLegacyOwnerUnion(store, ownerUnion, () => {
+      if (!current()) throw new UserFacingError("STOPPED");
+    });
+    await (deps.withIdentityLock ? deps.withIdentityLock(runMigrate) : runMigrate());
   }
   const prefs = watchPreferences(deps.preferences);
   const texts = () => messages(prefs.locale());

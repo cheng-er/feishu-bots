@@ -29,7 +29,6 @@ import { connectLocalDaemon } from "../paseo/daemon.ts";
 import { createAgentPort } from "../paseo/agents.ts";
 import type { NormalizedMessage } from "../core/types.ts";
 import { remember, cardUuid } from "../core/index.ts";
-
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
 type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication"> & {
@@ -66,8 +65,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const claimApplication = deps.claimApplication ?? (appId => claimBotLease("app:" + appId.toLowerCase()));
   const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
-  const operations = new BotOperationsStore({ root: deps.root });
-  const ownerUnion = new OwnerUnionStore({ root: deps.root });
+  const operations = new BotOperationsStore({ root: deps.root }), ownerUnion = new OwnerUnionStore({ root: deps.root });
   const roles = new Map<string, RoleEntry>();
   const appStorage = new Map<string, Storage>();
   const identityWrites = new WriteChain();
@@ -107,10 +105,6 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       throw error;
     });
     legacyStorage = result.legacy;
-    if (disposed) return result;
-    await withIdentityLock(() => migrateLegacyOwnerUnion(result.legacy.state, ownerUnion, () => {
-      if (disposed) throw new UserFacingError("STOPPED");
-    }));
     if (disposed) return result;
     if (result.managementAvailable) {
       try { await catalog.load(); }
@@ -160,6 +154,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       catch { logDiagnostic("STORE_CORRUPT", { operation: "bots.importLoad" }); }
     }
     if (disposed) return result;
+    await migrateRootUnion();
     for (const role of Object.values(result.ready)) {
       const storage = storageFor(role.appId);
       addRole(role, storage);
@@ -255,10 +250,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
   function managerIdentity() {
     if (!legacyStorage || legacy.status().state !== "running" || legacy.connectionStatus()?.connection !== "ready") return null;
-    const identity = legacyStorage.state.get().verifiedFeishuIdentity;
-    if (!identity || identity.appId !== legacy.connectionStatus()?.appId) return null;
-    const unionId = ownerUnion.match(identity);
-    return unionId ? { ...identity, unionId } : identity;
+    return ownerUnion.attach(legacyStorage.state.get().verifiedFeishuIdentity, legacy.connectionStatus()?.appId);
   }
 
   function roleConnection(role: Role, storage: Storage) {
@@ -275,6 +267,11 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       },
     } : {};
     return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
+  }
+  function migrateRootUnion() {
+    return withIdentityLock(() => migrateLegacyOwnerUnion(legacyStorage!.state, ownerUnion, () => {
+      if (disposed) throw new UserFacingError("STOPPED");
+    }));
   }
 
   function addRole(role: Role, storage: Storage) {
