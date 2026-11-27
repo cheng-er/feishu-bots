@@ -36,20 +36,10 @@ function applicationCreatedCard(locale: Locale) {
 export class ProvisionRegistration {
   private readonly running = new Map<string, Promise<BotSetupOperation>>();
   private readonly controllers = new Map<string, AbortController>();
-  private readonly confirmationUrls = new Map<string, { url: string; expiresAtMs: number }>();
   // Share the actual update outcome across callbacks, late completions, and sweeps per message.
   private readonly withdrawals = new Map<string, { reason: "cancelled" | "expired"; promise?: Promise<void>; patched: boolean; persisted: boolean; inFlight: boolean }>();
   private readonly ports: RegistrationPorts;
   constructor(ports: RegistrationPorts) { this.ports = ports; }
-  confirmationUrl(id: string): string | undefined {
-    const entry = this.confirmationUrls.get(id);
-    if (!entry) return undefined;
-    if ((this.ports.now?.() ?? new Date()).getTime() >= entry.expiresAtMs) {
-      this.confirmationUrls.delete(id);
-      return undefined;
-    }
-    return entry.url;
-  }
   private async withdraw(id: string, messageId: string): Promise<void> {
     const op = this.get(id);
     const reason = op.confirmationClosedReason === "expired" ? "expired" : op.confirmationClosedReason === "cancelled" ? "cancelled" : null;
@@ -313,5 +303,15 @@ export class ProvisionRegistration {
   async withdrawClosed(id: string): Promise<void> {
     const op = this.get(id);
     if (op.confirmationClosedReason && op.confirmationMessageId) await this.withdraw(id, op.confirmationMessageId);
+  }
+  private readonly confirmationUrls = new Map<string, { url: string; expiresAtMs: number }>();
+  confirmationUrl(id: string): string | undefined {
+    const entry = this.confirmationUrls.get(id);
+    if (!entry) return undefined;
+    if ((this.ports.now?.() ?? new Date()).getTime() >= entry.expiresAtMs) {
+      this.confirmationUrls.delete(id);
+      return undefined;
+    }
+    return entry.url;
   }
 }
