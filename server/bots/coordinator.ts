@@ -12,6 +12,7 @@ import { BotOperationsStore, type BotSetupOperation } from "../store/bot-operati
 import { WriteChain } from "../store/chain.ts";
 import { appDataRoot, assembleStorage, ensureDir } from "../store/paths.ts";
 import { deleteAppSecret } from "../store/secret-store.ts";
+import { migrateLegacyOwnerUnion, OwnerUnionStore } from "../store/owner-union.ts";
 import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
@@ -66,6 +67,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const now = deps.clock ? () => Date.parse(deps.clock!.now()) : Date.now;
   const catalog = new BotCatalogStore({ root: deps.root });
   const operations = new BotOperationsStore({ root: deps.root });
+  const ownerUnion = new OwnerUnionStore({ root: deps.root });
   const roles = new Map<string, RoleEntry>();
   const appStorage = new Map<string, Storage>();
   const identityWrites = new WriteChain();
@@ -105,6 +107,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       throw error;
     });
     legacyStorage = result.legacy;
+    if (disposed) return result;
+    await withIdentityLock(() => migrateLegacyOwnerUnion(result.legacy.state, ownerUnion, () => {
+      if (disposed) throw new UserFacingError("STOPPED");
+    }));
     if (disposed) return result;
     if (result.managementAvailable) {
       try { await catalog.load(); }
@@ -235,7 +241,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (!startupResult?.managementAvailable || !importService) throw new Error("Application identities unavailable");
     if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
   };
-  const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, claimApplication,
+  const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, ownerUnion, claimApplication,
     managementService: () => managementService, withIdentityLock,
     assertLegacyApp: async appId => {
       if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
@@ -250,7 +256,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   function managerIdentity() {
     if (!legacyStorage || legacy.status().state !== "running" || legacy.connectionStatus()?.connection !== "ready") return null;
     const identity = legacyStorage.state.get().verifiedFeishuIdentity;
-    return identity?.appId === legacy.connectionStatus()?.appId ? identity : null;
+    if (!identity || identity.appId !== legacy.connectionStatus()?.appId) return null;
+    const unionId = ownerUnion.match(identity);
+    return unionId ? { ...identity, unionId } : identity;
   }
 
   function roleConnection(role: Role, storage: Storage) {
@@ -847,8 +855,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       await Promise.all(branches);
       await settlement;
       if (previousCleanup === settlement) previousCleanup = undefined;
-      await Promise.all([catalog.drain(), operations.drain(), legacyStorage?.drain()]);
-      await Promise.all([operations.close(), legacyStorage?.close(), ...[...appStorage.values()].map(storage => storage.close())]);
+      await Promise.all([catalog.drain(), operations.drain(), ownerUnion.drain(), legacyStorage?.drain()]);
+      await Promise.all([operations.close(), ownerUnion.close(), legacyStorage?.close(), ...[...appStorage.values()].map(storage => storage.close())]);
       await releaseRoot?.();
     })().catch(error => { retirement = undefined; disposal = undefined; logDiagnostic("INTERNAL", { operation: "bots.retire" }); throw error; });
     // Keep the root/application leases until every old writer and socket has

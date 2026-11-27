@@ -110,7 +110,10 @@ test("M5d-21 real dispatcher gates import events, binds a fixed agent, deduplica
   await until(async () => (await journal()).needsReview);
   assert.equal((await journal()).phase, "verifying");
   await legacy.emit(event(manager, "ownerUnion", "manager-owner", "common"));
-  assert.equal((await read("state.json")).verifiedFeishuIdentity.unionId, "common");
+  assert.deepEqual(await read("owner-union.v1.json"), {
+    appId: manager, openId: "manager-owner", verifiedAt: timestamp, unionId: "common",
+  });
+  assert.equal("unionId" in (await read("state.json")).verifiedFeishuIdentity, false);
   for (const prohibited of [event(appId, "wrongUnion", "intruder", "other"), event(appId, "missingUnion", "app-owner"),
     event(manager, "wrongApp", "app-owner", "common"), event(appId, "group", "app-owner", "common", "group")]) await app.emit(prohibited);
   assert.equal((await journal()).phase, "verifying");

@@ -228,6 +228,8 @@ test("M5d-返工1-04 only the current manager's own private event can backfill a
   }
   await f.manager.emit(event(managerId, "manager-owner-msg", { owner: "manager-owner", union: "shared" }));
   assert.deepEqual((await f.read("state.json")).verifiedFeishuIdentity,
+    { appId: managerId, openId: "manager-owner", verifiedAt: now });
+  assert.deepEqual(await f.read("owner-union.v1.json"),
     { appId: managerId, openId: "manager-owner", verifiedAt: now, unionId: "shared" });
 });
 

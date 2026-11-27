@@ -71,6 +71,8 @@ import { MediaFileStore, onMediaSaved } from "./store/media-files.ts";
 import { createMediaCapabilities, type MediaCapabilitySource } from "./media/capabilities.ts";
 import { createMediaAgentTool } from "./media/agent-tool.ts";
 import type { Locale } from "../shared/settings.ts";
+import { migrateLegacyOwnerUnion, OwnerUnionStore } from "./store/owner-union.ts";
+import type { OwnerUnionRecord } from "../shared/state.ts";
 import type { MediaSessionSnapshot } from "./media/outbound.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
@@ -112,6 +114,7 @@ function oldestTerminalApprovalIndex(approvals: Approval[], agentId: string, pen
 
 export function createRuntime(deps: Dependencies) {
   let store = new StateStore({ root: deps.root });
+  let ownerUnion = deps.ownerUnion ?? new OwnerUnionStore({ root: deps.root });
   let releaseApp: (() => Promise<void>) | undefined;
   let connectionState: ConnectionState | "stopped" = "stopped";
   const storage = deps.prepareStorage;
@@ -1294,13 +1297,42 @@ export function createRuntime(deps: Dependencies) {
     let queuedMedia = false;
     let stopRequest: StopRequest | null = null;
     let evictedStop: string | undefined;
+    let pendingOwnerUnion: OwnerUnionRecord | undefined;
     const captureOwner = (draft: PluginState) => {
       const owner = draft.verifiedFeishuIdentity;
-      if (deps.withIdentityLock && owner?.appId === appId && owner.openId === m.senderOpenId &&
-          !owner.unionId && m.chatType === "p2p" && m.senderType === "user" && m.senderUnionId) owner.unionId = m.senderUnionId;
+      if (
+        deps.withIdentityLock &&
+        owner?.appId === appId &&
+        owner.openId === m.senderOpenId &&
+        m.chatType === "p2p" &&
+        m.senderType === "user" &&
+        m.senderUnionId &&
+        ownerUnion.match(owner) === null
+      ) {
+        pendingOwnerUnion = {
+          appId: owner.appId,
+          openId: owner.openId,
+          verifiedAt: owner.verifiedAt,
+          unionId: m.senderUnionId,
+        };
+      }
     };
-    const receiveUpdate = () => store.update(draft => {
-      if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
+    const guardOwnerUnionWrite = (expected: OwnerUnionRecord) => {
+      if (!accepting || generation !== token) throw new UserFacingError("STOPPED");
+      const current = store.get().verifiedFeishuIdentity;
+      if (
+        !current ||
+        current.appId !== expected.appId ||
+        current.openId !== expected.openId ||
+        current.verifiedAt !== expected.verifiedAt
+      ) {
+        throw new UserFacingError("STOPPED");
+      }
+    };
+    const receiveUpdate = async () => {
+      await store.update(draft => {
+        pendingOwnerUnion = undefined;
+        if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
         row.chatId === message.chatId && row.ownerOpenId === message.senderOpenId);
@@ -1415,7 +1447,13 @@ export function createRuntime(deps: Dependencies) {
       job.appId = appId;
       job.ownerOpenId = binding?.ownerOpenId;
       draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
-    });
+      });
+      if (pendingOwnerUnion) {
+        const record = pendingOwnerUnion;
+        guardOwnerUnionWrite(record);
+        await ownerUnion.write(record, () => guardOwnerUnionWrite(record));
+      }
+    };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
     if (stopRequest !== null) {
@@ -1735,6 +1773,11 @@ export function createRuntime(deps: Dependencies) {
       if (!current()) return;
       await store.load();
       if (!current()) return;
+      const runMigrate = () => migrateLegacyOwnerUnion(store, ownerUnion, () => {
+        if (!current()) throw new UserFacingError("STOPPED");
+      });
+      await (deps.withIdentityLock ? deps.withIdentityLock(runMigrate) : runMigrate());
+      if (!current()) return;
       const pendingStops = await loadPendingStops(deps.root);
       if (!current()) return;
       for (const entry of pendingStops) stopLatches.set(entry.jobId, "terminal");
@@ -2041,7 +2084,10 @@ export function createRuntime(deps: Dependencies) {
     if (stopping) return stopping.then(start);
     if (state === "error" && releaseApp) return stop().then(start);
     if (!startup || state === "error") {
-      if (!storage && session.signal.aborted) store = new StateStore({ root: deps.root });
+      if (!storage && session.signal.aborted) {
+        store = new StateStore({ root: deps.root });
+        if (!deps.ownerUnion) ownerUnion = new OwnerUnionStore({ root: deps.root });
+      }
       session = new AbortController();
       loaded = false;
       followDeclaration = { status: "disabled" };
@@ -2125,15 +2171,16 @@ export function createRuntime(deps: Dependencies) {
       setupStorage.clear();
       await port?.close();
       await closed;
-      await store.drain();
+      await Promise.all([store.drain(), ownerUnion.drain()]);
       await releaseApp?.();
       releaseApp = undefined;
     } else {
       await settle(Promise.resolve(port?.close()), "port.close");
     }
     // Keep a short part of the total budget for revoking any rename still in flight.
-    await settle(store.drain(), "store.drain", Math.max(0, deadline - performance.now() - 100));
+    await settle(Promise.all([store.drain(), ownerUnion.drain()]), "store.drain", Math.max(0, deadline - performance.now() - 100));
     if (!storage) await settle(store.close(), "store.close");
+    if (!deps.ownerUnion) await settle(ownerUnion.close(), "ownerUnion.close");
     workers.clear();
     queuedAfterIntentFailure.clear();
     retries.clear();
@@ -3653,6 +3700,7 @@ interface Dependencies {
   managementService?: () => ManagementService | undefined;
   setupRegisterApp?: RegisterApp;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;
+  ownerUnion?: OwnerUnionStore;
   withIdentityLock?<T>(work: () => Promise<T>): Promise<T>;
   assertLegacyApp?(appId: string): Promise<void>;
   assertRegistrationApp?(appId: string): Promise<void>;
