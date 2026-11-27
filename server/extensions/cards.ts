@@ -47,6 +47,8 @@ export type GCardsStore = {
 
 export interface GCardsDeps {
   store: () => GCardsStore;
+  /** Preserve the original group warning for the compatibility application. */
+  pinPermissionNotice?: boolean;
   registry: () => GCardRegistrySnapshot;
   sender: GCardSender;
   readSession: () => F7SessionSnapshot;
@@ -791,6 +793,10 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   async function markPinFailure(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
     guard: Guard, result: { kind: string; code?: string }): Promise<void> {
     if (result.kind === "rejected" && (result.code === "FEISHU_99991672" || result.code === "FEISHU_99991663")) {
+      if (deps.pinPermissionNotice) {
+        await markPinUncertain(template, binding, instance, guard, "needs_configuration");
+        return;
+      }
       if (!guard()) await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
         row.pin = "needs_configuration";
       });
@@ -800,11 +806,11 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
   }
 
   async function markPinUncertain(template: GCardTemplateV1, binding: Binding, instance: GCardInstance,
-    guard: Guard): Promise<void> {
+    guard: Guard, pin: "unconfirmed" | "needs_configuration" = "unconfirmed"): Promise<void> {
     if (guard()) return;
     let notify = false;
     await updateInstance(template.appId, binding, template.id, instance.instanceKey, row => {
-      row.pin = "unconfirmed";
+      row.pin = pin;
       if (row.notice?.reason !== "pinUncertain" || row.notice.version !== row.contentVersion) {
         row.notice = { reason: "pinUncertain", version: row.contentVersion };
         notify = true;

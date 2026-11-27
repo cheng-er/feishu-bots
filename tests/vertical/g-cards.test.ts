@@ -216,3 +216,35 @@ test("M5b-R1-02 pin permission rejections are separate from unknown results", as
     });
   }
 });
+
+test("M5b-R2-01 compatibility pin permission denial keeps the original group warning", async t => {
+  for (const mode of ["list", "create"] as const) {
+    await t.test(mode, async child => {
+      const f = await setup(child);
+      if (mode === "list") f.feishu.pinListCode = 99991672;
+      else f.feishu.pinCreateCode = 99991672;
+      const push = f.feishu.sent.push.bind(f.feishu.sent);
+      f.feishu.sent.push = (...messages) => {
+        const count = push(...messages);
+        if (count === 1) f.advance(65000);
+        return count;
+      };
+      assert.equal(await f.runtime.gCards.deliver(roadmapEvent(1)), "accepted");
+      const command = messageEvent(`r2-${mode}`, "roadmap", binding.chatId, ownerOpenId, f.clock.now());
+      await f.feishu.invokeMessage(command);
+      await f.waitFor(async () => {
+        const pin = (await f.state()).gCardInstances?.[0]?.pin;
+        return pin !== undefined && pin !== "none";
+      }, "pin denial settled");
+      const instance = (await f.state()).gCardInstances![0];
+      assert.deepEqual(instance.notice, { reason: "pinUncertain", version: 1 });
+      await f.waitFor(() => f.feishu.sent.length === 2, "original group warning sent");
+      assert.equal(f.feishu.sent[0].card.header.title.content, "Synthetic roadmap overview");
+      assert.equal(f.feishu.sent[1].chatId, binding.chatId);
+      assert.equal(f.feishu.sent[1].card.body.elements[0].text.content, "Could not confirm the pin. Check the group’s pinned messages.");
+      await f.feishu.invokeMessage(command);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(f.feishu.sent.length, 2, "redelivery does not repeat the warning");
+    });
+  }
+});

@@ -1802,7 +1802,7 @@ export function createRuntime(deps: Dependencies) {
       channel = source;
       channelAppId = cred.appId;
       const cardExtensions = createExtensions({
-        root: deps.root,
+        root: deps.root, pinPermissionNotice: true,
         store: () => store,
         readSession: readF7Session,
         texts,

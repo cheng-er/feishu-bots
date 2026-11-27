@@ -21,6 +21,7 @@ import { createGCardSender } from "./send.ts";
 
 export type ExtensionsDeps = {
   root: string;
+  pinPermissionNotice?: boolean;
   store: () => GCardsStore;
   readSession: () => F7SessionSnapshot;
   texts: () => GCardsTexts;
@@ -66,6 +67,7 @@ export function createExtensions(deps: ExtensionsDeps): Extensions {
   });
   const controller = createGCardsController({
     store: deps.store,
+    pinPermissionNotice: deps.pinPermissionNotice,
     registry: () => registry,
     sender,
     readSession: deps.readSession,
