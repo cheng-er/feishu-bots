@@ -46,8 +46,8 @@ export function Connection({ data, colors, compact }: { data: Dashboard; colors:
         <Text style={{ color: colors.foreground, fontWeight: "600" }}>{t(badge[0])}</Text></View> : !data.connection.error && <Loading />}
     </SettingsRow>
     {state?.toolInjection === "disabled" && <View style={{ paddingHorizontal: 14, paddingVertical: 10 }}><Notice color={colors.statusWarning}>{t("toolInjectionDisabled")}</Notice></View>}
-    {state?.toolInjection === "unknown" && <SettingsRow label={t("toolInjectionLabel")} hint={t("toolInjectionUnknown")} />}
-    <SettingsRow label={t("toolInjectionLabel")} hint={t("toolInjectionRestartHint")} />
+    <SettingsRow label={t("toolInjectionLabel")} hint={state?.toolInjection === "unknown"
+      ? `${t("toolInjectionUnknown")} ${t("toolInjectionRestartHint")}` : t("toolInjectionRestartHint")} />
     {saved && <>{compact ? <>
       <CompactField label={t("appId")} value={appId} onChangeText={setId} placeholder="cli_…" disabled={!!busy} colors={colors} />
       <CompactField label={t("appSecret")} hint={secretHint} value={secret} onChangeText={setSecret} placeholder={secretPlaceholder} secureTextEntry disabled={!!busy} colors={colors} />

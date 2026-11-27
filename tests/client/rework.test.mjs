@@ -139,8 +139,10 @@ test("工具补完-返工1-R2 注入状态和生效说明在设置页可见", ()
     data.connection.value.toolInjection = state;
     const rows = render("Connection");
     assert.equal(rows.some(props => props.children === "toolInjectionDisabled"), state === "disabled", state);
-    assert.equal(rows.some(props => props.hint === "toolInjectionUnknown"), state === "unknown", state);
-    assert.ok(rows.some(props => props.hint === "toolInjectionRestartHint"), state);
+    const injectionRows = rows.filter(props => props.label === "toolInjectionLabel");
+    assert.equal(injectionRows.length, 1, state);
+    assert.equal(injectionRows[0].hint.includes("toolInjectionUnknown"), state === "unknown", state);
+    assert.ok(injectionRows[0].hint.includes("toolInjectionRestartHint"), state);
   }
 });
 test("F2-B-R1-repair-corrupt-credentials", async () => {
