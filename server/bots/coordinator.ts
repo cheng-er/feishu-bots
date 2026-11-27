@@ -237,7 +237,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
   };
   const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, ownerUnion, claimApplication,
-    managementService: () => managementService, withIdentityLock,
+    managementService: () => managementService, withIdentityLock, onProvisionRegistrationSettled: () => triggerRefreshProvisioning(),
     assertLegacyApp: async appId => {
       if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
     },
@@ -266,7 +266,15 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           .catch(() => logDiagnostic("INTERNAL", { operation: "bots.importVerification" }));
       },
     } : {};
-    return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale() });
+    return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale(),
+      onRoleReady: id => {
+        if (disposed || !startupResult?.managementAvailable) return;
+        if (Object.values(operations.get().operations).some(row =>
+          row.appId === id && (row.phase === "verifying_owner" || activationPhases.has(row.phase)))) {
+          triggerRefreshProvisioning();
+        }
+      },
+    });
   }
   function migrateRootUnion() {
     return withIdentityLock(() => migrateLegacyOwnerUnion(legacyStorage!.state, ownerUnion, () => {
@@ -565,76 +573,92 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       app.connection.setProvisionTarget(app.record);
     }
 
-    // Opening the WS and receiving its ready event are distinct. The existing
-    // refresh loop revisits the operation after the SDK publishes readiness.
-    if (!needsWelcomeFailureCard(op)) await app.connection.start(mayRun);
-    const ready = () => mayRun() && app.connection.status().connection === "ready" &&
-      app.connection.status().mode === "verified";
-    if (op.phase === "connecting" || op.phase === "sending_welcome") {
-      if (!ready()) return;
-      if (op.welcomeMessageId) {
-        await change(row => { row.phase = "updating_confirmation"; }, mayRun);
-      } else {
-        if (op.phase === "connecting" && !op.welcomeUuid) {
-          await change(row => { Object.assign(row, welcomeIntent(now(), legacy.locale())); row.phase = "sending_welcome"; }, ready);
-        }
-        if (!op.welcomeUuid || !welcomeWindowOpen(op, now())) {
-          if (op.errorCode !== "WELCOME_RECEIPT_UNKNOWN") {
-            await change(row => { row.errorCode = "WELCOME_RECEIPT_UNKNOWN"; }, mayRun);
-          }
+    // Opening the WS and receiving its ready event are distinct; hold user DM
+    // dispatch until welcome succeeds or stops holding so welcome lands first.
+    const holdWelcome = (op.phase === "connecting" || op.phase === "sending_welcome") &&
+      !op.welcomeMessageId && !needsWelcomeFailureCard(op);
+    if (holdWelcome) app.connection.setWelcomeHold(true);
+    let keepWelcomeHold = false;
+    try {
+      if (!needsWelcomeFailureCard(op)) await app.connection.start(mayRun);
+      const ready = () => mayRun() && app.connection.status().connection === "ready" &&
+        app.connection.status().mode === "verified";
+      if (op.phase === "connecting" || op.phase === "sending_welcome") {
+        if (!ready()) {
+          keepWelcomeHold = holdWelcome && mayRun();
           return;
         }
-        if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
-        const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale()), op.welcomeUuid,
-          () => ready() && welcomeWindowOpen(op, now()));
-        if (result?.kind !== "dispatched" || !mayRun()) return;
-        const receipt = result.result;
-        if (receipt.kind === "rejected") {
-          await change(row => {
-            row.phase = "needs_reconciliation";
-            // A refusal on replay cannot settle an earlier unknown delivery.
-            if (row.errorCode !== "WELCOME_RECEIPT_UNKNOWN") row.errorCode = receipt.code;
-            delete row.welcomeNextAt;
-          }, mayRun);
-        } else if (receipt.kind === "sent") {
-          await change(row => {
-            row.welcomeMessageId = receipt.messageId;
-            row.phase = "updating_confirmation";
-            delete row.welcomeNextAt;
-            delete row.errorCode;
-          }, mayRun);
+        if (op.welcomeMessageId) {
+          await change(row => { row.phase = "updating_confirmation"; }, mayRun);
         } else {
-          await change(row => {
-            if (receipt.kind === "unknown") row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
-            row.welcomeNextAt = new Date(now() + Math.max(5000, receipt.kind === "rate_limited" ? receipt.retryAfterMs ?? 0 : 0)).toISOString();
-          }, mayRun);
-          return;
+          if (op.phase === "connecting" && !op.welcomeUuid) {
+            await change(row => { Object.assign(row, welcomeIntent(now(), legacy.locale())); row.phase = "sending_welcome"; }, ready);
+          }
+          if (!op.welcomeUuid || !welcomeWindowOpen(op, now())) {
+            if (op.errorCode !== "WELCOME_RECEIPT_UNKNOWN") {
+              await change(row => { row.errorCode = "WELCOME_RECEIPT_UNKNOWN"; }, mayRun);
+            }
+            return;
+          }
+          if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
+          const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale()), op.welcomeUuid,
+            () => ready() && welcomeWindowOpen(op, now()));
+          if (result?.kind !== "dispatched" || !mayRun()) return;
+          const receipt = result.result;
+          if (receipt.kind === "rejected") {
+            await change(row => {
+              row.phase = "needs_reconciliation";
+              // A refusal on replay cannot settle an earlier unknown delivery.
+              if (row.errorCode !== "WELCOME_RECEIPT_UNKNOWN") row.errorCode = receipt.code;
+              delete row.welcomeNextAt;
+            }, mayRun);
+          } else if (receipt.kind === "sent") {
+            await change(row => {
+              row.welcomeMessageId = receipt.messageId;
+              row.phase = "updating_confirmation";
+              delete row.welcomeNextAt;
+              delete row.errorCode;
+            }, mayRun);
+          } else {
+            await change(row => {
+              if (receipt.kind === "unknown") row.errorCode = "WELCOME_RECEIPT_UNKNOWN";
+              row.welcomeNextAt = new Date(now() + Math.max(5000, receipt.kind === "rate_limited" ? receipt.retryAfterMs ?? 0 : 0)).toISOString();
+            }, mayRun);
+            return;
+          }
         }
       }
-    }
 
-    const reportFailure = needsWelcomeFailureCard(op);
-    if ((!reportFailure && (op.phase !== "updating_confirmation" || !op.welcomeMessageId)) ||
-        !op.confirmationMessageId || (op.confirmationNextAt ?? 0) > now() ||
-        !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
-    const locale = legacy.locale();
-    const card = reportFailure ? setupWelcomeFailureCard(locale, op.errorCode!) : setupResultCard({ locale, state: "created" });
-    const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId, card, mayRun);
-    if (result?.kind !== "dispatched" || !mayRun()) return;
-    const receipt = result.result;
-    if (receipt.kind === "rate_limited") {
-      await change(row => {
-        row.confirmationNextAt = now() + Math.max(5000, receipt.retryAfterMs ?? 0);
-      }, mayRun);
-    } else if (receipt.kind === "sent") {
-      await change(row => {
-        delete row.confirmationNextAt;
-        if (reportFailure) row.welcomeFailureReported = true;
-        else { row.phase = "complete"; delete row.errorCode; }
-      }, mayRun);
-    } else if (!reportFailure && op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
-      await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
+      const reportFailure = needsWelcomeFailureCard(op);
+      if ((!reportFailure && (op.phase !== "updating_confirmation" || !op.welcomeMessageId)) ||
+          !op.confirmationMessageId || (op.confirmationNextAt ?? 0) > now() ||
+          !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
+      const locale = legacy.locale();
+      const card = reportFailure ? setupWelcomeFailureCard(locale, op.errorCode!) : setupResultCard({ locale, state: "created" });
+      const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId, card, mayRun);
+      if (result?.kind !== "dispatched" || !mayRun()) return;
+      const receipt = result.result;
+      if (receipt.kind === "rate_limited") {
+        await change(row => {
+          row.confirmationNextAt = now() + Math.max(5000, receipt.retryAfterMs ?? 0);
+        }, mayRun);
+      } else if (receipt.kind === "sent") {
+        await change(row => {
+          delete row.confirmationNextAt;
+          if (reportFailure) row.welcomeFailureReported = true;
+          else { row.phase = "complete"; delete row.errorCode; }
+        }, mayRun);
+      } else if (!reportFailure && op.errorCode !== "CONFIRMATION_UPDATE_FAILED") {
+        await change(row => { row.errorCode = "CONFIRMATION_UPDATE_FAILED"; }, mayRun);
+      }
+    } finally {
+      if (!keepWelcomeHold) app.connection.setWelcomeHold(false);
     }
+  }
+
+  function triggerRefreshProvisioning() {
+    if (disposed) return;
+    void refreshProvisioning().catch(() => logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" }));
   }
 
   function refreshProvisioning() {
@@ -812,6 +836,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           checkActive();
           draft.apps[appId].enabled = enabled;
         }, checkActive);
+        if (!enabled) app.connection.setWelcomeHold(false);
         if (disposed) return;
         if (enabled && mayStartExistingRole(appId)) await app.connection.start(() => mayStartExistingRole(appId));
         else if (isImport(appId)) await app.connection.stopAndConfirm();

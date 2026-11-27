@@ -30,6 +30,7 @@ type Ports = {
   update?(messageId: string, card: object): Promise<void>;
   start(operationId: string, isCurrent: () => boolean): Promise<unknown>;
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
+  onRegistrationSettled?: (operationId: string) => void;
   randomId?: () => string;
   now?: () => number;
   signal?: AbortSignal;
@@ -302,7 +303,9 @@ export async function createSetupService(ports: SetupServicePorts) {
       return result.messageId;
     }, update: (messageId, card) => ports.update(messageId, card) } });
   const manager = createManagerMenu({ ...ports,
-    start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent())),
+    start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent()).finally(() => {
+      if (!stopped) ports.onRegistrationSettled?.(id);
+    })),
     cancel: input => track(registration.cancel(input, { deferPatchMs: 10_000 })),
   });
   const management = ports.management ? createManagementHandler({ ...ports, service: ports.management }) : undefined;
