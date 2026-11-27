@@ -111,12 +111,12 @@ test("F2-A-V1-A9-D6-R4-host-default-status-pairing-cleanup", async t => {
   const start = performance.now();
   const cleanup = entry.default({ registerSettings: new FakeSettings().registerSettings, paseo: api, addHook: registerHooks(hooks), handle(contract, handler) {
     handlers.set(contract.name, handler);
-    if (contract.name === "status") status = () => contract.output.parse(handler({}, { paseo: api }));
+    if (contract.name === "status") status = async () => contract.output.parse(await handler({}, { paseo: api }));
   } });
   try {
     assert.deepEqual([...hooks.keys()], ["agent.open.before"]);
-    while (status().state === "starting" && performance.now()-start < 2000) await tick();
-    assert.deepEqual(status(), {ok:true,state:"not_configured",code:null,bindings:0,pendingJobs:0});
+    while ((await status()).state === "starting" && performance.now()-start < 2000) await tick();
+    assert.deepEqual(await status(), {ok:true,state:"not_configured",code:null,bindings:0,pendingJobs:0,toolInjection:"unknown"});
   } finally { await cleanup(); }
   assert.equal(hooks.size, 0);
   assert.deepEqual([...handlers.keys()].sort(), ["agents.list", "bindings.list", "bindings.remove", "bots.disable", "bots.list", "connection.restart", "credentials.clear", "credentials.get", "credentials.save", "credentials.test", "f6.abandon", "f6.create", "f6.get", "f6.identity.start", "f6.retry", "pairing.cancel", "pairing.create", "status"]);

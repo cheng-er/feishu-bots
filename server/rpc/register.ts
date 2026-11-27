@@ -9,6 +9,7 @@ import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import type { createRuntime, RuntimeStatus } from "../runtime.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { listAgents } from "../paseo/list-agents.ts";
+import { readToolInjection } from "../paseo/tool-injection.ts";
 type Failure = { ok: false; code: ErrorCode };
 type Handler<C extends PluginRpcContract, R> =
   (input: RpcInput<C>, context: PluginHandlerContext) => R | Promise<R>;
@@ -47,13 +48,20 @@ export function registerAgents(server: Pick<PluginServerContext, "handle">) {
   return () => lifetime.abort();
 }
 
-export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus) {
+export function registerStatus(server: Pick<PluginServerContext, "handle">, readStatus: () => RuntimeStatus,
+  readConfig?: () => Promise<unknown>) {
   let active = true;
-  registerRpc(server, status, () => {
+  const lifetime = new AbortController();
+  registerRpc(server, status, (_input, context) => {
     if (!active) throw new UserFacingError("STOPPED");
-    return { ok: true, ...readStatus() };
+    const reader = readConfig ?? (context?.paseo ? async () => (await context.paseo.config.get()).config : undefined);
+    if (!reader) return { ok: true, ...readStatus() };
+    return readToolInjection(reader, { timeoutMs: 1500, signal: lifetime.signal }).then(toolInjection => {
+      if (!active) throw new UserFacingError("STOPPED");
+      return { ok: true as const, ...readStatus(), toolInjection };
+    });
   });
-  return () => { active = false; };
+  return () => { active = false; lifetime.abort(); };
 }
 
 export function registerPairing(server: Pick<PluginServerContext, "handle">, api: ReturnType<typeof createRuntime>["pairing"]) {

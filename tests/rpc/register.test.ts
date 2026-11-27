@@ -11,6 +11,89 @@ import { registerRpc, registerPairing, registerStatus } from "../../server/rpc/r
 
 const running = { state: "running", code: null, bindings: 1, pendingJobs: 0 } as const;
 
+test("工具补完-状态读取反映 MCP 注入开关和未知状态", async () => {
+  for (const [config, expected] of [
+    [{ mcp: { enabled: true, injectIntoAgents: true } }, "enabled"],
+    [{ mcp: { enabled: false, injectIntoAgents: true } }, "disabled"],
+    [{ mcp: { enabled: true, injectIntoAgents: false } }, "disabled"],
+    [null, "unknown"],
+  ] as const) {
+    const server = fakeServer();
+    let reads = 0;
+    const get = async () => { reads++; if (!config) throw new Error("unavailable"); return { config }; };
+    // The status adapter must read again on every request, not cache startup state.
+    registerStatus(server, () => running);
+    const [{ callback }] = server.registrations;
+    for (let i = 0; i < 2; i++) assert.equal(status.output.parse(await callback({}, { paseo: { config: { get } } })).toolInjection, expected);
+    assert.equal(reads, 2);
+  }
+});
+
+test("工具补完-关闭后的迟到配置读取不返回状态", async () => {
+  const server = fakeServer();
+  let finish!: (value: unknown) => void;
+  const cleanup = registerStatus(server, () => running, () => new Promise(resolve => { finish = resolve; }));
+  const result = server.registrations[0].callback({});
+  cleanup();
+  finish({ mcp: { enabled: true, injectIntoAgents: true } });
+  assert.deepEqual(await result, { ok: false, code: "STOPPED" });
+});
+
+test("工具补完-返工1-R3 挂起配置在预算内降级且迟到结果不覆盖", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const server = fakeServer();
+  const first = Promise.withResolvers<unknown>();
+  let reads = 0;
+  // Read 1 hangs past the budget, read 2 is disabled, read 3 is unavailable.
+  const context = { paseo: { config: { get: () => {
+    reads++;
+    if (reads === 1) return first.promise;
+    if (reads === 2) return Promise.resolve({ config: { mcp: { enabled: false, injectIntoAgents: true } } });
+    return Promise.reject(new Error("unavailable"));
+  } } } };
+  const cleanup = registerStatus(server, () => running);
+  const response = server.registrations[0].callback({}, context);
+  let done = false;
+  void response.then(() => { done = true; });
+  t.mock.timers.tick(1499);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(done, false);
+  t.mock.timers.tick(1);
+  const timed = await Promise.race([response, new Promise(resolve => setImmediate(() => resolve("pending")))]);
+  const degraded = { ok: true, ...running, toolInjection: "unknown" };
+  assert.deepEqual(timed, degraded);
+  // Settle the late read first, then compare against fresh literals: the returned object must not be
+  // rewritten in place, and the late value must not leak into the next read.
+  first.resolve({ config: { mcp: { enabled: true, injectIntoAgents: true } } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(timed, degraded);
+  assert.deepEqual(await response, degraded);
+  const next = await server.registrations[0].callback({}, context);
+  assert.deepEqual(next, { ok: true, ...running, toolInjection: "disabled" });
+  // An unavailable fresh read stays unknown; no earlier or late value may stand in for it.
+  const third = await server.registrations[0].callback({}, context);
+  assert.deepEqual(third, degraded);
+  assert.equal(reads, 3);
+  cleanup();
+});
+
+test("工具补完-返工1-R3 停机立即取消挂起配置读取", async () => {
+  for (const rejectLate of [false, true]) {
+    const server = fakeServer();
+    const pending = Promise.withResolvers<unknown>();
+    const cleanup = registerStatus(server, () => running);
+    const response = server.registrations[0].callback({}, { paseo: { config: { get: () => pending.promise } } });
+    cleanup();
+    const stopped = await Promise.race([response, new Promise(resolve => setImmediate(() => resolve("pending")))]);
+    assert.deepEqual(stopped, { ok: false, code: "STOPPED" });
+    if (rejectLate) pending.reject(new Error("late failure"));
+    else pending.resolve({ config: { mcp: { enabled: true, injectIntoAgents: true } } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(stopped, { ok: false, code: "STOPPED" });
+    assert.deepEqual(await response, { ok: false, code: "STOPPED" });
+  }
+});
+
 function fakeServer() {
   const registrations: { contract: unknown; callback: Function }[] = [];
   return { registrations, handle(contract: unknown, callback: Function) {
