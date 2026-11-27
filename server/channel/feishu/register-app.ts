@@ -44,7 +44,8 @@ export class ProvisionRegistration {
     let entry = this.withdrawals.get(id);
     if (!entry || entry.messageId !== messageId) {
       const reason = this.get(id).confirmationClosedReason === "expired" ? "expired" : "cancelled";
-      const promise = Promise.resolve().then(() => this.ports.cards.update(messageId, setupWithdrawnCard({ locale: this.ports.locale, reason })));
+      const card = setupWithdrawnCard({ locale: this.ports.locale, reason });
+      const promise = Promise.resolve().then(() => this.ports.cards.update(messageId, card));
       entry = { messageId, promise };
       this.withdrawals.set(id, entry);
     }
