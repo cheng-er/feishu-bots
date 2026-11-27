@@ -270,6 +270,11 @@ export class ImportAppService {
     return 'blocked';
   }
 
+  hasReservedAgent(agentId: string): boolean {
+    return Object.values(this.journal?.entries ?? {}).some(entry => entry.phase !== 'withdrawn' &&
+      (entry.agent?.agentId === agentId || entry.target?.agentId === agentId));
+  }
+
   has(appId: string): boolean {
     return !!this.journal && Object.keys(this.journal.entries).some(id => id.toLowerCase() === appId.toLowerCase());
   }

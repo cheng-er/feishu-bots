@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createBotCoordinator } from "../../server/bots/coordinator.ts";
+import { ImportAppService } from "../../server/bots/import-app.ts";
 import { createRuntime } from "../../server/runtime.ts";
 import { BotCatalogStore } from "../../server/store/bot-catalog.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
@@ -246,4 +247,46 @@ test("M5d-返工1-05 a corrupt import journal isolates tracked imports while v1 
   await until(async () => (await f.read("state.json")).jobs.some(job => job.id === "v1-message" && job.agentId === "v1-agent"), "v1 job admitted");
   await until(() => f.sends.some(job => job.agentId === "independent" && job.text.endsWith("unrelated-role")), "independent job dispatched");
   assert.equal(await readFile(join(f.root, "imports.v1.json"), "utf8"), invalid);
+});
+
+test("集成2-M5c-01 import reserves the fixed agent before binding, across restart and until withdrawal", async t => {
+  const f = await fixture(t);
+  assert.equal(f.bots.roleOwned("fixed"), true, "disabled draft already names the fixed agent");
+  assert.equal(f.bots.roleOwned("free-agent"), false);
+  await f.bots.imports.beginHandoff(appId);
+  assert.equal((await f.journal()).phase, "verifying");
+  assert.equal((await f.read("bots.v2.json")).apps[appId].target, null);
+  assert.equal(f.bots.roleOwned("fixed"), true, "verification has no catalog target yet");
+
+  const after = await f.restart();
+  assert.equal(after.roleOwned("fixed"), true, "verification reservation is restored from the journal");
+  await f.verify();
+  await until(async () => (await f.journal()).phase === "active", "import active after verification");
+  assert.equal((await f.read("bots.v2.json")).apps[appId].target.agentId, "fixed");
+  assert.equal(after.roleOwned("fixed"), true, "formal role retains the same reservation");
+  await after.imports.rollback(appId);
+  assert.equal(after.roleOwned("fixed"), true, "rollback keeps the role record");
+  await after.imports.withdraw(appId);
+  assert.equal(after.roleOwned("fixed"), false, "withdrawal releases the fixed agent");
+});
+
+test("集成2-M5c-02 an unpublished import reserves its agent and releases it on draft failure", async t => {
+  const f = await fixture(t);
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+  const createDraft = ImportAppService.prototype.createDraft;
+  t.mock.method(ImportAppService.prototype, "createDraft", async function (input) {
+    entered.resolve();
+    await gate.promise;
+    return createDraft.call(this, input);
+  });
+  const draft = f.bots.imports.createDraft({ credentials: { appId, appSecret: "fixture" }, name: "Duplicate", description: "",
+    managedBy: { appId: managerId, openId: "manager-owner" }, agent: { agentId: "pending", cwd: f.root } });
+  const rejected = assert.rejects(draft, /Duplicate application ID/);
+  await entered.promise;
+  const ownedBeforePublication = f.bots.roleOwned("pending");
+  gate.resolve();
+  await rejected;
+  assert.equal(ownedBeforePublication, true);
+  assert.equal(f.bots.roleOwned("pending"), false);
+  assert.equal(f.bots.roleOwned("fixed"), true);
 });

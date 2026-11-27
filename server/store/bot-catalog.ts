@@ -253,7 +253,7 @@ export class AgentOwnership {
       Object.values(this.stores.operations.get().operations).some(op => op.plannedAgentId === agentId);
   }
 
-  private hold(agentId: string): () => void {
+  holdRoleAgent(agentId: string): () => void {
     this.pending.set(agentId, (this.pending.get(agentId) ?? 0) + 1);
     return () => {
       const count = this.pending.get(agentId)!;
@@ -262,7 +262,7 @@ export class AgentOwnership {
   }
 
   assignRole(appId: string, target: import("../../shared/bots.ts").BotCatalog["apps"][string]["target"], expected?: BotCatalog["apps"][string], assertCurrent?: () => void): Promise<BotCatalog> {
-    const release = target ? this.hold(target.agentId) : () => {};
+    const release = target ? this.holdRoleAgent(target.agentId) : () => {};
     return this.chain.run(() => this.stores.catalog.update(draft => {
       assertCurrent?.();
       const bot = draft.apps[appId];
@@ -322,7 +322,7 @@ export class AgentOwnership {
             throw new Error("Ownership mutators must be synchronous");
           }
           for (const op of Object.values(draft.operations)) {
-            if (op.plannedAgentId) releases.push(this.hold(op.plannedAgentId));
+            if (op.plannedAgentId) releases.push(this.holdRoleAgent(op.plannedAgentId));
           }
           const seen = new Set<string>();
           const legacy = legacyAgents(this.stores.legacy.get(), this.now());

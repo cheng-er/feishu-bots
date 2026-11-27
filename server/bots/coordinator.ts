@@ -224,8 +224,8 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
 
   const prepare = () => preparation ??= initialize();
   const roleOwned = (agentId: string) => {
-    if (!startupResult?.managementAvailable || !ownershipView || disposed) return true;
-    return ownershipView.isRoleOwned(agentId);
+    if (!startupResult?.managementAvailable || !ownershipView || !importService || disposed) return true;
+    return ownershipView.isRoleOwned(agentId) || importService.hasReservedAgent(agentId);
   };
   const legacyAppId = async () => (await legacyStorage!.secrets.read())?.appId ?? null;
   const registrationUses = (appId: string) => Object.values(operations.get().operations)
@@ -421,7 +421,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   const imports = {
     async createDraft(input: ImportDraft & { agent: ImportAgentTarget }) {
       if (!input.agent) throw new Error("Import requires a fixed agent");
-      await (await useImports()).createDraft(input);
+      const service = await useImports();
+      const release = ownership.holdRoleAgent(input.agent.agentId);
+      try { await service.createDraft(input); }
+      finally { release(); }
       const appId = input.credentials.appId;
       if (!disposed && !roles.has(appId)) addRole(catalog.get().apps[appId], storageFor(appId));
     },
