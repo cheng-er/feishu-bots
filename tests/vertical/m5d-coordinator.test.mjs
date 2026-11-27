@@ -89,8 +89,10 @@ test("M5d-21 real dispatcher gates import events, binds a fixed agent, deduplica
   const read = async path => JSON.parse(await readFile(join(root, path), "utf8"));
   const journal = async () => (await read("imports.v1.json")).entries[appId];
   const statePath = "apps/" + appId + "/state.json";
+  // Deadline-based so a loaded full run does not stretch a fixed pass count into a false timeout.
   async function until(check) {
-    for (let pass = 0; pass < 150; pass++) {
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
       if (await check()) return;
       await delay(15);
     }

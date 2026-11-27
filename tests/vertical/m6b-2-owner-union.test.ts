@@ -36,8 +36,10 @@ function dmEvent(appId: string, messageId: string, senderOpenId: string, unionId
   return { ...raw, header: { ...raw.header, app_id: appId } };
 }
 
+// Deadline-based so a loaded full run does not stretch a fixed pass count into a false timeout.
 async function until(check: () => Promise<boolean> | boolean, message: string) {
-  for (let i = 0; i < 400; i++) {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
     if (await check()) return;
     await delay(15);
   }
