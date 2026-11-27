@@ -3,6 +3,7 @@ import type { Locale } from "../../../shared/settings.ts";
 import { discardUnstartedProvision } from "../../bots/provision.ts";
 import { setupConfirmationCard, setupResultCard } from "../../bots/setup-cards.ts";
 import { messages } from "../../i18n.ts";
+import { logDiagnostic } from "../../diag/log.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
 import type { Credentials } from "../../store/secret-store.ts";
 
@@ -199,6 +200,17 @@ export class ProvisionRegistration {
   async recover(id: string, signal?: AbortSignal): Promise<BotSetupOperation> {
     if (this.running.has(id)) throw new Error("Registration is still running");
     const op = this.get(id);
+    const unknownRegistration = (current: BotSetupOperation) => !current.appId &&
+      (current.phase === "awaiting_confirmation" || (current.phase === "needs_reconciliation" && current.errorCode === "REGISTRATION_UNKNOWN"));
+    if (unknownRegistration(op) && op.expiresAt && (this.ports.now?.() ?? new Date()).getTime() >= Date.parse(op.expiresAt)) {
+      const recovered = await this.change(id, current => {
+        if (unknownRegistration(current) && current.expiresAt && (this.ports.now?.() ?? new Date()).getTime() >= Date.parse(current.expiresAt)) {
+          current.phase = "expired"; current.confirmationClosedReason = "expired";
+        }
+      }, signal);
+      if (recovered.phase === "expired") logDiagnostic("INTERNAL", { operation: "bot.expiredUnknownRegistration", operationId: id });
+      return recovered;
+    }
     if (op.phase === "awaiting_confirmation") {
       return this.change(id, current => { current.phase = "needs_reconciliation"; current.errorCode = "REGISTRATION_UNKNOWN"; }, signal);
     }

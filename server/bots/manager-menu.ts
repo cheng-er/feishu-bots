@@ -187,7 +187,17 @@ export function createManagerMenu(ports: Ports) {
           if(result.kind==="accepted") await discardUnstartedProvision(ports.store,result.operation.id,"starting");
           throw error;
         }
-        if(result.kind==="busy") throw new Error("Operation busy");
+        if(result.kind==="busy") {
+          form.pending=false;
+          const op=result.operation;
+          const remaining=op.phase === "awaiting_confirmation" && !op.confirmationClosedReason && op.expiresAt
+            ? Math.max(0, Math.ceil((Date.parse(op.expiresAt)-now())/1000)) : undefined;
+          const reason=remaining !== undefined && Number.isFinite(remaining)
+            ? `${texts.m3Busy}\n${texts.m3BusyRemaining}: ${remaining}` : texts.m3Busy;
+          const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,reason}));
+          if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);}
+          return;
+        }
         if(result.kind==="accepted") await ports.start(result.operation.id,current);
       } catch {
         logDiagnostic("INTERNAL",{operation:"bot.setupAcceptance"});
@@ -201,7 +211,7 @@ export function createManagerMenu(ports: Ports) {
             });
             return;
           }
-          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})); if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);} }
+          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,reason:texts.m3FailedBody})); if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);} }
           catch {logDiagnostic("INTERNAL",{operation:"bot.setupFeedback"});}
         }
       }
@@ -314,7 +324,7 @@ export async function createSetupService(ports: SetupServicePorts) {
       });
     }
     ports.signal?.throwIfAborted();
-    if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials")) {
+    if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN"))) {
       await registration.recover(op.id, ports.signal);
     }
   }
@@ -323,7 +333,10 @@ export async function createSetupService(ports: SetupServicePorts) {
     if (stopped) return;
     void manager.expireForms().catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
-      if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
+      if (op.managerAppId === ports.appId && op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN" &&
+          !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
+        void track(registration.recover(op.id, ports.signal)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.recoverExpiredRegistration" }));
+      } else if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= Date.now()) {
         void track(registration.expire(op.id)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireRegistration" }));
       }

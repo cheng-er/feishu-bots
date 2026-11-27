@@ -93,3 +93,70 @@ test("X1 SDK adapter combines lifecycle and operation abort signals", async () =
     assert.equal(forwarded?.aborted, true);
   }
 });
+
+test("X1 expired unknown registration is recovered without blocking; uncertain credentials stay blocked", async () => {
+  for (const code of ["REGISTRATION_UNKNOWN", "CREDENTIAL_SAVE_UNKNOWN"] as const) {
+    const f = await fixture();
+    try {
+      await f.store.update(draft => { const op = draft.operations.op1; op.phase = "needs_reconciliation"; op.errorCode = code; op.expiresAt = "2026-01-01T00:00:00.000Z"; if (code === "CREDENTIAL_SAVE_UNKNOWN") op.appId = "cli_new"; });
+      const diagnostics: unknown[] = []; const prior = console.warn; console.warn = (...args) => diagnostics.push(args);
+      try {
+        const { createSetupService } = await import("../../server/bots/manager-menu.ts");
+        const service = await createSetupService({ appId: "cli_manager", locale: "en", store: f.store, identity: () => null,
+          config: async () => ({ directories: {} }), send: async () => ({ messageId: "m", chatId: "c" }), update: async () => {},
+          secrets: () => { throw new Error("unexpected credentials"); }, registerApp: async () => { throw new Error("unexpected registration"); } });
+        try {
+          assert.equal(f.store.get().operations.op1.phase, code === "REGISTRATION_UNKNOWN" ? "expired" : "needs_reconciliation");
+          assert.equal((await acceptProvision(f.store, { ...input, id: "op2", formMessageId: "form2" })).kind, code === "REGISTRATION_UNKNOWN" ? "accepted" : "busy");
+          if (code === "REGISTRATION_UNKNOWN") assert.match(JSON.stringify(diagnostics), /expired/i);
+        } finally { await service.stop(); }
+      } finally { console.warn = prior; }
+    } finally { await f.close(); }
+  }
+});
+
+test("X1 busy wizard reports reason and remaining confirmation time in both languages", async () => {
+  const { createManagerMenu } = await import("../../server/bots/manager-menu.ts");
+  for (const locale of ["zh-CN", "en"] as const) {
+    const f = await fixture(); const root = f.store.getRoot();
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    await f.store.update(d => { d.operations.op1.phase = "awaiting_confirmation"; d.operations.op1.expiresAt = "2026-01-01T00:01:00.000Z"; });
+    const sent: object[] = []; let finished!: () => void; const feedback = new Promise<void>(resolve => { finished = resolve; });
+    let id = 0;
+    const wizard = createManagerMenu({ appId: "cli_manager", locale, store: f.store, now: () => now,
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "time" }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }] } }),
+      catalog: async () => [{ provider: "codex", label: "Codex", enabled: true, status: "ready", modes: [], models: [{ id: "m", label: "Model", isDefault: true, thinkingOptions: [] }] }],
+      send: async (_owner, card) => { sent.push(card); if (sent.length > 1) finished(); return { messageId: "msg", chatId: "private" }; },
+      start: async () => { throw new Error("unexpected start"); }, cancel: async () => {}, randomId: () => `id${++id}` });
+    try {
+      await wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+      const action = (revision: number, formValue: object) => ({ operatorOpenId: "owner", chatId: "private", messageId: "msg", value: { action: "new_bot_submit", formId: "id1", revision, direction: "next" }, formValue });
+      await wizard.action(action(0, { role: "Bot", directoryKey: "w", provider: "codex" }));
+      await wizard.action(action(1, { model: "m" }));
+      await wizard.action(action(2, {}));
+      await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 3000))]);
+      const card = JSON.stringify(sent.at(-1));
+      assert.match(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
+      assert.match(card, /60/);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /所选配置已不可用/ : /selected.*unavailable/i);
+    } finally { await wizard.stop(); await f.close(); }
+  }
+});
+
+test("X1 unknown registration that expires after restart is released by the sweep", async () => {
+  const f = await fixture();
+  try {
+    await f.store.update(d => { const op = d.operations.op1; op.phase = "needs_reconciliation"; op.errorCode = "REGISTRATION_UNKNOWN"; op.expiresAt = new Date(Date.now() + 60_000).toISOString(); });
+    const { createSetupService } = await import("../../server/bots/manager-menu.ts");
+    const svc = await createSetupService({ appId: "cli_manager", locale: "en", store: f.store, identity: () => null, sweepIntervalMs: 20,
+      config: async () => ({ directories: {} }), send: async () => ({ messageId: "m", chatId: "c" }), update: async () => {},
+      secrets: () => { throw new Error("unexpected"); }, registerApp: async () => { throw new Error("unexpected"); } });
+    try {
+      assert.equal(f.store.get().operations.op1.phase, "needs_reconciliation");
+      await f.store.update(d => { d.operations.op1.expiresAt = new Date(Date.now() - 1000).toISOString(); });
+      for (let i = 0; i < 100 && f.store.get().operations.op1.phase !== "expired"; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.equal(f.store.get().operations.op1.phase, "expired");
+    } finally { await svc.stop(); }
+  } finally { await f.close(); }
+});
