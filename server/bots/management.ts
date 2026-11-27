@@ -207,7 +207,7 @@ export class ManagementService {
         }
       }
       if (op.action === "delete" && op.state === "cleaned") {
-        this.assertActive();
+        if (op.context) await this.authorize(op.context); else this.assertActive();
         await this.options.catalog.update(draft => {
           const role = draft.apps[op.appId];
           if (role && roleGeneration(role) !== op.disabledGeneration) throw new Error("Stale application");

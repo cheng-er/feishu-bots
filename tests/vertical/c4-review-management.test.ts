@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BotCatalogStore, AgentOwnership } from "../../server/store/bot-catalog.ts";
@@ -79,7 +81,9 @@ test('C4-返工1-RV-C4-08 recheck owner after enable identity validation before 
   await f.catalog.update(d=>{d.apps.cli_0!.enabled=false;});
   const row=(await f.service.list(ctx)).rows[0]!;
   const entered=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
-  let authorized=true, starts=0;
+  let authorized=true, starts=0, catalogWrites=0;
+  const update=f.catalog.update.bind(f.catalog);
+  f.catalog.update=(...args) => { catalogWrites++; return update(...args); };
   f.runtime.authorize=async()=>authorized;
   f.runtime.validateEnable=async()=>{entered.resolve(); await release.promise;};
   f.runtime.start=async()=>{starts++;};
@@ -88,7 +92,7 @@ test('C4-返工1-RV-C4-08 recheck owner after enable identity validation before 
   authorized=false; release.resolve();
   const error=await enabling;
   console.log({error,starts,enabled:f.catalog.get().apps.cli_0!.enabled});
-  assert.deepEqual({starts,enabled:f.catalog.get().apps.cli_0!.enabled},{starts:0,enabled:false});
+  assert.deepEqual({starts,enabled:f.catalog.get().apps.cli_0!.enabled,catalogWrites},{starts:0,enabled:false,catalogWrites:0});
 });
 
 test('C4-返工1 owner reverified during enable cannot start the old request', async t=>{
@@ -145,4 +149,31 @@ test('C4-返工1 coordinator shutdown fences a late local task snapshot', async 
   await entered.promise;active=false;gate.resolve();
   await assert.rejects(disabling,/stopped/i);
   assert.equal(stops,0);assert.equal(f.catalog.get().apps.cli_0!.enabled,true);
+});
+
+
+test('polish3 revoke during cleaned journal publication prevents catalog deletion', async t=>{
+  const f=await fixture(t), storage=assembleStorage(f.root,'cli_0');
+  await storage.secrets.write({appId:'cli_0',appSecret:'fixture'}); await storage.close();
+  const current=(await f.service.list(ctx)).rows[0]!;
+  const op=await f.service.prepare(ctx,'delete','cli_0',current.generation);
+  await f.service.bindConfirmation(ctx,op.token,'confirm');
+  const entered=Promise.withResolvers<void>(), gate=Promise.withResolvers<void>();
+  const rename=fs.rename.bind(fs); let authorized=true, writes=0;
+  const update=f.catalog.update.bind(f.catalog);
+  f.catalog.update=(...args)=>{writes++;return update(...args);};
+  f.runtime.authorize=async()=>authorized;
+  t.mock.method(fs,'rename',async (from,to)=>{
+    await rename(from,to);
+    if(String(to).endsWith('management.v1.json')) {
+      const journal=JSON.parse(await readFile(to,'utf8'));
+      if(journal.operations.some((x: {state:string})=>x.state==='cleaned')) { entered.resolve(); await gate.promise; }
+    }
+  }); syncBuiltinESMExports();
+  t.after(()=>{gate.resolve();t.mock.restoreAll();syncBuiltinESMExports();});
+  const result=f.service.confirm({...ctx,messageId:'confirm'},op.token);
+  await entered.promise; const before=writes; authorized=false; gate.resolve();
+  await assert.rejects(result,/Unauthorized/);
+  assert.equal(writes,before,'catalog deletion must not be attempted');
+  assert.ok(f.catalog.get().apps.cli_0);
 });

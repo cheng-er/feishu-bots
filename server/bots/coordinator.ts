@@ -858,7 +858,10 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     const budget = new Promise<typeof timeout>(resolve => { timer = setTimeout(() => resolve(timeout), 1700); });
     return disposal = (async () => {
       try {
-        if (await Promise.race([completing, budget]) === timeout) logDiagnostic("INTERNAL", { operation: "bots.disposeTimeout" });
+        if (await Promise.race([completing, budget]) === timeout) {
+          disposal = undefined;
+          logDiagnostic("INTERNAL", { operation: "bots.disposeTimeout" });
+        }
       } finally { if (timer) clearTimeout(timer); }
     })().catch(error => { disposal = undefined; throw error; });
   }

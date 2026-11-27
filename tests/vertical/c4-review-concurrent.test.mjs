@@ -95,3 +95,17 @@ test('C4-返工1-RV-C4-03 concurrent retiring branch stays exclusive until it se
     assert.equal(host.size,0);
   } finally { pending.resolve(); failed.resolve(); feishu.get(tId).closeResult=undefined; await coordinator.dispose().catch(()=>{}); }
 });
+
+
+test('polish3 second disposal waits for pending background retirement after timeout', {timeout:8000}, async t => {
+  const {coordinator,feishu}=await fixture(t);
+  const gate=Promise.withResolvers(); feishu.get(tId).closeResult=gate.promise;
+  try {
+    await coordinator.dispose();
+    let completed=false; const retry=coordinator.dispose().then(()=>{completed=true;});
+    await setTimeout(100);
+    assert.equal(completed,false,'retry must not reuse the resolved timeout promise');
+    gate.resolve(); await retry;
+    assert.equal(completed,true);
+  } finally { gate.resolve(); await coordinator.dispose().catch(()=>{}); }
+});
