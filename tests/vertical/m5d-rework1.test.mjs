@@ -234,6 +234,7 @@ test("M5d-返工1-04 only the current manager's own private event can backfill a
 test("M5d-返工1-05 a corrupt import journal isolates tracked imports while v1 and an independent role still receive", async t => {
   const f = await fixture(t, { sibling: true });
   await f.activate();
+  await until(async () => Boolean((await f.journal()).welcomeMessageId), "welcome receipt persisted before corrupting the journal");
   const invalid = "{corrupt";
   await writeFile(join(f.root, "imports.v1.json"), invalid);
   const after = await f.restart();
