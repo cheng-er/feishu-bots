@@ -328,7 +328,7 @@ export async function createSetupService(ports: SetupServicePorts) {
     void manager.expireForms().catch(() => logDiagnostic("INTERNAL", { operation: "bot.expireForm" }));
     for (const op of Object.values(ports.store.get().operations)) {
       if (op.managerAppId === ports.appId && op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN" &&
-          !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
+          !op.confirmationClosedReason && !registration.pending(op.id) && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
         void track(registration.recover(op.id, ports.signal)).catch(() => logDiagnostic("INTERNAL", { operation: "bot.recoverExpiredRegistration" }));
       } else if (op.managerAppId === ports.appId && isPendingRegistration(op) &&
           !op.confirmationClosedReason && op.expiresAt && Date.parse(op.expiresAt) <= now()) {
@@ -336,7 +336,7 @@ export async function createSetupService(ports: SetupServicePorts) {
       }
       const messageId = op.confirmationMessageId;
       if (op.managerAppId === ports.appId && op.confirmationClosedReason && messageId &&
-          (op.confirmationNextAt ?? 0) <= now() && !registration.isWithdrawn(messageId, op.confirmationClosedReason)) {
+          (op.confirmationNextAt ?? 0) <= now() && !registration.isWithdrawn(messageId, op.confirmationClosedReason, op.confirmationWithdrawn)) {
         void track(registration.withdrawClosed(op.id)).catch(() => {
           logDiagnostic("INTERNAL", { operation: "bot.withdrawConfirmation" });
         });

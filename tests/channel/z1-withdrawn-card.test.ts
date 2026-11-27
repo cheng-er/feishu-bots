@@ -442,6 +442,7 @@ async function createTimingFixture(
     },
     restartSetup: async () => {
       await setup.stop();
+      await store.load();
       setup = await makeService();
       return setup;
     },
@@ -601,4 +602,74 @@ test("Z1-返工1-SweepRetry sweep retries after transient PATCH failure and stop
   await delay(50);
   assert.equal(attempts, 2);
   assert.equal(f.fake.patched.length, 1);
+});
+
+test("Z1-返工2-01 persisted confirmationWithdrawn blocks duplicate PATCH across service restart", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  const opBefore = f.store.get().operations.op1;
+  assert.ok(opBefore.confirmationNextAt);
+
+  f.setNow(opBefore.confirmationNextAt);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+
+  await f.restartSetup();
+  const opReloaded = f.store.get().operations.op1 as Record<string, any>;
+  assert.deepEqual(opReloaded.confirmationWithdrawn, { messageId: "confirm", reason: "cancelled" });
+  await delay(80);
+  assert.equal(f.fake.patched.length, 1, "restarted service must not resend a persisted withdrawn confirmation PATCH");
+});
+
+test("Z1-返工2-02 failed confirmation PATCH retries on next sweep tick while registration remains active", async t => {
+  const f = await createTimingFixture(t, { active: true });
+  const response: any = await f.invokeCancel("out-2");
+  assert.equal(response?.card?.type, "raw");
+  const deadline = f.store.get().operations.op1.confirmationNextAt!;
+
+  let attempts = 0;
+  f.setCustomPatch(async (messageId, card) => {
+    attempts++;
+    if (attempts === 1) throw new Error("injected transient PATCH failure");
+    await f.channel.patchCard(messageId, card);
+  });
+
+  f.setNow(deadline);
+  for (let i = 0; i < 60 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(attempts, 2, "sweep must retry failed PATCH immediately on next tick even with active registration");
+  assert.equal(f.fake.patched.length, 1);
+
+  // Release late registration after retry already succeeded: credentials persist and no extra PATCH fires.
+  f.lateResult.resolve({ client_id: "cli_0000000000000011", client_secret: "fixture", user_info: { open_id: "creator" } });
+  for (let i = 0; i < 50 && (f.store.get().operations.op1.phase !== "needs_reconciliation" || !f.store.get().operations.op1.appId); i++) await delay(10);
+  assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000011", appSecret: "fixture" });
+  await delay(40);
+  assert.equal(attempts, 2);
+  assert.equal(f.fake.patched.length, 1);
+});
+
+test("Z1-返工2-03 once confirmationClosedReason is set, recover() after REGISTRATION_UNKNOWN expiry keeps reason and emits 0 extra PATCH", async t => {
+  const f = await createTimingFixture(t, { active: false });
+  await f.store.update(d => {
+    d.operations.op1.errorCode = "REGISTRATION_UNKNOWN";
+    d.operations.op1.expiresAt = new Date(f.getNow() + 11_000).toISOString();
+  });
+
+  const response: any = await f.invokeCancel("confirm");
+  assert.equal(response?.card?.type, "raw");
+  const deadline = f.store.get().operations.op1.confirmationNextAt!;
+  f.setNow(deadline);
+  for (let i = 0; i < 50 && f.fake.patched.length < 1; i++) await delay(10);
+  assert.equal(f.fake.patched.length, 1);
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+
+  // Advance past original expiresAt; sweep calls recover(), which must NOT change cancelled -> expired or re-PATCH.
+  f.advance(2_000);
+  await delay(80);
+  const op = f.store.get().operations.op1;
+  assert.equal(op.confirmationClosedReason, "cancelled");
+  assert.equal(op.phase, "needs_reconciliation");
+  assert.equal(op.errorCode, "REGISTRATION_UNKNOWN");
+  assert.equal(f.fake.patched.length, 1, "expired recovery must not re-PATCH an already cancelled confirmation");
 });

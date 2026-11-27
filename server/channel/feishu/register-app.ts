@@ -37,20 +37,20 @@ export class ProvisionRegistration {
   private readonly running = new Map<string, Promise<BotSetupOperation>>();
   private readonly controllers = new Map<string, AbortController>();
   // Share the actual update outcome across callbacks, late completions, and sweeps per message.
-  private readonly withdrawals = new Map<string, { reason: "cancelled" | "expired"; promise?: Promise<void>; done: boolean; inFlight: boolean; failed: boolean }>();
+  private readonly withdrawals = new Map<string, { reason: "cancelled" | "expired"; promise?: Promise<void>; done: boolean; inFlight: boolean }>();
   private readonly ports: RegistrationPorts;
   constructor(ports: RegistrationPorts) { this.ports = ports; }
   private async withdraw(id: string, messageId: string): Promise<void> {
     const op = this.get(id);
     const reason = op.confirmationClosedReason === "expired" ? "expired" : op.confirmationClosedReason === "cancelled" ? "cancelled" : null;
-    if (!reason || op.confirmationMessageId !== messageId || (op.confirmationNextAt ?? 0) > (this.ports.now?.() ?? new Date()).getTime()) return;
+    if (!reason || op.confirmationMessageId !== messageId || (op.confirmationNextAt ?? 0) > (this.ports.now?.() ?? new Date()).getTime() || (op.confirmationWithdrawn?.messageId === messageId && op.confirmationWithdrawn.reason === reason)) return;
     let entry = this.withdrawals.get(messageId);
     if (!entry || entry.reason !== reason) {
-      entry = { reason, done: false, inFlight: false, failed: false };
+      entry = { reason, done: false, inFlight: false };
       this.withdrawals.set(messageId, entry);
     }
     if (entry.done) return;
-    if (!entry.promise || (!entry.inFlight && entry.failed && !this.running.has(id))) this.startWithdrawal(entry, messageId, reason);
+    if (!entry.inFlight) this.startWithdrawal(id, entry, messageId, reason);
     await entry.promise; }
   private get(id: string): BotSetupOperation {
     const op = this.ports.store.get().operations[id];
@@ -102,11 +102,11 @@ export class ProvisionRegistration {
     };
     const withdrawClosed = async () => {
       await Promise.all(links);
+      if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
       const current = this.get(id);
       if (current.confirmationClosedReason && current.confirmationMessageId) {
         await this.withdraw(id, current.confirmationMessageId);
       }
-      if (linkFailed) throw new Error("Confirmation processing failed; operation requires reconciliation");
     };
     try {
       result = await this.ports.registerApp({ source: "feishu-bots", createOnly: true, signal,
@@ -130,7 +130,7 @@ export class ProvisionRegistration {
         return false;
       }
       await this.change(id, current => {
-        if (current.phase === "awaiting_confirmation" && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
+        if (current.phase === "awaiting_confirmation" && !current.confirmationClosedReason && current.expiresAt && completedAt >= Date.parse(current.expiresAt)) {
           current.confirmationClosedReason = "expired"; current.errorCode = "EXPIRED_PENDING";
         }
         // Preserve any closed confirmationNextAt when late credentials transition into reconciliation.
@@ -200,7 +200,7 @@ export class ProvisionRegistration {
   async recover(id: string, signal?: AbortSignal): Promise<BotSetupOperation> {
     if (this.running.has(id)) throw new Error("Registration is still running");
     const op = this.get(id);
-    const unknownRegistration = (current: BotSetupOperation) => !current.appId &&
+    const unknownRegistration = (current: BotSetupOperation) => !current.appId && !current.confirmationClosedReason &&
       (current.phase === "awaiting_confirmation" || (current.phase === "needs_reconciliation" && current.errorCode === "REGISTRATION_UNKNOWN"));
     if (unknownRegistration(op) && op.expiresAt && (this.ports.now?.() ?? new Date()).getTime() >= Date.parse(op.expiresAt)) {
       const recovered = await this.change(id, current => {
@@ -247,15 +247,21 @@ export class ProvisionRegistration {
     if (op.confirmationMessageId) await this.withdraw(id, op.confirmationMessageId);
     return op;
   }
-  private startWithdrawal(entry: { reason: "cancelled" | "expired"; promise?: Promise<void>; done: boolean; inFlight: boolean; failed: boolean }, messageId: string, reason: "cancelled" | "expired"): void {
+  private startWithdrawal(id: string, entry: { reason: "cancelled" | "expired"; promise?: Promise<void>; done: boolean; inFlight: boolean }, messageId: string, reason: "cancelled" | "expired"): void {
     const card = setupWithdrawnCard({ locale: this.ports.locale, reason });
     entry.inFlight = true;
-    entry.failed = false;
-    entry.promise = Promise.resolve().then(() => this.ports.cards.update(messageId, card))
-      .then(() => { entry.done = true; }, error => { entry.failed = true; throw error; })
-      .finally(() => { entry.inFlight = false; });
+    entry.promise = Promise.resolve().then(async () => {
+      await this.ports.cards.update(messageId, card);
+      entry.done = true;
+      await this.change(id, current => {
+        if (current.confirmationMessageId === messageId && current.confirmationClosedReason === reason) {
+          current.confirmationWithdrawn = { messageId, reason };
+        }
+      }).catch(() => {});
+    }).finally(() => { entry.inFlight = false; });
   }
-  isWithdrawn(messageId: string, reason: "cancelled" | "expired"): boolean {
+  isWithdrawn(messageId: string, reason: "cancelled" | "expired", persisted?: BotSetupOperation["confirmationWithdrawn"]): boolean {
+    if (persisted?.messageId === messageId && persisted.reason === reason) return true;
     const entry = this.withdrawals.get(messageId);
     return entry?.reason === reason && (entry.done || entry.inFlight);
   }
