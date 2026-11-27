@@ -22,7 +22,8 @@ export function recordDispatchFailure(
   stage: DispatchStage,
   error: unknown,
 ): DispatchFailureOutcome {
-  const errorName = error instanceof Error ? (error.name || "Error") : typeof error;
+  const rawName = error instanceof Error ? error.name : typeof error;
+  const errorName = /^[A-Za-z0-9_.-]{1,64}$/.test(rawName) ? rawName : "Error";
   if (job.dispatch === "pending") {
     const attempt = (pendingAttempts.get(job.id) ?? 0) + 1;
     pendingAttempts.set(job.id, attempt);
