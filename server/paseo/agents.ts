@@ -133,6 +133,9 @@ export interface AgentPort {
   progress(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<AgentProgress>;
   readTurn(agentId: string, cursor: TurnCursor, requestKey: string, signal?: AbortSignal): Promise<TurnRead>;
   permissions(agentId: string, signal?: AbortSignal): Promise<PermissionRequest[]>;
+  // P022-B4: the same read, also counting pending entries that could not be read (no usable id).
+  // Optional so older stubs keep working; callers must treat its absence as "unknown".
+  permissionsRead?(agentId: string, signal?: AbortSignal): Promise<{ requests: PermissionRequest[]; unreadable: number }>;
   respondPermission(agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
   finalReply(agentId: string, after: Cursor, requestKey: string, timeoutMs: number, signal?: AbortSignal): Promise<Outcome>;
   // G2: stop needs a fresh active-turn id and the turn id of a recorded request.
@@ -149,6 +152,26 @@ export function createAgentPort(conn: {
   respondAndWait?(agentId: string, requestId: string, response: PermissionReply, timeoutMs: number): Promise<unknown>;
 }, opts?: { callTimeoutMs?: number; clock?: TimerClock }): AgentPort {
   const ref = (id: string) => conn.api.agents.ref(id);
+  // Unreadable entries are skipped for approval cards but counted, so a waiting view is never lost to them.
+  async function readPermissions(id: string, signal?: AbortSignal): Promise<{ requests: PermissionRequest[]; unreadable: number }> {
+    const snapshot = await within(ref(id).refresh(), timeout, signal);
+    const requests: PermissionRequest[] = [];
+    let unreadable = 0;
+    try {
+      const pending = snapshot?.agent?.pendingPermissions;
+      if (!Array.isArray(pending)) return { requests: [], unreadable: 0 };
+      for (let index = 0; index < pending.length; index++) {
+        try {
+          const request = normalizePermission(pending[index]);
+          if (request !== null) requests.push(request);
+          else unreadable++;
+        } catch { unreadable++; }
+      }
+    } catch {
+      return { requests: [], unreadable: 1 };
+    }
+    return { requests, unreadable };
+  }
   const timeout = opts?.callTimeoutMs ?? 8000;
   async function walkTurn(
     agent: ReturnType<typeof ref>,
@@ -571,22 +594,9 @@ export function createAgentPort(conn: {
       }
     },
     async permissions(id, signal) {
-      const snapshot = await within(ref(id).refresh(), timeout, signal);
-      const requests: PermissionRequest[] = [];
-      try {
-        const pending = snapshot?.agent?.pendingPermissions;
-        if (!Array.isArray(pending)) return [];
-        for (let index = 0; index < pending.length; index++) {
-          try {
-            const request = normalizePermission(pending[index]);
-            if (request !== null) requests.push(request);
-          } catch { /* Skip this unreadable request. */ }
-        }
-      } catch {
-        return [];
-      }
-      return requests;
+      return (await readPermissions(id, signal)).requests;
     },
+    permissionsRead: readPermissions,
     async respondPermission(id, requestId, reply, signal) {
       try {
         const respondAndWait = conn.respondAndWait;

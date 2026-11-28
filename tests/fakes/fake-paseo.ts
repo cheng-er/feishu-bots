@@ -156,6 +156,7 @@ export class FakePaseo implements AgentPort {
   readonly progress: AgentPort["progress"];
   readonly readTurn: AgentPort["readTurn"];
   readonly permissions: AgentPort["permissions"];
+  readonly permissionsRead: AgentPort["permissionsRead"];
   readonly respondPermission: AgentPort["respondPermission"];
   readonly finalReply: AgentPort["finalReply"];
   readonly receiptsSupported: AgentPort["receiptsSupported"];
@@ -177,6 +178,7 @@ export class FakePaseo implements AgentPort {
     this.progress = port.progress;
     this.readTurn = port.readTurn;
     this.permissions = port.permissions;
+    this.permissionsRead = port.permissionsRead;
     this.respondPermission = port.respondPermission;
     this.finalReply = port.finalReply;
     this.receiptsSupported = port.receiptsSupported;

@@ -213,3 +213,47 @@ test("P022-B4-07 reverse of the race: an open request answered later still shows
   assert.equal(f.patches().at(-1), "done");
   assert.equal(f.shownKinds().filter(k => k === "waiting").length, 1);
 });
+
+test("P022-B4-08 refresh-side check: approval answered while the stored waiting sits out the card gap", async t => {
+  const f = await setup(t, { approvals: true });
+  await f.runtime.start();
+  f.paseo.finish = "permission";
+  f.paseo.responseItems = [];
+  f.paseo.pendingPermissionsByAgent.set("agent", [request("r1")]);
+  let stored = 0;
+  const original = f.paseo.progress;
+  (f.paseo as { progress: typeof original }).progress = async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    stored++;
+    return result;
+  };
+  await f.emit("m1");
+  // Stay inside the 2 s gap after the card was created: only small clock steps.
+  let spent = 0;
+  for (; spent < 1500; spent += 100) {
+    const st = await f.savedState();
+    if (st.approvals[0]?.state === "open" && st.approvals[0]?.messageId && stored >= 1 && f.shownKinds().length >= 1) break;
+    f.clock.advance(100);
+    await delay(15);
+  }
+  const st = await f.savedState();
+  assert.ok(st.approvals[0]?.state === "open" && stored >= 1, "waiting stored while the approval was open (spent " + spent + " ms)");
+  assert.deepEqual(f.shownKinds(), ["thinking"], "still inside the gap");
+
+  const ap = st.approvals[0];
+  f.paseo.finish = "timeout";
+  // Freeze further progress reads so only the stored (now stale) result can reach the card.
+  const gate = Promise.withResolvers<void>();
+  t.after(() => gate.resolve());
+  const counting = f.paseo.progress;
+  (f.paseo as { progress: typeof original }).progress = async (...args: Parameters<typeof original>) => {
+    await gate.promise;
+    return counting(...args);
+  };
+  await f.click({ fb: 1, a: ap.id, n: ap.nonce, c: "allow" }, { messageId: ap.messageId! });
+  for (let i = 0; i < 20 && (await f.savedState()).approvals[0]?.state !== "answered"; i++) await delay(15);
+  assert.equal((await f.savedState()).approvals[0]?.state, "answered");
+  await f.settle(6);
+  assert.ok(!f.shownKinds().includes("waiting"), "shown: " + f.shownKinds().join(" > "));
+  assert.deepEqual(f.patches(), [], "no write while nothing changed for the user");
+});

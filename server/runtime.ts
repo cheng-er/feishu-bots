@@ -2392,7 +2392,7 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "permissionsRead" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
 
 function isRoleGroupChat(data: PluginState, chatId: string): boolean {
   return data.bindings.some(entry => entry.chatId === chatId) ||
@@ -2849,12 +2849,17 @@ function createRoleQueue(
     if (result.kind === "attention" && result.reason === "permission") {
       progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true });
       kickStatus(job.id);
-      const requests = await agent.permissions(job.agentId, workSignal);
+      // P022-B4: the finish status was read before this list. Keep waiting for every listed request,
+      // count unreadable entries as still waiting, and without a count leave the flag as read.
+      const read = agent.permissionsRead ? await agent.permissionsRead(job.agentId, workSignal) : null;
+      const requests = read ? read.requests : await agent.permissions(job.agentId, workSignal);
       if (!allowed(job)) return 0;
-      // P022-B4: the finish status was read before this list; keep waiting only for what is still listed.
-      if (progress.get(job.id)?.waiting) {
-        progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true, pendingIds: requests.map(request => request.requestId) });
-        if (!requests.length) kickStatus(job.id);
+      if (read && progress.get(job.id)?.waiting) {
+        const listed: AgentProgress = { turnFound: true, phase: "thinking", waiting: true,
+          pendingIds: [...requests.map(request => request.requestId), ...Array<string>(read.unreadable).fill("")] };
+        progress.set(job.id, listed);
+        // Nothing left, or only requests already answered here: refresh the card now.
+        if (!core.openWaiting(listed, store.get().approvals, job.agentId)!.waiting) kickStatus(job.id);
       }
       const created: string[] = [];
       let fallback = false;

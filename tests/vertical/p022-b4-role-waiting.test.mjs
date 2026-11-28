@@ -1,17 +1,33 @@
-// P022-B4 (role runtime): the finish status said "permission", but by the time the request list
-// was read it was already empty (answered elsewhere). The status card must not stay on "waiting".
+// P022-B4 (role runtime): after the finish status says "permission", the request list read right
+// after decides the waiting view. Unreadable pending entries count as still waiting; requests the
+// plugin already recorded as answered do not. Uses the real createAgentPort over a stub daemon API.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { createAgentPort } from "../../server/paseo/agents.ts";
 import { createRoleRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { en } from "../../shared/i18n/en.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 
-async function scenario(t, permissionsList) {
+const readable = id => ({ id, kind: "tool", name: "Bash", title: "echo P022", description: "echo P022" });
+const unreadable = () => ({ kind: "tool", name: "Bash" });
+
+function answered(requestId, boundAt) {
+  return {
+    id: "ap_seed_" + requestId.padStart(18, "0"), jobId: "seed", chatId: "private", agentId: "agent", requestId,
+    kind: "tool", title: "echo P022", body: "echo P022",
+    choices: [{ id: "allow", label: "Allow", reply: { behavior: "allow" } }],
+    nonce: "0".repeat(31) + "1", state: "answered", chosen: "allow", note: null,
+    messageId: "om_seed", attempts: 0, nextAt: boundAt, createdAt: boundAt,
+  };
+}
+
+// listDelayMs holds the request-list read so the card has already turned "waiting" when it returns.
+async function scenario(t, { pending, seed = [], listDelayMs = 0 }) {
   const root = await mkdtemp(join(tmpdir(), "p022-b4-role-"));
   const appId = "cli_0000000000000777";
   const ownerOpenId = "owner";
@@ -19,7 +35,13 @@ async function scenario(t, permissionsList) {
   const storage = assembleStorage(root, appId);
   const lark = new FakeLark();
   let finals = 0;
-  let permissionReads = 0;
+  let refreshes = 0;
+  const port = createAgentPort({
+    api: { agents: { ref: () => ({
+      refresh: async () => { refreshes++; if (listDelayMs) await delay(listDelayMs); return { agent: { archivedAt: null, status: "running", pendingPermissions: pending } }; },
+    }) } },
+    receiptsSupported: () => true,
+  }, {});
   const runtime = createRoleRuntime({
     appId, name: "fixture", description: "", origin: "import", enabled: true,
     managedBy: { appId, openId: ownerOpenId },
@@ -40,7 +62,8 @@ async function scenario(t, permissionsList) {
           finals++;
           return finals === 1 ? { kind: "attention", reason: "permission" } : { kind: "pending" };
         },
-        permissions: async () => { permissionReads++; return permissionsList(); },
+        permissions: port.permissions,
+        ...(port.permissionsRead ? { permissionsRead: port.permissionsRead } : {}),
       },
     }),
   });
@@ -49,6 +72,7 @@ async function scenario(t, permissionsList) {
   await storage.state.update(state => {
     state.f6AppId = appId;
     state.verifiedFeishuIdentity = { appId, openId: ownerOpenId, verifiedAt: boundAt };
+    for (const id of seed) state.approvals.push(answered(id, boundAt));
   });
   await runtime.start();
   assert.deepEqual(await lark.emit(wireEvent({
@@ -56,14 +80,17 @@ async function scenario(t, permissionsList) {
     message: { message_id: "m1", chat_id: "private", chat_type: "p2p", create_time: "1767225600000",
       message_type: "text", content: '{"text":"echo P022"}' },
   })), { acked: true });
-  const statusMessage = () => lark.sent.find(card => card.uuid === "st:m1");
-  const shown = () => {
-    const created = statusMessage();
-    if (!created) return null;
-    const last = [...lark.patched].reverse().find(p => p.messageId === `out-${lark.sent.indexOf(created) + 1}`);
-    return JSON.stringify((last ?? created).card);
+  const statusIndex = () => lark.sent.findIndex(card => card.uuid === "st:m1");
+  const writes = () => {
+    const i = statusIndex();
+    if (i < 0) return [];
+    const id = `out-${i + 1}`;
+    return [lark.sent[i].card, ...lark.patched.filter(p => p.messageId === id).map(p => p.card)]
+      .map(card => JSON.stringify(card).includes(en.cardWaiting) ? "waiting" : "other");
   };
-  return { shown, finals: () => finals, permissionReads: () => permissionReads, storage };
+  await waitFor(() => refreshes >= 1 && finals >= 2, 8000, "attention handled");
+  await delay(4500);
+  return { writes };
 }
 
 async function waitFor(cond, ms, label) {
@@ -73,17 +100,28 @@ async function waitFor(cond, ms, label) {
 }
 
 test("P022-B4-R1 role: permission already gone when the list is read does not leave the card waiting", { timeout: 20000 }, async t => {
-  const f = await scenario(t, () => []);
-  await waitFor(() => f.permissionReads() >= 1 && f.finals() >= 2, 8000, "attention handled");
-  await delay(4500);
-  assert.ok(f.shown(), "status card created");
-  assert.ok(!f.shown().includes(en.cardWaiting), "card still waiting: " + f.shown());
+  const f = await scenario(t, { pending: [], listDelayMs: 3000 });
+  assert.ok(f.writes().length >= 1, "status card created");
+  assert.equal(f.writes().at(-1), "other", "card still waiting: " + f.writes().join(" > "));
 });
 
-test("P022-B4-R2 role reverse: a still-listed request keeps the card waiting", { timeout: 20000 }, async t => {
-  const f = await scenario(t, () => [{ requestId: "r1", kind: "tool", title: "echo P022", description: "echo P022",
-    actions: [], questions: [], options: [] }]);
-  await waitFor(() => f.permissionReads() >= 1 && f.finals() >= 2, 8000, "attention handled");
-  await delay(4500);
-  assert.ok(f.shown()?.includes(en.cardWaiting), "card not waiting: " + f.shown());
+test("P022-B4-R2 role reverse: a still-listed readable request keeps the card waiting", { timeout: 20000 }, async t => {
+  const f = await scenario(t, { pending: [readable("r1")] });
+  assert.equal(f.writes().at(-1), "waiting", "card not waiting: " + f.writes().join(" > "));
+});
+
+test("P022-B4-R3 role: a pending entry without a readable id still counts as waiting", { timeout: 20000 }, async t => {
+  const f = await scenario(t, { pending: [unreadable()] });
+  assert.equal(f.writes().at(-1), "waiting", "card lost waiting: " + f.writes().join(" > "));
+});
+
+test("P022-B4-R4 role: an answered request next to an unreadable one still shows waiting", { timeout: 20000 }, async t => {
+  const f = await scenario(t, { pending: [readable("r1"), unreadable()], seed: ["r1"] });
+  assert.equal(f.writes().at(-1), "waiting", "card lost waiting: " + f.writes().join(" > "));
+});
+
+test("P022-B4-R5 role: every listed request already answered here refreshes the card off waiting", { timeout: 20000 }, async t => {
+  const f = await scenario(t, { pending: [readable("r1")], seed: ["r1"], listDelayMs: 3000 });
+  assert.ok(f.writes().includes("waiting"), "the card showed waiting before the list came back: " + f.writes().join(" > "));
+  assert.equal(f.writes().at(-1), "other", "card still waiting: " + f.writes().join(" > "));
 });
