@@ -17,6 +17,12 @@ export function isUsableBotName(value: unknown): value is string {
     !UNSAFE_NAME_CHARACTER.test(value);
 }
 
+/** P024 补 1: why a typed name cannot be used, so the owner can be told what to fix (null when usable). */
+export function botNameProblem(value: unknown): "too_long" | "unusable" | null {
+  if (isUsableBotName(value)) return null;
+  return typeof value === "string" && !UNSAFE_NAME_CHARACTER.test(value) && value.trim().length > BOT_NAME_MAX ? "too_long" : "unusable";
+}
+
 // Leave room for a " 9999" duplicate suffix within BOT_NAME_MAX.
 const MAX_SUFFIX = 9999;
 const SUFFIX_ROOM = ` ${MAX_SUFFIX}`.length;

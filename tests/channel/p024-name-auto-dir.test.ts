@@ -164,3 +164,41 @@ test("P024-08 with no preset folders (the live setup) the wizard still works", a
   const { op } = await f.finish({ role: "研发助手", providerModel: pm });
   assert.match(op.cwd, /[\\/]研发助手-[^\\/]+$/);
 });
+
+// ---- P024 补 1：名字填了但不可用时，提示重填，不再悄悄换成默认名 ----
+test("P024-09 an unusable typed name gets an error toast and the same form stays open", async t => {
+  const f = await fixture(t);
+  await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const cases: [string, string][] = [["   ", zhCN.m3NameUnusable], ["两行\n名字", zhCN.m3NameUnusable], ["Bot\u0007", zhCN.m3NameUnusable],
+    ["a".repeat(201), zhCN.m3NameTooLongToast]];
+  for (const [role, message] of cases) {
+    const response = await f.act(0, { role, providerModel: pm });
+    assert.deepEqual(response.toast, { type: "error", content: message }, JSON.stringify(role));
+    assert.equal(response.card, undefined, "the card is left as it is, so the model the owner picked stays");
+    const form = f.store.get().wizardForms!.id;
+    assert.equal(form.step, 1);
+    assert.equal(form.revision, 0, "the same card can be submitted again");
+    assert.equal(form.draft.role, undefined);
+  }
+  assert.equal(Object.keys(f.store.get().operations).length, 0);
+  const fixed = await f.act(0, { role: "研发助手", providerModel: pm });
+  assert.equal(fixed.card?.type, "raw", "a corrected name on the same card goes on");
+  assert.equal(f.store.get().wizardForms!.id.draft.role, "研发助手");
+});
+
+test("P024-10 the name input limits the length on the client", () => {
+  for (const locale of ["zh-CN", "en"] as const) {
+    const snapshot = createWizardSnapshot(catalog, { version: 1, directories: [], autoCreateRoot: "/r" });
+    const input = nodes(setupWizardCard({ locale, formId: "f", revision: 0, step: 1, snapshot, draft: {} })).find(n => n.tag === "input");
+    assert.equal(input.max_length, 200, locale);
+  }
+});
+
+test("P024-11 the toast wording follows the word list (no full stop, both languages)", () => {
+  for (const m of [zhCN, en]) for (const text of [m.m3NameUnusable, m.m3NameTooLongToast]) {
+    assert.equal(typeof text, "string");
+    assert.doesNotMatch(text, /[。.]$/);
+  }
+  assert.match(zhCN.m3NameTooLongToast, /200/);
+  assert.match(en.m3NameTooLongToast, /200/);
+});

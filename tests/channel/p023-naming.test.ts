@@ -117,7 +117,7 @@ async function wizardFixture(t: { after(fn: () => Promise<void>): void }, opts: 
     assert.equal(started, 1);
     return { step2: two.card.data, submitted: done.card?.data, op: store.get().operations.id };
   }
-  return { root, store, sent, finish };
+  return { root, store, sent, finish, act };
 }
 
 // P024: a submit without a name only comes from a P023 card. The folder it chose is ignored (auto
@@ -154,10 +154,14 @@ test("P023-07 an old card that still sends a valid role keeps that name", async 
   assert.equal(op.name, "Legacy Bot");
 });
 
-test("P023-08 an old card with an unusable role falls back to the default name instead of failing", async t => {
+// P024 补 1: a name that was typed but cannot be used is no longer replaced by the default name;
+// the owner gets an error toast and fills it in again (see P024-09). Only a card without a name field
+// (P023) still falls back to the default name (P023-05).
+test("P023-08 a typed but unusable name asks the owner to fill it in again", async t => {
   const f = await wizardFixture(t);
-  const { op } = await f.finish({ role: "bad\u0007", directoryKey: "w", providerModel: pm });
-  assert.equal(op.name, "AI Assistant");
+  const response = await f.act(0, { role: "bad", directoryKey: "w", providerModel: pm });
+  assert.deepEqual(response.toast, { type: "error", content: en.m3NameUnusable });
+  assert.equal(Object.keys(f.store.get().operations).length, 0);
 });
 
 test("P023-09 the confirmation card shows the default name and says it can change there", () => {

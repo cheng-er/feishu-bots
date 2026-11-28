@@ -9,6 +9,7 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   m3Title: "新建机器人", m3Step1Title: "第 1/2 步 · 名字和模型", m3Step2Title: "第 2/2 步 · 工作方式",
   // P024：第 1 步填名字、选模型；不选目录，统一建在自动新建目录下
   m3Role: "机器人名字", m3RoleDesc: "在飞书里显示的名字", m3RolePlaceholder: "例如：研发助手",
+  m3NameUnusable: "名字不能只有空格或特殊字符，请重新填写", m3NameTooLongToast: "名字最多 200 个字，请改短后再提交",
   // P023：名字是飞书确认页上的预填值，那里还能改
   m3NameEditable: "{{name}}（可在飞书页面里修改）",
   m3ConfirmNameHint: "名字和头像可以在那个页面上改。",

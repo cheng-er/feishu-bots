@@ -14,7 +14,7 @@ import { messages } from "../i18n.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operations.ts";
 import { acceptProvision, discardUnstartedProvision, prepareWizardProvision } from "./provision.ts";
-import { defaultBotName, isUsableBotName } from "./default-name.ts";
+import { botNameProblem, defaultBotName, isUsableBotName } from "./default-name.ts";
 import {
   setupClosedCard,
   setupConfirmationCard,
@@ -717,6 +717,10 @@ export function createManagerMenu(ports: Ports) {
     if(direction!=="next"||form.step===4) return denied();
     const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
     if(form.step===1) {
+      // P024 补 1: a name that was typed but cannot be used is sent back with the reason. Only a toast:
+      // the card stays as it is (the chosen model too) and can be submitted again at the same revision.
+      const nameProblem=raw.role===undefined?null:botNameProblem(raw.role);
+      if(nameProblem) return {toast:{type:"error",content:nameProblem==="too_long"?texts.m3NameTooLongToast:texts.m3NameUnusable}};
       const pm=decodeProviderModel(raw.providerModel);
       if(!pm) return fail();
       // P024: no folder choice. An old card may still send directoryKey; it is ignored and the bot gets its own auto folder.
@@ -726,8 +730,8 @@ export function createManagerMenu(ports: Ports) {
       const shownModel=shown.providers.find(p=>p.id===pm.provider)?.models.some(m=>m.id===pm.model);
       if(!directory||!provider||!model||!shownModel) return fail();
       const samePm=form.draft.provider===pm.provider&&form.draft.model===pm.model;
-      // P024: the name comes from the input on step 1. A P023 card has no name field: it, and a name that
-      // cannot be used, get the P023 default name; the owner can still change it on the Feishu page.
+      // P024: the name comes from the input on step 1. A P023 card has no name field and gets the P023
+      // default name; the owner can still change it on the Feishu page.
       const role=isUsableBotName(raw.role)?raw.role.trim():await defaultName(form.owner);
       form.draft={
         role,

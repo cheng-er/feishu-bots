@@ -9,6 +9,7 @@ import {
 import type { Locale } from "../../shared/settings.ts";
 import { buttonRow, callbackButton, card, field, fillTemplate, header, hr, markdown, note, plain, text } from "../../shared/card-kit.ts";
 import { messages } from "../i18n.ts";
+import { BOT_NAME_MAX } from "./default-name.ts";
 
 const option = (name: string, value: string) => ({ text: plain(name), value });
 function id(value: string): string {
@@ -193,6 +194,7 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
         name: "role",
         required: true,
         width: "fill",
+        max_length: BOT_NAME_MAX,
         placeholder: plain(m.m3RolePlaceholder),
         ...(draft.role ? { default_value: draft.role } : {}),
       },

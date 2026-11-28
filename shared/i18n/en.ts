@@ -7,6 +7,7 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   m3Title: "Create a bot", m3Step1Title: "Step 1 of 2 · Name and model", m3Step2Title: "Step 2 of 2 · How it works",
   // P024: step 1 asks for the name and the model; no folder choice, every bot gets its own folder under the auto-create root
   m3Role: "Bot name", m3RoleDesc: "Display name shown in Feishu", m3RolePlaceholder: "e.g. Dev Assistant",
+  m3NameUnusable: "The name can't be only spaces or special characters. Please fill it in again", m3NameTooLongToast: "Names can be up to 200 characters. Please shorten it",
   // P023: the name is the prefill on the Feishu confirmation page and can still change there
   m3NameEditable: "{{name}} (can be changed on the Feishu page)",
   m3ConfirmNameHint: " You can change the name and avatar on that page.",
