@@ -26,6 +26,9 @@ export const BotSetupOperationSchema = z.object({
   confirmationNextAt: z.number().nonnegative().optional(), welcomeFailureReported: z.boolean().optional(),
   confirmationWithdrawn: z.object({ messageId: id, reason: z.enum(["cancelled", "expired"]) }).strict().optional(),
   errorCode: z.string().min(1).max(128).optional(),
+  // P023: name prefilled on the Feishu page, kept once the real name replaces `name`;
+  // the auto-created folder was named after it. nameCheckedAt marks a successful read-back.
+  presetName: z.string().min(1).max(200).optional(), nameCheckedAt: time.optional(),
 }).strict();
 export const BotOperationsSchema = z.object({
   version: z.literal(1), operations: z.record(id, BotSetupOperationSchema),

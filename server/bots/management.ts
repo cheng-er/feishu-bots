@@ -292,6 +292,12 @@ export class ManagementService {
     if (!context.privateChat || !await this.options.runtime.authorize(context)) throw new Error("Unauthorized management request");
     this.assertActive();
   }
+  /** P023: display names of the bots this owner manages or owns, for picking a free default name. */
+  ownedNames(ownerOpenId: string): string[] {
+    return Object.values(this.options.catalog.get().apps)
+      .filter(role => role.managedBy.openId === ownerOpenId || role.target?.ownerOpenId === ownerOpenId)
+      .map(role => role.name);
+  }
   async listLocal() {
     this.assertActive();
     let catalog = this.options.catalog.get();

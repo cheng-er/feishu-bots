@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ROLE_TENANT_SCOPES } from "../../shared/role-scopes.ts";
 import {
+  AUTO_DIRECTORY_KEY,
   createWizardSnapshot,
   decodeProviderModel,
   validateWizardSelection,
@@ -13,6 +14,7 @@ import { messages } from "../i18n.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operations.ts";
 import { acceptProvision, discardUnstartedProvision, prepareWizardProvision } from "./provision.ts";
+import { defaultBotName, isUsableBotName } from "./default-name.ts";
 import {
   setupClosedCard,
   setupConfirmationCard,
@@ -48,6 +50,8 @@ type Ports = {
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
   abandon?(input: { operationId: string; managerAppId: string; ownerOpenId: string }): Promise<unknown>;
   confirmationUrl?(operationId: string): string | undefined;
+  // P023: names of this owner's existing bots, so a default name can avoid them.
+  existingNames?(owner: string): Promise<string[]> | string[];
   onRegistrationSettled?: (operationId: string) => void;
   randomId?: () => string;
   now?: () => number;
@@ -135,6 +139,16 @@ export function createManagerMenu(ports: Ports) {
   }
   const readCatalog = singleFlight(catalog), readConfig = singleFlight(() => ports.config());
   const snapshot = async () => { const [options, config] = await within(Promise.all([readCatalog(),readConfig()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
+  async function defaultName(owner: string, directoryKey: string, shown: WizardSnapshot): Promise<string> {
+    const taken: string[] = [];
+    try { taken.push(...(await ports.existingNames?.(owner) ?? [])); }
+    catch { logDiagnostic("INTERNAL", { operation: "bot.defaultName" }); }
+    for (const op of Object.values(ports.store.get().operations)) {
+      if (op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && !isTerminalOp(op)) taken.push(op.name);
+    }
+    const preset = directoryKey === AUTO_DIRECTORY_KEY ? undefined : shown.directories.directories.find(d => d.key === directoryKey);
+    return defaultBotName({ locale: ports.locale, directoryName: preset?.name ?? null, taken });
+  }
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3ActionFailed}});
   const staleCard = (withdraw = false): CardActionResponse => ({
     toast: { type: "error", content: texts.m3FormInvalid },
@@ -704,15 +718,18 @@ export function createManagerMenu(ports: Ports) {
     const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
     if(form.step===1) {
       const pm=decodeProviderModel(raw.providerModel);
-      if(typeof raw.role!=="string"||!raw.role.trim()||raw.role.trim().length>200||/[\u0000-\u001f\u007f]/.test(raw.role)||typeof raw.directoryKey!=="string"||!pm) return fail();
+      if(typeof raw.directoryKey!=="string"||!pm) return fail();
       const directory=form.snapshot.directories.directories.some(d=>d.key===raw.directoryKey)||(raw.directoryKey==="__auto__"&&!!form.snapshot.directories.autoCreateRoot);
       const provider=form.snapshot.providers.find(p=>p.id===pm.provider);
       const model=provider?.models.find(m=>m.id===pm.model);
       const shownModel=shown.providers.find(p=>p.id===pm.provider)?.models.some(m=>m.id===pm.model);
       if(!directory||!provider||!model||!shownModel) return fail();
       const samePm=form.draft.provider===pm.provider&&form.draft.model===pm.model;
+      // P023: the form has no name field any more. An old card may still send role: a usable one is kept,
+      // anything else gets the default name. The owner can change it on the Feishu page.
+      const role=isUsableBotName(raw.role)?raw.role.trim():await defaultName(form.owner,raw.directoryKey,form.snapshot);
       form.draft={
-        role:raw.role.trim(),
+        role,
         directoryKey:raw.directoryKey,
         provider:pm.provider,
         model:pm.model,
@@ -866,6 +883,7 @@ export async function createSetupService(ports: SetupServicePorts) {
       return result.messageId;
     }, update: (messageId, card) => ports.update(messageId, card) } });
   const manager = createManagerMenu({ ...ports,
+    existingNames: ports.existingNames ?? (owner => ports.management?.ownedNames(owner) ?? []),
     start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent()).finally(() => {
       if (!stopped) ports.onRegistrationSettled?.(id);
     })),

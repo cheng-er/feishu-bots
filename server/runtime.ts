@@ -3943,6 +3943,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     setWelcomeHold(held: boolean) {
       applyWelcomeHold(held);
     },
+    /** P023: the bot name Feishu reports for this app, read with its own credentials (null when unknown). */
+    async readBotName(signal: AbortSignal): Promise<string | null> {
+      const credentials = await storage.secrets.read();
+      if (!credentials || credentials.appId !== appId) return null;
+      const adapter = await (deps.feishuForApp?.(appId) ?? loadLark().then(lark => createFeishuDeps(lark)));
+      return probe(credentials, adapter, systemClock, signal);
+    },
+    /** P023: the name the running connection read from Feishu when it started. */
+    botName: () => channel?.botName() ?? null,
     sendProvisionWelcome(ownerOpenId: string, card: object, uuid: string, current: () => boolean, onChatId?: (chatId: string) => void) {
       const source = channel;
       const token = generation;

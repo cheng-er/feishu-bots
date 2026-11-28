@@ -4,8 +4,10 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   b6Provider: "Provider", b6Model: "Model", b6Thinking: "Thinking effort", b6Mode: "Permissions", b6Next: "Next", b6Back: "Back", b6Create: "Create bot",
   b6Checking: "Checking your choices", b6Invalid: "Your directory or model options just changed. Please choose again.", b6Restart: "Choose again",
   // M3 新建机器人
-  m3Title: "Create a bot", m3Step1Title: "Step 1 of 2 · Name, folder and model", m3Step2Title: "Step 2 of 2 · How it works",
-  m3Role: "Bot name", m3RoleDesc: "Display name shown in Feishu", m3RolePlaceholder: "e.g. Dev Assistant",
+  m3Title: "Create a bot", m3Step1Title: "Step 1 of 2 · Folder and model", m3Step2Title: "Step 2 of 2 · How it works",
+  // P023: the form no longer asks for a name; name and avatar are set on the Feishu confirmation page
+  m3NameLater: "You set the name and avatar on the Feishu page that opens later", m3NameEditable: "{{name}} (can be changed on the Feishu page)",
+  m3ConfirmNameHint: " You can change the name and avatar on that page.",
   m3Directory: "Working directory", m3DirectoryDesc: "Where the bot reads and writes files. “Create automatically” makes a new one just for it", m3DirectoryPlaceholder: "Select a working directory",
   b6ProviderModel: "Model", b6ProviderModelDesc: "Decides what the bot can do and how fast it replies", b6ProviderModelPlaceholder: "Select a model",
   b6ThinkingDesc: "Higher effort thinks more carefully but takes slightly longer", b6ThinkingPlaceholder: "Select thinking effort",

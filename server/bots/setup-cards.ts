@@ -77,6 +77,12 @@ function directoryLabel(snapshot: WizardSnapshot, key: string | undefined, m: Me
   return snapshot.directories.directories.find(d => d.key === key)?.name ?? key ?? m.m3Unnamed;
 }
 
+/** P023: before the bot exists its name is a prefill the owner can still change on the Feishu page. */
+function editableName(name: string | undefined, m: Messages): string {
+  const who = named(name);
+  return who ? fillTemplate(m.m3NameEditable, { name: who }) : m.m3Unnamed;
+}
+
 export function setupConfirmationCard({ locale, operationId, url, expiresInSeconds, name }: {
   locale: Locale; operationId: string; url: string; expiresInSeconds: number; name?: string;
 }) {
@@ -86,7 +92,8 @@ export function setupConfirmationCard({ locale, operationId, url, expiresInSecon
   }
   const m = messages(locale);
   return card(header("warn", m.m3ConfirmTitle, { subtitle: named(name), icon: "robot-add_outlined" }), [
-    text(m.m3ConfirmBody),
+    // P023: the name shown above is only prefilled; the owner can change it on the Feishu page.
+    text(m.m3ConfirmBody + m.m3ConfirmNameHint),
     note(fillTemplate(m.m3Expires, { minutes: minutes(expiresInSeconds) })),
     buttonRow(
       { tag: "button", type: "primary_filled", text: plain(m.m3Confirm), behaviors: [{ type: "open_url",
@@ -187,20 +194,14 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
     const draftPm = draft.provider && draft.model ? encodeProviderModel(draft.provider, draft.model) : undefined;
     const initialPm = draftPm && providerModels.some(item => item.id === draftPm) ? draftPm : recValue;
 
+    // P023: no text input here. On phones a card input opens a separate editing window, so the name
+    // and avatar are set on the Feishu confirmation page instead; the form only picks folder and model.
     elements = [
-      fieldHeader(m.m3Role, m.m3RoleDesc),
-      {
-        tag: "input",
-        name: "role",
-        required: true,
-        width: "fill",
-        placeholder: plain(m.m3RolePlaceholder),
-        ...(draft.role ? { default_value: draft.role } : {}),
-      },
       fieldHeader(m.m3Directory, m.m3DirectoryDesc),
       select("directoryKey", m.m3DirectoryPlaceholder, directories, draft.directoryKey),
       fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
       select("providerModel", m.b6ProviderModelPlaceholder, providerModels, initialPm),
+      note(m.m3NameLater),
       buttonRow(wizardButton(m.b6Next, "next", true)),
     ];
   } else {
@@ -211,7 +212,7 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
     // 第 1 步已填的内容放在最上面，两栏显示。
     elements = [
       markdown(`**${m.m3SummaryTitle}**`),
-      field(m.m3SummaryName, draft.role ?? m.m3Unnamed),
+      field(m.m3SummaryName, editableName(draft.role, m)),
       field(m.m3SummaryDir, directoryLabel(snapshot, draft.directoryKey, m)),
       field(m.m3SummaryModel, `${provider.label} · ${model.label}`),
       hr(),
@@ -264,7 +265,7 @@ export function setupSubmittedCard({ locale, snapshot, selection }: {
   const thinking = model?.thinkingOptions.find(t => t.id === selection.thinkingOptionId);
   const mode = provider?.modes.find(x => x.id === selection.modeId);
   const elements: object[] = [
-    field(m.m3SummaryName, name),
+    field(m.m3SummaryName, editableName(selection.role, m)),
     field(m.m3SummaryDir, directoryLabel(snapshot, selection.directoryKey, m)),
     field(m.m3SummaryModel, provider && model ? `${provider.label} · ${model.label}` : selection.model ?? m.m3Unnamed),
   ];

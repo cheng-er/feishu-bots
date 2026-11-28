@@ -73,7 +73,7 @@ async function provisionOnce(input: ProvisionAgentInput): Promise<ProvisionAgent
       const configured = await validatePresetDirectory(preset.path);
       const selected = await validatePresetDirectory(op.cwd);
       if (configured !== selected) throw new Error("Directory configuration changed");
-    } else if (directoryKey === AUTO_DIRECTORY_KEY && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.name, op.id) === op.cwd) {
+    } else if (directoryKey === AUTO_DIRECTORY_KEY && dirs.autoCreateRoot && await planAutoDirectory(dirs.autoCreateRoot, op.presetName ?? op.name, op.id) === op.cwd) {
       input.assertCurrent?.();
       await createAutoDirectory(dirs.autoCreateRoot, op.cwd, op.id, !!op.plannedAgentId);
     } else throw new Error("Directory configuration changed");

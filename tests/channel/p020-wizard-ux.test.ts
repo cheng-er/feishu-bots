@@ -205,14 +205,15 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   assert.match(step1.header.subtitle.content, /第\s*1\s*\/\s*2\s*步/);
   const step1Json = JSON.stringify(step1);
   assert.doesNotMatch(step1Json, /secret-path|secret-root/);
-  assert.match(step1Json, /在飞书里显示的名字/);
+  // P023：不再在卡片里起名，改为提示名字和头像在飞书页面里设置。
+  assert.match(step1Json, /名字和头像在后面打开的飞书页面里设置/);
   assert.match(step1Json, /工作目录/);
 
   const step1Nodes = collectNodes(step1);
   const roleInput = step1Nodes.find(n => n.tag === "input" && n.name === "role") as any;
   const dirSelect = step1Nodes.find(n => n.tag === "select_static" && n.name === "directoryKey") as any;
   const pmSelect = step1Nodes.find(n => n.tag === "select_static" && n.name === "providerModel") as any;
-  assert.ok(roleInput, "Step 1 must have role input");
+  assert.equal(roleInput, undefined, "P023: Step 1 has no role input");
   assert.ok(dirSelect, "Step 1 must have directoryKey select_static");
   assert.ok(pmSelect, "Step 1 must have merged providerModel select_static");
   assert.equal(step1Nodes.some(n => n.tag === "select_static" && n.name === "provider"), false);
@@ -271,7 +272,8 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   const formElements = (step2.body.elements[0] as any).elements as any[];
   const summaryRows = formElements.slice(0, formElements.findIndex(e => e.tag === "hr")).filter(e => e.tag === "column_set");
   const summary = summaryRows.map(row => row.columns.map((c: any) => c.elements[0].text.content));
-  assert.deepEqual(summary, [["名字", "测试小助"], ["目录", "项目目录"], ["模型", "Antigravity · Gemini 4 Hydrogen"]]);
+  // P023：创建前名字只是预填，注明可在飞书页面里修改。
+  assert.deepEqual(summary, [["名字", "测试小助（可在飞书页面里修改）"], ["目录", "项目目录"], ["模型", "Antigravity · Gemini 4 Hydrogen"]]);
   assert.doesNotMatch(JSON.stringify(summary), /思考强度|操作权限|推荐|可在上方/);
   assert.doesNotMatch(step2Json, /secret-path|secret-root/);
 
@@ -473,7 +475,9 @@ test("P020-03 Continue button resumes at original step with preserved draft acro
   });
   assert.match(JSON.stringify(resumedStep1.card?.data), /第\s*1\s*\/\s*2\s*步/);
   const nodes1 = collectNodes(resumedStep1.card?.data);
-  assert.equal((nodes1.find(n => n.tag === "input" && n.name === "role") as any).default_value, "研发小助");
+  // P023：第 1 步没有起名输入框；之前填过的名字仍留在草稿里。
+  assert.equal(nodes1.some(n => n.tag === "input"), false);
+  assert.equal(reopened.get().wizardForms?.[formId]?.draft.role, "研发小助");
   assert.equal((nodes1.find(n => n.tag === "select_static" && n.name === "directoryKey") as any).initial_option, "work");
   assert.equal(
     (nodes1.find(n => n.tag === "select_static" && n.name === "providerModel") as any).initial_option,
@@ -504,8 +508,11 @@ test("P020-04 Abandon and restart closes old wizard form or cancels awaiting ope
   });
   assert.equal(restarted.card?.type, "raw");
   assert.match(JSON.stringify(restarted.card?.data), /第\s*1\s*\/\s*2\s*步/);
-  const roleInput = collectNodes(restarted.card?.data).find(n => n.tag === "input" && n.name === "role") as any;
-  assert.equal(roleInput.default_value, undefined, "Fresh form must not carry abandoned draft");
+  // P023：第 1 步没有起名输入框；新表单的目录下拉不带旧草稿的选择。
+  const freshNodes = collectNodes(restarted.card?.data);
+  assert.equal(freshNodes.some(n => n.tag === "input"), false);
+  assert.equal((freshNodes.find(n => n.tag === "select_static" && n.name === "directoryKey") as any).initial_option, undefined,
+    "Fresh form must not carry abandoned draft");
   assert.equal(f.store.get().wizardForms?.[oldFormId]?.closed, true);
 
   // Clicking old abandoned form gives "这张表单已失效"

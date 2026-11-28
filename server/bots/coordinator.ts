@@ -29,6 +29,7 @@ import { connectLocalDaemon } from "../paseo/daemon.ts";
 import { createAgentPort } from "../paseo/agents.ts";
 import type { NormalizedMessage } from "../core/types.ts";
 import { remember, cardUuid } from "../core/index.ts";
+import { isUsableBotName } from "./default-name.ts";
 type Release = () => Promise<void>;
 type Storage = ReturnType<typeof assembleStorage>;
 type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication"> & {
@@ -559,6 +560,31 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       }, check);
       op = snapshot.operations[op.id];
     };
+    // P023: the owner may rename the bot on the Feishu confirmation page. Adopt the name Feishu
+    // reports everywhere it was recorded at creation (operation, bot directory, later the agent
+    // title, welcome and ready cards). An unreadable or unusable name keeps the prefill.
+    const adoptName = async (real: string | null) => {
+      if (!isUsableBotName(real)) return;
+      const name = real.trim(), previous = op.name;
+      if (name !== previous) {
+        await catalog.update(draft => {
+          assertCurrent();
+          const row = draft.apps[appId];
+          if (row?.origin === "register" && row.name === previous) row.name = name;
+        }, assertCurrent);
+      }
+      await change(row => {
+        if (row.name !== name) { row.presetName ??= row.name; row.name = name; }
+        row.nameCheckedAt = new Date(now()).toISOString();
+      });
+    };
+
+    if (!op.nameCheckedAt && (op.phase === "verifying_owner" || op.phase === "creating_agent")) {
+      let real: string | null = null;
+      try { real = await app.connection.readBotName(lifetime.signal); } catch { /* Keep the prefill; the connection retries below. */ }
+      assertCurrent();
+      await adoptName(real);
+    }
 
     if (op.phase === "verifying_owner" || op.phase === "creating_agent") {
       if (!roleNow()?.target) {
@@ -622,6 +648,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           return;
         }
         waitingForRoleReady.delete(appId);
+        if (!op.nameCheckedAt) await adoptName(app.connection.botName());
         if (op.welcomeMessageId) {
           await change(row => { row.phase = "updating_confirmation"; }, mayRun);
         } else {

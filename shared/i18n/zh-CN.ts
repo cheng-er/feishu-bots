@@ -6,8 +6,10 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   b6Provider: "厂商", b6Model: "模型", b6Thinking: "思考强度", b6Mode: "操作权限", b6Next: "下一步", b6Back: "上一步", b6Create: "创建机器人",
   b6Checking: "正在检查你的选择", b6Invalid: "你选的工作目录或模型刚刚有变化，请重新选择。", b6Restart: "重新选择",
   // M3 新建机器人
-  m3Title: "新建机器人", m3Step1Title: "第 1/2 步 · 名字、目录和模型", m3Step2Title: "第 2/2 步 · 工作方式",
-  m3Role: "机器人名字", m3RoleDesc: "在飞书里显示的名字", m3RolePlaceholder: "例如：研发助手",
+  m3Title: "新建机器人", m3Step1Title: "第 1/2 步 · 目录和模型", m3Step2Title: "第 2/2 步 · 工作方式",
+  // P023：表单不再起名，名字和头像在飞书确认页里设置
+  m3NameLater: "名字和头像在后面打开的飞书页面里设置", m3NameEditable: "{{name}}（可在飞书页面里修改）",
+  m3ConfirmNameHint: "名字和头像可以在那个页面上改。",
   m3Directory: "工作目录", m3DirectoryDesc: "机器人读写文件的地方；选「自动新建」会为它单独建一个", m3DirectoryPlaceholder: "请选择工作目录",
   b6ProviderModel: "模型", b6ProviderModelDesc: "决定机器人的能力和回复速度", b6ProviderModelPlaceholder: "请选择模型",
   b6ThinkingDesc: "思考越深越仔细，但回复会稍慢一些", b6ThinkingPlaceholder: "请选择思考强度",

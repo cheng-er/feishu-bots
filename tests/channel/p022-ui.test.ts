@@ -145,7 +145,8 @@ test("P022-B1 提交后表单原地换成「已提交」摘要卡，写明名字
   const card = res.card.data;
   assert.deepEqual(headerOf(card), { title: "已提交", subtitle: "新建机器人 · 测试bot", template: "green", icon: "succeed_filled" });
   const all = texts(card);
-  for (const v of ["测试bot", "自动新建", "Antigravity · Gemini 4 Hydrogen", "高", "直接执行 · 不用问我", "正在准备确认链接，马上发到下方。"]) assert.ok(all.includes(v), v);
+  // P023：创建前名字只是预填，摘要里注明可在飞书页面里修改。
+  for (const v of ["测试bot（可在飞书页面里修改）", "自动新建", "Antigravity · Gemini 4 Hydrogen", "高", "直接执行 · 不用问我", "正在准备确认链接，马上发到下方。"]) assert.ok(all.includes(v), v);
   assert.equal(JSON.stringify(card).includes("正在核对所选配置"), false);
   await waitUntil(() => Object.values(f.store.get().operations).length === 1, "operation accepted");
   assert.equal(Object.values(f.store.get().operations)[0].description, "由 Paseo 驱动的 AI 机器人");
