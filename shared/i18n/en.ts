@@ -8,6 +8,7 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   // P023: the form no longer asks for a name; name and avatar are set on the Feishu confirmation page
   m3NameLater: "You set the name and avatar on the Feishu page that opens later", m3NameEditable: "{{name}} (can be changed on the Feishu page)",
   m3ConfirmNameHint: " You can change the name and avatar on that page.",
+  m3DefaultName: "AI Assistant", m3FolderDefaultName: "{{folder}} Assistant",
   m3Directory: "Working directory", m3DirectoryDesc: "Where the bot reads and writes files. “Create automatically” makes a new one just for it", m3DirectoryPlaceholder: "Select a working directory",
   b6ProviderModel: "Model", b6ProviderModelDesc: "Decides what the bot can do and how fast it replies", b6ProviderModelPlaceholder: "Select a model",
   b6ThinkingDesc: "Higher effort thinks more carefully but takes slightly longer", b6ThinkingPlaceholder: "Select thinking effort",

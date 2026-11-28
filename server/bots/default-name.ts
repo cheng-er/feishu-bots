@@ -1,4 +1,6 @@
 import type { Locale } from "../../shared/settings.ts";
+import { fillTemplate } from "../../shared/card-kit.ts";
+import { messages } from "../i18n.ts";
 
 // P023: the create-bot form no longer asks for a name. The bot starts with a default name that
 // the owner can change on the Feishu confirmation page; the real name is read back afterwards.
@@ -10,10 +12,6 @@ export function isUsableBotName(value: unknown): value is string {
     !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-const DEFAULTS: Record<Locale, { generic: string; forFolder: (folder: string) => string }> = {
-  "zh-CN": { generic: "AI 助手", forFolder: folder => `${folder}助手` },
-  en: { generic: "AI Assistant", forFolder: folder => `${folder} Assistant` },
-};
 // Leave room for a " 99" duplicate suffix within BOT_NAME_MAX.
 const SUFFIX_ROOM = 4;
 
@@ -23,10 +21,10 @@ const SUFFIX_ROOM = 4;
  * used by this owner's bots gets " 2", " 3", ... (compared trimmed and case-insensitively).
  */
 export function defaultBotName(input: { locale: Locale; directoryName: string | null; taken: Iterable<string> }): string {
-  const words = DEFAULTS[input.locale] ?? DEFAULTS.en;
+  const m = messages(input.locale);
   const folder = input.directoryName?.trim() ?? "";
-  const candidate = folder ? words.forFolder(folder) : "";
-  const base = isUsableBotName(candidate) && candidate.length <= BOT_NAME_MAX - SUFFIX_ROOM ? candidate : words.generic;
+  const candidate = folder ? fillTemplate(m.m3FolderDefaultName, { folder }) : "";
+  const base = isUsableBotName(candidate) && candidate.length <= BOT_NAME_MAX - SUFFIX_ROOM ? candidate : m.m3DefaultName;
   const key = (name: string) => name.trim().toLocaleLowerCase();
   const taken = new Set([...input.taken].filter(name => typeof name === "string").map(key));
   if (!taken.has(key(base))) return base;
