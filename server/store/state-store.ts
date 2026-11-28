@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { emptyState, PluginStateSchema, type PluginState } from "../../shared/state.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 
 type StateMutation = (draft: PluginState) => void;
@@ -64,7 +64,7 @@ export class StateStore {
       }
       const next = PluginStateSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish, { renameDelays: STORE_RENAME_DELAYS });
       this.fence.assertOpen();
       this.state = next;
       return this.get();

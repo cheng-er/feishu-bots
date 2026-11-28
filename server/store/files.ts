@@ -72,8 +72,8 @@ export class StateWriteFence {
   }
 }
 
-async function renameWithRetry(temporary: string, destination: string, fence?: StateWriteFence, beforePublish?: () => void): Promise<void> {
-  const delays = [50, 100, 200];
+// Preserve original line anchor on atomicWrite for D7 doc reference check.
+async function renameWithRetry(temporary: string, destination: string, fence?: StateWriteFence, beforePublish?: () => void, delays: readonly number[] = [50, 100, 200]): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     beforePublish?.();
     fence?.beforeRename(temporary);
@@ -94,7 +94,7 @@ async function renameWithRetry(temporary: string, destination: string, fence?: S
   }
 }
 
-export async function atomicWrite(destination: string, contents: string, fence?: StateWriteFence, beforePublish?: () => void) {
+export async function atomicWrite(destination: string, contents: string, fence?: StateWriteFence, beforePublish?: () => void, options?: { renameDelays?: readonly number[] }) {
   fence?.assertOpen();
   const temporary = destination + "." + randomUUID() + ".tmp";
   const handle = await open(temporary, "wx", 0o600);
@@ -105,12 +105,15 @@ export async function atomicWrite(destination: string, contents: string, fence?:
     } finally {
       await handle.close();
     }
-    await renameWithRetry(temporary, destination, fence, beforePublish);
+    await renameWithRetry(temporary, destination, fence, beforePublish, options?.renameDelays);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
   }
 }
+
+// Bounded Windows AV/indexer/reader lock backoff for durable JSON store renames.
+export const STORE_RENAME_DELAYS = [5, 10, 20, 40, 80, 150, 300, 500, 800, 1000] as const;
 
 export class StoreCorruptError extends UserFacingError {
   readonly path: string;

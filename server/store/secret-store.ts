@@ -1,7 +1,7 @@
 import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import { WriteChain } from "./chain.ts";
 
@@ -60,7 +60,7 @@ export class SecretStore {
       const parsed = parseAppCredentials(value);
       const folder = join(this.root, "secrets");
       await ensureDir(folder);
-      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed), this.fence, beforePublish);
+      await atomicWrite(join(folder, "app.json"), JSON.stringify(parsed), this.fence, beforePublish, { renameDelays: STORE_RENAME_DELAYS });
       this.fence.assertOpen();
     });
   }

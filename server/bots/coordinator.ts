@@ -692,9 +692,37 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     }
   }
 
-  function triggerRefreshProvisioning() {
+  const REFRESH_RETRY_DELAYS = [100, 250, 500];
+  let refreshRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshRetryAttempt = 0;
+
+  function clearRefreshRetry() {
+    if (refreshRetryTimer !== undefined) {
+      clearTimeout(refreshRetryTimer);
+      refreshRetryTimer = undefined;
+    }
+  }
+
+  function triggerRefreshProvisioning(fromRetry = false) {
     if (disposed) return;
-    void refreshProvisioning().catch(() => logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" }));
+    if (!fromRetry) {
+      clearRefreshRetry();
+      refreshRetryAttempt = 0;
+    }
+    void refreshProvisioning().then(() => {
+      clearRefreshRetry();
+      refreshRetryAttempt = 0;
+    }, () => {
+      logDiagnostic("INTERNAL", { operation: "bot.verifyProvision" });
+      if (disposed || refreshRetryAttempt >= REFRESH_RETRY_DELAYS.length) return;
+      const waitMs = REFRESH_RETRY_DELAYS[refreshRetryAttempt++];
+      clearRefreshRetry();
+      refreshRetryTimer = setTimeout(() => {
+        refreshRetryTimer = undefined;
+        triggerRefreshProvisioning(true);
+      }, waitMs);
+      refreshRetryTimer.unref();
+    });
   }
 
   function refreshProvisioning() {
@@ -891,6 +919,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   function dispose() {
     disposed = true;
     lifetime.abort();
+    clearRefreshRetry();
     if (provisioningTimer) clearInterval(provisioningTimer);
     if (disposal) return disposal;
     const completing = retirement ??= (async () => {

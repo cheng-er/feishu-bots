@@ -4,7 +4,7 @@ import { z } from "zod";
 import { AppIdSchema, PluginStateSchema } from "../../shared/state.ts";
 import { BotCatalogSchema, RoleBotSchema, type BotCatalog } from "../../shared/bots.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence, StoreCorruptError } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS, StoreCorruptError } from "./files.ts";
 import { appDataRoot, assembleStorage, ensureDir } from "./paths.ts";
 import { readAppSecret } from "./secret-store.ts";
 import { StateStore } from "./state-store.ts";
@@ -152,7 +152,7 @@ export class BotCatalogStore {
     const next: BotCatalog = { version: 2, legacy: hasState || hasSecret ? { layout: "root" } : null, apps: {} };
     if (next.legacy) {
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => this.fence.assertOpen());
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, () => this.fence.assertOpen(), { renameDelays: STORE_RENAME_DELAYS });
     }
     this.fence.assertOpen();
     this.catalog = next;
@@ -178,7 +178,7 @@ export class BotCatalogStore {
       }
       const next = BotCatalogSchema.parse(draft);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish, { renameDelays: STORE_RENAME_DELAYS });
       this.fence.assertOpen();
       this.catalog = next;
       return this.get();

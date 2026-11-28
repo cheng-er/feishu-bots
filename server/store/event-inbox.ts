@@ -6,7 +6,7 @@ import { G_EVENT_BATCH, G_EVENT_CLAIM_NAME, G_EVENT_FILE_SUFFIX, G_EVENT_INBOX_D
   GNoticeDataSchema, emptyNoticeData, type GNoticeData } from "../../shared/g-events.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 
 const eventFileName = /^[A-Za-z0-9._-]{1,128}\.json$/;
@@ -453,7 +453,7 @@ export class NoticeStore {
       await atomicWrite(this.path, JSON.stringify(next), this.fence, this.fencePublication || beforePublish ? () => {
         this.fence.assertOpen();
         beforePublish?.();
-      } : undefined);
+      } : undefined, { renameDelays: STORE_RENAME_DELAYS });
       this.fence.assertOpen();
       this.data = next;
       return this.get();

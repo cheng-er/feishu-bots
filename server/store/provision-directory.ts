@@ -13,12 +13,18 @@ async function existingDirectory(path: string): Promise<string> {
   canonicalSyntax(path);
   const root = parse(path).root;
   let current = root;
+  const prefixes: string[] = [];
   for (const segment of path.slice(root.length).split(/[\\/]/).filter(Boolean)) {
     current = join(current, segment);
-    if ((await lstat(current)).isSymbolicLink()) throw new Error("Directory alias is not allowed");
+    prefixes.push(current);
   }
-  if (!(await stat(path)).isDirectory()) throw new Error("Path is not a directory");
-  const actual = await realpath(path);
+  const [prefixStats, targetStat, actual] = await Promise.all([
+    Promise.all(prefixes.map(prefix => lstat(prefix))),
+    stat(path),
+    realpath(path),
+  ]);
+  if (prefixStats.some(info => info.isSymbolicLink())) throw new Error("Directory alias is not allowed");
+  if (!targetStat.isDirectory()) throw new Error("Path is not a directory");
   if (!same(actual, path)) throw new Error("Directory alias is not allowed");
   return actual;
 }

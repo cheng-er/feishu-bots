@@ -337,3 +337,33 @@ test("A4-N1-close-during-fsync-discards-temp-and-queued-updates", {timeout:5000}
   assert.deepEqual(JSON.parse(await readFile(join(root,"state.json"),"utf8")).seen,["base"]);
   assert.deepEqual(store.get().seen,["base"]);
 });
+
+test("STORE_RENAME_DELAYS absorbs burst of 6 EPERM renames on BotOperationsStore", async t => {
+  const { BotOperationsStore } = await import("../../server/store/bot-operations.ts");
+  const root = await scratch(t);
+  const ops = new BotOperationsStore({ root });
+  await ops.load();
+  const rename = fs.rename.bind(fs);
+  let eperms = 6;
+  const delays: number[] = [];
+  t.mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+    if (eperms > 0) {
+      eperms--;
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    }
+    await rename(...args);
+  });
+  t.mock.method(timers, "setTimeout", async (ms: number) => { delays.push(ms); });
+  activateFsMocks(t);
+  await ops.update(draft => {
+    draft.operations.op1 = {
+      id: "op1", managerAppId: "cli_0000000000000001", managerOwnerOpenId: "owner",
+      formMessageId: "m1", phase: "starting", name: "Bot", description: "",
+      provider: "codex", model: "m", cwd: root,
+    };
+  });
+  assert.equal(eperms, 0);
+  assert.deepEqual(delays, [5, 10, 20, 40, 80, 150]);
+  assert.equal(ops.get().operations.op1?.phase, "starting");
+  await ops.close();
+});

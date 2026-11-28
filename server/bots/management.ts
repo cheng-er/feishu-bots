@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BotCatalog } from "../../shared/bots.ts";
 import { RoleTargetSchema } from "../../shared/bots.ts";
 import type { BotCatalogStore, AgentOwnership } from "../store/bot-catalog.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "../store/files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from "../store/files.ts";
 import { ensureDir } from "../store/paths.ts";
 import { appDataRoot } from "../store/paths.ts";
 import { deleteAppSecret } from "../store/secret-store.ts";
@@ -70,7 +70,7 @@ export class ManagementService {
     this.assertActive();
     const next = journalSchema.parse(journal);
     await ensureDir(this.options.root);
-    await atomicWrite(join(this.options.root, "management.v1.json"), JSON.stringify(next), this.fence);
+    await atomicWrite(join(this.options.root, "management.v1.json"), JSON.stringify(next), this.fence, undefined, { renameDelays: STORE_RENAME_DELAYS });
     this.assertActive();
     this.journal = next;
   }

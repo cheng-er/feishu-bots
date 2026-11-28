@@ -5,7 +5,7 @@ import { AppIdSchema } from '../../shared/state.ts';
 import { RoleBotSchema, RoleTargetSchema, type BotCatalog } from '../../shared/bots.ts';
 import type { BotCatalogStore } from '../store/bot-catalog.ts';
 import { parseAppCredentials, type Credentials, type SecretStore } from '../store/secret-store.ts';
-import { atomicWrite, readJsonStrict, StateWriteFence } from '../store/files.ts';
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from '../store/files.ts';
 import { ensureDir } from '../store/paths.ts';
 import { WriteChain } from '../store/chain.ts';
 
@@ -129,7 +129,7 @@ export class ImportAppService {
     await atomicWrite(this.path, JSON.stringify(next), this.fence, () => {
       this.options.assertCurrent?.();
       assertCurrent?.();
-    });
+    }, { renameDelays: STORE_RENAME_DELAYS });
     this.journal = next;
   }
   createDraft(input: ImportDraft): Promise<void> {

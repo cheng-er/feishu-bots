@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { AppIdSchema } from "../../shared/state.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import { join } from "node:path";
 import { locales } from "../../shared/settings.ts";
@@ -60,6 +60,7 @@ export class BotOperationsStore {
   private readonly chain = new WriteChain();
   private readonly fence: StateWriteFence;
   private state: BotOperations | null = null;
+  private rootEnsured = false;
   constructor({ root }: { root: string }) {
     this.root = root;
     this.path = join(root, "bot-operations.v1.json");
@@ -90,8 +91,16 @@ export class BotOperationsStore {
         throw new Error("Bot operation mutators must be synchronous");
       }
       const next = BotOperationsSchema.parse(draft);
-      await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
+      if (!this.rootEnsured) {
+        await ensureDir(this.root);
+        this.rootEnsured = true;
+      }
+      try {
+        await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish, { renameDelays: STORE_RENAME_DELAYS });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") this.rootEnsured = false;
+        throw error;
+      }
       this.fence.assertOpen();
       this.state = next;
       return this.get();

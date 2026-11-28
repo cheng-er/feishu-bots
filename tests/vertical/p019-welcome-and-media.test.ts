@@ -686,7 +686,8 @@ test("P020+P019 cross-check: abandon aborts pending confirmation without phantom
   await waitUntil(async () => {
     const ops = Object.values(await readOps());
     return ops.some(op => op.appId === roleAppId && op.phase === "connecting") &&
-      coordinator!.status(roleAppId)?.connection === "connecting";
+      coordinator!.status(roleAppId)?.connection === "connecting" &&
+      roleLark.sockets.length > 0;
   }, 4500, "op2 reaches connecting while role WS is held before onReady");
 
   // 4. Trigger new_bot -> prompt -> abandon while connecting / waiting for welcome:
@@ -723,4 +724,146 @@ test("P020+P019 cross-check: abandon aborts pending confirmation without phantom
   assert.deepEqual(order, ["welcome", "agent_send"]);
   assert.equal(roleOpenIdSent.length, 1);
   assert.equal(pollTicks(), 0);
+});
+
+test("P020+P019 regression: transient refreshProvisioning failure after registration settles retries immediately without 5s poll", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const root = await mkdtemp(join(tmpdir(), "p020-p019-retry-"));
+  const fakeCatalog = [{
+    provider: "antigravity", label: "Antigravity", enabled: true, status: "ready",
+    modes: [{ id: "full-access", label: "Full access" }],
+    models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", isDefault: true, thinkingOptions: [{ id: "high", label: "High" }], defaultThinkingOptionId: "high" }],
+  }];
+  Reflect.set(globalThis, Symbol.for("p019.catalog"), async () => fakeCatalog);
+  const loader = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier === "../paseo/daemon.ts" && context.parentURL?.includes("/server/bots/manager-menu.ts")) {
+        return {
+          url: "data:text/javascript,export const readWizardCatalog=(...args)=>globalThis[Symbol.for('p019.catalog')](...args)",
+          shortCircuit: true,
+        };
+      }
+      return next(specifier, context);
+    },
+  });
+  const { createBotCoordinator } = await import("../../server/bots/coordinator.ts");
+  const { createRuntime } = await import("../../server/runtime.ts");
+
+  const legacyStorage = assembleStorage(root);
+  await legacyStorage.secrets.write({ appId: managerAppId, appSecret: "manager-secret" });
+  await legacyStorage.state.update(draft => {
+    draft.f6AppId = managerAppId;
+    draft.verifiedFeishuIdentity = { appId: managerAppId, openId: "manager-owner", verifiedAt };
+  });
+  await legacyStorage.close();
+  await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({
+    version: 1,
+    directories: [{ key: "w", name: "Work", path: root }],
+  }));
+
+  const managerLark = new FakeLark();
+  const roleLark = new FakeLark();
+  const managerOpenIdSent: { messageId: string; receiveId: string; card: Record<string, unknown> }[] = [];
+  const roleOpenIdSent: { receiveId: string; card: Record<string, unknown>; uuid: string }[] = [];
+  const wrapOpenId = (
+    base: typeof managerLark.deps,
+    bucket: Array<{ receiveId: string; card: Record<string, unknown>; messageId?: string; uuid?: string }>,
+    tag: string,
+  ): typeof managerLark.deps => ({
+    ...base,
+    createClient(cred, signal, purpose) {
+      const client = base.createClient(cred, signal, purpose);
+      const create = client.im.v1.message.create;
+      client.im.v1.message.create = async req => {
+        if (req.params.receive_id_type !== "open_id") return create(req);
+        const messageId = `${tag}-${bucket.length + 1}`;
+        bucket.push({ messageId, receiveId: req.data.receive_id, card: JSON.parse(req.data.content), uuid: req.data.uuid });
+        return { code: 0, data: { message_id: messageId, chat_id: `${tag}-dm` } };
+      };
+      return client;
+    },
+  });
+
+  const agentCreated = new Map<string, Record<string, unknown>>();
+  let hostCalls = 0;
+  let coordinator: ReturnType<typeof createBotCoordinator> | undefined;
+  t.after(async () => {
+    await coordinator?.dispose();
+    loader.deregister();
+    Reflect.deleteProperty(globalThis, Symbol.for("p019.catalog"));
+    await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+
+  coordinator = createBotCoordinator({
+    root, home: root, clock: new FakeClock(), statusCards: false,
+    feishu: wrapOpenId(managerLark.deps, managerOpenIdSent, "mgr"),
+    feishuForApp: async appId => wrapOpenId((appId === roleAppId ? roleLark : managerLark).deps, roleOpenIdSent, "role"),
+    claimApplication: async () => async () => {},
+    connect: async () => new FakePaseo(new FakeClock()),
+    managementAvailable: () => coordinator!.managementAvailable(),
+    setupRegisterApp: async options => {
+      await options.onQRCodeReady({ url: "https://example.test/confirm-retry", expireIn: 120 });
+      return { client_id: roleAppId, client_secret: "role-secret", user_info: { open_id: "creator" } };
+    },
+    provisionAgentHost: async () => {
+      if (++hostCalls === 1) throw new Error("transient host glitch");
+      return {
+        close: async () => {},
+        host: {
+          read: async id => {
+            const found = agentCreated.get(id);
+            return found ? { kind: "found", agent: found as never } : { kind: "absent" };
+          },
+          create: async req => {
+            agentCreated.set(req.agentId, { ...req, id: req.agentId, archived: false });
+          },
+        },
+      };
+    },
+    connectRole: async () => ({
+      connected: () => true,
+      close: async () => {},
+      agent: {
+        receiptsSupported: async () => true,
+        snapshot: async () => ({ archived: false, busy: false }),
+        tail: async () => ({ epoch: "e", seq: 0 }),
+        send: async () => "accepted",
+        permissions: async () => [],
+        finalReply: async () => ({ kind: "reply", text: "ok" }),
+      },
+    }),
+  }, createRuntime);
+
+  const pollTicks = await startWithout5sPoll(coordinator);
+  const menu = wireEvent({ event_key: "new_bot", operator: { operator_id: { open_id: "manager-owner" } } }, "application.bot.menu_v6");
+  await managerLark.invoke({ ...menu, header: { ...menu.header, app_id: managerAppId } });
+  await waitUntil(() => managerOpenIdSent.length === 1, 1500, "wizard form sent");
+
+  const formCard = managerOpenIdSent[0].card as {
+    body: { elements: Array<{ elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }> }> }> };
+  };
+  const submitColumnSet = formCard.body.elements[0]?.elements?.find(el => el.tag === "column_set");
+  const formId = submitColumnSet?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value?.formId ?? "";
+  assert.ok(formId.length > 0);
+  const submit = async (revision: number, formValue: Record<string, string>) => {
+    const action = wireCardAction({ action: "new_bot_submit", formId, revision, direction: "next" }, {
+      openId: "manager-owner", chatId: "mgr-dm", messageId: managerOpenIdSent[0].messageId,
+    });
+    action.header.app_id = managerAppId;
+    action.event.action.form_value = formValue;
+    return managerLark.invoke(action);
+  };
+
+  await submit(0, { role: "RetryBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) });
+  await submit(1, { thinkingOptionId: "high", modeId: "full-access" });
+
+  await waitUntil(async () => {
+    const ops = JSON.parse(await readFile(join(root, "bot-operations.v1.json"), "utf8")).operations as Record<string, { phase: string }>;
+    return Object.values(ops)[0]?.phase === "complete" && roleOpenIdSent.length === 1 &&
+      managerLark.patched.some(p => JSON.stringify(p.card).includes("Created"));
+  }, 4500, "bounded refreshProvisioning retry must recover without 5s poll");
+
+  assert.equal(hostCalls, 2);
+  assert.equal(pollTicks(), 0);
+  assert.ok(warn.mock.calls.some(call => JSON.stringify(call.arguments).includes("bot.verifyProvision")));
 });

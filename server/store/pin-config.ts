@@ -5,7 +5,7 @@ import { AppIdSchema } from "../../shared/state.ts";
 import { UserFacingError } from "../core/errors.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { WriteChain } from "./chain.ts";
-import { atomicWrite, readJsonStrict, StateWriteFence } from "./files.ts";
+import { atomicWrite, readJsonStrict, StateWriteFence, STORE_RENAME_DELAYS } from "./files.ts";
 import { ensureDir } from "./paths.ts";
 import { CorruptSidecarTracker } from "./sidecar-backup.ts";
 import type { StateStore } from "./state-store.ts";
@@ -86,7 +86,7 @@ export class PinConfigStore {
       beforePublish?.();
       await this.corrupt.ensureBackedUpBeforeOverwrite(wasLoaded);
       await ensureDir(this.root);
-      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish);
+      await atomicWrite(this.path, JSON.stringify(next), this.fence, beforePublish, { renameDelays: STORE_RENAME_DELAYS });
       this.fence.assertOpen();
       this.state = next;
     });
