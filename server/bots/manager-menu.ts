@@ -135,16 +135,22 @@ export function createManagerMenu(ports: Ports) {
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
   const staleCard = (withdraw = false): CardActionResponse => ({
     toast: { type: "error", content: texts.m3FormInvalid },
-    ...(withdraw ? { card: { type: "raw" as const, data: closedCard() } } : {}),
+    ...(withdraw ? { card: { type: "raw" as const, data: closedCard("expired") } } : {}),
   });
   const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
-  const closedCard = () => ({schema:"2.0",body:{elements:[{tag:"markdown",content:texts.m3ConfirmationClosed}]}});
+  const closedCardTexts = {
+    moved: texts.m3FormMovedBelow,
+    abandoned: texts.m3FormAbandoned,
+    expired: texts.m3FormExpiredRestart,
+    reconcile: texts.m3ConfirmationClosed,
+  } as const;
+  const closedCard = (reason: keyof typeof closedCardTexts) => ({schema:"2.0",body:{elements:[{tag:"markdown",content:closedCardTexts[reason]}]}});
   const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
   const isCurrent = (form: Form) => !isStopped() && authorized(form.owner, form.verifiedAt) && now() < form.expiresAt;
   const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step === 3 ? 2 : form.step as 1|2,snapshot:form.snapshot,draft:form.draft});
   const closeForm = async (id:string, form:Form, toastInvalid = false):Promise<CardActionResponse> => {
     if(!form.closed){form.closed=true;form.pending=false;await save(id,form,true);}
-    return toastInvalid ? staleCard(true) : {card:{type:"raw",data:closedCard()}};
+    return toastInvalid ? staleCard(true) : {card:{type:"raw",data:closedCard("expired")}};
   };
 
   function findIncomplete(owner: string, excludeFormId?: string):
@@ -363,7 +369,7 @@ export function createManagerMenu(ports: Ports) {
     }
     prompts.set(nextPromptId, nextPrompt);
     if (oldForm?.messageId && oldForm.messageId !== input.messageId) {
-      void ports.update?.(oldForm.messageId, closedCard()).catch(() => {});
+      void ports.update?.(oldForm.messageId, closedCard("abandoned")).catch(() => {});
     }
     return {
       card: { type: "raw", data: setupIncompletePromptCard({ locale: ports.locale, promptId: nextPromptId, name: target.name }) },
@@ -448,7 +454,7 @@ export function createManagerMenu(ports: Ports) {
       if (pEntry.owner === prompt.owner && !pEntry.closed) pEntry.closed = true;
     }
     if (oldMessageId && oldMessageId !== input.messageId) {
-      void ports.update?.(oldMessageId, closedCard()).catch(() => {});
+      void ports.update?.(oldMessageId, closedCard("abandoned")).catch(() => {});
     }
     return { toast: { type: "info", content: texts.m3AbandonedRestarted }, card: { type: "raw", data: card(newFormId, newForm) } };
   }
@@ -484,7 +490,7 @@ export function createManagerMenu(ports: Ports) {
         const oldConfMsgId = op.confirmationMessageId;
         await closeOwnerPrompts(input.messageId);
         if (oldConfMsgId && oldConfMsgId !== input.messageId) {
-          void ports.update?.(oldConfMsgId, closedCard()).catch(() => {});
+          void ports.update?.(oldConfMsgId, closedCard("moved")).catch(() => {});
         }
         return {
           toast: { type: "info", content: texts.m3Resumed },
@@ -607,7 +613,7 @@ export function createManagerMenu(ports: Ports) {
         }
         prompt.closed = true;
         if (oldMessageId && oldMessageId !== input.messageId) {
-          void ports.update?.(oldMessageId, closedCard()).catch(() => {});
+          void ports.update?.(oldMessageId, closedCard("moved")).catch(() => {});
         }
         if (invalidAfterRefresh || form.step === 4) {
           return {
@@ -814,7 +820,7 @@ export function createManagerMenu(ports: Ports) {
             await save(id, form, true);
           }
           if (isStopped() || !ports.update) return;
-          await ports.update(form.messageId, closedCard());
+          await ports.update(form.messageId, closedCard("expired"));
           if (isStopped()) return;
           form.withdrawn = true;
           await save(id, form, true);
