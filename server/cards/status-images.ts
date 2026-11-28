@@ -2,13 +2,8 @@ import { statusAssets } from "../channel/feishu/status-assets.ts";
 
 export const IMAGE_COOLDOWN_MS = 3_600_000;
 
-type ImageSlot = "spinner" | "done" | "stopped" | "error";
-
-const BADGES: Record<"done" | "stopped" | "error", { name: string; base64: string }> = {
-  done: statusAssets.badgeDone,
-  stopped: statusAssets.badgeStopped,
-  error: statusAssets.badgeError,
-};
+// 只上传转圈图；终态卡改用飞书标准图标（P022），不再上传终态徽章图片。
+type ImageSlot = "spinner";
 
 export interface StatusImageDeps {
   upload(bytes: Uint8Array, name: string): Promise<string | null>;
@@ -69,9 +64,6 @@ export function createStatusImages(deps: StatusImageDeps) {
         if (webp || !deps.isActive()) return webp;
         return uploadAsset(statusAssets.spinnerGif);
       });
-    },
-    badge(kind: "done" | "stopped" | "error"): Promise<string | null> {
-      return resolve(kind, () => uploadAsset(BADGES[kind]));
     },
     clear() {
       cached.clear();

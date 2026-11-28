@@ -105,9 +105,8 @@ function activeLine(kind: CardView["kind"], texts: StatusCardTexts): string {
   return "<text_tag color='" + color + "'>" + label + "</text_tag>" + (detail ? " <font color='grey'>" + detail + "</font>" : "");
 }
 
-// badgeKey 只为保持 status-lane 的调用签名；终态改用标准图标后不再显示上传的终态图片。
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
-  spinnerKey?: string | null; badgeKey?: string | null; entity?: boolean; body?: string | null;
+  spinnerKey?: string | null; entity?: boolean; body?: string | null;
   keepBody?: boolean }): object {
   const config = { update_multi: true, width_mode: "compact" };
   const entity = opts.entity === true;

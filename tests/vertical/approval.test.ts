@@ -208,7 +208,7 @@ test("F5d2-02 sends approval card, submits allow response, updates card, and sen
     body: {
       elements: [
         { tag: "markdown", content: "**Run ls**" },
-        { tag: "markdown", content: "List files" },
+        { tag: "div", text: { tag: "plain_text", content: "List files" } },
         {
           tag: "column_set",
           flex_mode: "none",
@@ -320,7 +320,7 @@ test("F5d2-05 returns current settled card on repeat click without calling respo
         body: {
           elements: [
             { tag: "markdown", content: "**Run ls**" },
-            { tag: "markdown", content: "List files" },
+            { tag: "div", text: { tag: "plain_text", content: "List files" } },
           ],
         },
       },

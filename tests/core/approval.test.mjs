@@ -44,6 +44,8 @@ const head = (title, template, token, color) => ({ title: { tag: "plain_text", c
   icon: { tag: "standard_icon", token, color } });
 const headed = (h, elements) => ({ schema: "2.0", config: { update_multi: true, width_mode: "fill" }, header: h, body: { elements } });
 const bodyMd = content => ({ tag: "markdown", content });
+// P022 返工 1：agent 写的正文用 plain_text
+const bodyText = content => ({ tag: "div", text: { tag: "plain_text", content } });
 const greyNote = content => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } });
 const pairRow = (approval, specs, disabled = false) => ({ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px",
   columns: specs.map(([label, type, id]) => ({ tag: "column", width: "weighted", weight: 1,
@@ -163,13 +165,13 @@ test("F5a-08 open card renders title, body and buttons", () => {
   const approval = approvalOf({ title: "Approve this", body: "rm -rf tmp", choices: allowDeny() });
   assert.deepEqual(renderApprovalCard(approval, en), headed(OPEN_TOOL, [
     bodyMd("**Approve this**"),
-    bodyMd("rm -rf tmp"),
+    bodyText("rm -rf tmp"),
     pairRow(approval, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]]),
   ]));
   const retry = approvalOf({ title: "Approve this", body: "rm -rf tmp", choices: allowDeny(), note: "retry" });
   assert.deepEqual(renderApprovalCard(retry, en), headed(OPEN_TOOL, [
     bodyMd("**Approve this**"),
-    bodyMd("rm -rf tmp"),
+    bodyText("rm -rf tmp"),
     pairRow(retry, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]]),
     { tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
       content: "Didn’t go through. Tap again or handle it in Paseo" },

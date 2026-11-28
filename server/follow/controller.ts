@@ -1,4 +1,5 @@
 import type { ErrorCode } from "../../shared/errors.ts";
+import { escapeMarkdown } from "../../shared/card-kit.ts";
 import {
   G_FOLLOW_EVENT_TYPE,
   GRoleFollowPayloadSchema,
@@ -252,7 +253,8 @@ export function createFollowController(deps: FollowControllerDeps): FollowContro
   }
 
   async function deliver(record: RoleFollowSummary): Promise<SummaryDeliveryResult> {
-    const text = renderFollowText(deps.texts().bindingFollowed, record.displayName, record.count);
+    // 通知卡是 markdown：接手的机器人名字先转义。
+    const text = renderFollowText(deps.texts().bindingFollowed, escapeMarkdown(record.displayName), record.count);
     if (deps.deliver) return await deps.deliver(record, text);
     try {
       deps.notify(record.chatId, text, record.key);

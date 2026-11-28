@@ -1,7 +1,7 @@
 import type { Approval, ApprovalChoice, Job, PluginState } from "../../shared/state.ts";
 import type { CardAction, PermissionRequest, RespondResult, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
-import { buttonRow, header, note } from "../../shared/card-kit.ts";
+import { buttonRow, escapeMarkdown, header, note, text } from "../../shared/card-kit.ts";
 
 export const APPROVAL_MAX_FAILURES = 3;
 export const APPROVAL_RATE_LIMIT_MIN_MS = 5000;
@@ -174,9 +174,9 @@ function approvalHeader(approval: Approval, texts: ApprovalTexts): object {
 }
 
 export function renderApprovalCard(approval: Approval, texts: ApprovalTexts): object {
-  const elements: object[] = [{ tag: "markdown", content: "**" + approval.title + "**" }];
-  // 正文保留 markdown（计划、问题选项本来就是 markdown 列表）。
-  if (approval.body !== "") elements.push({ tag: "markdown", content: approval.body });
+  // 标题和正文都来自 agent：标题转义后加粗（空白时用类别标题），正文用 plain_text，不解析任何标记。
+  const elements: object[] = [{ tag: "markdown", content: "**" + escapeMarkdown(approval.title, kindTitle(approval, texts)) + "**" }];
+  if (approval.body !== "") elements.push(text(approval.body));
   if (approval.state === "sending" || approval.state === "open") {
     if (approval.choices.length === 0) {
       elements.push(note(texts.approvalAnswerInPaseo));

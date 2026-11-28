@@ -390,8 +390,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
       scheduleWait(jobId, card.nextAt, initial.now);
       return;
     }
-    const badgeKey = await images.badge("done");
-    if (!active()) return;
     await waitForSlot();
     if (!active()) return;
     let reserved = false;
@@ -429,7 +427,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!latest || latest.job.card?.cardId !== card.cardId || !core.shouldCollapsePreview(latest.job) ||
         latest.view.kind !== "done") return;
     const collapseView = { ...latest.view, endedAt: latest.job.previewCollapseAt ?? latest.view.endedAt };
-    const options = { texts: deps.texts(), timeZone: deps.timeZone, badgeKey };
+    const options = { texts: deps.texts(), timeZone: deps.timeZone };
     const mem = streamMemory(card.cardId);
     const op = core.statusOpFor(mem, latest.view, options.texts, false);
     if (op.kind === "none" || op.kind === "wait") return;
@@ -498,13 +496,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
   }
 
   async function runPatch(jobId: string, initialCtx: JobContext): Promise<void> {
+    // 终态卡用飞书标准图标，不上传图片；只有进行中（排队除外）才要转圈图。
+    const wantsSpinner = (ctx: JobContext) => core.badgeFor(ctx.view.kind) === null && ctx.view.kind !== "queued";
     let spinnerKey: string | null = null;
-    let badgeKey: string | null = null;
-    let badgeKind = core.badgeFor(initialCtx.view.kind);
     let fetchedSpinner = false;
-    if (badgeKind) {
-      badgeKey = await images.badge(badgeKind);
-    } else if (initialCtx.view.kind !== "queued") {
+    if (wantsSpinner(initialCtx)) {
       fetchedSpinner = true;
       spinnerKey = await images.spinner();
     }
@@ -518,17 +514,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (!check.ctx.job.card?.messageId) return;
 
-    const latestBadge = core.badgeFor(check.ctx.view.kind);
-    const needsBadge = latestBadge !== null && latestBadge !== badgeKind;
-    const needsSpinner = latestBadge === null && check.ctx.view.kind !== "queued" && !fetchedSpinner;
-    if (needsBadge || needsSpinner) {
-      if (latestBadge) {
-        badgeKind = latestBadge;
-        badgeKey = await images.badge(latestBadge);
-      } else {
-        fetchedSpinner = true;
-        spinnerKey = await images.spinner();
-      }
+    if (wantsSpinner(check.ctx) && !fetchedSpinner) {
+      fetchedSpinner = true;
+      spinnerKey = await images.spinner();
       if (!active()) return;
       await waitForSlot();
       check = recheckSync(jobId, "patch");
@@ -552,7 +540,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
       texts: cardTexts(latest.job),
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
-      badgeKey: finalBadge ? badgeKey : null,
       keepBody: core.keepsPreview(latest.job, latest.view),
     };
     const card = latest.job.card!;

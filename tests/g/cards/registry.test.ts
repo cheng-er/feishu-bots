@@ -55,8 +55,8 @@ test("G4-01 loads only its own registry so F7 v1 stays unchanged", async t => {
       schema: "2.0",
       header: { title: { tag: "plain_text", content: "Synthetic daily" }, template: "wathet" },
       body: { elements: [
-        { tag: "markdown", content: "**Summary**" }, { tag: "div", text: { tag: "plain_text", content: "• today" } },
-        { tag: "markdown", content: "**Highlights**" }, { tag: "div", text: { tag: "plain_text", content: "• one item" } },
+        { tag: "div", text: { tag: "plain_text", content: "Summary", text_size: "notation", text_color: "grey" } }, { tag: "div", text: { tag: "plain_text", content: "• today" } },
+        { tag: "div", text: { tag: "plain_text", content: "Highlights", text_size: "notation", text_color: "grey" } }, { tag: "div", text: { tag: "plain_text", content: "• one item" } },
       ] },
     },
   });
@@ -154,7 +154,7 @@ test("G4-02 renders declared labels and bound callback values", () => {
   assert.ok(rendered.ok);
   const card = rendered.card as any;
   assert.equal(card.header.title.content, "Synthetic roadmap overview");
-  assert.equal(card.body.elements[0].content, "**Goal**");
+  assert.equal(card.body.elements[0].text.content, "Goal");
   assert.equal(card.body.elements[1].text.content, "• Ship the synthetic card");
   const value = card.body.elements[4].columns[0].elements[0].behaviors[0].value;
   assert.deepEqual(value, {

@@ -190,7 +190,7 @@ test("P022-D1 列表：友好模型名、目录短名、彩色状态标签、小
   const card = mgmtCards.managementListCard(rows as any, { locale: "zh-CN", nextToken: "tok", display: snapshot } as any) as any;
   assert.deepEqual(headerOf(card), { title: "我的机器人", subtitle: undefined, template: "blue", icon: "robot_outlined" });
   const all = texts(card);
-  for (const v of ["Antigravity · Gemini 4 Hydrogen", "测试bot（自动新建）", "日常助手工作区", "<text_tag color='green'>在线</text_tag>", "<text_tag color='neutral'>已停用</text_tag>", "**日报\\*助手**"]) assert.ok(all.includes(v), v);
+  for (const v of ["Antigravity · Gemini 4 Hydrogen", "测试bot（自动新建）", "日常助手工作区", "<text_tag color='green'>在线</text_tag>", "<text_tag color='neutral'>已停用</text_tag>", "**日报&#42;助手**"]) assert.ok(all.includes(v), v);
   assert.equal(JSON.stringify(card).includes("3ef3145f"), false);
   assert.equal(JSON.stringify(card).includes("删除本地记录"), false);
   assert.deepEqual(callbackValues(card), [

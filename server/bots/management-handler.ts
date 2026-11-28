@@ -61,14 +61,16 @@ export function createManagementHandler(ports: Ports) {
     try {
       if (card.kind === 'confirmation' && (value.action === 'confirm' || value.action === 'cancel') && value.token === card.token) {
         if (value.action === 'confirm') await ports.service.confirm(ctx, card.token!);
-        else {
-          await ports.service.cancel(ctx, card.token!);
+        else await ports.service.cancel(ctx, card.token!);
+        // 等待 confirm / cancel 期间主人身份可能已变（和刷新列表时同一条规则）：不再给结果卡。
+        if (!identityValid(card.owner, card.verifiedAt)) return denied();
+        if (value.action === 'cancel') {
           return { card: { type: 'raw', data: managementResultCard({ action: 'cancel', name: card.name ?? '', locale: ports.locale }) },
             toast: { type: 'info', content: t.doneCancel } };
         }
         const done = card.action ? { card: { type: 'raw' as const, data: managementResultCard({ action: card.action, name: card.name ?? '', locale: ports.locale }) } } : {};
         const doneToast = card.action ? managementDoneToast(card.action, card.name ?? '', ports.locale) : t.done;
-        if (value.action === 'confirm' && card.listId && identityValid(card.owner, card.verifiedAt)) {
+        if (card.listId) {
           try {
             const page = await ports.service.list(context(card.owner, card.chatId, card.listId, card.verifiedAt));
             if (!identityValid(card.owner, card.verifiedAt)) return denied();

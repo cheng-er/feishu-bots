@@ -219,7 +219,8 @@ test("R08 summary substitution keeps display-name dollars and placeholders liter
   const f = harness(baseState(), { declaration: changed });
   assert.equal((await f.controller.apply(event())).status, "applied");
   assert.equal(f.notes[0].text,
-    "This chat is now handled by “$& {{count}}”. 0 earlier tasks are unfinished; check Paseo.");
+    // P022 返工 1：通知卡是 markdown，名字先转义（& 写成 &#38;，飞书显示仍是 $&），$& 和 {{count}} 都不被替换
+    "This chat is now handled by “$&#38; {{count}}”. 0 earlier tasks are unfinished; check Paseo.");
 });
 
 test("R15 a failed summary is persisted and delivered on the next replay", async () => {

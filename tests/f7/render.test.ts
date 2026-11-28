@@ -39,7 +39,8 @@ const newsInput: F7SendInput = {
     { key: "summary", items: ["三项更新"] },
   ],
 };
-const label = (content: string) => ({ tag: "markdown", content: "**" + content + "**" });
+// P022：段标签是灰色小号 plain_text（层次靠字号和颜色），不解析扩展给的任何标记。
+const label = (content: string) => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } });
 const items = (content: string) => ({ tag: "div", text: { tag: "plain_text", content } });
 const expectedNews = {
   ok: true,
@@ -124,25 +125,34 @@ test("F7a-06a preserves markup as plain text and rejects approval action objects
   const { renderExtensionCard } = await import("../../server/core/extension-card.ts");
   const action = { tag: "button", value: { action: "approve" } };
   const template = {
-    ...news, title: "<b>标题</b>", sections: [{ key: "summary", label: "**摘要**", maxItems: 3 }],
+    ...news, title: "<b>标题</b>", sections: [
+      { key: "summary", label: "**摘要**", maxItems: 3 },
+      { key: "at", label: "<at id=all></at>", maxItems: 1 },
+      { key: "font", label: "<font color='red'>红字</font>", maxItems: 1 },
+      { key: "link", label: "[伪造](https://evil.test)", maxItems: 1 },
+    ],
   };
   const items = ['[open](https://example.test/x)', '<at id="all"></at>', JSON.stringify(action)];
+  const rest = [{ key: "at", items: ["a"] }, { key: "font", items: ["b"] }, { key: "link", items: ["c"] }];
   assert.deepEqual(renderExtensionCard(template, {
-    ...newsInput, sections: [{ key: "summary", items }],
+    ...newsInput, sections: [{ key: "summary", items }, ...rest],
   }), {
     ok: true,
     card: {
       schema: "2.0",
       header: { title: { tag: "plain_text", content: "<b>标题</b>" }, template: "wathet" },
-      // 标签进 markdown 前转义，原样显示「**摘要**」；条目仍是 plain_text，不解析链接、@ 和按钮。
-      body: { elements: [label("\\*\\*摘要\\*\\*"), { tag: "div", text: {
+      // 标签和条目都是 plain_text：原样显示「**摘要**」、<at>、<font> 和伪造链接，不解析。
+      body: { elements: [label("**摘要**"), { tag: "div", text: {
         tag: "plain_text",
         content: '• [open](https://example.test/x)\n• <at id="all"></at>\n• {"tag":"button","value":{"action":"approve"}}',
-      } }] },
+      } },
+      label("<at id=all></at>"), { tag: "div", text: { tag: "plain_text", content: "• a" } },
+      label("<font color='red'>红字</font>"), { tag: "div", text: { tag: "plain_text", content: "• b" } },
+      label("[伪造](https://evil.test)"), { tag: "div", text: { tag: "plain_text", content: "• c" } }] },
     },
   });
   assert.deepEqual(renderExtensionCard(template, {
-    ...newsInput, sections: [{ key: "summary", items: [action as unknown as string] }],
+    ...newsInput, sections: [{ key: "summary", items: [action as unknown as string] }, ...rest],
   }), invalid);
 });
 
@@ -152,7 +162,7 @@ test("F7a-06b accepts a 12288-byte card and rejects the 12289th serialized UTF-8
     ...news, title: "Limit",
     sections: [{ key: "a", label: "A", maxItems: 3 }, { key: "b", label: "B", maxItems: 4 }],
   };
-  const longItem = "🧪".repeat(495); // P022：卡片结构多了标签元素和标题颜色，条目略缩短，仍正好卡在 12288 字节边界
+  const longItem = "🧪".repeat(492); // P022：每段多了一个标签元素（带字号、颜色）和标题颜色，条目略缩短，补齐后仍正好卡在 12288 字节边界
   const expectedCard = {
     schema: "2.0",
     header: { title: { tag: "plain_text", content: "Limit" }, template: "wathet" },

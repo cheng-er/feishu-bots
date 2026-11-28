@@ -284,7 +284,6 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   m3LinkExpiredBody: "没有在有效期内完成确认。需要的话，请点菜单「新建机器人」重新开始。",
   m3CancelledBody: "这次新建已取消。",
   m3ErrorCode: "错误代码：{{code}}",
-  m3FormClosedTitle: "新建机器人 · 已失效",
   m3SummaryName: "名字",
   m3SummaryDir: "目录",
   m3SummaryModel: "模型",
@@ -299,4 +298,4 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
 export const stopCommand = "停止";
 
 // M4 管理
-export const managementZhCN = { title: "我的机器人", empty: "还没有机器人。点下方菜单「新建机器人」创建第一个。", online: "在线", disabled: "已停用", error: "出错", repair: "需要处理", disable: "停用", enable: "启用", delete: "移除", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "请确认", disableImpact: "停用后它不再回复消息，之后可以随时启用。", deleteImpact: "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。", tasksImpact: "它还有 {{count}} 个任务在进行，会先被停止。", loading: "正在加载…", unavailable: "操作没有成功，请重新打开「我的机器人」再试", done: "已完成", doneRefresh: "已完成，重新打开列表可看到最新状态", enabled: "已启用", enabledRefresh: "已启用，重新打开列表可看到最新状态", confirmNewCard: "请在下方新卡片里确认", modelLabel: "模型", dirLabel: "目录", autoDir: "{{name}}（自动新建）", disableTitle: "停用「{{name}}」？", deleteTitle: "移除「{{name}}」？", confirmDisable: "停用", confirmDelete: "移除", doneDisable: "已停用「{{name}}」", doneDelete: "已移除「{{name}}」", doneCancel: "已取消，没有做任何改动", pathLabel: "工作目录：{{path}}", doneDisableBody: "可以在「我的机器人」里随时启用。", doneDeleteBody: "工作目录和飞书里的应用都已保留。" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
+export const managementZhCN = { title: "我的机器人", empty: "还没有机器人。点下方菜单「新建机器人」创建第一个。", online: "在线", disabled: "已停用", error: "出错", repair: "需要处理", disable: "停用", enable: "启用", delete: "移除", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "请确认", disableImpact: "停用后它不再回复消息，之后可以随时启用。", deleteImpact: "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。", tasksImpact: "它还有 {{count}} 个任务在进行，会先被停止。", loading: "正在加载…", unavailable: "操作没有成功，请重新打开「我的机器人」再试", done: "已完成", doneRefresh: "已完成，重新打开列表可看到最新状态", enabled: "已启用", enabledRefresh: "已启用，重新打开列表可看到最新状态", confirmNewCard: "请在下方新卡片里确认", modelLabel: "模型", dirLabel: "目录", autoDir: "{{name}}（自动新建）", disableTitle: "停用「{{name}}」？", deleteTitle: "移除「{{name}}」？", confirmDisable: "停用", confirmDelete: "移除", doneDisable: "已停用「{{name}}」", doneDelete: "已移除「{{name}}」", doneCancel: "已取消，没有做任何改动", pathLabel: "工作目录：{{path}}", doneDisableBody: "可以在「我的机器人」里随时启用。", doneDeleteBody: "工作目录和飞书里的应用都已保留。", unnamed: "未命名" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;

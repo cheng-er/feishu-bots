@@ -10,6 +10,7 @@ function card(content: string) {
 const encoder = new TextEncoder();
 const graphemes = new Intl.Segmenter("und", { granularity: "grapheme" });
 const overhead = encoder.encode(JSON.stringify(card(""))).length;
+const noticeOverhead = encoder.encode(JSON.stringify(noticeCard("", "warn"))).length;
 
 // JSON string contents are additive at code point boundaries (excluding the two quotes).
 function bytes(text: string): number {
@@ -107,5 +108,7 @@ export function renderReply(text: string, opts?: { maxBytes?: number }): object[
  */
 export function replyCards(text: string, outcome: "reply" | "interrupted" | "error" | undefined, opts?: { maxBytes?: number }): object[] {
   const cards = renderReply(text, opts);
-  return outcome === "error" && cards.length === 1 ? [noticeCard(text, "warn")] : cards;
+  // 提示卡比回复卡多一个图标：按提示卡自己的开销算，放得下才换；放不下就照常发回复卡（张数仍是 1）。
+  const fitsNotice = bytes(text) <= (opts?.maxBytes ?? 18000) - noticeOverhead;
+  return outcome === "error" && cards.length === 1 && fitsNotice ? [noticeCard(text, "warn")] : cards;
 }

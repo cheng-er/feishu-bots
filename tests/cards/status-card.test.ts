@@ -618,10 +618,10 @@ test("F3-B09 minimum 2000ms gap between successful calls for the same card", asy
   }
 });
 
-test("F3-B10 image upload webp fallback to gif, 1h cooldown, badge cooldown, concurrency, multipart bytes", async t => {
+test("F3-B10 image upload webp fallback to gif, 1h cooldown, no final badge upload, concurrency, multipart bytes", async t => {
   t.mock.method(console, "warn", () => {});
 
-  await t.test("webp-to-gif-and-badge-cooldown", async st => {
+  await t.test("webp-to-gif-and-no-final-badge-upload", async st => {
     const f = await setup(st);
     f.paseo.finish = "timeout";
     f.lark.uploadResults.push({ body: { code: 230001 } }, { body: { code: 0, data: { image_key: "img_gif" } } });
@@ -635,14 +635,13 @@ test("F3-B10 image upload webp fallback to gif, 1h cooldown, badge cooldown, con
     assert.deepEqual(f.lark.uploaded[1].bytes, new Uint8Array(Buffer.from(statusAssets.spinnerGif.base64, "base64")));
     assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, spinnerKey: "img_gif" }));
 
-    // Badge failure -> plain text final card, then 1h cooldown blocks retry until +1h.
-    f.lark.uploadResults.push({ status: 500, body: { msg: "fail" } });
+    // P022 返工 1：终态改用飞书标准图标，不再上传终态徽章图片；转圈图已缓存，不重复上传。
     f.paseo.finish = "idle";
     f.clock.advance(2000);
     await f.until(() => f.lark.patched.length === 1);
-    assert.equal(f.lark.uploaded.length, 3);
-    assert.deepEqual(f.lark.uploaded[2].bytes, new Uint8Array(Buffer.from(statusAssets.badgeDone.base64, "base64")));
+    assert.equal(f.lark.uploaded.length, 2);
     assert.ok(!JSON.stringify(f.lark.patched[0].card).includes("img_"));
+    assert.ok(JSON.stringify(f.lark.patched[0].card).includes("\"token\":\"succeed_filled\""));
 
     f.paseo.finish = "timeout";
     await f.emit("m2");
@@ -650,20 +649,10 @@ test("F3-B10 image upload webp fallback to gif, 1h cooldown, badge cooldown, con
     f.paseo.finish = "idle";
     f.clock.advance(2000);
     await f.until(() => f.lark.patched.length === 2);
-    assert.equal(f.lark.uploaded.length, 3);
-
-    f.clock.advance(3_600_000);
-    f.lark.uploadResults.push({ body: { code: 0, data: { image_key: "img_done_ok" } } });
-    f.paseo.finish = "timeout";
-    await f.emit("m3");
-    await f.until(() => f.statusSent().length === 3);
-    f.paseo.finish = "idle";
-    f.clock.advance(2000);
-    await f.until(() => f.lark.patched.length === 3);
-    assert.equal(f.lark.uploaded.length, 4);
-    // P022 小接线 G：终态改用飞书标准图标，上传成功的终态图片也不再放进卡片。
-    assert.ok(!JSON.stringify(f.lark.patched[2].card).includes("img_done_ok"));
-    assert.ok(JSON.stringify(f.lark.patched[2].card).includes("\"token\":\"succeed_filled\""));
+    assert.equal(f.lark.uploaded.length, 2);
+    const badgeBytes = [statusAssets.badgeDone, statusAssets.badgeStopped, statusAssets.badgeError]
+      .map(asset => Buffer.from(asset.base64, "base64").toString("base64"));
+    assert.ok(f.lark.uploaded.every(row => !badgeBytes.includes(Buffer.from(row.bytes).toString("base64"))));
   });
 
   await t.test("spinner-both-fail-1h-cooldown-and-concurrent-dedupe", async st => {

@@ -44,10 +44,20 @@ export const text = (content: string, extra: Record<string, string> = {}) =>
 export const note = (content: string) => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } });
 export const markdown = (content: string, extra: Record<string, unknown> = {}) => ({ tag: "markdown", content, ...extra });
 export const hr = () => ({ tag: "hr" });
+/** 段落小标题：灰色小号 plain_text，不解析任何标记（扩展卡的段标签由扩展声明，按外部文本对待）。 */
+export const sectionLabel = (content: string) => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } });
 
-/** 用户填写的名字放进 markdown 前转义（CommonMark 反斜杠转义，尖括号转实体）。 */
-export function escapeMarkdown(value: string): string {
-  return value.replace(/[\\`*_~[\]()#|!]/g, "\\$&").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// 飞书 markdown 组件推荐用 HTML 数字实体显示特殊字符：& < > 和 markdown 记号一律换成 &#码;，不靠反斜杠转义。
+const MARKDOWN_SPECIAL = /[&<>[\]()*_~`#\\!|]/g;
+
+/**
+ * 外部文本（机器人名字、agent 写的标题等）拼进 markdown 前转义：去首尾空白，换行和连续空白压成一个空格，
+ * 特殊字符换成数字实体。转义后为空时用调用方给的兜底文字（兜底同样转义）；没给兜底就返回空串。
+ */
+export function escapeMarkdown(value: string | null | undefined, fallback = ""): string {
+  const line = (value ?? "").replace(/\s+/g, " ").trim();
+  if (!line) return fallback.trim() ? escapeMarkdown(fallback) : "";
+  return line.replace(MARKDOWN_SPECIAL, char => "&#" + char.codePointAt(0) + ";");
 }
 
 /** 字段行：左栏 56px 灰色短标签，右栏是值；值一律 plain_text，不当 markdown 解析。 */

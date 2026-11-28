@@ -382,14 +382,7 @@ export function createManagerMenu(ports: Ports) {
       logDiagnostic("INTERNAL", { operation: "bot.setupConfig" });
       return {
         toast: { type: "error", content: texts.m3SetupUnavailable },
-        card: {
-          type: "raw",
-          data: {
-            schema: "2.0",
-            header: { title: { tag: "plain_text", content: texts.m3Failed }, template: "red" },
-            body: { elements: [{ tag: "markdown", content: texts.m3SetupUnavailable }] },
-          },
-        },
+        card: { type: "raw", data: setupUnavailableCard(ports.locale) },
       };
     }
     if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) return staleCard(true);

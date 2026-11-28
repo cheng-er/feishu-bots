@@ -1,4 +1,5 @@
 import type { GCapabilitiesV1, GTransferInput } from "../../shared/g-common.ts";
+import { escapeMarkdown } from "../../shared/card-kit.ts";
 import { gInputFingerprint, gRequestKey, matchGRequest } from "../../shared/g-common.ts";
 import {
   G_TRANSFER_OPERATION,
@@ -203,7 +204,8 @@ export function createTransferController(deps: TransferControllerDeps) {
       const binding = currentBinding(checked.session, scope);
       return binding !== null && binding.ownerOpenId === ownerOpenId;
     };
-    const card = renderTransferCard(formatTemplate(deps.texts().transferSent, { target: label }));
+    // 已转交卡是 markdown：目标机器人名字先转义（给模型看的工具结果 result.ts 不转义）。
+    const card = renderTransferCard(formatTemplate(deps.texts().transferSent, { target: escapeMarkdown(label) }));
     try {
       const sent = await deps.sendCard(scope.chatId, card, cardUuid,
         signal ?? new AbortController().signal, beforePost);

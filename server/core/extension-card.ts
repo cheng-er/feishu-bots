@@ -5,7 +5,7 @@ import {
   validateSendAgainstTemplate,
 } from "../../shared/f7-cards.ts";
 import type { RenderExtensionCard } from "./types.ts";
-import { escapeMarkdown } from "../../shared/card-kit.ts";
+import { sectionLabel } from "../../shared/card-kit.ts";
 
 const encoder = new TextEncoder();
 const arrayIndex = /^(?:0|[1-9]\d*)$/;
@@ -35,10 +35,10 @@ export const renderExtensionCard: RenderExtensionCard = (template, input) => {
   }
 
   const itemsByKey = new Map(payload.data.sections.map(({ key, items }) => [key, items]));
-  // 每段：粗体标签 + 条目；条目仍是 plain_text，不解析扩展给的 markdown。
+  // 每段：灰色小号标签 + 条目，两者都是 plain_text，不解析扩展给的任何标记。
   const elements = declaration.data.sections.flatMap(({ key, label }) => {
     const lines = itemsByKey.get(key)!.map(item => "• " + item);
-    return [{ tag: "markdown", content: "**" + escapeMarkdown(label) + "**" },
+    return [sectionLabel(label),
       { tag: "div", text: { tag: "plain_text", content: lines.join("\n") } }];
   });
   const card = {
