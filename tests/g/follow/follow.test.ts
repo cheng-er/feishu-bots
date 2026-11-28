@@ -145,7 +145,7 @@ test("G5-01 applies an authorized increasing follow and advances the binding gen
   assert.deepEqual(state.jobs.map(row => row.id), ["job-settled"]);
   assert.deepEqual(f.notes, [{
     chatId: "oc_assistant", key: "follow:local:evt-1:oc_assistant",
-    text: "This group now follows Assistant. Previous jobs to reconcile: 0.",
+    text: "This chat is now handled by “Assistant”. 0 earlier tasks are unfinished; check Paseo.",
   }]);
   assert.deepEqual(f.controller.resolveSlot("assistant"),
     { slotId: "assistant", agentId: "agent-b", displayName: "Assistant" });
@@ -343,7 +343,7 @@ test("G5-04 counts started and pending residue accurately and bounds the summary
   assert.equal(outcome.status, "applied");
   assert.equal(outcome.status === "applied" ? outcome.legacyJobs : -1, 200);
   assert.equal(f.notes.length, 1);
-  assert.match(f.notes[0].text, /Previous jobs to reconcile: 200\.$/);
+  assert.match(f.notes[0].text, /200 earlier tasks are unfinished; check Paseo\.$/);
   assert.equal(f.store.raw().jobs.length, 100);
 });
 

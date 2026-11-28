@@ -219,7 +219,7 @@ test("R08 summary substitution keeps display-name dollars and placeholders liter
   const f = harness(baseState(), { declaration: changed });
   assert.equal((await f.controller.apply(event())).status, "applied");
   assert.equal(f.notes[0].text,
-    "This group now follows $& {{count}}. Previous jobs to reconcile: 0.");
+    "This chat is now handled by “$& {{count}}”. 0 earlier tasks are unfinished; check Paseo.");
 });
 
 test("R15 a failed summary is persisted and delivered on the next replay", async () => {

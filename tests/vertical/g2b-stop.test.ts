@@ -225,7 +225,7 @@ test("G2b-01 a confirmed stop posts no final reply and closes the card as stoppe
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Turn stopped");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
 
   f.port.finalReplyResult = { kind: "reply", text: "partial body from the stopped turn" };
   f.clock.advance(5000);
@@ -252,7 +252,7 @@ test("G2b-02 a reply already waiting for a rate-limit retry is never posted afte
 
   await f.message("m_stop_queued", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Turn stopped");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
   assert.ok((await f.state()).jobs[0].stoppedAt, "the queued reply job must be marked");
 
   f.clock.advance(120_000);
@@ -285,7 +285,7 @@ test("G2b-03 a reply already sent before the stop is left alone", async t => {
 
   await f.message("m_stop_done", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "There is no active turn to stop.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Nothing is running right now.");
 
   f.clock.advance(60_000);
   await delay(30);
@@ -307,7 +307,7 @@ test("G2b-04 stopUncertain keeps the normal reply path", async t => {
 
   await f.message("m_stop_uncertain", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
 
   f.port.finalReplyResult = { kind: "reply", text: "normal answer" };
   f.clock.advance(5000);
@@ -332,7 +332,7 @@ test("X1 uncertainty before cancel keeps the normal reply path", async t => {
 
   await f.message("m_stop_uncertain", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
   assert.deepEqual(f.port.cancels, []);
 
   f.port.finalReplyResult = { kind: "reply", text: "normal answer" };
@@ -354,7 +354,7 @@ test("G2b-04 stopUnverified keeps the normal reply path", async t => {
   await f.message("m_stop_unverified", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
   assert.equal(f.noticeText(f.stopNotices()[0]),
-    "Could not confirm that this turn was started by this group; not stopped.");
+    "Couldn’t confirm the running task came from this chat, so it wasn’t stopped.");
 
   f.port.finalReplyResult = { kind: "reply", text: "normal answer" };
   f.clock.advance(5000);

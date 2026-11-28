@@ -44,7 +44,7 @@ test("F4-A3-02 an entity card tags the status line when there is no body", () =>
       { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", "Working")] },
       { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
         { tag: "markdown", text_size: "notation", element_id: "st",
-          content: "<text_tag color='blue'>Working</text_tag> Thinking" },
+          content: "<text_tag color='blue'>Thinking</text_tag>" },
       ] },
     ] }] },
   });
@@ -55,16 +55,16 @@ test("F4-A3-03 an entity card appends a body element", () => {
     schema: "2.0", config: config(),
     body: { elements: [
       { tag: "markdown", text_size: "notation", element_id: "st",
-        content: "<text_tag color='blue'>Working</text_tag> Thinking" },
+        content: "<text_tag color='blue'>Thinking</text_tag>" },
       bodyMd("Hello"),
     ] },
   });
 });
 
 test("F4-A3-04 active entity cards only append a non-blank body", () => {
-  const queued = "<text_tag color='neutral'>Queued</text_tag> Waiting for earlier messages";
-  const waiting = "<text_tag color='orange'>Needs you</text_tag> Approve in Paseo";
-  const writing = "<text_tag color='blue'>Working</text_tag> Writing reply";
+  const queued = "<text_tag color='neutral'>Queued</text_tag> <font color='grey'>Earlier messages are still being handled</font>";
+  const waiting = "<text_tag color='orange'>Needs you</text_tag> <font color='grey'>Continues after you approve</font>";
+  const writing = "<text_tag color='blue'>Writing a reply</text_tag>";
   assert.deepEqual(renderStatusCard(view("queued"), { texts: en, spinnerKey: "img_s", entity: true, body: "  " }),
     activeCard(queued, false));
   assert.deepEqual(renderStatusCard(view("queued"), { texts: en, spinnerKey: "img_s", entity: true, body: null }),
@@ -95,9 +95,9 @@ test("F4-A3-05 final entity cards keep a body only when stopped", () => {
 });
 
 test("F4-A3-06 the status line text matches the rendered card", () => {
-  assert.equal(renderStatusLine(view("thinking"), en), "<text_tag color='blue'>Working</text_tag> Thinking");
-  assert.equal(renderStatusLine(view("queued"), en), "<text_tag color='neutral'>Queued</text_tag> Waiting for earlier messages");
-  assert.equal(renderStatusLine(view("waiting"), zhCN), "<text_tag color='orange'>" + zhCN.cardWaiting + "</text_tag> " + zhCN.cardWaitingDetail);
+  assert.equal(renderStatusLine(view("thinking"), en), "<text_tag color='blue'>Thinking</text_tag>");
+  assert.equal(renderStatusLine(view("queued"), en), "<text_tag color='neutral'>Queued</text_tag> <font color='grey'>Earlier messages are still being handled</font>");
+  assert.equal(renderStatusLine(view("waiting"), zhCN), "<text_tag color='orange'>" + zhCN.cardWaiting + "</text_tag> <font color='grey'>" + zhCN.cardWaitingDetail + "</font>");
   assert.throws(() => renderStatusLine(view("done", NOW), en), { message: "INVALID_VIEW" });
 });
 

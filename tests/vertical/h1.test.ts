@@ -224,7 +224,7 @@ test("H1-01 image turn is replaced by text and its card is closed", async t => {
   await interrupt(f);
   f.finish("j2", "answer for the image");
   await replied(f, "j2");
-  await f.until(() => f.lark.patched.some(row => JSON.stringify(row.card).includes("已接续下一条")), "replacement label on the first card");
+  await f.until(() => f.lark.patched.some(row => JSON.stringify(row.card).includes("已转到下一条继续")), "replacement label on the first card");
   await f.until(async () => (await f.job("j1"))?.card?.closed === true, "first card persisted as closed");
 });
 
@@ -234,7 +234,7 @@ test("H1-02 consecutive text interrupts an active turn immediately", async t => 
   await interrupt(f);
   f.finish("j2", "one answer");
   await replied(f, "j2");
-  await f.until(() => f.lark.patched.some(row => JSON.stringify(row.card).includes("Continued in next message")), "English replacement label");
+  await f.until(() => f.lark.patched.some(row => JSON.stringify(row.card).includes("Continued in the next message")), "English replacement label");
 });
 
 test("H1-02b an in-flight reply poll does not hold up the new message", async t => {
@@ -289,7 +289,7 @@ test("H1-05b the replacement card removes an already visible streaming preview",
   f.finish("j2", "complete"); await replied(f, "j2");
   await f.advanceUntil(async () => (await f.job("j1"))?.card?.closed === true, "replacement card closed");
   const terminal = f.lark.cardkitCalls.filter(row => row.op === "update" && row.cardId === card).at(-1);
-  assert.match(JSON.stringify(terminal), /Continued in next message/);
+  assert.match(JSON.stringify(terminal), /Continued in the next message/);
   assert.doesNotMatch(JSON.stringify(terminal), /unfinished fragment/);
 });
 
@@ -497,7 +497,7 @@ for (const reason of ["sendAgentMessage rejected", "agent_request_key_conflict"]
     f.finish("j1", "complete first reply");
     await replied(f, "j1", "j2");
     assert.match(JSON.stringify(f.replies()[0].card), /complete first reply/);
-    assert.match(JSON.stringify(f.replies()[1].card), /could not be sent/i);
+    assert.match(JSON.stringify(f.replies()[1].card), /didn’t go through/i);
     await f.emit("j3", "another message"); await sent(f, "j3");
     f.finish("j3", "queue recovered");
     await replied(f, "j1", "j2", "j3");
@@ -582,7 +582,7 @@ test("H2-02 card creation failures send the original receipt once after retries"
   await f.advanceUntil(() => f.lark.sent.some(row => row.uuid === "media:j1:0"), "fallback receipt", 120);
   assert.equal((await f.job("j1"))?.card?.attempts, 3);
   assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 1);
-  assert.match(JSON.stringify(f.lark.sent.find(row => row.uuid === "media:j1:0")?.card), /Attachment queued/);
+  assert.match(JSON.stringify(f.lark.sent.find(row => row.uuid === "media:j1:0")?.card), /Got your attachment. I’ll handle it shortly./);
 });
 
 test("H2-03 completion before retry abandons card without receipt", async t => {
@@ -610,7 +610,7 @@ test("H2-05 interrupted image has its continuation card without queued receipt",
   f.finish("j2", "answer");
   await replied(f, "j2");
   await f.until(async () => (await f.job("j1"))?.card?.closed === true, "continuation card closed");
-  assert.ok(f.lark.patched.some(row => JSON.stringify(row.card).includes("\u5df2\u63a5\u7eed\u4e0b\u4e00\u6761")));
+  assert.ok(f.lark.patched.some(row => JSON.stringify(row.card).includes("已转到下一条继续")));
   assert.equal(f.lark.sent.filter(row => row.uuid === "media:j1:0").length, 0);
 });
 
@@ -618,8 +618,8 @@ test("H2-06 invalid attachment still sends its failure reason", async t => {
   const f = await setup(t);
   await f.emit("j1", "", chatId, true, true);
   await f.advanceUntil(() => f.replies().length > 0, "attachment failure reply");
-  assert.equal((await f.job("j1"))?.reply?.text, "Attachment type or content is unsupported.");
-  assert.match(JSON.stringify(f.replies()[0].card), /Attachment type or content is unsupported/);
+  assert.equal((await f.job("j1"))?.reply?.text, "This type of attachment isn’t supported yet.");
+  assert.match(JSON.stringify(f.replies()[0].card), /This type of attachment isn’t supported yet/);
 });
 
 test("H2-R1-01 retired attachment is not queued again after restart", async t => {

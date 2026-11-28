@@ -11,7 +11,7 @@ const catalog=[{provider:"codex",label:"Codex",enabled:true,status:"ready",modes
 test("B6-15 unavailable setup describes providers rather than obsolete profiles in both languages",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-text-"));const store=new BotOperationsStore({root});await store.load();
  try{for(const locale of ["en","zh-CN"] as const){let sent:object|undefined;const w=manager.createManagerMenu({appId:"cli_manager",locale,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>{throw Error("missing");},catalog:async()=>catalog,send:async(_,card)=>{sent=card;return {messageId:"msg",chatId:"private"};},start:async()=>{},cancel:async()=>{}});
- await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const text=JSON.stringify(sent);assert.doesNotMatch(text,/profile|档位/i);assert.match(text,locale==="en"?/provider/i:/厂商/);await w.stop();
+ await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const text=JSON.stringify(sent);assert.doesNotMatch(text,/profile|档位/i);assert.match(text,locale==="en"?/models or working directories/i:/模型或工作目录/);/* P022：文案改说「模型」，不再说「厂商」 */await w.stop();
  }}finally{await store.close();await rm(root,{recursive:true,force:true});}
 });
 

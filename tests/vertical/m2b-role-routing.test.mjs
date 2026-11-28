@@ -726,7 +726,7 @@ test("M5a-08 uncertain media receipt is not sent twice", async t => {
   await until(async () => (await persisted(0)).jobs[0]?.reply?.state === "sent");
   assert.equal(hosts[0].sends.length, 1);
   assert.equal(hosts[0].uploads.length, 1);
-  assert.equal((await persisted(0)).jobs[0].reply.text, "Attachment delivery is unconfirmed. Check the agent before sending again.");
+  assert.equal((await persisted(0)).jobs[0].reply.text, "Your attachment may not have arrived. If I don’t reply soon, please send it again.");
 });
 
 test("M5a-09 removing a bot retires the old media grant", async t => {

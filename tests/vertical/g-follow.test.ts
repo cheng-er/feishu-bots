@@ -179,10 +179,10 @@ test("G5-01/04/06 follows the slot, swaps the binding and reports the residue on
 
   await until(() => f.lark.requests.some(request =>
     request.method === "POST" &&
-    request.data?.receive_id === "oc_assistant" && JSON.stringify(request.data).includes("This group now follows Assistant")),
+    request.data?.receive_id === "oc_assistant" && JSON.stringify(request.data).includes("This chat is now handled by “Assistant”")),
   "follow summary delivered to the original group");
   const notices = f.lark.requests.filter(request =>
-    request.data?.receive_id === "oc_assistant" && JSON.stringify(request.data).includes("Previous jobs to reconcile: 2"));
+    request.data?.receive_id === "oc_assistant" && JSON.stringify(request.data).includes("2 earlier tasks are unfinished"));
   assert.equal(notices.length, 1);
 });
 

@@ -15,7 +15,7 @@ export type { PreviewAcc } from "./preview.ts";
 export { SEQUENCE_MAX, BODY_GAP_MS, STREAM_RATE_LIMIT_MIN_MS, STREAM_MAX_UNKNOWN, SEQUENCE_BUMP,
   STREAM_OFF_MS, cardSequence, newStreamMemory, nextBodyOp, statusOpFor, applyStreamOp } from "./stream-card.ts";
 export type { StreamMemory, StreamOp } from "./stream-card.ts";
-export { renderReply } from "./render.ts";
+export { renderReply, replyCards, noticeCard } from "./render.ts";
 export { PAIR_CODE_ALPHABET, PAIR_TTL_MS, PAIR_WINDOW_MS, PAIR_LOCK_MS, PAIR_MAX_FAILURES,
   HINT_INTERVAL_MS, isPairCode, formatPairCode, pairCandidate, prunePairing, addPairing,
   cancelPairing, removeBinding, attemptPairing, mentionsBot, wantsUnboundHint, pairingsView } from "./pairing.ts";

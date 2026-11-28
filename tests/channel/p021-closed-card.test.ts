@@ -30,18 +30,20 @@ const catalog = [
 
 const expectedTexts = {
   "zh-CN": {
-    moved: "这张表单已移到下方，请在最新的卡片上继续。",
-    abandoned: "已放弃这只机器人的新建。",
-    expired: "这张表单已失效，请点菜单「新建机器人」重新开始。",
-    reconcile: "确认入口已关闭，创建结果待核对。",
+    moved: "表单已移到下方最新的消息，请在那里继续。",
+    abandoned: "已放弃这次新建。",
+    expired: "表单已过期（30 分钟内没有提交）。需要的话，请点下方菜单「新建机器人」重新开始。",
+    reconcile: "如果你已经在飞书页面上点了确认，机器人可能已经建好，请打开「我的机器人」看一下。",
     staleToast: "这张表单已失效",
+    cancelToast: "已取消",
   },
   en: {
-    moved: "This form has moved below. Please continue on the latest card.",
-    abandoned: "Creation of this bot has been discarded.",
-    expired: 'This form is no longer valid. Click "Create a bot" in the menu to start again.',
-    reconcile: "Confirmation closed; creation result requires reconciliation.",
+    moved: "This form moved to the latest message below. Continue there.",
+    abandoned: "This setup was discarded.",
+    expired: "This form expired (not submitted within 30 minutes). Tap “Create a bot” in the menu below to start again.",
+    reconcile: "If you already confirmed on the Feishu page, the bot may have been created. Check “My bots”.",
     staleToast: "This form is no longer valid",
+    cancelToast: "Cancelled",
   },
 } as const;
 
@@ -64,9 +66,15 @@ function isPromptCard(card: unknown): boolean {
   return JSON.stringify(card).includes("new_bot_prompt");
 }
 
+// P022：卡片正文改为 plain_text 段落；取正文（body）里第一段文字，标题栏不算。
 function markdownContent(card: unknown): string {
-  const md = collectNodes(card).find(n => n.tag === "markdown") as { content?: unknown } | undefined;
-  return typeof md?.content === "string" ? md.content : JSON.stringify(card);
+  const body = (card as { body?: unknown } | undefined)?.body;
+  const node = collectNodes(body).find(n => n.tag === "plain_text" || n.tag === "markdown") as { content?: unknown } | undefined;
+  return typeof node?.content === "string" ? node.content : JSON.stringify(card);
+}
+function bodyTexts(card: unknown): string[] {
+  const body = (card as { body?: unknown } | undefined)?.body;
+  return collectNodes(body).filter(n => n.tag === "plain_text" || n.tag === "markdown").map(n => String((n as { content?: unknown }).content));
 }
 
 async function createMenuFixture(
@@ -142,7 +150,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(f.updated.length, 1);
     assert.equal(f.updated[0].messageId, formMsgId);
     assert.equal(markdownContent(f.updated[0].card), tExp.moved);
-    assert.doesNotMatch(JSON.stringify(f.updated[0].card), /确认入口已关闭|Confirmation closed/);
+    assert.doesNotMatch(JSON.stringify(f.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
 
     // Confirmation card resume (manager-menu.ts:487)
     const rootOp = await mkdtemp(join(tmpdir(), "p021-resume-op-"));
@@ -217,7 +225,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     const confPatch = patchedOp.find(p => p.messageId === oldConfMsgId);
     assert.ok(confPatch, "Old confirmation card must be updated when resumed onto prompt card");
     assert.equal(markdownContent(confPatch.card), tExp.moved);
-    assert.doesNotMatch(JSON.stringify(confPatch.card), /确认入口已关闭|Confirmation closed/);
+    assert.doesNotMatch(JSON.stringify(confPatch.card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
 
     // Reverse/boundary: clicking Continue on an expired prompt returns expired wording instead of moved-below
     const fExpired = await createMenuFixture(t, locale);
@@ -255,7 +263,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(fA.updated.length, 1);
     assert.equal(fA.updated[0].messageId, oldFormMsgId);
     assert.equal(markdownContent(fA.updated[0].card), tExp.abandoned);
-    assert.doesNotMatch(JSON.stringify(fA.updated[0].card), /确认入口已关闭|Confirmation closed|移到下方|moved below/);
+    assert.doesNotMatch(JSON.stringify(fA.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed|移到下方|moved to the latest/);
 
     // Path B: Abandon encounters another incomplete op -> replaceWithPrompt closes oldForm (manager-menu.ts:366)
     const fB = await createMenuFixture(t, locale);
@@ -291,7 +299,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(fB.updated.length, 1);
     assert.equal(fB.updated[0].messageId, oldFormMsgIdB);
     assert.equal(markdownContent(fB.updated[0].card), tExp.abandoned);
-    assert.doesNotMatch(JSON.stringify(fB.updated[0].card), /确认入口已关闭|Confirmation closed|移到下方|moved below/);
+    assert.doesNotMatch(JSON.stringify(fB.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed|移到下方|moved to the latest/);
 
     // Reverse/boundary: abandoning an active op with appId is blocked and sends no abandoned card
     const fC = await createMenuFixture(t, locale);
@@ -353,7 +361,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(staleOldClick.toast?.content, tExp.staleToast);
     assert.equal(staleOldClick.card?.type, "raw");
     assert.equal(markdownContent(staleOldClick.card?.data), tExp.expired);
-    assert.doesNotMatch(JSON.stringify(staleOldClick.card?.data), /确认入口已关闭|Confirmation closed/);
+    assert.doesNotMatch(JSON.stringify(staleOldClick.card?.data), /如果你已经在飞书页面上点了确认|If you already confirmed/);
 
     // Reverse/boundary: stale revision with matching messageId (withdraw=false at manager-menu.ts:692) does NOT withdraw card
     const staleRevClick = await f.wizard.action({
@@ -399,14 +407,14 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(fSweep.updated.length, 1);
     assert.equal(fSweep.updated[0].messageId, sweepFormMsgId);
     assert.equal(markdownContent(fSweep.updated[0].card), tExp.expired);
-    assert.doesNotMatch(JSON.stringify(fSweep.updated[0].card), /确认入口已关闭|Confirmation closed/);
+    assert.doesNotMatch(JSON.stringify(fSweep.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
   });
 
   test(`P021-04 ${locale} confirmation card withdrawal keeps reconciliation wording`, async t => {
     const cancelledCard = cards.setupWithdrawnCard({ locale, reason: "cancelled" });
     const expiredCard = cards.setupWithdrawnCard({ locale, reason: "expired" });
-    assert.equal(markdownContent(cancelledCard), tExp.reconcile);
-    assert.equal(markdownContent(expiredCard), tExp.reconcile);
+    assert.ok(bodyTexts(cancelledCard).includes(tExp.reconcile));
+    assert.ok(bodyTexts(expiredCard).includes(tExp.reconcile));
 
     const root = await mkdtemp(join(tmpdir(), "p021-cancel-conf-"));
     const store = new BotOperationsStore({ root });
@@ -468,9 +476,9 @@ for (const locale of ["zh-CN", "en"] as const) {
       value: { action: "new_bot_cancel", operationId: op.id },
     });
     assert.equal(cancelRes.toast?.type, "info");
-    assert.equal(cancelRes.toast?.content, tExp.reconcile);
+    assert.equal(cancelRes.toast?.content, tExp.cancelToast);
     assert.equal(cancelRes.card?.type, "raw");
-    assert.equal(markdownContent(cancelRes.card?.data), tExp.reconcile);
+    assert.ok(bodyTexts(cancelRes.card?.data).includes(tExp.reconcile));
 
     // Reverse/boundary: clicking cancel again after confirmationClosedReason is set rejects without another withdrawal card
     const secondCancel = await setup.action({

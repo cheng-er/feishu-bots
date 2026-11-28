@@ -31,10 +31,10 @@ test("B2-02 one registration sends SDK URL and expiry, persists credentials and 
     const [a,b] = await Promise.all([service.start("op1"),service.start("op1")]);
     assert.equal(calls,1); assert.equal(a.phase,"verifying_owner"); assert.equal(b.phase,"verifying_owner");
     assert.equal(f.sent.length,1); assert.equal(f.sent[0].owner,"owner");
-    assert.match(JSON.stringify(f.sent[0].card), /https:\/\/example.test\/private/); assert.match(JSON.stringify(f.sent[0].card), /120/);
+    assert.match(JSON.stringify(f.sent[0].card), /https:\/\/example.test\/private/); assert.match(JSON.stringify(f.sent[0].card), /Link expires in 2 min/); // P022：有效期按分钟显示
     const op=f.store.get().operations.op1; assert.equal(op.appId,"cli_new"); assert.equal(op.creatorOpenId,"candidate"); assert.equal(op.confirmationMessageId,"confirm1");
     assert.deepEqual(await f.secrets("cli_new").read(),{appId:"cli_new",appSecret:secret});
-    assert.equal(f.updated[0].id,"confirm1"); assert.doesNotMatch(JSON.stringify(f.updated[0].card), /open_url/); assert.equal(f.updated[0].card.body.elements[0].content, "Application created; creator recorded as owner.");
+    assert.equal(f.updated[0].id,"confirm1"); assert.doesNotMatch(JSON.stringify(f.updated[0].card), /open_url/); assert.equal(f.updated[0].card.body.elements[0].text.content, "Your bot will send you a welcome message in a moment."); /* P022：m19 正在启动卡，正文改 plain_text */
     const disk=await readFile(join(f.root,"bot-operations.v1.json"),"utf8"); assert.ok(!disk.includes(secret)); assert.ok(!disk.includes("example.test/private"));
   } finally { await f.close(); }
 });
@@ -160,7 +160,7 @@ test("B2-10 SDK need not await link callback: credentials persist while card del
     assert.equal((await f.secrets("cli_new").read())?.appSecret,secret);
     release(); await running;
     assert.equal(f.store.get().operations.op1.phase,"verifying_owner");
-    assert.equal(f.updated.at(-1).id,"confirm1"); assert.match(JSON.stringify(f.updated.at(-1).card),/Created/);
+    assert.equal(f.updated.at(-1).id,"confirm1"); assert.match(JSON.stringify(f.updated.at(-1).card),/Confirmed\. Starting your bot/); // P022：确认后的卡改为「正在启动」
   } finally {await f.close();}
 });
 

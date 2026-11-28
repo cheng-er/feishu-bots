@@ -93,11 +93,11 @@ export function formatTemplate(template: string, values: Readonly<Record<string,
     (match, key: string) => Object.hasOwn(values, key) ? values[key] : match);
 }
 
-// A compact status-shaped card; the caller supplies the already localized sentence.
+// A compact status-shaped card; the caller supplies the already localized "sent" sentence (green done icon).
 export function renderTransferCard(text: string): object {
   return {
     schema: "2.0",
     config: { update_multi: true, width_mode: "compact" },
-    body: { elements: [{ tag: "markdown", text_size: "normal", content: text }] },
+    body: { elements: [{ tag: "markdown", text_size: "normal", icon: { tag: "standard_icon", token: "succeed_filled", color: "green" }, content: text }] },
   };
 }

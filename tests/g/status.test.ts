@@ -105,14 +105,14 @@ test("G7-S01 exact command is recognized and the summary carries seven fields", 
   assert.equal(f.outbox.length, 1);
   assert.equal(f.outbox[0].chatId, "chat");
   assert.deepEqual(lines(f.outbox[0].text), [
-    "Group status",
+    "Bot status",
     "Connection: Connected",
-    "Current turn: Idle",
-    "Pending approvals: 0",
-    "Queued for Feishu: 0",
-    "Waiting for agent: 0",
-    "Last confirmed reply: None",
-    "Sampled at: 00:00:00",
+    "Current task: Idle",
+    "Waiting for you: 0",
+    "Waiting to send: 0",
+    "Waiting to be handled: 0",
+    "Last reply: None",
+    "Checked at: 00:00:00",
   ]);
 });
 
@@ -155,7 +155,7 @@ test("G7-S09 a refresh slower than two seconds reports an unknown turn", async (
   f.clock.advance(1);
   await running;
   assert.equal(f.outbox.length, 1);
-  assert.match(f.outbox[0].text, /^Current turn: Unknown$/m);
+  assert.match(f.outbox[0].text, /^Current task: Unknown$/m);
   f.clock.advance(1000);
   await tick();
   assert.equal(f.outbox.length, 1);
@@ -168,7 +168,7 @@ test("G7-S10 any refresh failure is contained as an unknown turn", async () => {
     }));
     await assert.doesNotReject(f.run());
     assert.equal(f.outbox.length, 1);
-    assert.match(f.outbox[0].text, /^Current turn: Unknown$/m);
+    assert.match(f.outbox[0].text, /^Current task: Unknown$/m);
   }
 });
 
@@ -185,14 +185,14 @@ test("G7-S11 counts and the last confirmed reply come from this group exactly", 
   const f = fixture(() => ({ state: () => state }));
   await f.run();
   assert.deepEqual(lines(f.outbox[0].text), [
-    "Group status",
+    "Bot status",
     "Connection: Connected",
-    "Current turn: Idle",
-    "Pending approvals: 2",
-    "Queued for Feishu: 3",
-    "Waiting for agent: 1",
-    "Last confirmed reply: 09:05",
-    "Sampled at: 00:00:00",
+    "Current task: Idle",
+    "Waiting for you: 2",
+    "Waiting to send: 3",
+    "Waiting to be handled: 1",
+    "Last reply: 09:05",
+    "Checked at: 00:00:00",
   ]);
 });
 
@@ -200,7 +200,7 @@ test("G7-S12 a group that never delivered a reply shows none", async () => {
   const state = stateWith(draft => { draft.jobs.push(queuedJob("q1", "chat")); });
   const f = fixture(() => ({ state: () => state }));
   await f.run();
-  assert.match(f.outbox[0].text, /^Last confirmed reply: None$/m);
+  assert.match(f.outbox[0].text, /^Last reply: None$/m);
 });
 
 test("G7-S13 groups keep separate rate limits and separate numbers", async () => {
@@ -222,16 +222,16 @@ test("G7-S13 groups keep separate rate limits and separate numbers", async () =>
   const f = fixture(() => ({ state: () => state }));
   await f.run({ scope: { ...f.scope, chatId: "b", agentId: "agent-b" }, messageId: "st-b" });
   assert.deepEqual(lines(f.outbox[0].text).slice(3, 7), [
-    "Pending approvals: 0",
-    "Queued for Feishu: 0",
-    "Waiting for agent: 0",
-    "Last confirmed reply: None",
+    "Waiting for you: 0",
+    "Waiting to send: 0",
+    "Waiting to be handled: 0",
+    "Last reply: None",
   ]);
   await f.run({ scope: { ...f.scope, chatId: "a", agentId: "agent" }, messageId: "st-a" });
   assert.deepEqual(lines(f.outbox[1].text).slice(3, 6), [
-    "Pending approvals: 2",
-    "Queued for Feishu: 3",
-    "Waiting for agent: 0",
+    "Waiting for you: 2",
+    "Waiting to send: 3",
+    "Waiting to be handled: 0",
   ]);
 });
 
@@ -257,25 +257,25 @@ test("G7-S16 an active turn shows the start time of the submitted job", async ()
   });
   const running = fixture(() => ({ state: () => state, refresh: async () => ({ busy: true }) }));
   await running.run();
-  assert.match(running.outbox[0].text, /^Current turn: Running \(started 08:30\)$/m);
+  assert.match(running.outbox[0].text, /^Current task: Running \(started 08:30\)$/m);
 
   const idle = fixture(() => ({ state: () => state, refresh: async () => ({ busy: false }) }));
   await idle.run();
-  assert.match(idle.outbox[0].text, /^Current turn: Idle$/m);
+  assert.match(idle.outbox[0].text, /^Current task: Idle$/m);
 });
 
 test("G7-S17 the Chinese summary uses the same seven fields", async () => {
   const f = fixture(() => ({ texts: () => zhCN }));
   await f.run();
   assert.deepEqual(lines(f.outbox[0].text), [
-    "群状态",
+    "机器人状态",
     "连接：已连接",
-    "当前回合：空闲",
-    "待审批：0",
-    "待发送：0",
-    "待处理：0",
-    "最后一次确认送达的回复：暂无",
-    "采样时间：00:00:00",
+    "当前任务：空闲",
+    "等你确认：0",
+    "等待发到飞书：0",
+    "等待处理：0",
+    "最近一次回复：暂无",
+    "查询时间：00:00:00",
   ]);
 });
 
@@ -283,14 +283,14 @@ test("G7-S18 an unloaded state reports unknown numbers instead of zero", async (
   const f = fixture(() => ({ state: () => null }));
   await f.run();
   assert.deepEqual(lines(f.outbox[0].text), [
-    "Group status",
+    "Bot status",
     "Connection: Connected",
-    "Current turn: Idle",
-    "Pending approvals: Unknown",
-    "Queued for Feishu: Unknown",
-    "Waiting for agent: Unknown",
-    "Last confirmed reply: Unknown",
-    "Sampled at: 00:00:00",
+    "Current task: Idle",
+    "Waiting for you: Unknown",
+    "Waiting to send: Unknown",
+    "Waiting to be handled: Unknown",
+    "Last reply: Unknown",
+    "Checked at: 00:00:00",
   ]);
 });
 
@@ -300,7 +300,7 @@ test("G7-S19 a delivered reply without a status-card time is unknown, not invent
   });
   const f = fixture(() => ({ state: () => state }));
   await f.run();
-  assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
+  assert.match(f.outbox[0].text, /^Last reply: Unknown$/m);
 });
 
 test("G7-S20 send errors never escape the command", async t => {
@@ -328,7 +328,7 @@ test("G7-R06 the newest delivered reply without a time is unknown, not an older 
   });
   const f = fixture(() => ({ state: () => state }));
   await f.run();
-  assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
+  assert.match(f.outbox[0].text, /^Last reply: Unknown$/m);
 });
 
 test("G7-R06b (Q04) the latest delivered time wins over creation order", async () => {
@@ -338,7 +338,7 @@ test("G7-R06b (Q04) the latest delivered time wins over creation order", async (
   });
   const f = fixture(() => ({ state: () => state }));
   await f.run();
-  assert.match(f.outbox[0].text, /^Last confirmed reply: 09:15$/m);
+  assert.match(f.outbox[0].text, /^Last reply: 09:15$/m);
 });
 
 test("G7-R06c a delivered reply without a final time keeps the answer unknown", async () => {
@@ -348,7 +348,7 @@ test("G7-R06c a delivered reply without a final time keeps the answer unknown", 
   });
   const f = fixture(() => ({ state: () => state }));
   await f.run();
-  assert.match(f.outbox[0].text, /^Last confirmed reply: Unknown$/m);
+  assert.match(f.outbox[0].text, /^Last reply: Unknown$/m);
 });
 
 test("G7-R03c the scope matcher requires app, generation, signal and the bound identity", () => {
@@ -418,7 +418,7 @@ test("G7-R07 clock cleanup failure cannot escape or hang the command", async () 
     await tick();
     assert.equal(outcome, "done");
     assert.equal(f.outbox.length, 1);
-    assert.match(f.outbox[0].text, /^Current turn: Unknown$/m);
+    assert.match(f.outbox[0].text, /^Current task: Unknown$/m);
     assert.deepEqual(unhandled, []);
   } finally {
     process.off("unhandledRejection", listener);

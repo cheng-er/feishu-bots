@@ -159,7 +159,7 @@ function bodyElement(content: string) {
 const off = { config: { streaming_mode: false } };
 const on = { config: { streaming_mode: true, summary: { content: "Working" },
   streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 2 }, print_strategy: "fast" } } };
-const toolLine = "<text_tag color='blue'>Working</text_tag> Using tools";
+const toolLine = "<text_tag color='blue'>Working on it</text_tag>";
 
 function sequences(calls: Call[]) {
   return calls.map(c => Number(c.args.at(-1)));

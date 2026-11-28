@@ -198,13 +198,13 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
     const ops = JSON.parse(await readFile(join(root, "bot-operations.v1.json"), "utf8")).operations as Record<string, { phase: string }>;
     const op = Object.values(ops)[0];
     return op?.phase === "complete" && roleOpenIdSent.length === 1 &&
-      managerLark.patched.some(p => JSON.stringify(p.card).includes("Created"));
+      managerLark.patched.some(p => /is ready.*succeed_filled/.test(JSON.stringify(p.card)));
   }, 30_000, "welcome and Created card must arrive immediately without waiting for 5s poll or user DM");
   assert.equal(pollTicks(), 0);
 
   assert.equal(roleOpenIdSent.length, 1);
   assert.equal(roleOpenIdSent[0].receiveId, "creator");
-  assert.match(JSON.stringify(roleOpenIdSent[0].card), /Send me a message here/);
+  assert.match(JSON.stringify(roleOpenIdSent[0].card), /Just message me here/);
 });
 
 test("P019-A2 delayed role WS onReady sends welcome immediately and before an early user DM reply", async t => {
@@ -391,7 +391,7 @@ test("P019-B1 legacy bound group and DM notify visibly when inbound media lacks 
   assert.equal(f.paseo.mediaSends.length, 0);
   assert.equal(f.lark.sent.filter(s => s.chatId === "oc_bound_grp").length, 1);
   assert.equal(f.lark.sent.filter(s => s.chatId === "oc_bound_dm").length, 1);
-  assert.match(JSON.stringify(f.lark.sent[0].card), /not enabled|cannot receive/i);
+  assert.match(JSON.stringify(f.lark.sent[0].card), /can’t receive images or files/i);
   assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
 });
 
@@ -860,7 +860,7 @@ test("P020+P019 regression: transient refreshProvisioning failure after registra
   await waitUntil(async () => {
     const ops = JSON.parse(await readFile(join(root, "bot-operations.v1.json"), "utf8")).operations as Record<string, { phase: string }>;
     return Object.values(ops)[0]?.phase === "complete" && roleOpenIdSent.length === 1 &&
-      managerLark.patched.some(p => JSON.stringify(p.card).includes("Created"));
+      managerLark.patched.some(p => /is ready.*succeed_filled/.test(JSON.stringify(p.card)));
   }, 4500, "bounded refreshProvisioning retry must recover without 5s poll");
 
   assert.equal(hostCalls, 2);

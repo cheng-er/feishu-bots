@@ -255,8 +255,8 @@ test("G2-02 a first-entry turn after prior history is attributable", async () =>
 });
 
 test("G2-02 unverified origin uses the required bilingual message", () => {
-  assert.equal(messages("zh-CN").stopUnverified, "无法确认这一轮是本群发起的，未停止");
-  assert.equal(messages("en").stopUnverified, "Could not confirm that this turn was started by this group; not stopped.");
+  assert.equal(messages("zh-CN").stopUnverified, "无法确认正在进行的任务来自本群，所以没有停止。");
+  assert.equal(messages("en").stopUnverified, "Couldn’t confirm the running task came from this chat, so it wasn’t stopped.");
 });
 
 // Recorded page shapes from the offline Paseo 0.17.4 TimelineProjection probes

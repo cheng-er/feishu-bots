@@ -137,10 +137,10 @@ test("G7-S01 an owner's 状态 gets one local summary and the agent gets nothing
   await f.emit(statusEvent("st1"));
   await f.until(() => f.summaries().length === 1, "summary");
   const lines = f.summaryTexts()[0].split("\n");
-  assert.equal(lines[0], "Group status");
+  assert.equal(lines[0], "Bot status");
   assert.equal(lines.length, 8);
-  for (const [index, label] of ["Connection: ", "Current turn: ", "Pending approvals: ", "Queued for Feishu: ",
-    "Waiting for agent: ", "Last confirmed reply: ", "Sampled at: "].entries()) {
+  for (const [index, label] of ["Connection: ", "Current task: ", "Waiting for you: ", "Waiting to send: ",
+    "Waiting to be handled: ", "Last reply: ", "Checked at: "].entries()) {
     assert.ok(lines[index + 1].startsWith(label), lines[index + 1]);
   }
   assert.equal(f.paseo.calls.length, 0);
@@ -153,7 +153,7 @@ test("G7-S02 a padded case-insensitive Status behaves like S01", async t => {
   await f.emit(statusEvent("st2", "@_bot  Status  "));
   await f.until(() => f.summaries().length === 1, "summary");
   const lines = f.summaryTexts()[0].split("\n");
-  assert.equal(lines[0], "Group status");
+  assert.equal(lines[0], "Bot status");
   assert.equal(lines.length, 8);
   assert.equal(f.paseo.calls.length, 0);
 });
@@ -233,11 +233,11 @@ test("G7-S08 a disconnected host answers from local state without refreshing", a
   assert.equal(snapshot.mock.callCount(), 0);
   const text = f.summaryTexts()[0];
   assert.match(text, /^Connection: Disconnected$/m);
-  assert.match(text, /^Current turn: Unknown$/m);
-  assert.match(text, /^Pending approvals: 1$/m);
-  assert.match(text, /^Queued for Feishu: 0$/m);
-  assert.match(text, /^Waiting for agent: 0$/m);
-  assert.match(text, /^Last confirmed reply: None$/m);
+  assert.match(text, /^Current task: Unknown$/m);
+  assert.match(text, /^Waiting for you: 1$/m);
+  assert.match(text, /^Waiting to send: 0$/m);
+  assert.match(text, /^Waiting to be handled: 0$/m);
+  assert.match(text, /^Last reply: None$/m);
 });
 
 test("G7-S09 a refresh over two seconds does not hold the summary", async t => {
@@ -251,7 +251,7 @@ test("G7-S09 a refresh over two seconds does not hold the summary", async t => {
   assert.equal(f.summaries().length, 0);
   f.clock.advance(1);
   await f.until(() => f.summaries().length === 1, "summary");
-  assert.match(f.summaryTexts()[0], /^Current turn: Unknown$/m);
+  assert.match(f.summaryTexts()[0], /^Current task: Unknown$/m);
   f.clock.advance(1000);
   await tick();
   assert.equal(f.summaries().length, 1);

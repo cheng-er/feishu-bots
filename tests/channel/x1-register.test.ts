@@ -138,9 +138,9 @@ test("X1 busy wizard reports reason and remaining confirmation time in both lang
       await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 20_000))]);
       await waitUntil(() => !f.store.get().wizardForms?.id1?.pending, "X1 busy wizard form pending cleared");
       const card = JSON.stringify(sent.at(-1));
-      assert.match(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
-      assert.match(card, /60/);
-      assert.doesNotMatch(card, locale === "zh-CN" ? /所选配置已不可用/ : /no longer available/i);
+      assert.match(card, locale === "zh-CN" ? /上一个机器人还没建完/ : /previous bot isn’t finished/i);
+      assert.match(card, locale === "zh-CN" ? /还剩 1 分钟有效/ : /expires in 1 min/);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /刚刚有变化/ : /just changed/i);
     } finally { await wizard.stop(); await f.close(); }
   }
 });
@@ -196,9 +196,9 @@ test("Y1 M11 setup acceptance catch branch reports m3FailedBody rather than inva
       await Promise.race([feedback, new Promise((_resolve, reject) => setTimeout(() => reject(new Error("no feedback")), 20_000))]);
       await waitUntil(() => !f.store.get().wizardForms?.id1?.pending, "X1 busy wizard form pending cleared");
       const card = JSON.stringify(sent.at(-1));
-      assert.match(card, locale === "zh-CN" ? /请先核对操作状态，再决定是否重试/ : /Check the operation status before trying again/i);
-      assert.doesNotMatch(card, locale === "zh-CN" ? /上一次新建还没结束/ : /previous creation.*not finished/i);
-      assert.doesNotMatch(card, locale === "zh-CN" ? /所选配置已不可用/ : /no longer available/i);
+      assert.match(card, locale === "zh-CN" ? /这次没有建成/ : /The bot wasn’t created/i);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /上一个机器人还没建完/ : /previous bot isn’t finished/i);
+      assert.doesNotMatch(card, locale === "zh-CN" ? /刚刚有变化/ : /just changed/i);
     } finally { await wizard.stop(); await f.close(); }
   }
 });

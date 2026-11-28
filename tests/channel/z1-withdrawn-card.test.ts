@@ -62,22 +62,24 @@ test("Z1-01 confirmation, result, and withdrawn cards share schema 2.0 update_mu
     }
 
     if (locale === "zh-CN") {
-      assert.equal(cancelled.header.title.content, "已取消");
-      assert.match(JSON.stringify(cancelled.body), /确认入口已关闭/);
-      assert.equal(expired.header.title.content, "已过期");
-      assert.match(JSON.stringify(expired.body), /确认入口已关闭/);
+      assert.equal(cancelled.header.title.content, "已取消创建");
+      assert.match(JSON.stringify(cancelled.body), /如果你已经在飞书页面上点了确认/);
+      assert.equal(expired.header.title.content, "确认链接已过期");
+      assert.match(JSON.stringify(expired.body), /如果你已经在飞书页面上点了确认/);
     } else {
-      assert.equal(cancelled.header.title.content, "Cancelled");
-      assert.match(JSON.stringify(cancelled.body), /Confirmation closed/);
-      assert.equal(expired.header.title.content, "Expired");
-      assert.match(JSON.stringify(expired.body), /Confirmation closed/);
+      assert.equal(cancelled.header.title.content, "Setup cancelled");
+      assert.match(JSON.stringify(cancelled.body), /If you already confirmed/);
+      assert.equal(expired.header.title.content, "Confirmation link expired");
+      assert.match(JSON.stringify(expired.body), /If you already confirmed/);
     }
   }
 });
 
 test("Z1-04 i18n packs define formal m3Cancelled and expired keys in both languages", () => {
-  assert.equal((zhCN as Record<string, unknown>).m3Cancelled, "已取消");
-  assert.equal((en as Record<string, unknown>).m3Cancelled, "Cancelled");
+  assert.equal((zhCN as Record<string, unknown>).m3Cancelled, "已取消创建");
+  assert.equal((en as Record<string, unknown>).m3Cancelled, "Setup cancelled");
+  assert.equal(zhCN.m3LinkExpiredTitle, "确认链接已过期");
+  assert.equal(en.m3LinkExpiredTitle, "Confirmation link expired");
   assert.equal(zhCN.expired, "已过期");
   assert.equal(en.expired, "Expired");
 });
@@ -136,7 +138,7 @@ for (const locale of ["zh-CN", "en"] as const) {
         assert.equal(hasInteractiveAction(card), false);
         const expected = locale === "zh-CN"
           ? (reason === "cancelled" ? /已取消/ : /已过期/)
-          : (reason === "cancelled" ? /Cancelled/ : /Expired/);
+          : (reason === "cancelled" ? /Setup cancelled/ : /Confirmation link expired/);
         assert.match(card.header.title.content, expected);
       } finally {
         await store.close();
@@ -228,7 +230,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(inlineCard?.schema, "2.0");
     assert.equal(inlineCard?.config?.update_multi, true);
     assert.equal(inlineCard?.header?.template, "grey");
-    assert.equal(inlineCard?.header?.title?.content, locale === "zh-CN" ? "已取消" : "Cancelled");
+    assert.equal(inlineCard?.header?.title?.content, locale === "zh-CN" ? "已取消创建" : "Setup cancelled");
     assert.equal(hasInteractiveAction(inlineCard), false);
     assert.equal(fake.patched.length, 0, "new_bot_cancel inline response must not trigger an extra patch");
     assert.equal(store.get().operations.op1.confirmationClosedReason, "cancelled");
@@ -309,8 +311,8 @@ for (const locale of ["zh-CN", "en"] as const) {
       assert.equal(card?.header?.template, "grey");
       assert.equal(hasInteractiveAction(card), false);
     }
-    assert.equal(cancelCard.header.title.content, locale === "zh-CN" ? "已取消" : "Cancelled");
-    assert.equal(expireCard.header.title.content, locale === "zh-CN" ? "已过期" : "Expired");
+    assert.equal(cancelCard.header.title.content, locale === "zh-CN" ? "已取消创建" : "Setup cancelled");
+    assert.equal(expireCard.header.title.content, locale === "zh-CN" ? "确认链接已过期" : "Confirmation link expired");
   });
 }
 
@@ -463,7 +465,7 @@ test("Z1-返工1-Timing1 slow cancel inside 2500ms sends 0 PATCH before 10s and 
   f.holdNextStoreUpdate(2100);
   const response: any = await f.invokeCancel("confirm");
   assert.equal(response?.card?.type, "raw");
-  assert.equal(response?.card?.data?.header?.title?.content, "Cancelled");
+  assert.equal(response?.card?.data?.header?.title?.content, "Setup cancelled");
 
   const closedAt = f.getNow();
   await delay(60);
@@ -476,7 +478,7 @@ test("Z1-返工1-Timing1 slow cancel inside 2500ms sends 0 PATCH before 10s and 
   f.setNow(closedAt + 10_000);
   await waitUntil(() => f.fake.patched.length >= 1, "Timing1 confirmation PATCH after 10s gate");
   assert.equal(f.fake.patched.length, 1);
-  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Setup cancelled");
   assert.equal(hasInteractiveAction(f.fake.patched[0].card), false);
   await delay(40);
   assert.equal(f.fake.patched.length, 1, "must not PATCH a second time");
@@ -500,7 +502,7 @@ test("Z1-返工1-Timing2 timeout >2500ms returns empty response, sends 0 PATCH b
   f.setNow(closedAt + 10_000);
   await waitUntil(() => f.fake.patched.length >= 1, "Timing2 confirmation PATCH after 10s gate");
   assert.equal(f.fake.patched.length, 1);
-  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Setup cancelled");
   await delay(40);
   assert.equal(f.fake.patched.length, 1);
 });
@@ -523,7 +525,7 @@ test("Z1-返工1-Timing3 missed inline card recovers via single PATCH >=10s and 
   f.setNow(closedAt + 10_000);
   await waitUntil(() => f.fake.patched.length >= 1, "Timing3 confirmation PATCH after 10s gate across restart");
   assert.equal(f.fake.patched.length, 1);
-  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Setup cancelled");
   await delay(40);
   assert.equal(f.fake.patched.length, 1);
 });
@@ -549,7 +551,7 @@ test("Z1-返工1-Timing4 late registration success after fast inline cancel pres
   f.setNow(closedAt + 10_000);
   await waitUntil(() => f.fake.patched.length >= 1, "Timing4 confirmation PATCH after 10s gate");
   assert.equal(f.fake.patched.length, 1);
-  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Setup cancelled");
   await delay(40);
   assert.equal(f.fake.patched.length, 1);
 });
@@ -762,7 +764,7 @@ test("Z1-返工2-03 once confirmationClosedReason is set, recover() after REGIST
     "Z1-返工2-03 cancelled PATCH and confirmationWithdrawn persisted",
   );
   assert.equal(f.fake.patched.length, 1);
-  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Cancelled");
+  assert.equal((f.fake.patched[0].card as any).header?.title?.content, "Setup cancelled");
 
   // Advance past original expiresAt; sweep calls recover(), finalizing phase to expired while keeping cancelled reason, REGISTRATION_UNKNOWN, confirmationWithdrawn, and emitting 0 extra PATCH.
   f.advance(2_000);
@@ -978,7 +980,7 @@ test("Z1-返工3-S5 uncancelled awaiting_confirmation expiry sets phase=expired,
   assert.deepEqual(activeOp.confirmationWithdrawn, { messageId: "out-2", reason: "expired" });
   const activeConfirmPatches = fActive.fake.patched.filter(p => p.messageId === "out-2");
   assert.equal(activeConfirmPatches.length, 1);
-  assert.equal((activeConfirmPatches[0].card as any).header?.title?.content, "Expired");
+  assert.equal((activeConfirmPatches[0].card as any).header?.title?.content, "Confirmation link expired");
   assert.equal(hasInteractiveAction(activeConfirmPatches[0].card), false);
 
   // Path B: persisted awaiting_confirmation recovered after expiresAt on restart.
@@ -1002,7 +1004,7 @@ test("Z1-返工3-S5 uncancelled awaiting_confirmation expiry sets phase=expired,
   assert.equal(diskOp.confirmationClosedReason, "expired");
   assert.deepEqual(diskOp.confirmationWithdrawn, { messageId: "confirm", reason: "expired" });
   assert.equal(fDisk.fake.patched.length, 1);
-  assert.equal((fDisk.fake.patched[0].card as any).header?.title?.content, "Expired");
+  assert.equal((fDisk.fake.patched[0].card as any).header?.title?.content, "Confirmation link expired");
   assert.equal(hasInteractiveAction(fDisk.fake.patched[0].card), false);
   const acceptance = await acceptNext(fDisk.store, diskOp, "next-op-after-expire");
   assert.equal(acceptance.kind, "accepted");

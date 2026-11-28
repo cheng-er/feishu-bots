@@ -5,6 +5,7 @@ import {
   validateSendAgainstTemplate,
 } from "../../shared/f7-cards.ts";
 import type { RenderExtensionCard } from "./types.ts";
+import { escapeMarkdown } from "../../shared/card-kit.ts";
 
 const encoder = new TextEncoder();
 const arrayIndex = /^(?:0|[1-9]\d*)$/;
@@ -34,13 +35,15 @@ export const renderExtensionCard: RenderExtensionCard = (template, input) => {
   }
 
   const itemsByKey = new Map(payload.data.sections.map(({ key, items }) => [key, items]));
-  const elements = declaration.data.sections.map(({ key, label }) => {
+  // 每段：粗体标签 + 条目；条目仍是 plain_text，不解析扩展给的 markdown。
+  const elements = declaration.data.sections.flatMap(({ key, label }) => {
     const lines = itemsByKey.get(key)!.map(item => "• " + item);
-    return { tag: "div", text: { tag: "plain_text", content: [label, ...lines].join("\n") } };
+    return [{ tag: "markdown", content: "**" + escapeMarkdown(label) + "**" },
+      { tag: "div", text: { tag: "plain_text", content: lines.join("\n") } }];
   });
   const card = {
     schema: "2.0",
-    header: { title: { tag: "plain_text", content: declaration.data.title } },
+    header: { title: { tag: "plain_text", content: declaration.data.title }, template: "wathet" },
     body: { elements },
   };
   return encoder.encode(JSON.stringify(card)).length <= F7_CARD_MAX_BYTES

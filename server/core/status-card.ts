@@ -79,31 +79,41 @@ export function badgeFor(kind: CardView["kind"]): "done" | "stopped" | "error" |
 }
 
 function plain(content: string): object {
-  return { tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey", lines: 1 } };
+  return { tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } };
 }
+
+// 终态图标用飞书标准图标（不依赖上传图片）：完成绿、中断橙、停止灰、出错红。
+const FINAL_ICONS = { done: ["succeed_filled", "green"], stopped: ["warning_filled", "orange"],
+  cancelled: ["pause_filled", "grey"], failed: ["error_filled", "red"] } as const;
 
 function img(imgKey: string, alt: string): object {
   return { tag: "img", img_key: imgKey, alt: { tag: "plain_text", content: alt }, size: "28px 28px",
     scale_type: "crop_center", transparent: true, preview: false };
 }
 
+// 进行中只显示一个阶段标签；排队和等你确认后面再跟一句灰字。
 function activeParts(kind: CardView["kind"], texts: StatusCardTexts): { label: string; detail: string; color: string } {
   if (kind === "queued") return { label: texts.cardQueued, detail: texts.cardQueuedDetail, color: "neutral" };
-  if (kind === "thinking") return { label: texts.cardWorking, detail: texts.cardThinking, color: "blue" };
-  if (kind === "tool") return { label: texts.cardWorking, detail: texts.cardTool, color: "blue" };
-  if (kind === "writing") return { label: texts.cardWorking, detail: texts.cardWriting, color: "blue" };
+  if (kind === "thinking") return { label: texts.cardThinking, detail: "", color: "blue" };
+  if (kind === "tool") return { label: texts.cardTool, detail: "", color: "blue" };
+  if (kind === "writing") return { label: texts.cardWriting, detail: "", color: "blue" };
   return { label: texts.cardWaiting, detail: texts.cardWaitingDetail, color: "orange" };
 }
 
+function activeLine(kind: CardView["kind"], texts: StatusCardTexts): string {
+  const { label, detail, color } = activeParts(kind, texts);
+  return "<text_tag color='" + color + "'>" + label + "</text_tag>" + (detail ? " <font color='grey'>" + detail + "</font>" : "");
+}
+
+// badgeKey 只为保持 status-lane 的调用签名；终态改用标准图标后不再显示上传的终态图片。
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
   spinnerKey?: string | null; badgeKey?: string | null; entity?: boolean; body?: string | null;
   keepBody?: boolean }): object {
   const config = { update_multi: true, width_mode: "compact" };
   const entity = opts.entity === true;
   if (!isFinal(view.kind)) {
-    const { label, detail, color } = activeParts(view.kind, opts.texts);
     const tag: { tag: string; text_size: string; content: string; element_id?: string } = { tag: "markdown", text_size: "notation",
-      content: "<text_tag color='" + color + "'>" + label + "</text_tag> " + detail };
+      content: activeLine(view.kind, opts.texts) };
     if (entity) tag.element_id = "st";
     const spinnerKey = opts.spinnerKey ?? "";
     const body: { elements: object[] } = spinnerKey !== "" && view.kind !== "queued"
@@ -120,18 +130,12 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
     : view.kind === "stopped" ? opts.texts.cardStopped
     : view.kind === "cancelled" ? opts.texts.cardCancelled
     : opts.texts.cardFailed;
-  const icon = view.kind === "done" ? "✓" : view.kind === "failed" ? "✕" : "■";
-  const badgeKey = opts.badgeKey ?? "";
-  const iconElement = badgeKey !== "" ? img(badgeKey, label) : plain(icon);
+  const [token, color] = FINAL_ICONS[view.kind as keyof typeof FINAL_ICONS];
   const body: { padding: string; elements: object[] } = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
     horizontal_spacing: "8px", columns: [
-      { tag: "column", width: "28px", vertical_align: "center", elements: [iconElement] },
-      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
-        { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-          { tag: "column", width: "weighted", weight: 1, elements: [{ tag: "markdown", text_size: "normal", content: "**" + label + "**" }] },
-          { tag: "column", width: "auto", elements: [plain(cardTime(view.endedAt, opts.timeZone))] },
-        ] },
-      ] },
+      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
+        { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
+      { tag: "column", width: "auto", vertical_align: "center", elements: [plain(cardTime(view.endedAt, opts.timeZone))] },
     ] }] };
   if (entity && (view.kind === "stopped" || view.kind === "cancelled" ||
       (view.kind === "failed" && opts.keepBody === true)) &&
@@ -147,8 +151,7 @@ function bodyMarkdown(content: string): object {
 
 export function renderStatusLine(view: CardView, texts: StatusCardTexts): string {
   if (isFinal(view.kind)) throw new Error("INVALID_VIEW");
-  const { label, detail, color } = activeParts(view.kind, texts);
-  return "<text_tag color='" + color + "'>" + label + "</text_tag> " + detail;
+  return activeLine(view.kind, texts);
 }
 
 export function streamSettings(on: boolean, texts: StatusCardTexts): object {

@@ -289,13 +289,13 @@ test("F4b5-06 retains the accepted preview when the turn is interrupted", async 
   assert.ok(terminal.every(call => call.op !== "update"));
   assert.ok(terminal.every(call => call.op !== "content" || call.elementId !== "body"),
     "interruption must not overwrite the accepted preview body");
-  assert.deepEqual(f.replySent(id).map(sent => sent.card), [replyCard("Turn interrupted without a reply.")]);
+  assert.deepEqual(f.replySent(id).map(sent => sent.card), [replyCard("This task was interrupted before a reply.")]);
 });
 
 for (const scenario of [
   { name: "streaming on", streaming: true, input: "---\n\nAnswer", expected: "Answer" },
   { name: "streaming off", streaming: "default", input: "---\n\nAnswer", expected: "Answer" },
-  { name: "divider-only reply", streaming: true, input: "---\n\n", expected: "(No text reply)" },
+  { name: "divider-only reply", streaming: true, input: "---\n\n", expected: "(No text reply this time)" },
 ] as const) {
   test("F4b5-07 strips the leading divider from the formal reply (" + scenario.name + ")", async t => {
     const f = await setup(t, scenario.streaming);

@@ -258,7 +258,7 @@ test("G1-06b restart after an attempted submit does not resend when the timeline
   assert.equal(f.paseo.uploads.length, 1);
   const job = (await f.state()).jobs[0];
   assert.equal(job.dispatch, "failed");
-  assert.match(job.reply?.text ?? "", /unconfirmed/i);
+  assert.match(job.reply?.text ?? "", /may not have arrived/i);
 });
 
 test("G1-03d an expired pending attachment settles with a resend prompt and is removed", async t => {
@@ -303,7 +303,7 @@ test("G1-07b a rebind or app change before submit terminates the old job without
       await f.start();
       await f.waitFor(() => f.lark.sent.some(item => item.uuid === "om_seeded:0"), "old job settled");
       assert.equal(f.paseo.mediaSends.length, 0);
-      assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_seeded:0")?.card), /Attachment rejected/);
+      assert.match(JSON.stringify(f.lark.sent.find(item => item.uuid === "om_seeded:0")?.card), /I can’t handle this attachment/);
       assert.equal((await f.state()).jobs[0].dispatch, "failed");
     });
   }
@@ -532,7 +532,7 @@ test("G1-R2-04 an empty timeline after a lost ACK never resubmits", async t => {
   }
   assert.equal(calls, 1);
   assert.equal((await f.state()).jobs[0].dispatch, "failed");
-  assert.match(JSON.stringify((await f.state()).jobs[0].reply?.text), /unconfirmed/i);
+  assert.match(JSON.stringify((await f.state()).jobs[0].reply?.text), /may not have arrived/i);
 });
 
 test("G1-R3-03 a reconciliation exception after a lost ACK settles without another send", async t => {
@@ -559,7 +559,7 @@ test("G1-R3-03 a reconciliation exception after a lost ACK settles without anoth
   const job = (await f.state()).jobs[0];
   assert.deepEqual({ sends: f.paseo.mediaSends.length, checks, dispatch: job.dispatch, reply: job.reply?.text }, {
     sends: 1, checks: 1, dispatch: "failed",
-    reply: "Attachment delivery is unconfirmed. Check the agent before sending again.",
+    reply: "Your attachment may not have arrived. If I don’t reply soon, please send it again.",
   });
 });
 
@@ -583,7 +583,7 @@ test("G1-R3-04 a restored submit with a reconciliation exception settles unconfi
   await f.waitFor(async () => (await f.state()).jobs[0].dispatch !== "sending", "restored submit settles");
   const job = (await f.state()).jobs[0];
   assert.deepEqual({ sends: f.paseo.mediaSends.length, checks, dispatch: job.dispatch, reply: job.reply?.text }, {
-    sends: 0, checks: 1, dispatch: "failed", reply: "附件发送结果未确认，请查看 agent 后再决定是否重发。",
+    sends: 0, checks: 1, dispatch: "failed", reply: "附件可能没送到，如果一会儿没有回复，请重新发送。",
   });
 });
 

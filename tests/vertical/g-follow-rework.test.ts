@@ -317,7 +317,7 @@ test("R17 an uncertain summary POST is not repeated with the same UUID", async t
   f.paseo.finalReply = async () => ({ kind: "reply", text: "noop" });
   let summaryPosts = 0;
   f.lark.send = request => {
-    if (JSON.stringify(request.data).includes("follows Assistant")) {
+    if (JSON.stringify(request.data).includes("handled by “Assistant”")) {
       summaryPosts++;
       throw new Error("synthetic network failure");
     }

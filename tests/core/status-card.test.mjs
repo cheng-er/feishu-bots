@@ -28,10 +28,27 @@ function deepFreeze(value) {
 }
 
 const viewOf = (kind, endedAt = null) => ({ kind, endedAt });
-const plain = content => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey", lines: 1 } });
+const plain = content => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } });
 const image = (key, alt) => ({ tag: "img", img_key: key, alt: { tag: "plain_text", content: alt },
   size: "28px 28px", scale_type: "crop_center", transparent: true, preview: false });
 const config = () => ({ update_multi: true, width_mode: "compact" });
+// P022 终态卡：左边标准图标 + 粗体标签，右边灰色时间。
+const finalCard = (label, token, color, time) => ({
+  schema: "2.0", config: config(),
+  body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns: [
+    { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
+      { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
+    { tag: "column", width: "auto", vertical_align: "center", elements: [plain(time)] },
+  ] }] },
+});
+const spinnerCard = (alt, content) => ({
+  schema: "2.0", config: config(),
+  body: { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
+    { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", alt)] },
+    { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
+      { tag: "markdown", text_size: "notation", content }] },
+  ] }] },
+});
 
 test("F3-A1-01 final shown view wins over a failed reply", () => {
   const job = jobOf({ dispatch: "sent", card: cardOf({ shown: viewOf("done", "T1") }),
@@ -111,151 +128,48 @@ test("F3-A2-01 active and final cards with images (en)", () => {
   assert.deepEqual(renderStatusCard(viewOf("queued"), opts), {
     schema: "2.0", config: config(),
     body: { elements: [{ tag: "markdown", text_size: "notation",
-      content: "<text_tag color='neutral'>Queued</text_tag> Waiting for earlier messages" }] },
+      content: "<text_tag color='neutral'>Queued</text_tag> <font color='grey'>Earlier messages are still being handled</font>" }] },
   });
-  assert.deepEqual(renderStatusCard(viewOf("thinking"), opts), {
-    schema: "2.0", config: config(),
-    body: { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-      { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", "Working")] },
-      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
-        { tag: "markdown", text_size: "notation",
-          content: "<text_tag color='blue'>Working</text_tag> Thinking" },
-      ] },
-    ] }] },
-  });
-  assert.deepEqual(renderStatusCard(viewOf("waiting"), opts), {
-    schema: "2.0", config: config(),
-    body: { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-      { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", "Working")] },
-      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
-        { tag: "markdown", text_size: "notation",
-          content: "<text_tag color='orange'>Needs you</text_tag> Approve in Paseo" },
-      ] },
-    ] }] },
-  });
-  const done = renderStatusCard(viewOf("done", NOW), opts);
-  assert.deepEqual(done, {
-    schema: "2.0", config: config(),
-    body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
-      horizontal_spacing: "8px", columns: [
-        { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_b", "Replied")] },
-        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
-          { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-            { tag: "column", width: "weighted", weight: 1, elements: [
-              { tag: "markdown", text_size: "normal", content: "**Replied**" }] },
-            { tag: "column", width: "auto", elements: [plain("14:05")] },
-          ] },
-        ] },
-      ] }] },
-  });
-  const failed = renderStatusCard(viewOf("failed", NOW), opts);
-  assert.deepEqual(failed, {
-    schema: "2.0", config: config(),
-    body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
-      horizontal_spacing: "8px", columns: [
-        { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_b", "Failed")] },
-        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
-          { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-            { tag: "column", width: "weighted", weight: 1, elements: [
-              { tag: "markdown", text_size: "normal", content: "**Failed**" }] },
-            { tag: "column", width: "auto", elements: [plain("14:05")] },
-          ] },
-        ] },
-      ] }] },
-  });
-  const tool = renderStatusCard(viewOf("tool"), opts);
-  assert.equal(tool.body.elements[0].columns[1].elements[0].content,
-    "<text_tag color='blue'>Working</text_tag> Using tools");
-  assert.deepEqual(tool.body.elements[0].columns[0].elements[0], image("img_s", "Working"));
-  const writing = renderStatusCard(viewOf("writing"), opts);
-  assert.equal(writing.body.elements[0].columns[1].elements[0].content,
-    "<text_tag color='blue'>Working</text_tag> Writing reply");
-  assert.deepEqual(writing.body.elements[0].columns[0].elements[0], image("img_s", "Working"));
-  const stopped = renderStatusCard(viewOf("stopped", NOW), opts);
-  assert.deepEqual(stopped.body.elements[0].columns[0].elements[0], image("img_b", "Interrupted"));
-  assert.equal(stopped.body.elements[0].columns[1].elements[0].columns[0].elements[0].content, "**Interrupted**");
+  assert.deepEqual(renderStatusCard(viewOf("thinking"), opts), spinnerCard("Working", "<text_tag color='blue'>Thinking</text_tag>"));
+  assert.deepEqual(renderStatusCard(viewOf("waiting"), opts),
+    spinnerCard("Working", "<text_tag color='orange'>Needs you</text_tag> <font color='grey'>Continues after you approve</font>"));
+  assert.deepEqual(renderStatusCard(viewOf("done", NOW), opts), finalCard("Replied", "succeed_filled", "green", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("failed", NOW), opts), finalCard("Failed", "error_filled", "red", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("tool"), opts), spinnerCard("Working", "<text_tag color='blue'>Working on it</text_tag>"));
+  assert.deepEqual(renderStatusCard(viewOf("writing"), opts), spinnerCard("Working", "<text_tag color='blue'>Writing a reply</text_tag>"));
+  assert.deepEqual(renderStatusCard(viewOf("stopped", NOW), opts), finalCard("Interrupted", "warning_filled", "orange", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("cancelled", NOW), opts), finalCard("Stopped", "pause_filled", "grey", "14:05"));
+  assert.ok(!JSON.stringify(renderStatusCard(viewOf("done", NOW), opts)).includes("img_b"));
 });
 
 test("F3-A2-02 active and final cards with images (zh-CN)", () => {
   const opts = { texts: zhCN, timeZone: "Asia/Shanghai", spinnerKey: "img_s", badgeKey: "img_b" };
-  assert.deepEqual(renderStatusCard(viewOf("thinking"), opts), {
-    schema: "2.0", config: config(),
-    body: { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-      { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", "处理中")] },
-      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
-        { tag: "markdown", text_size: "notation",
-          content: "<text_tag color='blue'>处理中</text_tag> 思考中" },
-      ] },
-    ] }] },
-  });
-  assert.deepEqual(renderStatusCard(viewOf("done", NOW), opts), {
-    schema: "2.0", config: config(),
-    body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
-      horizontal_spacing: "8px", columns: [
-        { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_b", "已回复")] },
-        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
-          { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-            { tag: "column", width: "weighted", weight: 1, elements: [
-              { tag: "markdown", text_size: "normal", content: "**已回复**" }] },
-            { tag: "column", width: "auto", elements: [plain("14:05")] },
-          ] },
-        ] },
-      ] }] },
-  });
+  assert.deepEqual(renderStatusCard(viewOf("thinking"), opts), spinnerCard("处理中", "<text_tag color='blue'>思考中</text_tag>"));
+  assert.deepEqual(renderStatusCard(viewOf("done", NOW), opts), finalCard("已回复", "succeed_filled", "green", "14:05"));
   assert.deepEqual(renderStatusCard(viewOf("queued"), opts), {
     schema: "2.0", config: config(),
     body: { elements: [{ tag: "markdown", text_size: "notation",
-      content: "<text_tag color='neutral'>排队中</text_tag> 等前面的消息处理完" }] },
+      content: "<text_tag color='neutral'>排队中</text_tag> <font color='grey'>前面还有消息在处理</font>" }] },
   });
-  assert.deepEqual(renderStatusCard(viewOf("waiting"), opts), {
-    schema: "2.0", config: config(),
-    body: { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-      { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_s", "处理中")] },
-      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
-        { tag: "markdown", text_size: "notation",
-          content: "<text_tag color='orange'>等你确认</text_tag> 请在 Paseo 里处理" },
-      ] },
-    ] }] },
-  });
-  assert.deepEqual(renderStatusCard(viewOf("failed", NOW), opts), {
-    schema: "2.0", config: config(),
-    body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
-      horizontal_spacing: "8px", columns: [
-        { tag: "column", width: "28px", vertical_align: "center", elements: [image("img_b", "出错了")] },
-        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", vertical_spacing: "0px", elements: [
-          { tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-            { tag: "column", width: "weighted", weight: 1, elements: [
-              { tag: "markdown", text_size: "normal", content: "**出错了**" }] },
-            { tag: "column", width: "auto", elements: [plain("14:05")] },
-          ] },
-        ] },
-      ] }] },
-  });
-  const tool = renderStatusCard(viewOf("tool"), opts);
-  assert.equal(tool.body.elements[0].columns[1].elements[0].content,
-    "<text_tag color='blue'>处理中</text_tag> 动手处理中");
-  assert.deepEqual(tool.body.elements[0].columns[0].elements[0], image("img_s", "处理中"));
-  const writing = renderStatusCard(viewOf("writing"), opts);
-  assert.equal(writing.body.elements[0].columns[1].elements[0].content,
-    "<text_tag color='blue'>处理中</text_tag> 整理回复中");
-  assert.deepEqual(writing.body.elements[0].columns[0].elements[0], image("img_s", "处理中"));
-  const stopped = renderStatusCard(viewOf("stopped", NOW), opts);
-  assert.equal(stopped.body.elements[0].columns[1].elements[0].columns[0].elements[0].content, "**已中断**");
-  assert.deepEqual(stopped.body.elements[0].columns[0].elements[0], image("img_b", "已中断"));
-  assert.deepEqual(stopped.body.elements[0].columns[1].elements[0].columns[1].elements[0], plain("14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("waiting"), opts),
+    spinnerCard("处理中", "<text_tag color='orange'>等你确认</text_tag> <font color='grey'>确认后继续</font>"));
+  assert.deepEqual(renderStatusCard(viewOf("failed", NOW), opts), finalCard("出错了", "error_filled", "red", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("tool"), opts), spinnerCard("处理中", "<text_tag color='blue'>正在操作</text_tag>"));
+  assert.deepEqual(renderStatusCard(viewOf("writing"), opts), spinnerCard("处理中", "<text_tag color='blue'>正在写回复</text_tag>"));
+  assert.deepEqual(renderStatusCard(viewOf("stopped", NOW), opts), finalCard("已中断", "warning_filled", "orange", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("cancelled", NOW), opts), finalCard("已停止", "pause_filled", "grey", "14:05"));
 });
 
-test("F3-A2-03 cards without images use text icons", () => {
+test("F3-A2-03 cards without images use standard icons for final states", () => {
   const opts = { texts: en };
   assert.deepEqual(renderStatusCard(viewOf("thinking"), opts), {
     schema: "2.0", config: config(),
-    body: { elements: [{ tag: "markdown", text_size: "notation",
-      content: "<text_tag color='blue'>Working</text_tag> Thinking" }] },
+    body: { elements: [{ tag: "markdown", text_size: "notation", content: "<text_tag color='blue'>Thinking</text_tag>" }] },
   });
-  const iconOf = kind => renderStatusCard(viewOf(kind, NOW), opts).body.elements[0].columns[0].elements[0];
-  assert.deepEqual(iconOf("done"), plain("✓"));
-  assert.deepEqual(iconOf("stopped"), plain("■"));
-  assert.deepEqual(iconOf("failed"), plain("✕"));
+  const iconOf = kind => renderStatusCard(viewOf(kind, NOW), opts).body.elements[0].columns[0].elements[0].icon;
+  assert.deepEqual(iconOf("done"), { tag: "standard_icon", token: "succeed_filled", color: "green" });
+  assert.deepEqual(iconOf("stopped"), { tag: "standard_icon", token: "warning_filled", color: "orange" });
+  assert.deepEqual(iconOf("failed"), { tag: "standard_icon", token: "error_filled", color: "red" });
 });
 
 test("F3-A2-04 queued ignores a spinner key", () => {
@@ -318,16 +232,15 @@ test("F3-A2-09 badgeFor maps final kinds only", () => {
 test("F3-A2-10 empty image keys render the no-image layout", () => {
   const expectedThinking = {
     schema: "2.0", config: config(),
-    body: { elements: [{ tag: "markdown", text_size: "notation",
-      content: "<text_tag color='blue'>Working</text_tag> Thinking" }] },
+    body: { elements: [{ tag: "markdown", text_size: "notation", content: "<text_tag color='blue'>Thinking</text_tag>" }] },
   };
   for (const spinnerKey of ["", null, undefined]) {
     assert.deepEqual(renderStatusCard(viewOf("thinking"), { texts: en, spinnerKey }), expectedThinking);
   }
-  const iconOf = kind => renderStatusCard(viewOf(kind, NOW), { texts: en, badgeKey: "" }).body.elements[0].columns[0].elements[0];
-  assert.deepEqual(iconOf("done"), plain("✓"));
-  assert.deepEqual(iconOf("stopped"), plain("■"));
-  assert.deepEqual(iconOf("failed"), plain("✕"));
+  const iconOf = kind => renderStatusCard(viewOf(kind, NOW), { texts: en, badgeKey: "" }).body.elements[0].columns[0].elements[0].icon.token;
+  assert.equal(iconOf("done"), "succeed_filled");
+  assert.equal(iconOf("stopped"), "warning_filled");
+  assert.equal(iconOf("failed"), "error_filled");
 });
 
 test("F3-A3-01 short ids pass through with the status prefix", () => {
@@ -524,13 +437,13 @@ test("F3-A4-17 attempts stay capped at 10", () => {
 test("F3-A5-01 both locales carry the eleven card strings", () => {
   const table = {
     cardQueued: ["Queued", "排队中"],
-    cardQueuedDetail: ["Waiting for earlier messages", "等前面的消息处理完"],
+    cardQueuedDetail: ["Earlier messages are still being handled", "前面还有消息在处理"],
     cardWorking: ["Working", "处理中"],
     cardThinking: ["Thinking", "思考中"],
-    cardTool: ["Using tools", "动手处理中"],
-    cardWriting: ["Writing reply", "整理回复中"],
+    cardTool: ["Working on it", "正在操作"],
+    cardWriting: ["Writing a reply", "正在写回复"],
     cardWaiting: ["Needs you", "等你确认"],
-    cardWaitingDetail: ["Approve in Paseo", "请在 Paseo 里处理"],
+    cardWaitingDetail: ["Continues after you approve", "确认后继续"],
     cardDone: ["Replied", "已回复"],
     cardStopped: ["Interrupted", "已中断"],
     cardFailed: ["Failed", "出错了"],

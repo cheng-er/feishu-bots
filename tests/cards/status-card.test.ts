@@ -661,7 +661,9 @@ test("F3-B10 image upload webp fallback to gif, 1h cooldown, badge cooldown, con
     f.clock.advance(2000);
     await f.until(() => f.lark.patched.length === 3);
     assert.equal(f.lark.uploaded.length, 4);
-    assert.ok(JSON.stringify(f.lark.patched[2].card).includes("img_done_ok"));
+    // P022 小接线 G：终态改用飞书标准图标，上传成功的终态图片也不再放进卡片。
+    assert.ok(!JSON.stringify(f.lark.patched[2].card).includes("img_done_ok"));
+    assert.ok(JSON.stringify(f.lark.patched[2].card).includes("\"token\":\"succeed_filled\""));
   });
 
   await t.test("spinner-both-fail-1h-cooldown-and-concurrent-dedupe", async st => {

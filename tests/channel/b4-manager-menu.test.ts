@@ -51,5 +51,5 @@ test("B4-10 old form cannot be submitted after owner identity generation changes
 
 test("B4-14 missing setup options send an explicit failure card to the verified owner",async()=>{
  const f=await fixture();const sent:object[]=[];const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>{throw Error("missing");},catalog:async()=>catalog,send:async(_,card)=>{sent.push(card);return {messageId:"msg",chatId:"private"};},start:async()=>{},cancel:async()=>{}});
- try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});assert.match(JSON.stringify(sent),/Creation needs attention/);assert.equal(Object.keys(f.store.get().operations).length,0);}finally{await menu.stop();await f.close();}
+ try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});assert.match(JSON.stringify(sent),/Can’t create bots right now/);/* P022：读不到配置卡标题 */assert.equal(Object.keys(f.store.get().operations).length,0);}finally{await menu.stop();await f.close();}
 });

@@ -552,7 +552,7 @@ test("M7/M5 killers and Minor #4/#5: group without roleSessions stays denied, ca
     }),
   }, createRuntime);
   await c1.start();
-  await waitUntil(() => manager1.patched.some(p => JSON.stringify(p.card).includes("Created")), 2000, "first boot completed");
+  await waitUntil(() => manager1.patched.some(p => /is ready.*succeed_filled/.test(JSON.stringify(p.card))), 2000, "first boot completed");
   await c1.dispose();
 
   // Restart with ZERO DM jobs on disk -> M7 check & restart send_file without waiting for user DM!
@@ -704,7 +704,7 @@ test("Minor #5 restart right after welcome without any prior user DM immediately
     }),
   }, createRuntime);
   await c1.start();
-  await waitUntil(() => m1.patched.some(p => JSON.stringify(p.card).includes("Created")), 2000, "welcome complete before restart");
+  await waitUntil(() => m1.patched.some(p => /is ready.*succeed_filled/.test(JSON.stringify(p.card))), 2000, "welcome complete before restart");
   await c1.dispose();
 
   const m2 = new FakeLark(), r2 = new FakeLark(), out2: { receiveId: string; msgType: string }[] = [];

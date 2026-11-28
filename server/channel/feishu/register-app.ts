@@ -1,8 +1,7 @@
 import { AppIdSchema } from "../../../shared/state.ts";
 import type { Locale } from "../../../shared/settings.ts";
 import { discardUnstartedProvision } from "../../bots/provision.ts";
-import { setupConfirmationCard, setupResultCard, setupWithdrawnCard } from "../../bots/setup-cards.ts";
-import { messages } from "../../i18n.ts";
+import { setupConfirmationCard, setupResultCard, setupStartingCard, setupWithdrawnCard } from "../../bots/setup-cards.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../../store/bot-operations.ts";
 import type { Credentials } from "../../store/secret-store.ts";
@@ -24,13 +23,6 @@ export interface RegistrationPorts {
 export const isPendingRegistration = (op: BotSetupOperation) =>
   (op.phase === "awaiting_confirmation" || op.phase === "needs_reconciliation") &&
   !op.plannedAgentId && op.errorCode !== "AGENT_DIRECTORY_KEY_MISSING";
-
-function applicationCreatedCard(locale: Locale) {
-  const card = setupResultCard({ locale, state: "created" });
-  card.header.title.content = messages(locale).m3ApplicationCreated;
-  card.body.elements[0].content = messages(locale).m3CreatorBound;
-  return card;
-}
 
 // A single instance is owned by the runtime. Durable phase is the cross-instance guard.
 export class ProvisionRegistration {
@@ -166,7 +158,7 @@ export class ProvisionRegistration {
     if (linkFailed) throw new Error("Confirmation processing failed; check operation state");
     const latest = this.get(id);
     if (latest.phase === "verifying_owner" && latest.confirmationMessageId) {
-      try { await this.ports.cards.update(latest.confirmationMessageId, applicationCreatedCard(this.ports.locale)); }
+      try { await this.ports.cards.update(latest.confirmationMessageId, setupStartingCard({ locale: this.ports.locale, name: latest.name })); }
       catch { await this.change(id, current => { current.errorCode = "CONFIRMATION_UPDATE_FAILED"; }); }
     }
     if (latest.confirmationClosedReason && latest.confirmationMessageId) {
@@ -176,7 +168,7 @@ export class ProvisionRegistration {
     return this.get(id);
   }
   private async linkReady(id: string, info: { url: string; expireIn: number }): Promise<void> {
-    const card = setupConfirmationCard({ locale: this.ports.locale, operationId: id, url: info.url, expiresInSeconds: info.expireIn });
+    const card = setupConfirmationCard({ locale: this.ports.locale, operationId: id, url: info.url, expiresInSeconds: info.expireIn, name: this.get(id).name });
     const expiresAtMs = (this.ports.now?.() ?? new Date()).getTime() + info.expireIn * 1000;
     const expiresAt = new Date(expiresAtMs).toISOString();
     this.confirmationUrls.set(id, { url: info.url, expiresAtMs });
@@ -279,7 +271,7 @@ export class ProvisionRegistration {
     return op;
   }
   private startWithdrawal(id: string, entry: { reason: "cancelled" | "expired"; promise?: Promise<void>; patched: boolean; persisted: boolean; inFlight: boolean }, messageId: string, reason: "cancelled" | "expired"): void {
-    const card = setupWithdrawnCard({ locale: this.ports.locale, reason });
+    const card = setupWithdrawnCard({ locale: this.ports.locale, reason, name: this.ports.store.get().operations[id]?.name });
     entry.inFlight = true;
     entry.promise = Promise.resolve().then(async () => {
       if (!entry.patched) {

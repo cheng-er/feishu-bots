@@ -1,6 +1,7 @@
 import type { Approval, ApprovalChoice, Job, PluginState } from "../../shared/state.ts";
 import type { CardAction, PermissionRequest, RespondResult, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
+import { buttonRow, header, note } from "../../shared/card-kit.ts";
 
 export const APPROVAL_MAX_FAILURES = 3;
 export const APPROVAL_RATE_LIMIT_MIN_MS = 5000;
@@ -130,14 +131,10 @@ export function newApproval(job: Job, request: PermissionRequest, texts: Approva
   };
 }
 
-function notation(content: string): object {
-  return { tag: "markdown", text_size: "notation", content };
-}
-
 function buttonType(choice: ApprovalChoice): string {
   const behavior = typeof choice.reply.behavior === "string" ? choice.reply.behavior : "";
   if (behavior === "deny") return "danger";
-  if (choice.id === "allow" || (choice.id.startsWith("act:") && behavior === "allow")) return "primary";
+  if (choice.id === "allow" || (choice.id.startsWith("act:") && behavior === "allow")) return "primary_filled";
   return "default";
 }
 
@@ -148,41 +145,54 @@ function button(approval: Approval, choice: ApprovalChoice, disabled: boolean): 
     behaviors: [{ type: "callback", value: { fb: 1, a: approval.id, n: approval.nonce, c: choice.id } }] };
 }
 
+// 两个选项时等宽横排；更多选项时自动换行排布。
 function buttonGroup(approval: Approval, disabled: boolean): object {
+  const buttons = approval.choices.map(choice => button(approval, choice, disabled));
+  if (buttons.length === 2) return buttonRow(...buttons);
   return { tag: "column_set", flex_mode: "flow", horizontal_spacing: "8px",
-    columns: approval.choices.map(choice => ({ tag: "column", width: "auto",
-      elements: [button(approval, choice, disabled)] })) };
+    columns: buttons.map(item => ({ tag: "column", width: "auto", elements: [item] })) };
 }
 
-function answeredText(approval: Approval, texts: ApprovalTexts): string {
-  if (approval.chosen === "allow") return texts.approvalAllowed;
-  if (approval.chosen === "deny") return texts.approvalDenied;
-  const choice = approval.choices.find(item => item.id === approval.chosen);
-  const label = choice !== undefined ? choice.label : approval.chosen ?? "";
-  return texts.approvalChosen + label;
+function kindTitle(approval: Approval, texts: ApprovalTexts): string {
+  return approval.kind === "plan" ? texts.approvalTitlePlan
+    : approval.kind === "question" ? texts.approvalTitleQuestion
+    : texts.approvalTitleTool;
+}
+
+// 标题栏写处理状态：待处理橙色写要你做什么，提交中蓝色，已允许或已选绿色，已拒绝、别处处理、已失效灰色。
+function approvalHeader(approval: Approval, texts: ApprovalTexts): object {
+  if (approval.state === "sending" || approval.state === "open") return header("approval", kindTitle(approval, texts));
+  if (approval.state === "answering") return header("progress", texts.approvalAnswering, { icon: "loading_outlined" });
+  if (approval.state === "answered") {
+    if (approval.chosen === "deny") return header("ended", texts.approvalDenied, { icon: "reject_filled" });
+    if (approval.chosen === "allow") return header("success", texts.approvalAllowed);
+    const choice = approval.choices.find(item => item.id === approval.chosen);
+    return header("success", texts.approvalChosen + (choice !== undefined ? choice.label : approval.chosen ?? ""));
+  }
+  if (approval.state === "elsewhere") return header("ended", texts.approvalElsewhere);
+  return header("ended", kindTitle(approval, texts));
 }
 
 export function renderApprovalCard(approval: Approval, texts: ApprovalTexts): object {
-  const elements: object[] = [{ tag: "markdown", text_size: "normal", content: "**" + approval.title + "**" }];
-  if (approval.body !== "") elements.push({ tag: "markdown", text_size: "normal", content: approval.body });
+  const elements: object[] = [{ tag: "markdown", content: "**" + approval.title + "**" }];
+  // 正文保留 markdown（计划、问题选项本来就是 markdown 列表）。
+  if (approval.body !== "") elements.push({ tag: "markdown", content: approval.body });
   if (approval.state === "sending" || approval.state === "open") {
     if (approval.choices.length === 0) {
-      elements.push(notation(texts.approvalAnswerInPaseo));
+      elements.push(note(texts.approvalAnswerInPaseo));
     } else {
       elements.push(buttonGroup(approval, false));
-      if (approval.note === "retry") elements.push(notation(texts.approvalRetry));
+      if (approval.note === "retry") {
+        elements.push({ tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
+          content: texts.approvalRetry });
+      }
     }
   } else if (approval.state === "answering") {
     if (approval.choices.length > 0) elements.push(buttonGroup(approval, true));
-    elements.push(notation(texts.approvalAnswering));
-  } else if (approval.state === "answered") {
-    elements.push(notation(answeredText(approval, texts)));
-  } else if (approval.state === "elsewhere") {
-    elements.push(notation(texts.approvalElsewhere));
-  } else {
-    elements.push(notation(texts.approvalAnswerInPaseo));
+  } else if (approval.state === "failed" || approval.state === "dropped") {
+    elements.push(note(texts.approvalAnswerInPaseo));
   }
-  return { schema: "2.0", config: { update_multi: true, width_mode: "fill" }, body: { elements } };
+  return { schema: "2.0", config: { update_multi: true, width_mode: "fill" }, header: approvalHeader(approval, texts), body: { elements } };
 }
 
 export function judgeAction(state: PluginState, action: CardAction): ActionVerdict {

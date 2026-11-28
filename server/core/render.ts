@@ -1,3 +1,7 @@
+import { noticeCard } from "../../shared/card-kit.ts";
+
+export { noticeCard };
+
 function card(content: string) {
   return { schema: "2.0", config: { update_multi: true },
     body: { elements: [{ tag: "markdown", content }] } };
@@ -95,4 +99,13 @@ export function renderReply(text: string, opts?: { maxBytes?: number }): object[
     start = end;
   }
   return cards;
+}
+
+/**
+ * 发正式回复用的卡片。出错类回复（outcome 为 error）改用带提醒图标的提示卡；
+ * 只在一张卡放得下时换样式，保证和 renderReply 的张数一致（回复按张数记已发进度）。
+ */
+export function replyCards(text: string, outcome: "reply" | "interrupted" | "error" | undefined, opts?: { maxBytes?: number }): object[] {
+  const cards = renderReply(text, opts);
+  return outcome === "error" && cards.length === 1 ? [noticeCard(text, "warn")] : cards;
 }

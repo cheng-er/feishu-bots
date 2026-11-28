@@ -21,6 +21,17 @@ import { FakeSettings } from "../fakes/fake-settings.ts";
 function replyCard(content: string) {
   return { schema: "2.0", config: { update_multi: true }, body: { elements: [{ tag: "markdown", content }] } };
 }
+// P022 小接线 F：出错类回复（如需要到 Paseo 处理）是带橙色提醒图标的提示卡。
+function warnCard(content: string) {
+  return { schema: "2.0", config: { update_multi: true }, body: { elements: [
+    { tag: "markdown", content, icon: { tag: "standard_icon", token: "warning_filled", color: "orange" } }] } };
+}
+const approvalHeader = (title: string, template: string, token: string, color: string) =>
+  ({ title: { tag: "plain_text", content: title }, template, icon: { tag: "standard_icon", token, color } });
+const approvalButton = (label: string, type: string, c: string) => ({ tag: "column", width: "weighted", weight: 1, elements: [{
+  tag: "button", text: { tag: "plain_text", content: label }, type,
+  behaviors: [{ type: "callback", value: { fb: 1, a: "ap_000000000000000000000001", n: "000000000000000000000002a0b0c0d0", c } }],
+  width: "fill" }] });
 
 function toolRequest(requestId = "r1", title = "Run ls", description = "List files") {
   return { id: requestId, kind: "tool", name: "Bash", title, description };
@@ -162,7 +173,7 @@ test("F5d2-01 keeps legacy attention reply when approvals option is omitted", as
   await f.emit("m-default");
   await f.advanceUntil(() => f.replySent("m-default").length === 1, "legacy attention reply sent");
 
-  assert.deepEqual(f.replySent("m-default").map(s => s.card), [replyCard(en.attention)]);
+  assert.deepEqual(f.replySent("m-default").map(s => s.card), [warnCard(en.attention)]);
   assert.equal(f.approvalSent().length, 0);
   assert.deepEqual((await f.savedState()).approvals, []);
   assert.equal(perms.mock.callCount(), 0);
@@ -193,42 +204,16 @@ test("F5d2-02 sends approval card, submits allow response, updates card, and sen
   assert.deepEqual(f.approvalSent()[0].card, {
     schema: "2.0",
     config: { update_multi: true, width_mode: "fill" },
+    header: approvalHeader("Needs your approval", "orange", "approval_outlined", "orange"),
     body: {
       elements: [
-        { tag: "markdown", text_size: "normal", content: "**Run ls**" },
-        { tag: "markdown", text_size: "normal", content: "List files" },
+        { tag: "markdown", content: "**Run ls**" },
+        { tag: "markdown", content: "List files" },
         {
           tag: "column_set",
-          flex_mode: "flow",
+          flex_mode: "none",
           horizontal_spacing: "8px",
-          columns: [
-            {
-              tag: "column",
-              width: "auto",
-              elements: [{
-                tag: "button",
-                text: { tag: "plain_text", content: "Allow" },
-                type: "primary",
-                behaviors: [{
-                  type: "callback",
-                  value: { fb: 1, a: "ap_000000000000000000000001", n: "000000000000000000000002a0b0c0d0", c: "allow" },
-                }],
-              }],
-            },
-            {
-              tag: "column",
-              width: "auto",
-              elements: [{
-                tag: "button",
-                text: { tag: "plain_text", content: "Deny" },
-                type: "danger",
-                behaviors: [{
-                  type: "callback",
-                  value: { fb: 1, a: "ap_000000000000000000000001", n: "000000000000000000000002a0b0c0d0", c: "deny" },
-                }],
-              }],
-            },
-          ],
+          columns: [approvalButton("Allow", "primary_filled", "allow"), approvalButton("Deny", "danger", "deny")],
         },
       ],
     },
@@ -331,11 +316,11 @@ test("F5d2-05 returns current settled card on repeat click without calling respo
       data: {
         schema: "2.0",
         config: { update_multi: true, width_mode: "fill" },
+        header: approvalHeader(en.approvalAllowed, "green", "succeed_filled", "green"),
         body: {
           elements: [
-            { tag: "markdown", text_size: "normal", content: "**Run ls**" },
-            { tag: "markdown", text_size: "normal", content: "List files" },
-            { tag: "markdown", text_size: "notation", content: en.approvalAllowed },
+            { tag: "markdown", content: "**Run ls**" },
+            { tag: "markdown", content: "List files" },
           ],
         },
       },
@@ -487,7 +472,7 @@ test("F5d2-09 falls back to legacy attention reply when approval card send drops
     return f.replySent("m-drop").length === 1 && job?.reply?.state === "sent";
   }, "dropped approval falls back to attention reply");
 
-  assert.deepEqual(f.replySent("m-drop").map(s => s.card), [replyCard(en.attention)]);
+  assert.deepEqual(f.replySent("m-drop").map(s => s.card), [warnCard(en.attention)]);
   const approvalsAfter = (await f.savedState()).approvals;
   assert.equal(approvalsAfter.length, 1);
   assert.equal(approvalsAfter[0].requestId, "r1");
@@ -536,7 +521,7 @@ test("F5d2-11 enforces 200-record approval cap with fallback or earliest-termina
     await f.emit("m-cap-full");
     await f.advanceUntil(() => f.replySent("m-cap-full").length === 1, "fallback attention reply sent");
 
-    assert.deepEqual(f.replySent("m-cap-full").map(s => s.card), [replyCard(en.attention)]);
+    assert.deepEqual(f.replySent("m-cap-full").map(s => s.card), [warnCard(en.attention)]);
     assert.equal(f.approvalSent().length, 0);
     const st = await f.savedState();
     assert.equal(st.approvals.length, 200);
@@ -713,7 +698,7 @@ test("F5d2-18 preserves pending dropped fallback and dedupe under 200-record cap
       state.approvals.some(a => a.requestId === "r-old" && a.state === "open");
   }, "fallback reply sent without recreating dropped approval");
 
-  assert.deepEqual(f.replySent("m-cap-drop").map(s => s.card), [replyCard(en.attention)]);
+  assert.deepEqual(f.replySent("m-cap-drop").map(s => s.card), [warnCard(en.attention)]);
   assert.equal(f.approvalSent().length, 0);
   const state = await f.savedState();
   const job = state.jobs.find(j => j.id === "m-cap-drop");

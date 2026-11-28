@@ -385,10 +385,10 @@ test("G1-R1-14 the media tool reports distinct path, size and empty-file message
   });
   assert.deepEqual(await invoke({ requestId: "12345678-9abc-4def-8abc-000000000201", relativePath: "big.png" }), {
     structuredContent: { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null },
-    text: "Attachment is too large. Images may be 10 MB and files 30 MB.", isError: true,
+    text: "That attachment is too large. Images can be up to 10 MB and files up to 30 MB.", isError: true,
   });
   assert.deepEqual(await invoke({ requestId: "12345678-9abc-4def-8abc-000000000202", relativePath: "empty.txt" }), {
     structuredContent: { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null },
-    text: "Attachment type or content is unsupported.", isError: true,
+    text: "This type of attachment isn’t supported yet.", isError: true,
   });
 });

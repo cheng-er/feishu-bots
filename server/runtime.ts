@@ -931,7 +931,7 @@ export function createRuntime(deps: Dependencies) {
         await terminalizeLegacyJob(job.id);
         return 0;
       }
-      const cards = core.renderReply(job.reply.text);
+      const cards = core.replyCards(job.reply.text, job.reply.outcome);
       const i = job.reply.cardsSent;
       const latched = () => {
         const current = store.get().jobs.find(j => j.id === job.id);
@@ -1550,7 +1550,7 @@ export function createRuntime(deps: Dependencies) {
           : texts().stopDone
           : texts()[result];
         whenLive(token, active =>
-          active.notify(message.chatId, text, "stop:" + message.messageId, stillCurrent));
+          active.notify(message.chatId, text, "stop:" + message.messageId, stillCurrent, stopTone(result)));
       })
       .catch(() => {
         if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
@@ -1570,7 +1570,7 @@ export function createRuntime(deps: Dependencies) {
     const key = "notice:" + messageId;
     whenLive(token, active => {
       if (outcome.kind === "paired") {
-        active.notify(chatId, texts().pairSuccess, key);
+        active.notify(chatId, texts().pairSuccess, key, undefined, "ok");
         if (outcome.previous && outcome.previous.chatId !== chatId) {
           active.notify(outcome.previous.chatId, texts().pairMoved, key + ":moved");
         }
@@ -1578,10 +1578,10 @@ export function createRuntime(deps: Dependencies) {
         if (hint) active.hint(chatId, "hint:" + messageId);
       } else {
         switch (outcome.reason) {
-          case "CHAT_TAKEN": active.notify(chatId, texts().chatTaken, key); break;
-          case "BINDING_LIMIT": active.notify(chatId, texts().bindingLimit, key); break;
-          case "INVALID": if (hint) active.notify(chatId, texts().pairInvalid, key); break;
-          case "LOCKED_NOW": if (hint) active.notify(chatId, texts().pairLocked, key); break;
+          case "CHAT_TAKEN": active.notify(chatId, texts().chatTaken, key, undefined, "warn"); break;
+          case "BINDING_LIMIT": active.notify(chatId, texts().bindingLimit, key, undefined, "warn"); break;
+          case "INVALID": if (hint) active.notify(chatId, texts().pairInvalid, key, undefined, "warn"); break;
+          case "LOCKED_NOW": if (hint) active.notify(chatId, texts().pairLocked, key, undefined, "warn"); break;
           case "F6_ACTIVE":
           case "LOCKED": break;
         }
@@ -2720,7 +2720,7 @@ function createRoleQueue(
     if (job.reply) {
       const delay = Date.parse(job.reply.nextAt) - Date.parse(time);
       if (delay > 0) return delay;
-      const cards = core.renderReply(job.reply.text);
+      const cards = core.replyCards(job.reply.text, job.reply.outcome);
       const index = job.reply.cardsSent;
       const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
         guard: "reply", beforePost: () => working(job),
@@ -3139,7 +3139,7 @@ function createRoleQueue(
         if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
         else recoverRoleStop(intent);
       }
-      if (stillCurrent()) notices.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent);
+      if (stillCurrent()) notices.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent, stopTone(result));
     }).catch(async () => {
       if (!intent) return;
       if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
@@ -3968,3 +3968,8 @@ export type RuntimeStatus = {
   state: "stopped" | "not_configured" | "starting" | "running" | "error";
   code: ErrorCode | null; bindings: number; pendingJobs: number;
 };
+
+// 停止命令的提示卡图标：已停下是绿色完成，没在做事或已换任务是蓝色信息，结果拿不准是橙色提醒。
+function stopTone(result: StopResult): "ok" | "info" | "warn" {
+  return result === "stopDone" ? "ok" : result === "stopIdle" || result === "stopChanged" ? "info" : "warn";
+}

@@ -306,7 +306,7 @@ async function selfTest() {
           formalCardId: null,
           statusCardId: "card_f8_1",
           ops: [
-            { op: "create", seq: 10, sequence: null, cardMarkdown: "<text_tag color='blue'>Working</text_tag> Thinking" },
+            { op: "create", seq: 10, sequence: null, cardMarkdown: "<text_tag color='blue'>Thinking</text_tag>" },
             { op: "put", seq: 12, sequence: 100, body: "First chunk" },
             { op: "settings", seq: 13, sequence: 110, streamingMode: true },
             { op: "content", seq: 14, sequence: 120, elementId: "body", content: "First chunk more" },

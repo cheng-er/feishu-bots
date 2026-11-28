@@ -14,9 +14,12 @@ import { logDiagnostic } from "../diag/log.ts";
 import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operations.ts";
 import { acceptProvision, discardUnstartedProvision, prepareWizardProvision } from "./provision.ts";
 import {
+  setupClosedCard,
   setupConfirmationCard,
   setupIncompletePromptCard,
   setupOperationStatusCard,
+  setupSubmittedCard,
+  setupUnavailableCard,
   setupWithdrawnCard,
   setupWizardCard,
   setupWizardInvalidCard,
@@ -132,19 +135,13 @@ export function createManagerMenu(ports: Ports) {
   }
   const readCatalog = singleFlight(catalog), readConfig = singleFlight(() => ports.config());
   const snapshot = async () => { const [options, config] = await within(Promise.all([readCatalog(),readConfig()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
-  const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3FailedBody}});
+  const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3ActionFailed}});
   const staleCard = (withdraw = false): CardActionResponse => ({
     toast: { type: "error", content: texts.m3FormInvalid },
     ...(withdraw ? { card: { type: "raw" as const, data: closedCard("expired") } } : {}),
   });
   const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
-  const closedCardTexts = {
-    moved: texts.m3FormMovedBelow,
-    abandoned: texts.m3FormAbandoned,
-    expired: texts.m3FormExpiredRestart,
-    reconcile: texts.m3ConfirmationClosed,
-  } as const;
-  const closedCard = (reason: keyof typeof closedCardTexts) => ({schema:"2.0",body:{elements:[{tag:"markdown",content:closedCardTexts[reason]}]}});
+  const closedCard = (reason: "moved" | "abandoned" | "expired" | "reconcile") => setupClosedCard({ locale: ports.locale, reason });
   const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
   const isCurrent = (form: Form) => !isStopped() && authorized(form.owner, form.verifiedAt) && now() < form.expiresAt;
   const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step === 3 ? 2 : form.step as 1|2,snapshot:form.snapshot,draft:form.draft});
@@ -234,11 +231,7 @@ export function createManagerMenu(ports: Ports) {
       } catch {
         logDiagnostic("INTERNAL", { operation: "bot.setupConfig" });
         if (!stopped && authorized(event.operatorOpenId, verifiedAt)) {
-          await ports.send(event.operatorOpenId, {
-            schema: "2.0",
-            header: { title: { tag: "plain_text", content: texts.m3Failed }, template: "red" },
-            body: { elements: [{ tag: "markdown", content: texts.m3SetupUnavailable }] },
-          });
+          await ports.send(event.operatorOpenId, setupUnavailableCard(ports.locale));
         }
         return;
       }
@@ -281,7 +274,7 @@ export function createManagerMenu(ports: Ports) {
         ? texts.m3CannotAbandonActive
         : outcome === "finishing"
           ? texts.m3AbandonStillFinishing
-          : texts.m3FailedBody,
+          : texts.m3ActionFailed,
     },
   });
 
@@ -494,7 +487,7 @@ export function createManagerMenu(ports: Ports) {
         }
         return {
           toast: { type: "info", content: texts.m3Resumed },
-          card: { type: "raw", data: setupConfirmationCard({ locale: ports.locale, operationId: op.id, url, expiresInSeconds: remaining }) },
+          card: { type: "raw", data: setupConfirmationCard({ locale: ports.locale, operationId: op.id, url, expiresInSeconds: remaining, name: op.name }) },
         };
       }
     }
@@ -669,7 +662,7 @@ export function createManagerMenu(ports: Ports) {
       const op=ports.store.get().operations[input.value.operationId];
       if(!op||op.managerAppId!==ports.appId||op.managerOwnerOpenId!==input.operatorOpenId||!op.managerVerifiedAt||!authorized(input.operatorOpenId,op.managerVerifiedAt)||op.formChatId!==input.chatId||op.confirmationMessageId!==input.messageId) return staleCard(false);
       if(!isPendingRegistration(op)||op.confirmationClosedReason) return staleCard(false);
-      try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3ConfirmationClosed},card:{type:"raw",data:setupWithdrawnCard({locale:ports.locale,reason:"cancelled"})}}; }
+      try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3CancelledToast},card:{type:"raw",data:setupWithdrawnCard({locale:ports.locale,reason:"cancelled",name:op.name})}}; }
       catch {logDiagnostic("INTERNAL",{operation:"bot.cancelRegistration"});return denied();}
     }
     if(input.value.action==="new_bot_prompt") {
@@ -758,7 +751,7 @@ export function createManagerMenu(ports: Ports) {
         }
         const data=await prepareWizardProvision(selection,latest,form.operationId);
         assertCurrent();
-        const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:"",...data},assertCurrent);
+        const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:texts.m3AppDescription,...data},assertCurrent);
         try { assertCurrent(); }
         catch (error) {
           if(result.kind==="accepted") await discardUnstartedProvision(ports.store,result.operation.id,"starting");
@@ -769,9 +762,7 @@ export function createManagerMenu(ports: Ports) {
           const op=result.operation;
           const remaining=op.phase === "awaiting_confirmation" && !op.confirmationClosedReason && op.expiresAt
             ? Math.max(0, Math.ceil((Date.parse(op.expiresAt)-now())/1000)) : undefined;
-          const reason=remaining !== undefined && Number.isFinite(remaining)
-            ? `${texts.m3Busy}\n${texts.m3BusyRemaining}: ${remaining}` : texts.m3Busy;
-          const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,reason}));
+          const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,kind:"busy",remainingSeconds:remaining}));
           if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);}
           return;
         }
@@ -788,15 +779,13 @@ export function createManagerMenu(ports: Ports) {
             });
             return;
           }
-          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,reason:texts.m3FailedBody})); if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);} }
+          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,kind:"failed"})); if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);} }
           catch {logDiagnostic("INTERNAL",{operation:"bot.setupFeedback"});}
         }
       }
     })();
     tasks.add(work);void work.then(()=>{tasks.delete(work);validating.delete(id);},()=>{tasks.delete(work);validating.delete(id);});
-    return { ...checking(), card: { type: "raw", data: { schema: "2.0", body: { elements: [
-      { tag: "markdown", content: texts.b6Checking },
-    ] } } } };
+    return { ...checking(), card: { type: "raw", data: setupSubmittedCard({ locale: ports.locale, snapshot: form.snapshot, selection }) } };
   }
   function action(input: CardAction): Promise<CardActionResponse> {
     if (object(input.value) && input.value.action === "new_bot_prompt") {
@@ -842,6 +831,8 @@ export function createManagerMenu(ports: Ports) {
     menu,
     action,
     expireForms,
+    /** 「我的机器人」列表用来显示模型友好名称和目录名；读不到时由调用方退回原始值。 */
+    displaySnapshot: () => within(snapshot(), 5_000, abort.signal),
     async stop() {
       stopped = true;
       abort.abort();
@@ -889,7 +880,7 @@ export async function createSetupService(ports: SetupServicePorts) {
     abandon: input => track(registration.abandon(input)),
     confirmationUrl: id => registration.confirmationUrl(id),
   });
-  const management = ports.management ? createManagementHandler({ ...ports, service: ports.management }) : undefined;
+  const management = ports.management ? createManagementHandler({ ...ports, service: ports.management, display: () => manager.displaySnapshot() }) : undefined;
   for (const op of Object.values(ports.store.get().operations)) {
     ports.signal?.throwIfAborted();
     if (op.managerAppId === ports.appId && op.phase === "starting") {

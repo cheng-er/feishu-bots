@@ -46,7 +46,7 @@ test("AUD-02 model default is isDefault and Grok does not require thinking or pe
   const second=await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["grok","grok1"])});
   const elements=second.card.data.body.elements[0].elements;
   assert.equal(elements.some(item=>item.tag==="select_static"),false);
-  const fields=elements.find(item=>item.tag==="column_set").columns.flatMap(c=>c.elements).map(item=>item.name);
+  const fields=elements.filter(item=>item.tag==="column_set").at(-1).columns/* P022：第 2 步顶部多了两栏摘要，按钮行是最后一个 column_set */.flatMap(c=>c.elements).map(item=>item.name);
   assert.deepEqual(fields,["back","next"]);
   assert.equal((await f.act(1,{})).toast.type,"info");
   await f.drain();

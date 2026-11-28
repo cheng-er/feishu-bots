@@ -28,6 +28,7 @@ import { cardDeliveryId } from "../channel/feishu/card-action.ts";
 import { renderGCard, type GCardRenderTarget, type RenderGCard } from "../core/extension-view.ts";
 import type { F7SessionSnapshot } from "../f7/send.ts";
 import { WriteChain } from "../store/chain.ts";
+import { noticeCard } from "../../shared/card-kit.ts";
 import type { GCardRegistrySnapshot } from "./registry.ts";
 import type { GCardPinList, GCardPinItem } from "./port.ts";
 import type { GCardSendOutcome, GCardSender, GCardSessionOps } from "./send.ts";
@@ -400,11 +401,7 @@ export function createGCardsController(deps: GCardsDeps): GCardsController {
 
   async function notice(template: GCardTemplateV1, binding: Binding,
     reason: "cardOutdated" | "pinUncertain", guard?: Guard): Promise<void> {
-    const card = {
-      schema: "2.0",
-      config: { update_multi: true },
-      body: { elements: [{ tag: "div", text: { tag: "plain_text", content: deps.texts()[reason] } }] },
-    };
+    const card = noticeCard(deps.texts()[reason], reason === "cardOutdated" ? "muted" : "warn");
     const outcome = await callSend({
       appId: template.appId, binding, card, uuid: newUuid(["notice", template.id, deps.random()]),
       ...(guard ? { requestGuard: guard } : {}),

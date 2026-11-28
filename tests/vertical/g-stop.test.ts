@@ -270,7 +270,7 @@ test("G2-01 a bound owner's exact stop is deduped, creates no job, and preserves
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Turn stopped");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
   assert.deepEqual(f.port.cancels, [agentId]);
   assert.deepEqual(f.port.sends, [], "the stop command must not prompt the agent");
 
@@ -304,7 +304,7 @@ test("G2-02 a running turn recorded by this binding is cancelled exactly once", 
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Turn stopped");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
   assert.deepEqual(f.port.cancels, [agentId]);
 });
 
@@ -315,7 +315,7 @@ test("G2-03 idle and other-source turns are skipped with their own notices", asy
     });
     await f.message("m_stop", "停止");
     await f.waitFor(() => f.stopNotices().length === 1, "idle notice");
-    assert.equal(f.noticeText(f.stopNotices()[0]), "There is no active turn to stop.");
+    assert.equal(f.noticeText(f.stopNotices()[0]), "Nothing is running right now.");
     assert.deepEqual(f.port.cancels, []);
   });
 
@@ -327,7 +327,7 @@ test("G2-03 idle and other-source turns are skipped with their own notices", asy
     });
     await f.message("m_stop", "停止");
     await f.waitFor(() => f.stopNotices().length === 1, "changed notice");
-    assert.equal(f.noticeText(f.stopNotices()[0]), "The active turn does not belong to this group.");
+    assert.equal(f.noticeText(f.stopNotices()[0]), "The running task wasn’t started from this chat, so it wasn’t stopped.");
     assert.deepEqual(f.port.cancels, []);
   });
 });
@@ -351,11 +351,11 @@ test("G2-04 stop stays inside its binding and leaves another group's turn alone"
 
   await f.message("m_stop_other", "停止", { sender: other.ownerOpenId, chat: other.chatId });
   await f.waitFor(() => f.stopNotices(other.chatId).length === 1, "other group notice");
-  assert.equal(f.noticeText(f.stopNotices(other.chatId)[0]), "There is no active turn to stop.");
+  assert.equal(f.noticeText(f.stopNotices(other.chatId)[0]), "Nothing is running right now.");
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "bound group notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Turn stopped");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
   assert.deepEqual(f.port.cancels, [agentId]);
 
   const state = await f.state();
@@ -387,7 +387,7 @@ test("G2-05 a failed cancel is reported as uncertain and is not retried", async 
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "uncertain notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Could not confirm that the turn stopped. Check in Paseo.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
   assert.deepEqual(f.port.cancels, [agentId]);
 
   await f.message("m_stop", "停止");
@@ -415,7 +415,7 @@ test("G2-02 a turn change during the ownership query does not cancel the new tur
   query.resolve("turn-1");
   await f.waitFor(() => f.stopNotices().length === 1, "race notice");
   assert.deepEqual(cancelled, []);
-  assert.equal(f.noticeText(f.stopNotices()[0]), "The active turn does not belong to this group.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "The running task wasn’t started from this chat, so it wasn’t stopped.");
 });
 
 test("G2-01 a stop receipt survives removal of the ordinary seen entry", async t => {
@@ -523,7 +523,7 @@ test("G2-02 unverifiable origin replies with the unverified text", async t => {
   await f.message("stop-unverified", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "unverified notice");
   assert.equal(f.noticeText(f.stopNotices()[0]),
-    "Could not confirm that this turn was started by this group; not stopped.");
+    "Couldn’t confirm the running task came from this chat, so it wasn’t stopped.");
   assert.deepEqual(f.port.cancels, []);
 });
 
@@ -565,7 +565,7 @@ test("G2-03 idle sent receipt without startup evidence is idle", async t => {
   f.port.turnOf = async () => null;
   await f.message("stop-idle-sent", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "idle notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "There is no active turn to stop.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Nothing is running right now.");
   assert.deepEqual(f.port.cancels, []);
 });
 

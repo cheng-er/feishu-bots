@@ -3,7 +3,7 @@ import type { CardAction, CardActionResponse } from '../core/types.ts';
 import { logDiagnostic } from '../diag/log.ts';
 import { managementEn } from '../../shared/i18n/en.ts';
 import { managementZhCN } from '../../shared/i18n/zh-CN.ts';
-import { managementConfirmCard, managementListCard } from './management-cards.ts';
+import { managementConfirmCard, managementDoneToast, managementListCard, managementLoadingCard, managementResultCard, type ManagementDisplay } from './management-cards.ts';
 import type { ManagementContext, ManagementService } from './management.ts';
 
 type Service = Pick<ManagementService, 'list' | 'prepare' | 'bindConfirmation' | 'confirm' | 'cancel' | 'enable'>;
@@ -11,9 +11,12 @@ type Identity = { appId: string; openId: string; verifiedAt: string } | null;
 type Ports = { appId: string; locale: Locale; identity(): Identity; service: Service;
   send(owner: string, card: object): Promise<{ messageId: string; chatId: string }>;
   update(messageId: string, card: object): Promise<void>;
+  /** 模型目录和目录预设，只用于显示；失败时列表退回原始值。 */
+  display?(): Promise<ManagementDisplay>;
 };
 
-type Card = { owner: string; verifiedAt: string; chatId: string; kind: 'list' | 'confirmation'; token?: string; listId?: string };
+type Card = { owner: string; verifiedAt: string; chatId: string; kind: 'list' | 'confirmation'; token?: string; listId?: string;
+  action?: 'disable' | 'delete'; name?: string };
 export function createManagementHandler(ports: Ports) {
   const cards = new Map<string, Card>();
   const remember = (messageId: string, card: Card) => {
@@ -21,6 +24,14 @@ export function createManagementHandler(ports: Ports) {
     cards.set(messageId, card);
   };
   const t = ports.locale === 'en' ? managementEn : managementZhCN;
+  // 打开菜单时读一次显示用的模型目录；按钮回调里只用缓存，不在 3 秒的回调时限里等守护进程。
+  let display: ManagementDisplay | undefined;
+  const loadDisplay = async () => {
+    if (!ports.display) return;
+    try { display = await ports.display(); } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementDisplay' }); }
+  };
+  const listCard = (page: Parameters<typeof managementListCard>[1] & { rows: Parameters<typeof managementListCard>[0] }) =>
+    managementListCard(page.rows, { ...page, locale: ports.locale, display });
   const denied = (): CardActionResponse => ({ toast: { type: 'error', content: t.unavailable } });
   const identityValid = (owner: string, verifiedAt?: string) => {
     const identity = ports.identity();
@@ -32,12 +43,12 @@ export function createManagementHandler(ports: Ports) {
   async function menu(event: { eventKey: string; operatorOpenId: string }) {
     if (event.eventKey !== 'list_bots' || !identityValid(event.operatorOpenId)) return;
     const verifiedAt = ports.identity()!.verifiedAt;
-    const delivery = await ports.send(event.operatorOpenId, { schema: '2.0', body: { elements: [{ tag: 'div', text: { tag: 'plain_text', content: t.loading } }] } });
+    const delivery = await ports.send(event.operatorOpenId, managementLoadingCard(ports.locale));
     if (!delivery.messageId || !delivery.chatId || !identityValid(event.operatorOpenId, verifiedAt)) throw new Error('List delivery unavailable');
     const ctx = context(event.operatorOpenId, delivery.chatId, delivery.messageId, verifiedAt);
-    const page = await ports.service.list(ctx);
+    const [page] = await Promise.all([ports.service.list(ctx), loadDisplay()]);
     if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error('Identity changed');
-    await ports.update(delivery.messageId, managementListCard(page.rows, { ...page, locale: ports.locale }));
+    await ports.update(delivery.messageId, listCard(page));
     if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error('Identity changed');
     remember(delivery.messageId, { owner: event.operatorOpenId, verifiedAt, chatId: delivery.chatId, kind: 'list' });
   }
@@ -50,24 +61,30 @@ export function createManagementHandler(ports: Ports) {
     try {
       if (card.kind === 'confirmation' && (value.action === 'confirm' || value.action === 'cancel') && value.token === card.token) {
         if (value.action === 'confirm') await ports.service.confirm(ctx, card.token!);
-        else await ports.service.cancel(ctx, card.token!);
+        else {
+          await ports.service.cancel(ctx, card.token!);
+          return { card: { type: 'raw', data: managementResultCard({ action: 'cancel', name: card.name ?? '', locale: ports.locale }) },
+            toast: { type: 'info', content: t.doneCancel } };
+        }
+        const done = card.action ? { card: { type: 'raw' as const, data: managementResultCard({ action: card.action, name: card.name ?? '', locale: ports.locale }) } } : {};
+        const doneToast = card.action ? managementDoneToast(card.action, card.name ?? '', ports.locale) : t.done;
         if (value.action === 'confirm' && card.listId && identityValid(card.owner, card.verifiedAt)) {
           try {
             const page = await ports.service.list(context(card.owner, card.chatId, card.listId, card.verifiedAt));
             if (!identityValid(card.owner, card.verifiedAt)) return denied();
-            await ports.update(card.listId, managementListCard(page.rows, { ...page, locale: ports.locale }));
+            await ports.update(card.listId, listCard(page));
           } catch {
             logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' });
-            return { toast: { type: 'info', content: t.doneRefresh } };
+            return { ...done, toast: { type: 'info', content: t.doneRefresh } };
           }
         }
-        return { toast: { type: 'info', content: t.done } };
+        return { ...done, toast: { type: 'info', content: doneToast } };
       }
       if (card.kind !== 'list') return denied();
       if (value.action === 'page' && typeof value.token === 'string') {
         const page = await ports.service.list(ctx, value.token);
         if (!identityValid(card.owner, card.verifiedAt)) return denied();
-        return { card: { type: 'raw', data: managementListCard(page.rows, { ...page, locale: ports.locale }) } };
+        return { card: { type: 'raw', data: listCard(page) } };
       }
       if (typeof value.appId !== 'string' || typeof value.generation !== 'string') return denied();
       if (value.action === 'enable') {
@@ -75,7 +92,7 @@ export function createManagementHandler(ports: Ports) {
         try {
           const page = await ports.service.list(ctx);
           if (!identityValid(card.owner, card.verifiedAt)) return denied();
-          const data = managementListCard(page.rows, { ...page, locale: ports.locale });
+          const data = listCard(page);
           await ports.update(input.messageId, data);
           if (!identityValid(card.owner, card.verifiedAt)) return denied();
           return { card: { type: 'raw', data }, toast: { type: 'info', content: t.enabled } };
@@ -90,11 +107,11 @@ export function createManagementHandler(ports: Ports) {
       const prepared = await ports.service.prepare(ctx, value.action, value.appId, value.generation);
       if (!identityValid(card.owner, card.verifiedAt)) return denied();
       const confirmation = await ports.send(card.owner, managementConfirmCard({ action: value.action, token: prepared.token, name: row.name, locale: ports.locale,
-        inFlightCount: prepared.inFlightCount }));
+        inFlightCount: prepared.inFlightCount, cwd: row.cwd }));
       if (!identityValid(card.owner, card.verifiedAt) || confirmation.chatId !== card.chatId || !confirmation.messageId) throw new Error('Confirmation delivery unavailable');
       await ports.service.bindConfirmation(ctx, prepared.token, confirmation.messageId);
       if (!identityValid(card.owner, card.verifiedAt)) return denied();
-      remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId });
+      remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId, action: value.action, name: row.name });
       return { toast: { type: 'info', content: t.confirmNewCard } };
     } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementAction' }); return denied(); }
   }

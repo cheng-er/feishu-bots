@@ -3,6 +3,7 @@ import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import { messages } from "../i18n.ts";
+import type { NoticeTone } from "../../shared/card-kit.ts";
 
 export const MEDIA_DENIED_INTERVAL_MS = 60_000;
 
@@ -12,8 +13,8 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
   const mediaDenials = new Map<string, number>();
   const inflight = new Set<Promise<void>>();
 
-  async function send(chatId: string, text: string, key: string, current?: () => boolean) {
-    const card = core.renderReply(text)[0];
+  async function send(chatId: string, text: string, key: string, current: (() => boolean) | undefined, tone: NoticeTone) {
+    const card = core.noticeCard(text, tone);
     const uuid = core.cardUuid(key, 0);
     for (let attempt = 0; attempt < 3 && live(); attempt++) {
       if (current && !current()) return;
@@ -32,8 +33,9 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
       await wait(limited ? Math.min(10_000, result.retryAfterMs ?? delay) : delay, session.signal, clock);
     }
   }
-  function notify(chatId: string, text: string, key: string, current?: () => boolean) {
-    const task = send(chatId, text, key, current).catch(() => {
+  // tone 决定提示卡前面的图标：info 蓝色信息、ok 绿色完成、warn 橙色提醒。
+  function notify(chatId: string, text: string, key: string, current?: () => boolean, tone: NoticeTone = "info") {
+    const task = send(chatId, text, key, current, tone).catch(() => {
       if (live()) logDiagnostic("INTERNAL", { operation: "notice" });
     });
     inflight.add(task);
@@ -51,7 +53,7 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
     if (now - (mediaDenials.get(chatId) ?? -Infinity) < MEDIA_DENIED_INTERVAL_MS) return;
     mediaDenials.set(chatId, now);
     if (mediaDenials.size > 500) mediaDenials.delete(mediaDenials.keys().next().value!);
-    notify(chatId, texts().mediaDisabled, key, current);
+    notify(chatId, texts().mediaDisabled, key, current, "warn");
   }
   return { notify, hint, mediaDenied, stop() {
     session.abort();

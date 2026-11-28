@@ -39,6 +39,16 @@ const button = (label, type, choiceId, approval, disabled = false) => disabled
 const buttonSet = (approval, specs, disabled = false) => ({ tag: "column_set", flex_mode: "flow", horizontal_spacing: "8px",
   columns: specs.map(([label, type, id]) => ({ tag: "column", width: "auto",
     elements: [button(label, type, id, approval, disabled)] })) });
+// P022：审批卡标题栏随状态变色；两个选项时按钮等宽横排；允许是实心主按钮。
+const head = (title, template, token, color) => ({ title: { tag: "plain_text", content: title }, template,
+  icon: { tag: "standard_icon", token, color } });
+const headed = (h, elements) => ({ schema: "2.0", config: { update_multi: true, width_mode: "fill" }, header: h, body: { elements } });
+const bodyMd = content => ({ tag: "markdown", content });
+const greyNote = content => ({ tag: "div", text: { tag: "plain_text", content, text_size: "notation", text_color: "grey" } });
+const pairRow = (approval, specs, disabled = false) => ({ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px",
+  columns: specs.map(([label, type, id]) => ({ tag: "column", width: "weighted", weight: 1,
+    elements: [{ ...button(label, type, id, approval, disabled), width: "fill" }] })) });
+const OPEN_TOOL = head("Needs your approval", "orange", "approval_outlined", "orange");
 const allowDeny = () => [choiceOf(), choiceOf({ id: "deny", label: "Deny", reply: { behavior: "deny", message: "Denied in Feishu" } })];
 
 test("F5a-01 tool and other requests offer allow and deny", () => {
@@ -151,44 +161,53 @@ test("F5a-07 titles and bodies follow the request kind", () => {
 
 test("F5a-08 open card renders title, body and buttons", () => {
   const approval = approvalOf({ title: "Approve this", body: "rm -rf tmp", choices: allowDeny() });
-  assert.deepEqual(renderApprovalCard(approval, en), card([
-    md("**Approve this**"),
-    md("rm -rf tmp"),
-    buttonSet(approval, [["Allow", "primary", "allow"], ["Deny", "danger", "deny"]]),
+  assert.deepEqual(renderApprovalCard(approval, en), headed(OPEN_TOOL, [
+    bodyMd("**Approve this**"),
+    bodyMd("rm -rf tmp"),
+    pairRow(approval, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]]),
   ]));
   const retry = approvalOf({ title: "Approve this", body: "rm -rf tmp", choices: allowDeny(), note: "retry" });
-  assert.deepEqual(renderApprovalCard(retry, en), card([
-    md("**Approve this**"),
-    md("rm -rf tmp"),
-    buttonSet(retry, [["Allow", "primary", "allow"], ["Deny", "danger", "deny"]]),
-    notation("Submit failed. Try again or handle it in Paseo."),
+  assert.deepEqual(renderApprovalCard(retry, en), headed(OPEN_TOOL, [
+    bodyMd("**Approve this**"),
+    bodyMd("rm -rf tmp"),
+    pairRow(retry, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]]),
+    { tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
+      content: "Didn’t go through. Tap again or handle it in Paseo" },
+  ]));
+  const three = approvalOf({ choices: [choiceOf({ id: "opt:0", label: "A", reply: {} }), choiceOf({ id: "opt:1", label: "B", reply: {} }),
+    choiceOf({ id: "opt:2", label: "C", reply: {} })], kind: "question" });
+  assert.deepEqual(renderApprovalCard(three, en), headed(head("A question for you", "orange", "approval_outlined", "orange"), [
+    bodyMd("**T**"),
+    buttonSet(three, [["A", "default", "opt:0"], ["B", "default", "opt:1"], ["C", "default", "opt:2"]]),
   ]));
 });
 
 test("F5a-09 cards render every settled state", () => {
   const answering = approvalOf({ title: "T", body: "", choices: allowDeny(), state: "answering", chosen: "allow" });
   const answeringCard = renderApprovalCard(answering, en);
-  assert.deepEqual(answeringCard, card([
-    md("**T**"),
-    buttonSet(answering, [["Allow", "primary", "allow"], ["Deny", "danger", "deny"]], true),
-    notation("Submitting…"),
+  assert.deepEqual(answeringCard, headed(head("Submitting…", "blue", "loading_outlined", "blue"), [
+    bodyMd("**T**"),
+    pairRow(answering, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]], true),
   ]));
   for (const column of answeringCard.body.elements[1].columns) {
     assert.equal(column.elements[0].disabled, true);
     assert.equal("behaviors" in column.elements[0], false);
   }
   const denied = renderApprovalCard(approvalOf({ state: "answered", chosen: "deny" }), en);
-  assert.deepEqual(denied, card([md("**T**"), notation("Denied")]));
+  assert.deepEqual(denied, headed(head("Denied", "grey", "reject_filled", "grey"), [bodyMd("**T**")]));
+  const allowed = renderApprovalCard(approvalOf({ state: "answered", chosen: "allow" }), en);
+  assert.deepEqual(allowed, headed(head("Allowed", "green", "succeed_filled", "green"), [bodyMd("**T**")]));
   const picked = renderApprovalCard(approvalOf({ state: "answered", chosen: "opt:1",
     choices: [choiceOf({ id: "opt:0", label: "Red", reply: {} }), choiceOf({ id: "opt:1", label: "Blue", reply: {} })] }), en);
-  assert.deepEqual(picked, card([md("**T**"), notation("Chose: Blue")]));
+  assert.deepEqual(picked, headed(head("Chose: Blue", "green", "succeed_filled", "green"), [bodyMd("**T**")]));
   const blank = renderApprovalCard(approvalOf({ state: "answered", chosen: null }), en);
-  assert.deepEqual(blank, card([md("**T**"), notation("Chose: ")]));
-  assert.deepEqual(renderApprovalCard(approvalOf({ state: "elsewhere" }), en), card([md("**T**"), notation("Handled elsewhere")]));
+  assert.deepEqual(blank, headed(head("Chose: ", "green", "succeed_filled", "green"), [bodyMd("**T**")]));
+  assert.deepEqual(renderApprovalCard(approvalOf({ state: "elsewhere" }), en),
+    headed(head("Handled elsewhere", "grey", "info_filled", "grey"), [bodyMd("**T**")]));
   assert.deepEqual(renderApprovalCard(approvalOf({ state: "dropped" }), en),
-    card([md("**T**"), notation("Answer this in Paseo")]));
+    headed(head("Needs your approval", "grey", "info_filled", "grey"), [bodyMd("**T**"), greyNote("Handle this in Paseo on your computer")]));
   const open = approvalOf({ choices: [] });
-  assert.deepEqual(renderApprovalCard(open, en), card([md("**T**"), notation("Answer this in Paseo")]));
+  assert.deepEqual(renderApprovalCard(open, en), headed(OPEN_TOOL, [bodyMd("**T**"), greyNote("Handle this in Paseo on your computer")]));
 });
 
 test("F5a-10 judgeAction follows the checks in order", () => {
@@ -353,16 +372,16 @@ test("F5a-16 approval texts match the table in both languages", () => {
     ["approvalDeny", "Deny", "拒绝"],
     ["approvalAllowed", "Allowed", "已允许"],
     ["approvalDenied", "Denied", "已拒绝"],
-    ["approvalChosen", "Chose: ", "已选："],
+    ["approvalChosen", "Chose: ", "已选择："],
     ["approvalAnswering", "Submitting…", "正在提交…"],
     ["approvalElsewhere", "Handled elsewhere", "已在其他地方处理"],
-    ["approvalAnswerInPaseo", "Answer this in Paseo", "请在 Paseo 中处理"],
-    ["approvalRetry", "Submit failed. Try again or handle it in Paseo.", "提交失败，请重试或在 Paseo 中处理"],
-    ["approvalForbidden", "Only the person who connected this chat can respond.", "只有绑定人可以操作"],
-    ["approvalStale", "This card is no longer active.", "这张卡已失效"],
-    ["approvalTitleTool", "Approval needed", "需要你批准"],
+    ["approvalAnswerInPaseo", "Handle this in Paseo on your computer", "请到电脑上的 Paseo 里处理"],
+    ["approvalRetry", "Didn’t go through. Tap again or handle it in Paseo", "没提交成功，请再点一次，或到 Paseo 里处理"],
+    ["approvalForbidden", "You can’t act on this card", "你没有权限操作这张卡片"],
+    ["approvalStale", "This card is no longer active", "这张卡片已失效"],
+    ["approvalTitleTool", "Needs your approval", "需要你确认"],
     ["approvalTitlePlan", "Review the plan", "请确认计划"],
-    ["approvalTitleQuestion", "Question", "有个问题"],
+    ["approvalTitleQuestion", "A question for you", "有个问题想问你"],
   ];
   assert.equal(table.length, 14);
   for (const [key, english, chinese] of table) {
@@ -386,6 +405,6 @@ test("F5a-17 question body drops the title line only for one titled question", (
   const none = newApproval(jobOf(), requestOf({ kind: "question", title: null, name: "", description: "D",
     questions: [] }), en, NOW, () => RANDOM1);
   assert.deepEqual(none.choices, []);
-  assert.equal(none.title, "Question");
+  assert.equal(none.title, "A question for you");
   assert.equal(none.body, "");
 });

@@ -16,11 +16,13 @@ test("B1-05 form card uses JSON 2.0, required fields and server-issued form iden
 test("B1-06 confirmation card opens only its HTTPS URL and supports cancellation", () => {
   assert.equal(typeof api.setupConfirmationCard, "function");
   const card = api.setupConfirmationCard({ locale: "en", operationId: "op-1", url: "https://example.test/confirm", expiresInSeconds: 60 });
-  const [body, open, cancel] = card.body.elements;
-  assert.equal(body.tag, "markdown");
-  assert.match(body.content, /Link validity \(seconds\): 60(?:\s|$)/);
+  // P022：正文、有效期（灰字，按分钟）分开；两个按钮放进同一行。
+  const [body, expiry, row] = card.body.elements;
+  const [open, cancel] = row.columns.map((column: { elements: object[] }) => column.elements[0]);
+  assert.equal(body.tag, "div");
+  assert.equal(expiry.text.content, "Link expires in 1 min");
   const chinese = api.setupConfirmationCard({ locale: "zh-CN", operationId: "op-1", url: "https://example.test/confirm", expiresInSeconds: 3600 });
-  assert.match(chinese.body.elements[0].content, /链接有效期（秒）: 3600(?:\s|$)/);
+  assert.equal(chinese.body.elements[1].text.content, "链接 60 分钟内有效");
   assert.equal(open.behaviors[0].type, "open_url");
   for (const k of ["default_url", "pc_url", "android_url", "ios_url"]) assert.equal(open.behaviors[0][k], "https://example.test/confirm");
   assert.deepEqual(cancel.behaviors[0].value, { action: "new_bot_cancel", operationId: "op-1" });

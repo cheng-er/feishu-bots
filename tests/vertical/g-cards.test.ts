@@ -259,7 +259,7 @@ test("M5b-R2-01 compatibility pin permission denial keeps the original group war
       await f.waitFor(() => f.feishu.sent.length === 2, "original group warning sent");
       assert.equal(f.feishu.sent[0].card.header.title.content, "Synthetic roadmap overview");
       assert.equal(f.feishu.sent[1].chatId, binding.chatId);
-      assert.equal(f.feishu.sent[1].card.body.elements[0].text.content, "Could not confirm the pin. Check the group’s pinned messages.");
+      assert.equal(f.feishu.sent[1].card.body.elements[0].content, "Couldn’t confirm the pin. Check this chat’s pinned messages.");
       await f.feishu.invokeMessage(command);
       await new Promise(resolve => setTimeout(resolve, 100));
       assert.equal(f.feishu.sent.length, 2, "redelivery does not repeat the warning");

@@ -53,10 +53,10 @@ test("G4-01 loads only its own registry so F7 v1 stays unchanged", async t => {
     ok: true,
     card: {
       schema: "2.0",
-      header: { title: { tag: "plain_text", content: "Synthetic daily" } },
+      header: { title: { tag: "plain_text", content: "Synthetic daily" }, template: "wathet" },
       body: { elements: [
-        { tag: "div", text: { tag: "plain_text", content: "Summary\n• today" } },
-        { tag: "div", text: { tag: "plain_text", content: "Highlights\n• one item" } },
+        { tag: "markdown", content: "**Summary**" }, { tag: "div", text: { tag: "plain_text", content: "• today" } },
+        { tag: "markdown", content: "**Highlights**" }, { tag: "div", text: { tag: "plain_text", content: "• one item" } },
       ] },
     },
   });
@@ -154,12 +154,13 @@ test("G4-02 renders declared labels and bound callback values", () => {
   assert.ok(rendered.ok);
   const card = rendered.card as any;
   assert.equal(card.header.title.content, "Synthetic roadmap overview");
-  assert.equal(card.body.elements[0].text.content, "Goal\n• Ship the synthetic card");
-  const value = card.body.elements[2].columns[0].elements[0].behaviors[0].value;
+  assert.equal(card.body.elements[0].content, "**Goal**");
+  assert.equal(card.body.elements[1].text.content, "• Ship the synthetic card");
+  const value = card.body.elements[4].columns[0].elements[0].behaviors[0].value;
   assert.deepEqual(value, {
     gc: 1, t: "coding.roadmap", k: "roadmap", v: 7, r: "overview", a: "detail", x: "a".repeat(32),
   });
-  assert.equal(card.body.elements[2].columns[0].elements[0].text.content, "Details");
+  assert.equal(card.body.elements[4].columns[0].elements[0].text.content, "Details");
 });
 
 test("G4-02 rejects undeclared, oversized and malformed view data", () => {

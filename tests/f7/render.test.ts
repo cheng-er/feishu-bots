@@ -39,16 +39,18 @@ const newsInput: F7SendInput = {
     { key: "summary", items: ["三项更新"] },
   ],
 };
+const label = (content: string) => ({ tag: "markdown", content: "**" + content + "**" });
+const items = (content: string) => ({ tag: "div", text: { tag: "plain_text", content } });
 const expectedNews = {
   ok: true,
   card: {
     schema: "2.0",
-    header: { title: { tag: "plain_text", content: "资讯早报" } },
+    header: { title: { tag: "plain_text", content: "资讯早报" }, template: "wathet" },
     body: {
       elements: [
-        { tag: "div", text: { tag: "plain_text", content: "摘要\n• 三项更新" } },
-        { tag: "div", text: { tag: "plain_text", content: "要闻\n• 合成新闻\n• 第二条 🧪" } },
-        { tag: "div", text: { tag: "plain_text", content: "关注点\n• 下午跟踪" } },
+        label("摘要"), items("• 三项更新"),
+        label("要闻"), items("• 合成新闻\n• 第二条 🧪"),
+        label("关注点"), items("• 下午跟踪"),
       ],
     },
   },
@@ -73,12 +75,12 @@ test("F7a-04a both synthetic declarations parse and render complete cards in tem
     ok: true,
     card: {
       schema: "2.0",
-      header: { title: { tag: "plain_text", content: "编码路线图" } },
+      header: { title: { tag: "plain_text", content: "编码路线图" }, template: "wathet" },
       body: { elements: [
-        { tag: "div", text: { tag: "plain_text", content: "目标\n• 交付合成示例" } },
-        { tag: "div", text: { tag: "plain_text", content: "当前进展\n• 完成草稿" } },
-        { tag: "div", text: { tag: "plain_text", content: "接下来\n• 写测试\n• 核对结果" } },
-        { tag: "div", text: { tag: "plain_text", content: "阻塞\n• 等待确认" } },
+        label("目标"), items("• 交付合成示例"),
+        label("当前进展"), items("• 完成草稿"),
+        label("接下来"), items("• 写测试\n• 核对结果"),
+        label("阻塞"), items("• 等待确认"),
       ] },
     },
   });
@@ -131,10 +133,11 @@ test("F7a-06a preserves markup as plain text and rejects approval action objects
     ok: true,
     card: {
       schema: "2.0",
-      header: { title: { tag: "plain_text", content: "<b>标题</b>" } },
-      body: { elements: [{ tag: "div", text: {
+      header: { title: { tag: "plain_text", content: "<b>标题</b>" }, template: "wathet" },
+      // 标签进 markdown 前转义，原样显示「**摘要**」；条目仍是 plain_text，不解析链接、@ 和按钮。
+      body: { elements: [label("\\*\\*摘要\\*\\*"), { tag: "div", text: {
         tag: "plain_text",
-        content: '**摘要**\n• [open](https://example.test/x)\n• <at id="all"></at>\n• {"tag":"button","value":{"action":"approve"}}',
+        content: '• [open](https://example.test/x)\n• <at id="all"></at>\n• {"tag":"button","value":{"action":"approve"}}',
       } }] },
     },
   });
@@ -149,17 +152,17 @@ test("F7a-06b accepts a 12288-byte card and rejects the 12289th serialized UTF-8
     ...news, title: "Limit",
     sections: [{ key: "a", label: "A", maxItems: 3 }, { key: "b", label: "B", maxItems: 4 }],
   };
-  const longItem = "🧪".repeat(500);
+  const longItem = "🧪".repeat(495); // P022：卡片结构多了标签元素和标题颜色，条目略缩短，仍正好卡在 12288 字节边界
   const expectedCard = {
     schema: "2.0",
-    header: { title: { tag: "plain_text", content: "Limit" } },
+    header: { title: { tag: "plain_text", content: "Limit" }, template: "wathet" },
     body: { elements: [
-      { tag: "div", text: { tag: "plain_text", content: 'A\n• ' + longItem + '\n• ' + longItem + '\n• ' + longItem } },
-      { tag: "div", text: { tag: "plain_text", content: 'B\n• ' + longItem + '\n• ' + longItem + '\n• ' + longItem + '\n• "' } },
+      label("A"), { tag: "div", text: { tag: "plain_text", content: '• ' + longItem + '\n• ' + longItem + '\n• ' + longItem } },
+      label("B"), { tag: "div", text: { tag: "plain_text", content: '• ' + longItem + '\n• ' + longItem + '\n• ' + longItem + '\n• "' } },
     ] },
   };
   const tail = '"'.padEnd(1 + 12288 - Buffer.byteLength(JSON.stringify(expectedCard)));
-  expectedCard.body.elements[1].text.content += tail.slice(1);
+  (expectedCard.body.elements[3] as { text: { content: string } }).text.content += tail.slice(1);
   assert.equal(Buffer.byteLength(JSON.stringify(expectedCard)), 12288);
   const bItems = [longItem, longItem, longItem, tail];
   const input = {
@@ -208,8 +211,8 @@ test("F7a-06d preserves zero-width and BiDi-only text and valid supplementary ch
     ok: true,
     card: {
       schema: "2.0",
-      header: { title: { tag: "plain_text", content: "\u200B" } },
-      body: { elements: [{ tag: "div", text: { tag: "plain_text", content: "\u202E\n• \u200D\n• \u202E\n• 🧪" } }] },
+      header: { title: { tag: "plain_text", content: "\u200B" }, template: "wathet" },
+      body: { elements: [label("\u202E"), items("• \u200D\n• \u202E\n• 🧪")] },
     },
   });
 });

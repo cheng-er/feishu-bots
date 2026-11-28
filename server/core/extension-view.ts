@@ -10,6 +10,7 @@ import {
   type GCardTemplateV1,
   type GCardViewV1,
 } from "../../shared/g-cards.ts";
+import { escapeMarkdown } from "../../shared/card-kit.ts";
 
 const encoder = new TextEncoder();
 const arrayIndex = /^(?:0|[1-9]\d*)$/;
@@ -43,7 +44,7 @@ function wellFormed(value: string): boolean {
 function buttonRow(target: GCardRenderTarget, actions: GCardTemplateV1["actions"]): object {
   return {
     tag: "column_set",
-    flex_mode: "flow",
+    flex_mode: "none",
     horizontal_spacing: "8px",
     columns: actions.map(action => ({
       tag: "column",
@@ -52,6 +53,7 @@ function buttonRow(target: GCardRenderTarget, actions: GCardTemplateV1["actions"
         tag: "button",
         text: { tag: "plain_text", content: action.label },
         type: "default",
+        size: "small",
         behaviors: [{
           type: "callback",
           value: GCardActionValueSchema.parse({
@@ -106,9 +108,11 @@ export const renderGCard: RenderGCard = (template, view, sections, target) => {
   }
 
   const itemsByKey = new Map(parsedSections.map(({ key, items }) => [key, items]));
-  const elements: object[] = currentView.data.sections.map(({ key, label }) => {
+  // 每段：粗体标签 + 条目；条目仍是 plain_text，不解析扩展给的 markdown。
+  const elements: object[] = currentView.data.sections.flatMap(({ key, label }) => {
     const lines = itemsByKey.get(key)!.map(item => "• " + item);
-    return { tag: "div", text: { tag: "plain_text", content: [label, ...lines].join("\n") } };
+    return [{ tag: "markdown", content: "**" + escapeMarkdown(label) + "**" },
+      { tag: "div", text: { tag: "plain_text", content: lines.join("\n") } }];
   });
 
   if (currentView.data.buttons) {
@@ -128,7 +132,7 @@ export const renderGCard: RenderGCard = (template, view, sections, target) => {
   const card = {
     schema: "2.0",
     config: { update_multi: true, width_mode: "fill" },
-    header: { title: { tag: "plain_text", content: currentView.data.title } },
+    header: { title: { tag: "plain_text", content: currentView.data.title }, template: "wathet" },
     body: { elements },
   };
   return gCardContentFits(card) && encoder.encode(JSON.stringify(card)).length <= G_CARD_CONTENT_MAX_BYTES

@@ -267,23 +267,23 @@ async function sendExamples(t: TestContext, declaration: CardTemplateRegistryV1,
     {
       chatId: "oc_example_news",
       card: {
-        schema: "2.0", header: { title: { tag: "plain_text", content: "合成资讯早报" } },
+        schema: "2.0", header: { title: { tag: "plain_text", content: "合成资讯早报" }, template: "wathet" },
         body: { elements: [
-          { tag: "div", text: { tag: "plain_text", content: "摘要\n• 今日为合成演练" } },
-          { tag: "div", text: { tag: "plain_text", content: "要闻\n• 示例站点发布月度摘要" } },
-          { tag: "div", text: { tag: "plain_text", content: "关注点\n• 下周核对示例数据" } },
+          { tag: "markdown", content: "**摘要**" }, { tag: "div", text: { tag: "plain_text", content: "• 今日为合成演练" } },
+          { tag: "markdown", content: "**要闻**" }, { tag: "div", text: { tag: "plain_text", content: "• 示例站点发布月度摘要" } },
+          { tag: "markdown", content: "**关注点**" }, { tag: "div", text: { tag: "plain_text", content: "• 下周核对示例数据" } },
         ] },
       },
     },
     {
       chatId: "oc_example_coding",
       card: {
-        schema: "2.0", header: { title: { tag: "plain_text", content: "合成编码路线图" } },
+        schema: "2.0", header: { title: { tag: "plain_text", content: "合成编码路线图" }, template: "wathet" },
         body: { elements: [
-          { tag: "div", text: { tag: "plain_text", content: "目标\n• 交付示例校验器" } },
-          { tag: "div", text: { tag: "plain_text", content: "当前进展\n• 完成输入校验" } },
-          { tag: "div", text: { tag: "plain_text", content: "接下来\n• 添加离线用例" } },
-          { tag: "div", text: { tag: "plain_text", content: "阻塞\n• 暂无" } },
+          { tag: "markdown", content: "**目标**" }, { tag: "div", text: { tag: "plain_text", content: "• 交付示例校验器" } },
+          { tag: "markdown", content: "**当前进展**" }, { tag: "div", text: { tag: "plain_text", content: "• 完成输入校验" } },
+          { tag: "markdown", content: "**接下来**" }, { tag: "div", text: { tag: "plain_text", content: "• 添加离线用例" } },
+          { tag: "markdown", content: "**阻塞**" }, { tag: "div", text: { tag: "plain_text", content: "• 暂无" } },
         ] },
       },
     },

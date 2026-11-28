@@ -70,7 +70,8 @@ test("G4-03 the overview command sends the declared view and repeats PATCH the s
   assert.equal(h.sender.sends.length, 1);
   const card = h.sender.sends[0].card as any;
   assert.equal(card.header.title.content, "Synthetic roadmap overview");
-  assert.equal(card.body.elements[0].text.content, "Goal\n• Deliver synthetic overview");
+  assert.equal(card.body.elements[0].content, "**Goal**");
+  assert.equal(card.body.elements[1].text.content, "• Deliver synthetic overview");
   assert.equal(h.store.state.jobs.length, 0);
   const instance = (h.store.state.gCardInstances ?? [])[0];
   assert.equal(instance.messageId, "om_sent_1");

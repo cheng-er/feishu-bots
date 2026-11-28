@@ -181,7 +181,7 @@ test("B7-01 waits for ready, sends from the new app, patches the original card, 
   assert.equal(f.larks[manager].patched.length, 1);
   const [patch] = f.larks[manager].patched;
   assert.equal(patch.messageId, "original-card");
-  assert.equal(patch.card.header.title.content, "Created");
+  assert.equal(patch.card.header.title.content, "“Fixture” is ready");
   assert.doesNotMatch(JSON.stringify(patch.card), /callback|open_url/);
   const question = wireEvent({
     sender: { sender_type: "user", sender_id: { open_id: "creator" } },

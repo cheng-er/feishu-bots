@@ -201,7 +201,8 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
     draft: {},
   });
   assert.equal(step1.schema, "2.0");
-  assert.match(step1.header.title.content, /第\s*1\s*\/\s*2\s*步/);
+  assert.equal(step1.header.title.content, "新建机器人");
+  assert.match(step1.header.subtitle.content, /第\s*1\s*\/\s*2\s*步/);
   const step1Json = JSON.stringify(step1);
   assert.doesNotMatch(step1Json, /secret-path|secret-root/);
   assert.match(step1Json, /在飞书里显示的名字/);
@@ -237,7 +238,7 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
     },
   });
   assert.equal(step2.schema, "2.0");
-  assert.match(step2.header.title.content, /第\s*2\s*\/\s*2\s*步/);
+  assert.match(step2.header.subtitle.content, /第\s*2\s*\/\s*2\s*步/);
   const step2Nodes = collectNodes(step2);
   const thinking = step2Nodes.find(n => n.tag === "select_static" && n.name === "thinkingOptionId") as any;
   const mode = step2Nodes.find(n => n.tag === "select_static" && n.name === "modeId") as any;
@@ -259,20 +260,19 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   assert.equal(mode.initial_option, "full-access");
   const modeAuto = mode.options.find((o: any) => o.value === "auto");
   const modeOpen = mode.options.find((o: any) => o.value === "full-access");
-  assert.equal(modeAuto.text.content, "每次操作前确认 · 会弹审批卡");
-  assert.equal(modeOpen.text.content, "完全放行 · 不弹审批（推荐）");
+  assert.equal(modeAuto.text.content, "每步先问我 · 会发确认卡");
+  assert.equal(modeOpen.text.content, "直接执行 · 不用问我（推荐）");
   assert.equal(mode.options.filter((o: any) => /推荐/.test(o.text.content)).length, 1);
 
   const step2Json = JSON.stringify(step2);
   assert.doesNotMatch(step2Json, /）（|\)\(/, "Must not stack adjacent parentheses in labels");
-  assert.match(step2Json, /第 1 步已填/);
-  const summaryDiv = step2Nodes.find(n => n.tag === "div" && typeof (n.text as any)?.content === "string" && (n.text as any).content.includes("测试小助")) as any;
-  assert.ok(summaryDiv, "Step 2 must render Step 1 summary div");
-  const summaryText = summaryDiv.text.content as string;
-  assert.match(summaryText, /机器人名字：测试小助/);
-  assert.match(summaryText, /工作目录：项目目录/);
-  assert.match(summaryText, /厂商与模型：Antigravity · Gemini 4 Hydrogen/);
-  assert.doesNotMatch(summaryText, /思考强度|权限模式|推荐|可在上方/);
+  assert.match(step2Json, /已填写/);
+  // 第 1 步摘要：顶部「标签 | 值」两栏，只有名字、目录、模型三行，不含第 2 步的选项。
+  const formElements = (step2.body.elements[0] as any).elements as any[];
+  const summaryRows = formElements.slice(0, formElements.findIndex(e => e.tag === "hr")).filter(e => e.tag === "column_set");
+  const summary = summaryRows.map(row => row.columns.map((c: any) => c.elements[0].text.content));
+  assert.deepEqual(summary, [["名字", "测试小助"], ["目录", "项目目录"], ["模型", "Antigravity · Gemini 4 Hydrogen"]]);
+  assert.doesNotMatch(JSON.stringify(summary), /思考强度|操作权限|推荐|可在上方/);
   assert.doesNotMatch(step2Json, /secret-path|secret-root/);
 
   // English mode wording also avoids stacked parentheses and summary excludes Step 2 controls
@@ -286,9 +286,9 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   });
   const step2EnJson = JSON.stringify(step2En);
   assert.doesNotMatch(step2EnJson, /\)\s*\(/, "English options must not stack parentheses");
-  assert.match(step2EnJson, /Ask before actions · approval cards/);
-  assert.match(step2EnJson, /Full access · no approval prompts \(Recommended\)/);
-  assert.match(step2EnJson, /Step 1 summary/);
+  assert.match(step2EnJson, /Ask me first · sends approval cards/);
+  assert.match(step2EnJson, /Just do it · no approvals \(Recommended\)/);
+  assert.match(step2EnJson, /Your choices/);
   const summaryEn = collectNodes(step2En).find(n => n.tag === "div" && typeof (n.text as any)?.content === "string" && (n.text as any).content.includes("DevBot")) as any;
   assert.doesNotMatch(summaryEn.text.content, /Thinking|Permission|Recommended|adjustable/);
 
@@ -297,9 +297,9 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   assert.equal(step2BtnRow!.flex_mode, "none");
   assert.equal(step2BtnRow!.columns.length, 2);
   const rowButtons = step2BtnRow!.columns.flatMap((c: any) => c.elements);
-  assert.deepEqual(rowButtons.map((b: any) => [b.name, b.type]), [["back", "default"], ["next", "primary"]]);
+  assert.deepEqual(rowButtons.map((b: any) => [b.name, b.type]), [["back", "default"], ["next", "primary_filled"]]);
   assert.equal(rowButtons[0].text.content, "上一步");
-  assert.equal(rowButtons[1].text.content, "创建");
+  assert.equal(rowButtons[1].text.content, "创建机器人");
 
   // Boundary: provider without thinkingOptions or modes (Grok) still renders Step 2 summary + buttons row
   const grokStep2 = cardsApi.setupWizardCard({
@@ -328,9 +328,9 @@ test("P020-02 incomplete bot creation blocks second wizard form and sends prompt
   assert.equal(f.sent.length, 2);
   assert.equal(isWizardCard(f.sent[1].card), false);
   assert.equal(isPromptCard(f.sent[1].card), true);
-  assert.match(JSON.stringify(f.sent[1].card), /你还有一只机器人没建完：未命名/);
+  assert.match(JSON.stringify(f.sent[1].card), /「未命名」上次没有建完/);
   const promptBtns = findButtons(f.sent[1].card);
-  assert.deepEqual(promptBtns.map(b => b.text.content), ["继续", "放弃并重新开始"]);
+  assert.deepEqual(promptBtns.map(b => b.text.content), ["继续填写", "放弃重来"]);
   assert.equal(findColumnSets(f.sent[1].card).length, 1, "Prompt buttons must be in one row");
 
   // Advance Step 1 -> Step 2 with name "测试小助"
@@ -345,7 +345,7 @@ test("P020-02 incomplete bot creation blocks second wizard form and sends prompt
   await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
   assert.equal(f.sent.length, 3);
   assert.equal(isWizardCard(f.sent[2].card), false);
-  assert.match(JSON.stringify(f.sent[2].card), /你还有一只机器人没建完：测试小助/);
+  assert.match(JSON.stringify(f.sent[2].card), /「测试小助」上次没有建完/);
 
   // Close form and test active operation vs terminal operations in bot-operations
   await f.store.update(d => {
@@ -368,7 +368,7 @@ test("P020-02 incomplete bot creation blocks second wizard form and sends prompt
   await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
   assert.equal(f.sent.length, 4);
   assert.equal(isWizardCard(f.sent[3].card), false);
-  assert.match(JSON.stringify(f.sent[3].card), /你还有一只机器人没建完：运行中Bot/);
+  assert.match(JSON.stringify(f.sent[3].card), /「运行中Bot」上次没有建完/);
 
   // Terminal phases (complete, cancelled, expired) do NOT block a new wizard form
   for (const phase of ["complete", "cancelled", "expired"] as const) {
@@ -1163,7 +1163,7 @@ test("P020-RW1-Major2: abandon blocks fresh form unless cancelled without appId 
     value: findButtons(promptD.card).find(b => b.name === "abandon")!.behaviors[0].value,
   });
   assert.equal(res2D.toast?.type, "error");
-  assert.match(res2D.toast?.content ?? "", /不能直接放弃/);
+  assert.match(res2D.toast?.content ?? "", /不能放弃/);
   assert.equal(isWizardCard(res2D.card?.data), false, "phase-race throw must not open new wizard form");
 });
 

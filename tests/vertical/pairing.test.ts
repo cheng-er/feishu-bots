@@ -69,9 +69,14 @@ async function fixture(t: TestContext, options: { secret?: boolean; full?: boole
     while (!condition() && performance.now() < end) { clock.advance(0); await tick(); }
     assert.ok(condition(), "condition timed out");
   }
-  function card(index: number, chatId: string, text: string, uuid: string) {
+  // tone 有值时是提示卡：一段 markdown，前面一个表示语气的标准图标。
+  const ICONS = { ok: ["succeed_filled", "green"], info: ["info_filled", "blue"], warn: ["warning_filled", "orange"] } as const;
+  function card(index: number, chatId: string, text: string, uuid: string, tone?: keyof typeof ICONS) {
     const nonStatus = lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-"));
-    assert.deepEqual(nonStatus[index], { chatId, uuid, card: renderReply(text)[0] });
+    const expected = tone ? { schema: "2.0", config: { update_multi: true }, body: { elements: [
+      { tag: "markdown", content: text, icon: { tag: "standard_icon", token: ICONS[tone][0], color: ICONS[tone][1] } }] } }
+      : renderReply(text)[0];
+    assert.deepEqual(nonStatus[index], { chatId, uuid, card: expected });
   }
   const file = join(root, "state.json");
   return { runtime, clock, paseo, lark, rpc, create, message, card, until, file,
@@ -88,7 +93,7 @@ test("F1-V1-R0-R1-R4-R5-owner-pairs-then-talks", async t => {
   assert.deepEqual(list.bindings, [{ chatId: "A", ownerOpenId: "owner", boundAt: f.clock.now(), agentId: "agent", chatName: null }]);
   assert.deepEqual(list.pairings, []);
   assert.deepEqual((await f.saved()).jobs, []);
-  f.card(0, "A", en.pairSuccess, "notice:pair:0");
+  f.card(0, "A", en.pairSuccess, "notice:pair:0", "ok");
   await f.message("hello", { id: "text" }); await f.done();
   assert.deepEqual(f.paseo.calls, [{ id: "agent", text: en.inbound + "\nhello", messageId: "text", activeTurnBehavior: "steer" }]);
   f.card(1, "A", "reply", "text:0");
@@ -110,8 +115,8 @@ test("F1-V3-R1-move-preserves-inflight-destination", async t => {
   await f.until(() => f.paseo.waits === 1 && f.clock.pending > 0);
   await f.message(await f.create(), { chat: "B", id: "move" });
   assert.deepEqual((await f.list()).bindings.map(b => b.chatId), ["B"]);
-  f.card(1, "B", en.pairSuccess, "notice:move:0");
-  f.card(2, "A", en.pairMoved, "notice:move:moved:0");
+  f.card(1, "B", en.pairSuccess, "notice:move:0", "ok");
+  f.card(2, "A", en.pairMoved, "notice:move:moved:0", "info");
   await f.message("after");
   f.paseo.finish = "idle"; f.clock.advance(2000); await f.done();
   f.card(3, "A", "reply", "before:0");
@@ -131,7 +136,7 @@ test("F1-V5-R1-occupied-chat-keeps-code", async t => {
   const f = await fixture(t);
   await f.message(await f.create());
   const other = await f.create("other");
-  await f.message(other, { id: "taken" }); f.card(1, "A", en.chatTaken, "notice:taken:0");
+  await f.message(other, { id: "taken" }); f.card(1, "A", en.chatTaken, "notice:taken:0", "warn");
   await f.message(other, { chat: "B" });
   assert.deepEqual((await f.list()).bindings.map(b => [b.chatId, b.agentId]), [["A","agent"], ["B","other"]]);
 });
@@ -141,7 +146,7 @@ test("F1-V6-R1-expiry-inclusive", async t => {
   const code = await f.create();
   f.clock.advance(Date.parse((await f.list()).pairings[0].expiresAt) - Date.parse(f.clock.now()));
   await f.message(code, { mention: true, id: "expired" });
-  f.card(0, "A", en.pairInvalid, "notice:expired:0");
+  f.card(0, "A", en.pairInvalid, "notice:expired:0", "warn");
   assert.deepEqual((await f.list()).bindings, []);
 });
 
@@ -149,7 +154,7 @@ test("F1-V7-R1-lock-and-silent-failures", async t => {
   const f = await fixture(t);
   for (let i = 0; i < 5; i++) {
     const id = await f.message("ABCD2345", { mention: true });
-    f.card(i, "A", i === 4 ? en.pairLocked : en.pairInvalid, "notice:" + id + ":0");
+    f.card(i, "A", i === 4 ? en.pairLocked : en.pairInvalid, "notice:" + id + ":0", "warn");
   }
   f.clock.advance(1);
   const code = await f.create();
@@ -181,19 +186,19 @@ test("F1-V10-R2a-group-and-p2p-hints", async t => {
   const f = await fixture(t);
   await f.message("hello"); assert.equal(f.lark.sent.length, 0);
   await f.message("hello", { mention: true, id: "hint" });
-  f.card(0, "A", en.unboundHint, "hint:hint:0");
+  f.card(0, "A", en.unboundHint, "hint:hint:0", "info");
   f.clock.advance(599999); await f.message("again", { mention: true });
   assert.equal(f.lark.sent.length, 1);
   f.clock.advance(1); await f.message("again", { mention: true, id: "next" });
   await f.message("p2p", { p2p: true, chat: "private", id: "private" });
-  f.card(1, "A", en.unboundHint, "hint:next:0");
-  f.card(2, "private", en.unboundHint, "hint:private:0");
+  f.card(1, "A", en.unboundHint, "hint:next:0", "info");
+  f.card(2, "private", en.unboundHint, "hint:private:0", "info");
 });
 
 test("F1-V11-R2a-R3-membership-dedupe-and-shared-throttle", async t => {
   const f = await fixture(t);
   await f.lark.invokeMembership(added, "join", "A");
-  f.card(0, "A", en.unboundHint, "hint:event:join:0");
+  f.card(0, "A", en.unboundHint, "hint:event:join:0", "info");
   await f.message("hello", { mention: true });
   f.clock.advance(600000); await f.lark.invokeMembership(added, "join", "A");
   assert.equal(f.lark.sent.length, 1);
@@ -215,7 +220,7 @@ test("F1-V12-R3-remove-preserves-jobs-and-pairings", async t => {
   const after = await f.saved();
   assert.deepEqual(after.jobs, before.jobs); assert.deepEqual(after.pairings, before.pairings);
   await f.message(next, { chat: "B", id: "bind" });
-  f.card(1, "B", en.pairSuccess, "notice:bind:0");
+  f.card(1, "B", en.pairSuccess, "notice:bind:0", "ok");
   assert.equal(f.lark.sent.length, 2); assert.equal((await f.list()).bindings[0].chatId, "B");
 });
 
@@ -325,7 +330,7 @@ test("R1-binding-limit-notifies-and-preserves-code", async t => {
   const f = await fixture(t, { full: true });
   const code = await f.create();
   await f.message(code, { id: "full" });
-  f.card(0, "A", en.bindingLimit, "notice:full:0");
+  f.card(0, "A", en.bindingLimit, "notice:full:0", "warn");
   const state = await f.saved();
   assert.equal(state.bindings.length, 500); assert.equal(state.pairings.length, 1); assert.deepEqual(state.pairLocks, []);
 });
