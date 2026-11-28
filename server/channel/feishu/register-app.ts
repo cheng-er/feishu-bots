@@ -256,11 +256,16 @@ export class ProvisionRegistration {
     });
     this.confirmationUrls.delete(input.operationId);
     this.controllers.get(input.operationId)?.abort();
-    if (op.confirmationMessageId) await this.withdraw(input.operationId, op.confirmationMessageId);
+    let withdrawError: unknown;
+    if (op.confirmationMessageId) {
+      try { await this.withdraw(input.operationId, op.confirmationMessageId); }
+      catch (error) { withdrawError = error; }
+    }
     const pending = this.running.get(input.operationId);
     if (pending) {
       await Promise.race([pending.catch(() => {}), new Promise<void>(resolve => setTimeout(resolve, 800).unref())]);
     }
+    if (withdrawError) throw withdrawError;
     return this.get(input.operationId);
   }
   async expire(id: string, now = this.ports.now?.() ?? new Date()): Promise<BotSetupOperation> {

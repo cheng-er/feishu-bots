@@ -7,7 +7,7 @@ import * as cards from "../../server/bots/setup-cards.ts";
 import { createManagerMenu, createSetupService } from "../../server/bots/manager-menu.ts";
 import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
 import { BotOperationsStore } from "../../server/store/bot-operations.ts";
-import { createWizardSnapshot } from "../../shared/provision.ts";
+import { createWizardSnapshot, decodeProviderModel, encodeProviderModel as encodePM } from "../../shared/provision.ts";
 import { FakeLark, wireCardAction } from "../fakes/fake-lark.ts";
 import { waitUntil } from "../helpers/wait.ts";
 
@@ -811,4 +811,401 @@ test("P020-07 FeishuChannel + 2-step completion saves exact internal provider, m
   assert.equal(op.model, "gemini-4-hydrogen");
   assert.equal(op.thinkingOptionId, "high");
   assert.equal(op.modeId, "full-access");
+});
+
+test("P020-RW1-Major1 (REPRO-1A/1B/1C): stale prompt abandon rejects completed/closed target and re-checks other incomplete ops", async t => {
+  // REPRO-1A: prompt1 -> form1 whose op1 became complete while op-active-2 is connecting
+  const fA = await createMenuFixture(t);
+  await fA.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  await fA.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const form1 = Object.values(fA.store.get().wizardForms ?? {})[0];
+  const prompt1 = fA.sent.find(s => isPromptCard(s.card))!;
+  const abandon1 = findButtons(prompt1.card).find(b => b.name === "abandon")!;
+  await fA.store.update(d => {
+    d.operations[form1.operationId] = {
+      id: form1.operationId,
+      managerAppId: "cli_manager",
+      managerOwnerOpenId: "owner",
+      managerVerifiedAt: verifiedAt,
+      formMessageId: form1.messageId,
+      formChatId: "private",
+      phase: "complete",
+      name: "已建完",
+      description: "",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: fA.root,
+    };
+    d.operations["op-active-2"] = {
+      id: "op-active-2",
+      managerAppId: "cli_manager",
+      managerOwnerOpenId: "owner",
+      managerVerifiedAt: verifiedAt,
+      formMessageId: "m-active-2",
+      formChatId: "private",
+      phase: "connecting",
+      appId: "cli_0000000000000088",
+      name: "第二只进行中",
+      description: "",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: fA.root,
+    };
+  });
+  const res1A = await fA.wizard.action({
+    operatorOpenId: "owner",
+    chatId: "private",
+    messageId: prompt1.messageId,
+    value: abandon1.behaviors[0].value,
+  });
+  assert.equal(res1A.toast?.type, "error", "completed target prompt must reject abandon");
+  assert.equal(res1A.toast?.content, "这张表单已失效");
+  assert.equal(isWizardCard(res1A.card?.data), false, "REPRO-1A must not open a new wizard form");
+  assert.equal(fA.store.get().operations["op-active-2"]?.phase, "connecting");
+  assert.equal(
+    Object.values(fA.store.get().wizardForms ?? {}).filter(w => !w.closed && !fA.store.get().operations[w.operationId]).length,
+    0,
+  );
+
+  // REPRO-1B: prompt2 targets op-awaiting which later became complete
+  const fB = await createMenuFixture(t);
+  await fB.store.update(d => {
+    d.operations["op-awaiting"] = {
+      id: "op-awaiting",
+      managerAppId: "cli_manager",
+      managerOwnerOpenId: "owner",
+      managerVerifiedAt: verifiedAt,
+      formMessageId: "m-op",
+      formChatId: "private",
+      confirmationMessageId: "c-op",
+      phase: "awaiting_confirmation",
+      name: "待确认",
+      description: "",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: fB.root,
+    };
+  });
+  await fB.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const prompt2 = fB.sent.find(s => isPromptCard(s.card))!;
+  const abandon2 = findButtons(prompt2.card).find(b => b.name === "abandon")!;
+  await fB.store.update(d => { d.operations["op-awaiting"].phase = "complete"; });
+  const res1B = await fB.wizard.action({
+    operatorOpenId: "owner",
+    chatId: "private",
+    messageId: prompt2.messageId,
+    value: abandon2.behaviors[0].value,
+  });
+  assert.equal(res1B.toast?.type, "error");
+  assert.equal(res1B.toast?.content, "这张表单已失效");
+  assert.equal(isWizardCard(res1B.card?.data), false, "REPRO-1B must not open a new wizard form");
+  assert.equal(Object.values(fB.store.get().wizardForms ?? {}).filter(w => !w.closed).length, 0);
+
+  // REPRO-1C: prompt points to live draft form1, while op-other appears before createFreshFormOnPrompt opens new form
+  const snapGate = Promise.withResolvers<void>();
+  let callsC = 0;
+  const fC = await createMenuFixture(t, {
+    catalogFn: async () => {
+      callsC++;
+      if (callsC === 2) await snapGate.promise;
+      return richCatalog;
+    },
+  });
+  await fC.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  await fC.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const promptC = fC.sent.find(s => isPromptCard(s.card))!;
+  const abandonC = findButtons(promptC.card).find(b => b.name === "abandon")!;
+  const pendingAbandon = fC.wizard.action({
+    operatorOpenId: "owner",
+    chatId: "private",
+    messageId: promptC.messageId,
+    value: abandonC.behaviors[0].value,
+  });
+  await waitUntil(() => callsC >= 2, "entered snapshot inside createFreshFormOnPrompt");
+  await fC.store.update(d => {
+    d.operations["op-other"] = {
+      id: "op-other",
+      managerAppId: "cli_manager",
+      managerOwnerOpenId: "owner",
+      managerVerifiedAt: verifiedAt,
+      formMessageId: "m-other",
+      formChatId: "private",
+      phase: "connecting",
+      appId: "cli_0000000000000077",
+      name: "并发第二只",
+      description: "",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: fC.root,
+    };
+  });
+  snapGate.resolve();
+  const res1C = await pendingAbandon;
+  assert.equal(isWizardCard(res1C.card?.data), false, "Must not open new wizard form when another op is incomplete");
+  assert.equal(isPromptCard(res1C.card?.data), true, "Must show incomplete prompt card for the other operation");
+  assert.match(JSON.stringify(res1C.card?.data), /并发第二只/);
+  assert.equal(Object.values(fC.store.get().wizardForms ?? {}).filter(w => !w.closed).length, 0);
+});
+
+test("P020-RW1-Major2: abandon blocks fresh form unless cancelled without appId and converts phase-race / withdraw errors to toast", async t => {
+  // Case 2a: registerApp ignores abort past 800ms -> stays needs_reconciliation -> must not open new form
+  const rootA = await mkdtemp(join(tmpdir(), "p020-rw1-m2a-"));
+  const storeA = new BotOperationsStore({ root: rootA });
+  await storeA.load();
+  const sentA: any[] = [];
+  let seqA = 0;
+  const slowGateA = Promise.withResolvers<any>();
+  slowGateA.promise.catch(() => {});
+  const setupA = await createSetupService({
+    appId: "cli_manager",
+    locale: "zh-CN",
+    store: storeA,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootA }] } }),
+    catalog: async () => richCatalog,
+    send: async (_owner, card) => {
+      const messageId = `m2a-${sentA.length + 1}`;
+      sentA.push({ card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async () => {},
+    secrets: () => ({ read: async () => null, write: async () => {} }),
+    registerApp: async opts => {
+      await opts.onQRCodeReady({ url: "https://example.test/m2a", expireIn: 120 });
+      return slowGateA.promise;
+    },
+    randomId: () => `m2a-${++seqA}`,
+    sweepIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    slowGateA.reject(new Error("cleanup"));
+    await setupA.stop();
+    await storeA.close();
+    await rm(rootA, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+  await setupA.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const fIdA = findButtons(sentA[0].card)[0].behaviors[0].value.formId;
+  await setupA.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentA[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdA, revision: 0, direction: "next" },
+    formValue: { role: "超时只", directoryKey: "work", providerModel: encodeProviderModel("antigravity", "gemini-4-hydrogen") },
+  });
+  await setupA.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentA[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdA, revision: 1, direction: "next" },
+    formValue: { thinkingOptionId: "high", modeId: "full-access" },
+  });
+  await waitUntil(() => Object.values(storeA.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "opA awaiting");
+  await setupA.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const promptA = sentA.find(s => isPromptCard(s.card))!;
+  const res2A = await setupA.action({
+    operatorOpenId: "owner", chatId: "private", messageId: promptA.messageId,
+    value: findButtons(promptA.card).find(b => b.name === "abandon")!.behaviors[0].value,
+  });
+  assert.equal(res2A.toast?.type, "error");
+  assert.match(res2A.toast?.content ?? "", /收尾|稍后再试/);
+  assert.equal(isWizardCard(res2A.card?.data), false, "Must NOT open new form while old op is still finishing");
+  assert.equal(Object.keys(storeA.get().wizardForms ?? {}).length, 1, "Only original submitted form may exist; no fresh form created");
+
+  // Case 2b: registerApp resolves appId during abort race -> stays needs_reconciliation with appId -> blocked with active toast
+  const rootB = await mkdtemp(join(tmpdir(), "p020-rw1-m2b-"));
+  const storeB = new BotOperationsStore({ root: rootB });
+  await storeB.load();
+  const sentB: any[] = [];
+  let seqB = 0;
+  const setupB = await createSetupService({
+    appId: "cli_manager",
+    locale: "zh-CN",
+    store: storeB,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootB }] } }),
+    catalog: async () => richCatalog,
+    send: async (_owner, card) => {
+      const messageId = `m2b-${sentB.length + 1}`;
+      sentB.push({ card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async () => {},
+    secrets: () => ({ read: async () => null, write: async () => {} }),
+    registerApp: async opts => {
+      await opts.onQRCodeReady({ url: "https://example.test/m2b", expireIn: 120 });
+      return await new Promise(resolve => {
+        opts.signal?.addEventListener("abort", () => resolve({
+          client_id: "cli_0000000000000123",
+          client_secret: "sec-123",
+          user_info: { open_id: "owner" },
+        }), { once: true });
+      });
+    },
+    randomId: () => `m2b-${++seqB}`,
+    sweepIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    await setupB.stop();
+    await storeB.close();
+    await rm(rootB, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+  await setupB.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const fIdB = findButtons(sentB[0].card)[0].behaviors[0].value.formId;
+  await setupB.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentB[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdB, revision: 0, direction: "next" },
+    formValue: { role: "抢先确认", directoryKey: "work", providerModel: encodeProviderModel("antigravity", "gemini-4-hydrogen") },
+  });
+  await setupB.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentB[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdB, revision: 1, direction: "next" },
+    formValue: { thinkingOptionId: "high", modeId: "full-access" },
+  });
+  await waitUntil(() => Object.values(storeB.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "opB awaiting");
+  await setupB.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const promptB = sentB.find(s => isPromptCard(s.card))!;
+  const res2B = await setupB.action({
+    operatorOpenId: "owner", chatId: "private", messageId: promptB.messageId,
+    value: findButtons(promptB.card).find(b => b.name === "abandon")!.behaviors[0].value,
+  });
+  assert.equal(res2B.toast?.type, "error");
+  assert.equal(isWizardCard(res2B.card?.data), false, "Must NOT open new form when appId was assigned during abort race");
+  const opB = Object.values(storeB.get().operations)[0];
+  assert.equal(opB.appId, "cli_0000000000000123");
+
+  // Case 2c: withdraw card patch failure or phase-race error must convert to error toast, never unhandled rejection
+  const rootC = await mkdtemp(join(tmpdir(), "p020-rw1-m2c-"));
+  const storeC = new BotOperationsStore({ root: rootC });
+  await storeC.load();
+  const sentC: any[] = [];
+  let seqC = 0;
+  const setupC = await createSetupService({
+    appId: "cli_manager",
+    locale: "zh-CN",
+    store: storeC,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootC }] } }),
+    catalog: async () => richCatalog,
+    send: async (_owner, card) => {
+      const messageId = `m2c-${sentC.length + 1}`;
+      sentC.push({ card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async () => { throw new Error("network patch error"); },
+    secrets: () => ({ read: async () => null, write: async () => {} }),
+    registerApp: async opts => {
+      await opts.onQRCodeReady({ url: "https://example.test/m2c", expireIn: 120 });
+      return await new Promise((_, reject) => {
+        opts.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+    randomId: () => `m2c-${++seqC}`,
+    sweepIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    await setupC.stop();
+    await storeC.close();
+    await rm(rootC, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+  await setupC.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const fIdC = findButtons(sentC[0].card)[0].behaviors[0].value.formId;
+  await setupC.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentC[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdC, revision: 0, direction: "next" },
+    formValue: { role: "撤卡异常", directoryKey: "work", providerModel: encodeProviderModel("antigravity", "gemini-4-hydrogen") },
+  });
+  await setupC.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentC[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdC, revision: 1, direction: "next" },
+    formValue: { thinkingOptionId: "high", modeId: "full-access" },
+  });
+  await waitUntil(() => Object.values(storeC.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "opC awaiting");
+  await setupC.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const promptC = sentC.find(s => isPromptCard(s.card))!;
+  const res2C = await setupC.action({
+    operatorOpenId: "owner", chatId: "private", messageId: promptC.messageId,
+    value: findButtons(promptC.card).find(b => b.name === "abandon")!.behaviors[0].value,
+  });
+  assert.equal(res2C.toast?.type, "error", "withdraw failure must return error toast instead of throwing");
+  assert.ok((res2C.toast?.content ?? "").length > 0);
+  assert.equal(isWizardCard(res2C.card?.data), false, "withdraw failure must not open new wizard form");
+
+  // Case 2d: phase-race error thrown inside ProvisionRegistration.abandon converts to active error toast
+  const rootD = await mkdtemp(join(tmpdir(), "p020-rw1-m2d-"));
+  const storeD = new BotOperationsStore({ root: rootD });
+  await storeD.load();
+  await storeD.update(d => {
+    d.operations["op-race"] = {
+      id: "op-race", managerAppId: "cli_manager", managerOwnerOpenId: "owner", managerVerifiedAt: verifiedAt,
+      formMessageId: "m-d", formChatId: "private", confirmationMessageId: "c-d",
+      phase: "awaiting_confirmation", name: "竞态", description: "",
+      provider: "antigravity", model: "gemini-4-hydrogen", cwd: rootD,
+    };
+  });
+  const sentD: any[] = [];
+  const menuD = createManagerMenu({
+    appId: "cli_manager", locale: "zh-CN", store: storeD,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootD }] } }),
+    catalog: async () => richCatalog,
+    send: async (_o, card) => {
+      const messageId = `m2d-${sentD.length + 1}`;
+      sentD.push({ card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async () => {},
+    start: async () => {},
+    cancel: async () => {},
+    abandon: async () => { throw new Error("Operation cannot be abandoned"); },
+    randomId: () => `m2d-id-${sentD.length + 1}`,
+  });
+  t.after(async () => { await menuD.stop(); await storeD.close(); await rm(rootD, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); });
+  await menuD.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const promptD = sentD.find(s => isPromptCard(s.card))!;
+  const res2D = await menuD.action({
+    operatorOpenId: "owner", chatId: "private", messageId: promptD.messageId,
+    value: findButtons(promptD.card).find(b => b.name === "abandon")!.behaviors[0].value,
+  });
+  assert.equal(res2D.toast?.type, "error");
+  assert.match(res2D.toast?.content ?? "", /不能直接放弃/);
+  assert.equal(isWizardCard(res2D.card?.data), false, "phase-race throw must not open new wizard form");
+});
+
+test("P020-RW1-Minor1: decodeProviderModel handles special chars and rejects malformed inputs (kills M6a)", () => {
+  for (const model of ["gemini·4", 'm"q', "m\\s", "a:b", "x[0]", "org/sub", "Model · Name"]) {
+    const encoded = encodePM("antigravity", model);
+    assert.deepEqual(decodeProviderModel(encoded), { provider: "antigravity", model });
+  }
+  const malformed: unknown[] = [
+    null,
+    undefined,
+    123,
+    {},
+    ["antigravity", "m"],
+    "",
+    "not-json",
+    JSON.stringify("antigravity"),
+    JSON.stringify(["antigravity"]),
+    JSON.stringify(["antigravity", "m", "extra"]),
+    JSON.stringify([123, "m"]),
+    JSON.stringify(["antigravity", 123]),
+    JSON.stringify(["", "m"]),
+    JSON.stringify(["antigravity", ""]),
+    JSON.stringify({ provider: "antigravity", model: "m" }),
+  ];
+  for (const bad of malformed) {
+    assert.equal(decodeProviderModel(bad), null, `Expected null for malformed input: ${JSON.stringify(bad)}`);
+  }
+});
+
+test("P020-RW1-Minor2: name replacement patterns like $& and $$ are not expanded in prompt/status cards", () => {
+  const tricky = "Test$&Bot$$1$'!";
+  for (const locale of ["zh-CN", "en"] as const) {
+    const prompt = cardsApi.setupIncompletePromptCard({ locale, promptId: "p-1", name: tricky });
+    const promptStr = JSON.stringify(prompt);
+    assert.ok(promptStr.includes(tricky), `promptCard (${locale}) must preserve literal ${tricky}`);
+    assert.ok(!promptStr.includes("{{name}}"), `promptCard (${locale}) must replace placeholder`);
+    for (const kind of ["in_progress", "needs_attention"] as const) {
+      const status = cardsApi.setupOperationStatusCard({ locale, name: tricky, kind });
+      const statusStr = JSON.stringify(status);
+      assert.ok(statusStr.includes(tricky), `statusCard (${locale}/${kind}) must preserve literal ${tricky}`);
+      assert.ok(!statusStr.includes("{{name}}"), `statusCard (${locale}/${kind}) must replace placeholder`);
+    }
+  }
 });

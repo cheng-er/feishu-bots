@@ -278,7 +278,7 @@ export function setupIncompletePromptCard({ locale, promptId, name }: {
     header: { title: plain(m.m3PendingPromptTitle), template: "orange" as const },
     body: {
       elements: [
-        { tag: "div", text: plain(m.m3PendingPromptBody.replace("{{name}}", displayName)) },
+        { tag: "div", text: plain(m.m3PendingPromptBody.replace("{{name}}", () => displayName)) },
         buttonRow([
           {
             weight: 1,
@@ -315,7 +315,7 @@ export function setupOperationStatusCard({ locale, name, kind }: {
 }) {
   const m = messages(locale);
   const displayName = name?.trim() ? name.trim() : m.m3Unnamed;
-  const text = (kind === "needs_attention" ? m.m3OperationNeedsAttention : m.m3OperationInProgress).replace("{{name}}", displayName);
+  const text = (kind === "needs_attention" ? m.m3OperationNeedsAttention : m.m3OperationInProgress).replace("{{name}}", () => displayName);
   return {
     schema: "2.0" as const,
     config: { update_multi: true },

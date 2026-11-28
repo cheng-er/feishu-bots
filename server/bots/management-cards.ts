@@ -29,7 +29,7 @@ export function managementListCard(rows: readonly ManagementRow[], options: { lo
 export function managementConfirmCard(input: { action: "disable" | "delete"; token: string; name: string; locale?: ManagementLocale; inFlightCount?: number }) {
   const t = strings(input.locale);
   const impact = input.inFlightCount && input.inFlightCount > 0
-    ? t.tasksImpact.replace("{{count}}", String(input.inFlightCount))
+    ? t.tasksImpact.replace("{{count}}", () => String(input.inFlightCount))
     : "";
   return { schema: "2.0" as const, header: { title: plain(t.confirmation), template: "orange" }, body: { elements: [
     { tag: "div", text: plain(`${t[input.action]}：${bounded(input.name, 120)}\n${input.action === "delete" ? t.deleteImpact : t.disableImpact}${impact ? `\n${impact}` : ""}`) },

@@ -90,7 +90,7 @@ export function createManagerMenu(ports: Ports) {
   const savePrompt = async (id: string, prompt: Prompt, closing = false) => {
     const saved = structuredClone(prompt);
     const assertCurrent = () => {
-      if (closing ? isStopped() : (!isStopped() && authorized(prompt.owner, prompt.verifiedAt) && now() < prompt.expiresAt)) {
+      if (closing ? !isStopped() : (!isStopped() && authorized(prompt.owner, prompt.verifiedAt) && now() < prompt.expiresAt)) {
         return;
       }
       throw new Error("Prompt expired or authorization changed");
@@ -147,7 +147,7 @@ export function createManagerMenu(ports: Ports) {
     return toastInvalid ? staleCard(true) : {card:{type:"raw",data:closedCard()}};
   };
 
-  function findIncomplete(owner: string):
+  function findIncomplete(owner: string, excludeFormId?: string):
     | { kind: "operation"; id: string; name?: string; operation: BotSetupOperation }
     | { kind: "form"; id: string; name?: string; form: Form }
     | null {
@@ -159,7 +159,7 @@ export function createManagerMenu(ports: Ports) {
       return { kind: "operation", id: activeOp.id, name: activeOp.name, operation: activeOp };
     }
     for (const [formId, entry] of Object.entries(storeState.wizardForms ?? {})) {
-      if (entry.appId !== ports.appId || entry.owner !== owner || entry.closed || entry.withdrawn || now() >= entry.expiresAt) continue;
+      if (formId === excludeFormId || entry.appId !== ports.appId || entry.owner !== owner || entry.closed || entry.withdrawn || now() >= entry.expiresAt) continue;
       if (!authorized(entry.owner, entry.verifiedAt)) continue;
       const linkedOp = storeState.operations[entry.operationId];
       if (linkedOp && isTerminalOp(linkedOp)) continue;
@@ -267,22 +267,112 @@ export function createManagerMenu(ports: Ports) {
     });
   }
 
-  async function abandonOperation(op: BotSetupOperation, owner: string): Promise<boolean> {
+  type AbandonOutcome = "abandoned" | "active" | "finishing" | "failed";
+  const abandonToast = (outcome: Exclude<AbandonOutcome, "abandoned">): CardActionResponse => ({
+    toast: {
+      type: "error",
+      content: outcome === "active"
+        ? texts.m3CannotAbandonActive
+        : outcome === "finishing"
+          ? texts.m3AbandonStillFinishing
+          : texts.m3FailedBody,
+    },
+  });
+
+  async function abandonOperation(op: BotSetupOperation, owner: string): Promise<AbandonOutcome> {
     if (op.appId || op.plannedAgentId || !["starting", "awaiting_confirmation", "needs_reconciliation"].includes(op.phase)) {
-      return false;
+      return "active";
     }
-    if (ports.abandon) {
-      await ports.abandon({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: owner });
-      return true;
+    try {
+      let result: unknown;
+      if (ports.abandon) {
+        result = await ports.abandon({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: owner });
+      } else if (op.confirmationMessageId) {
+        result = await ports.cancel({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: owner, messageId: op.confirmationMessageId });
+      } else {
+        return "active";
+      }
+      const settled = object(result) && typeof result.phase === "string"
+        ? result as BotSetupOperation
+        : ports.store.get().operations[op.id];
+      if (!settled) return "finishing";
+      if (settled.appId || settled.plannedAgentId || !["starting", "awaiting_confirmation", "needs_reconciliation", "cancelled"].includes(settled.phase)) {
+        return "active";
+      }
+      return settled.phase === "cancelled" && !settled.appId && !settled.plannedAgentId ? "abandoned" : "finishing";
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "";
+      if (msg === "Operation cannot be abandoned" || msg === "Confirmation is no longer active") return "active";
+      logDiagnostic("INTERNAL", { operation: "bot.abandonOperation" });
+      return "failed";
     }
-    if (op.confirmationMessageId) {
-      await ports.cancel({ operationId: op.id, managerAppId: ports.appId, ownerOpenId: owner, messageId: op.confirmationMessageId });
-      return true;
+  }
+
+  async function replaceWithPrompt(
+    input: CardAction,
+    promptId: string,
+    prompt: Prompt,
+    target: NonNullable<ReturnType<typeof findIncomplete>>,
+    oldFormId?: string,
+  ): Promise<CardActionResponse> {
+    if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) return staleCard(true);
+    const nextPromptId = randomId();
+    if (prompts.has(nextPromptId)) throw new Error("Duplicate prompt identity");
+    const nextPrompt: Prompt = {
+      owner: prompt.owner,
+      verifiedAt: prompt.verifiedAt,
+      messageId: input.messageId,
+      chatId: input.chatId,
+      expiresAt: now() + 30 * 60_000,
+      targetKind: target.kind,
+      targetId: target.id,
+    };
+    const oldForm = oldFormId ? forms.get(oldFormId) : undefined;
+    const closedOld = oldForm && oldForm.owner === prompt.owner && !oldForm.closed
+      ? (() => {
+        const copy = structuredClone(oldForm);
+        copy.closed = true;
+        copy.pending = false;
+        copy.withdrawn = true;
+        return copy;
+      })()
+      : undefined;
+    const assertValid = () => {
+      if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) throw new Error("Authorization changed");
+    };
+    try {
+      await ports.store.update(state => {
+        assertValid();
+        state.wizardForms ??= {};
+        state.wizardPrompts ??= {};
+        if (oldFormId && closedOld) state.wizardForms[oldFormId] = { appId: ports.appId, ...closedOld };
+        for (const pEntry of Object.values(state.wizardPrompts)) {
+          if (pEntry.appId === ports.appId && pEntry.owner === prompt.owner && !pEntry.closed) {
+            pEntry.closed = true;
+          }
+        }
+        if (state.wizardPrompts[promptId]) state.wizardPrompts[promptId].closed = true;
+        state.wizardPrompts[nextPromptId] = { appId: ports.appId, ...structuredClone(nextPrompt) };
+      }, assertValid);
+    } catch {
+      return staleCard(true);
     }
-    return false;
+    if (oldFormId && closedOld) forms.set(oldFormId, closedOld);
+    for (const pEntry of prompts.values()) {
+      if (pEntry.owner === prompt.owner && !pEntry.closed) pEntry.closed = true;
+    }
+    prompts.set(nextPromptId, nextPrompt);
+    if (oldForm?.messageId && oldForm.messageId !== input.messageId) {
+      void ports.update?.(oldForm.messageId, closedCard()).catch(() => {});
+    }
+    return {
+      card: { type: "raw", data: setupIncompletePromptCard({ locale: ports.locale, promptId: nextPromptId, name: target.name }) },
+    };
   }
 
   async function createFreshFormOnPrompt(input: CardAction, promptId: string, prompt: Prompt, oldFormId?: string): Promise<CardActionResponse> {
+    const preCheck = findIncomplete(prompt.owner, oldFormId);
+    if (preCheck) return replaceWithPrompt(input, promptId, prompt, preCheck, oldFormId);
     let latest: WizardSnapshot;
     try {
       latest = await within(snapshot(), 1200, abort.signal);
@@ -304,6 +394,8 @@ export function createManagerMenu(ports: Ports) {
       };
     }
     if (isStopped() || !authorized(prompt.owner, prompt.verifiedAt)) return staleCard(true);
+    const postCheck = findIncomplete(prompt.owner, oldFormId);
+    if (postCheck) return replaceWithPrompt(input, promptId, prompt, postCheck, oldFormId);
     const newFormId = randomId();
     if (forms.has(newFormId)) throw new Error("Duplicate form identity");
     const newForm: Form = {
@@ -533,21 +625,33 @@ export function createManagerMenu(ports: Ports) {
     // choice === "abandon"
     if (prompt.targetKind === "operation") {
       const op = ports.store.get().operations[prompt.targetId];
-      if (op && !isTerminalOp(op)) {
-        if (op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId) return denied();
-        const abandoned = await abandonOperation(op, input.operatorOpenId);
-        if (!abandoned) return { toast: { type: "error", content: texts.m3CannotAbandonActive } };
+      if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId || isTerminalOp(op)) {
+        prompt.closed = true;
+        await savePrompt(promptId, prompt, true);
+        return staleCard(true);
       }
+      const outcome = await abandonOperation(op, input.operatorOpenId);
+      if (outcome !== "abandoned") return abandonToast(outcome);
       return createFreshFormOnPrompt(input, promptId, prompt);
     }
     return inFormLane(prompt.targetId, async () => {
-      const oldForm = forms.get(prompt.targetId);
-      if (oldForm) {
-        const linkedOp = ports.store.get().operations[oldForm.operationId];
-        if (linkedOp && !isTerminalOp(linkedOp)) {
-          const abandoned = await abandonOperation(linkedOp, input.operatorOpenId);
-          if (!abandoned) return { toast: { type: "error", content: texts.m3CannotAbandonActive } };
+      const storedForm = forms.get(prompt.targetId);
+      const oldForm = storedForm && structuredClone(storedForm);
+      if (!oldForm || oldForm.owner !== input.operatorOpenId || !authorized(oldForm.owner, oldForm.verifiedAt) ||
+          oldForm.closed || oldForm.withdrawn || oldForm.expiresAt <= now()) {
+        prompt.closed = true;
+        await savePrompt(promptId, prompt, true);
+        return staleCard(true);
+      }
+      const linkedOp = ports.store.get().operations[oldForm.operationId];
+      if (linkedOp) {
+        if (isTerminalOp(linkedOp)) {
+          prompt.closed = true;
+          await savePrompt(promptId, prompt, true);
+          return staleCard(true);
         }
+        const outcome = await abandonOperation(linkedOp, input.operatorOpenId);
+        if (outcome !== "abandoned") return abandonToast(outcome);
       }
       return createFreshFormOnPrompt(input, promptId, prompt, prompt.targetId);
     });
