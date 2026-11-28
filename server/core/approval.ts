@@ -1,5 +1,5 @@
 import type { Approval, ApprovalChoice, Job, PluginState } from "../../shared/state.ts";
-import type { CardAction, PermissionRequest, RespondResult, SendResult } from "./types.ts";
+import type { AgentProgress, CardAction, PermissionRequest, RespondResult, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
 import { buttonRow, escapeMarkdown, header, note, text } from "../../shared/card-kit.ts";
 
@@ -267,6 +267,22 @@ export function applyRespond(approval: Approval, result: RespondResult, now: str
     return { ...approval, state: "open", chosen: null, note: "retry", attempts: 0, nextAt };
   }
   return { ...approval, attempts, nextAt };
+}
+
+// P022-B4: states in which the plugin knows the agent no longer waits on that request.
+const SETTLED_APPROVAL_STATES = new Set<Approval["state"]>(["answered", "elsewhere"]);
+
+/**
+ * P022-B4: re-check a waiting progress result against the latest approval records.
+ * A progress read lists pending requests first and walks the timeline afterwards, so its
+ * result can arrive after the user already answered. Waiting stays only while some listed
+ * request is not known to be settled; unknown ids (no list) keep the flag as read.
+ */
+export function openWaiting(progress: AgentProgress | null, approvals: readonly Approval[], agentId: string): AgentProgress | null {
+  if (progress === null || !progress.waiting || progress.pendingIds === undefined) return progress;
+  const settled = (requestId: string) => requestId !== "" && approvals.some(row =>
+    row.agentId === agentId && row.requestId === requestId && SETTLED_APPROVAL_STATES.has(row.state));
+  return progress.pendingIds.every(settled) ? { ...progress, waiting: false } : progress;
 }
 
 export function reconcileApprovals(approvals: Approval[], agentId: string, pendingIds: string[]): Approval[] {

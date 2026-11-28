@@ -102,6 +102,9 @@ export type AgentProgress = {
   turnFound: boolean;
   phase: "thinking" | "tool" | "writing";
   waiting: boolean;
+  // P022-B4: ids of the requests behind `waiting` when the reader knows them ("" = unreadable entry).
+  // Absent means unknown, and the waiting flag is then trusted as is.
+  pendingIds?: string[];
 };
 
 // F1: the bot joined or left a chat (im.chat.member.bot.added_v1 / deleted_v1).

@@ -512,7 +512,12 @@ export function createAgentPort(conn: {
       const agent = ref(id);
       const snapshot = (await within(agent.refresh(), timeout, signal))?.agent;
       if (!snapshot) throw new UserFacingError("AGENT_GONE");
-      const waiting = Array.isArray(snapshot.pendingPermissions) && snapshot.pendingPermissions.length > 0;
+      const pending = snapshot.pendingPermissions;
+      const waiting = Array.isArray(pending) && pending.length > 0;
+      // P022-B4: keep the request ids so the caller can re-check them when this (slow) read returns.
+      const pendingIds = waiting ? pending.map(entry => {
+        try { return normalizePermission(entry)?.requestId ?? ""; } catch { return ""; }
+      }) : [];
       let phase: AgentProgress["phase"] = "thinking";
       const found = await walkTurn(agent, after, requestKey, signal, {
         maxPages: PROGRESS_MAX_PAGES,
@@ -521,7 +526,8 @@ export function createAgentPort(conn: {
           else if (item.type === "assistant_message") phase = "writing";
         },
       });
-      return found ? { turnFound: true, phase, waiting } : { turnFound: false, phase: "thinking", waiting };
+      const extra = waiting ? { pendingIds } : {};
+      return found ? { turnFound: true, phase, waiting, ...extra } : { turnFound: false, phase: "thinking", waiting, ...extra };
     },
     async readTurn(id, cursor, requestKey, signal) {
       const agent = ref(id);

@@ -540,7 +540,8 @@ export function createRuntime(deps: Dependencies) {
         if (generation !== token || !live) return;
         const current = store.get().jobs.find(j => j.id === job.id);
         if (!current || current.reply !== null) return;
-        progressMap.set(job.id, observed);
+        // P022-B4: the read may have taken seconds; re-check its waiting flag against the latest approvals.
+        progressMap.set(job.id, core.openWaiting(observed, store.get().approvals, current.agentId)!);
         statusLane?.kick(job.id);
       } catch {
         // Ignore progress errors without affecting reply polling or diagnostics.
@@ -548,6 +549,14 @@ export function createRuntime(deps: Dependencies) {
         if (generation === token) progressInflight.delete(job.id);
       }
     })();
+  }
+
+  // P022-B4: an approval answered after the progress was stored also ends the waiting view.
+  function settledProgress(observed: AgentProgress | null, jobId: string): AgentProgress | null {
+    if (!observed?.waiting) return observed;
+    const snapshot = store.get();
+    const job = snapshot.jobs.find(row => row.id === jobId);
+    return job ? core.openWaiting(observed, snapshot.approvals, job.agentId) : observed;
   }
 
   function kickAgentCards(agentId: string, primaryJobId: string) {
@@ -1954,7 +1963,7 @@ export function createRuntime(deps: Dependencies) {
           channel: source,
           clock,
           texts,
-          progressOf: id => progressMap.get(id) ?? null,
+          progressOf: id => settledProgress(progressMap.get(id) ?? null, id),
           isActive: () => live && generation === token,
           ...(limiter ? { limiter } : {}),
           timeZone: deps.timeZone,
@@ -2566,7 +2575,13 @@ function createRoleQueue(
     },
     clock, limiter,
     texts,
-    progressOf: id => progress.get(id) ?? null,
+    progressOf: id => {
+      // P022-B4: a waiting flag whose requests the plugin has since seen answered no longer shows.
+      const observed = progress.get(id) ?? null;
+      if (!observed?.waiting) return observed;
+      const job = store.get().jobs.find(row => row.id === id);
+      return job ? core.openWaiting(observed, store.get().approvals, job.agentId) : observed;
+    },
     isActive: () => !signal.aborted,
     isStopped: job => !!job.stoppedAt,
     isStopInFlight: id => stopIntents.has(id),
@@ -2836,6 +2851,11 @@ function createRoleQueue(
       kickStatus(job.id);
       const requests = await agent.permissions(job.agentId, workSignal);
       if (!allowed(job)) return 0;
+      // P022-B4: the finish status was read before this list; keep waiting only for what is still listed.
+      if (progress.get(job.id)?.waiting) {
+        progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true, pendingIds: requests.map(request => request.requestId) });
+        if (!requests.length) kickStatus(job.id);
+      }
       const created: string[] = [];
       let fallback = false;
       const pendingIds = new Set(requests.map(request => request.requestId));

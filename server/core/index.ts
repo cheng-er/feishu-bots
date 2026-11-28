@@ -22,7 +22,7 @@ export { PAIR_CODE_ALPHABET, PAIR_TTL_MS, PAIR_WINDOW_MS, PAIR_LOCK_MS, PAIR_MAX
 export { stripLeadingDivider } from "./text.ts";
 export { APPROVAL_MAX_FAILURES, APPROVAL_RATE_LIMIT_MIN_MS, APPROVAL_TITLE_MAX, APPROVAL_BODY_MAX,
   approvalChoices, newApproval, renderApprovalCard, judgeAction, markApprovalSent, markAnswering,
-  applyRespond, reconcileApprovals } from "./approval.ts";
+  applyRespond, reconcileApprovals, openWaiting } from "./approval.ts";
 export type { ApprovalTexts, ActionVerdict } from "./approval.ts";
 export { F6_GROUP_NAME_MAX, F6_HINT_SUPPRESSION_MS, F6_DEDUP_WINDOW_MS, F6_REPLAY_MARGIN_MS,
   F6_OPERATION_LIMIT, F6_RATE_LIMIT_DEFAULT_MS, BINDING_LIMIT, isGroupCreationInFlight,
