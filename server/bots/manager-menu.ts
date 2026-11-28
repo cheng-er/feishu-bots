@@ -139,15 +139,15 @@ export function createManagerMenu(ports: Ports) {
   }
   const readCatalog = singleFlight(catalog), readConfig = singleFlight(() => ports.config());
   const snapshot = async () => { const [options, config] = await within(Promise.all([readCatalog(),readConfig()]), 30_000, abort.signal); return createWizardSnapshot(options,config.directories); };
-  async function defaultName(owner: string, directoryKey: string, shown: WizardSnapshot): Promise<string> {
+  /** P023 default name, P024: only for old cards that send no name; the folder is always the auto folder now. */
+  async function defaultName(owner: string): Promise<string> {
     const taken: string[] = [];
     try { taken.push(...(await ports.existingNames?.(owner) ?? [])); }
     catch { logDiagnostic("INTERNAL", { operation: "bot.defaultName" }); }
     for (const op of Object.values(ports.store.get().operations)) {
       if (op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && !isTerminalOp(op)) taken.push(op.name);
     }
-    const preset = directoryKey === AUTO_DIRECTORY_KEY ? undefined : shown.directories.directories.find(d => d.key === directoryKey);
-    return defaultBotName({ locale: ports.locale, directoryName: preset?.name ?? null, taken });
+    return defaultBotName({ locale: ports.locale, directoryName: null, taken });
   }
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3ActionFailed}});
   const staleCard = (withdraw = false): CardActionResponse => ({
@@ -239,7 +239,7 @@ export function createManagerMenu(ports: Ports) {
       let data: WizardSnapshot;
       try {
         data = await snapshot();
-        if (!data.providers.length || (!data.directories.directories.length && !data.directories.autoCreateRoot)) {
+        if (!data.providers.length || !data.directories.autoCreateRoot) {
           throw new Error("Setup options unavailable");
         }
       } catch {
@@ -389,7 +389,7 @@ export function createManagerMenu(ports: Ports) {
     let latest: WizardSnapshot;
     try {
       latest = await within(snapshot(), 1200, abort.signal);
-      if (!latest.providers.length || (!latest.directories.directories.length && !latest.directories.autoCreateRoot)) {
+      if (!latest.providers.length || !latest.directories.autoCreateRoot) {
         throw new Error("Setup options unavailable");
       }
     } catch {
@@ -718,19 +718,20 @@ export function createManagerMenu(ports: Ports) {
     const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
     if(form.step===1) {
       const pm=decodeProviderModel(raw.providerModel);
-      if(typeof raw.directoryKey!=="string"||!pm) return fail();
-      const directory=form.snapshot.directories.directories.some(d=>d.key===raw.directoryKey)||(raw.directoryKey==="__auto__"&&!!form.snapshot.directories.autoCreateRoot);
+      if(!pm) return fail();
+      // P024: no folder choice. An old card may still send directoryKey; it is ignored and the bot gets its own auto folder.
+      const directory=!!form.snapshot.directories.autoCreateRoot;
       const provider=form.snapshot.providers.find(p=>p.id===pm.provider);
       const model=provider?.models.find(m=>m.id===pm.model);
       const shownModel=shown.providers.find(p=>p.id===pm.provider)?.models.some(m=>m.id===pm.model);
       if(!directory||!provider||!model||!shownModel) return fail();
       const samePm=form.draft.provider===pm.provider&&form.draft.model===pm.model;
-      // P023: the form has no name field any more. An old card may still send role: a usable one is kept,
-      // anything else gets the default name. The owner can change it on the Feishu page.
-      const role=isUsableBotName(raw.role)?raw.role.trim():await defaultName(form.owner,raw.directoryKey,form.snapshot);
+      // P024: the name comes from the input on step 1. A P023 card has no name field: it, and a name that
+      // cannot be used, get the P023 default name; the owner can still change it on the Feishu page.
+      const role=isUsableBotName(raw.role)?raw.role.trim():await defaultName(form.owner);
       form.draft={
         role,
-        directoryKey:raw.directoryKey,
+        directoryKey:AUTO_DIRECTORY_KEY,
         provider:pm.provider,
         model:pm.model,
         ...(samePm&&form.draft.thinkingOptionId?{thinkingOptionId:form.draft.thinkingOptionId}:{}),
@@ -739,7 +740,8 @@ export function createManagerMenu(ports: Ports) {
       form.step=2;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
-    const selection={...form.draft,...(typeof raw.thinkingOptionId==="string"?{thinkingOptionId:raw.thinkingOptionId}:{}),...(typeof raw.modeId==="string"?{modeId:raw.modeId}:{})};
+    // P024: a form saved before the update may still hold a preset folder; it is created in the auto folder too.
+    const selection={...form.draft,directoryKey:AUTO_DIRECTORY_KEY,...(typeof raw.thinkingOptionId==="string"?{thinkingOptionId:raw.thinkingOptionId}:{}),...(typeof raw.modeId==="string"?{modeId:raw.modeId}:{})};
     if(!validateWizardSelection(selection,form.snapshot).ok) return fail();
     if(!shown.providers.find(p=>p.id===form.draft.provider)?.models.some(m=>m.id===form.draft.model)) return fail();
     form.pending=true;form.step=4;form.revision++;await save(id,form);

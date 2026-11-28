@@ -164,7 +164,7 @@ for (const locale of ["zh-CN", "en"] as const) {
       locale,
       store,
       identity: () => ({ appId: credentials.appId, openId: "owner", verifiedAt }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }] } }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }], autoCreateRoot: root } }),
       catalog: async () => catalog,
       send: async (_owner, card) => {
         const res = await channel.sendCard("chat-1", card);
@@ -359,7 +359,7 @@ async function createTimingFixture(
       store,
       now: () => nowMs,
       identity: () => ({ appId: credentials.appId, openId: "owner", verifiedAt }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }] } }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }], autoCreateRoot: root } }),
       catalog: async () => catalog,
       send: async (_owner, card) => {
         const res = await channel.sendCard("chat-1", card);

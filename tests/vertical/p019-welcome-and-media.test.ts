@@ -83,7 +83,7 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
   await legacyStorage.close();
   await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({
     version: 1,
-    directories: [{ key: "w", name: "Work", path: root }],
+    directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root,
   }));
 
   const managerLark = new FakeLark();
@@ -229,7 +229,7 @@ test("P019-A2 delayed role WS onReady sends welcome immediately and before an ea
   });
   await roleStorage.close();
 
-  const directories = { version: 1, directories: [{ key: "w", name: "Work", path: root }] };
+  const directories = { version: 1, directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root };
   await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify(directories));
 
   const catalog = new BotCatalogStore({ root });
@@ -524,7 +524,7 @@ test("P020+P019 cross-check: abandon aborts pending confirmation without phantom
   await legacyStorage.close();
   await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({
     version: 1,
-    directories: [{ key: "w", name: "Work", path: root }],
+    directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root,
   }));
 
   const managerLark = new FakeLark();
@@ -758,7 +758,7 @@ test("P020+P019 regression: transient refreshProvisioning failure after registra
   await legacyStorage.close();
   await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({
     version: 1,
-    directories: [{ key: "w", name: "Work", path: root }],
+    directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root,
   }));
 
   const managerLark = new FakeLark();

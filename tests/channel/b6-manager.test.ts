@@ -35,7 +35,7 @@ test("B6-18 aborted startup cannot reconcile a queued old generation",async()=>{
 
 test("B6-11 form draft survives service restart and keeps selected provider",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-restart-"));const store=new BotOperationsStore({root});await store.load();
- const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
+ const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
  let w=manager.createManagerMenu(ports);
  const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
  try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const step2=await w.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));assert.match(JSON.stringify(step2.card?.data),/High/);await w.stop();await store.close();
@@ -47,7 +47,7 @@ test("B6-11 form draft survives service restart and keeps selected provider",asy
 
 test("B6-12 interrupted validation allows an old callback to reopen selection without creating",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-pending-"));let store=new BotOperationsStore({root});await store.load();let n=0,entered!:()=>void,release!:()=>void;const gate=new Promise<void>(r=>{release=r;}),ready=new Promise<void>(r=>{entered=r;});let starts=0;
- const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++n>2){entered();await gate;}return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"};
+ const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>{if(++n>2){entered();await gate;}return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"};
  let w=manager.createManagerMenu(ports);const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
  try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});await w.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));const final=act(1,{thinkingOptionId:"high",modeId:"auto"});await w.action(final);await ready;const stopping=w.stop();release();await stopping;await store.close();
  store=new BotOperationsStore({root});await store.load();w=manager.createManagerMenu({...ports,store});const result=await w.action(final);assert.equal(result.card?.type,"raw");assert.match(JSON.stringify(result.card?.data),/restart/);assert.equal(starts,0);assert.equal(Object.keys(store.get().operations).length,0);
@@ -56,7 +56,7 @@ test("B6-12 interrupted validation allows an old callback to reopen selection wi
 
 test("B6-13 failed draft persistence does not advance the form or acknowledge the next screen",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-write-"));const store=new BotOperationsStore({root});await store.load();
- const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
+ const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
  const input={operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision:0,direction:"next"},formValue:{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}};
  try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const original=store.update.bind(store);store.update=async()=>{throw Error("disk failed");};
  await assert.rejects(w.action(input),/disk failed/);assert.equal(store.get().wizardForms?.id.step,1);
@@ -66,7 +66,7 @@ test("B6-13 failed draft persistence does not advance the form or acknowledge th
 
 test("B6-10 submitting withdraws the original form buttons while validation is pending",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-withdraw-"));const store=new BotOperationsStore({root});await store.load();let count=0,release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
- const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++count>2)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
+ const w=manager.createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>{if(++count>2)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
  try {await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
  await w.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));const response=await w.action(act(1,{thinkingOptionId:"high",modeId:"auto"}));
  assert.equal(response.card?.type,"raw");assert.doesNotMatch(JSON.stringify(response.card?.data),/new_bot_submit|callback/);assert.equal(Object.keys(store.get().operations).length,0);
@@ -77,7 +77,7 @@ test("B6-06 two steps update the same card and validate live before accepting",a
   const root=await mkdtemp(join(tmpdir(),"b6-wizard-"));const store=new BotOperationsStore({root});await store.load();
   let source:any=catalog, calls=0;let sent:any[]=[];let started=0;let release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
   const wizard=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,
-    identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),
+    identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),
     catalog:async()=>{calls++; if(calls>2) await gate; return source;},send:async(_:string,card:any)=>{sent.push(card);return {messageId:`msg${sent.length}`,chatId:"private"};},
     start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"});
   try {
@@ -97,7 +97,7 @@ test("B6-06 two steps update the same card and validate live before accepting",a
 test("B6-07 previous step, valid submission, durable selection and no duplicate registration",async()=>{
   const root=await mkdtemp(join(tmpdir(),"b6-success-"));const store=new BotOperationsStore({root});await store.load();
   let sent:any[]=[];let started=0;const wizard=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,
-    identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>catalog,
+    identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>catalog,
     send:async(_:string,card:any)=>{sent.push(card);return {messageId:"msg",chatId:"private"};},start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"});
   try{
     await wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});
@@ -115,13 +115,13 @@ test("B6-07 previous step, valid submission, durable selection and no duplicate 
 
 test("B6-08 stop aborts a stalled catalog read and ignores a late result",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-stop-"));const store=new BotOperationsStore({root});await store.load();let release!:()=>void,started!:()=>void;const gate=new Promise<void>(r=>{release=r;}),entered=new Promise<void>(r=>{started=r;});let sent=0;
- const wizard=await (manager as Record<string,any>).createSetupService({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{started();await gate;return catalog;},send:async()=>{sent++;return {messageId:"msg",chatId:"private"};},update:async()=>{},secrets:()=>({}),registerApp:async()=>{throw Error("unexpected");}});
+ const wizard=await (manager as Record<string,any>).createSetupService({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>{started();await gate;return catalog;},send:async()=>{sent++;return {messageId:"msg",chatId:"private"};},update:async()=>{},secrets:()=>({}),registerApp:async()=>{throw Error("unexpected");}});
  try {const opening=wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});await entered;await Promise.race([wizard.stop(),new Promise((_,reject)=>setTimeout(()=>reject(Error("stop blocked")),500))]);release();await opening;assert.equal(sent,0);}
  finally{release();await store.close();await rm(root,{recursive:true,force:true});}
 });
 test("B6-09 duplicate final clicks while live revalidation is blocked receive the same acknowledgement",async()=>{
  const root=await mkdtemp(join(tmpdir(),"b6-replay-"));const store=new BotOperationsStore({root});await store.load();let n=0,release!:()=>void;const gate=new Promise<void>(r=>{release=r;});let starts=0;
- const w=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),catalog:async()=>{if(++n>2)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"});
+ const w=(manager as Record<string,any>).createManagerMenu({appId:"cli_manager",locale:"en",store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>{if(++n>2)await gate;return catalog;},send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"});
  try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const action=(revision:number,formValue:any)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
  await w.action(action(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));const a=action(1,{thinkingOptionId:"high",modeId:"auto"});
  const [first,second]=await Promise.all([w.action(a),w.action(a)]);assert.equal(first.toast.type,"info");assert.equal(second.toast.type,"info");release();for(let i=0;i<100&&!starts;i++)await new Promise(r=>setTimeout(r,10));assert.equal(starts,1);

@@ -27,15 +27,7 @@ function snapshotFor(root: string, auto = false) {
     ...(auto ? { autoCreateRoot: root } : {}) });
 }
 
-test("P023-01 step 1 has no text input and says where the name is set (both languages)", () => {
-  for (const [locale, m] of [["zh-CN", zhCN], ["en", en]] as const) {
-    const card = setupWizardCard({ locale, formId: "f", revision: 0, step: 1, snapshot: snapshotFor("/w"), draft: {} });
-    const json = JSON.stringify(card);
-    assert.doesNotMatch(json, /"tag":"input"/, locale);
-    assert.ok(json.includes(m.m3NameLater), locale + " explains the Feishu page sets name and avatar");
-    assert.doesNotMatch(m.m3Step1Title, /名字|Name/, locale + " step title no longer mentions the name");
-  }
-});
+// P023-01 (step 1 has no name input) was replaced by P024-01: P024 put the name input back.
 
 test("P023-02 default name: a preset folder gives \"<folder>助手\"", () => {
   assert.equal(typeof naming.defaultBotName, "function");
@@ -107,7 +99,7 @@ async function wizardFixture(t: { after(fn: () => Promise<void>): void }, opts: 
   const sent: any[] = []; let started = 0;
   const wizard = (manager as Record<string, any>).createManagerMenu({ appId: "cli_manager", locale: opts.locale ?? "en", store,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "time" }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }], ...(opts.auto ? { autoCreateRoot: root } : {}) } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root } }),
     catalog: async () => catalog,
     ...(opts.existingNames ? { existingNames: async () => opts.existingNames } : {}),
     send: async (_: string, card: any) => { sent.push(card); return { messageId: "msg", chatId: "private" }; },
@@ -128,12 +120,14 @@ async function wizardFixture(t: { after(fn: () => Promise<void>): void }, opts: 
   return { root, store, sent, finish };
 }
 
-test("P023-05 a step-1 submit without a name uses the folder default and registers it with Feishu", async t => {
+// P024: a submit without a name only comes from a P023 card. The folder it chose is ignored (auto
+// folder), so the P023 default is the auto-folder one.
+test("P023-05 a step-1 submit without a name (P023 card) uses the default name and registers it with Feishu", async t => {
   const f = await wizardFixture(t);
   const { step2, submitted, op } = await f.finish({ directoryKey: "w", providerModel: pm });
-  assert.equal(op.name, "Work Assistant");
-  assert.ok(JSON.stringify(step2).includes(en.m3NameEditable.replace("{{name}}", "Work Assistant")), "step 2 summary marks the name as editable");
-  assert.ok(JSON.stringify(submitted).includes(en.m3NameEditable.replace("{{name}}", "Work Assistant")), "submitted card marks the name as editable");
+  assert.equal(op.name, "AI Assistant");
+  assert.ok(JSON.stringify(step2).includes(en.m3NameEditable.replace("{{name}}", "AI Assistant")), "step 2 summary marks the name as editable");
+  assert.ok(JSON.stringify(submitted).includes(en.m3NameEditable.replace("{{name}}", "AI Assistant")), "submitted card marks the name as editable");
 
   let preset: any;
   const sdk = async (options: any) => { preset = options.appPreset; await options.onQRCodeReady({ url: "https://example.test/x", expireIn: 120 });
@@ -144,7 +138,7 @@ test("P023-05 a step-1 submit without a name uses the folder default and registe
     cards: { send: async () => "confirm1", update: async () => {} }, now: () => new Date("2026-01-01T00:00:00Z") });
   await service.start("id");
   for (const s of secrets.values()) await s.close();
-  assert.equal(preset?.name, "Work Assistant");
+  assert.equal(preset?.name, "AI Assistant");
 });
 
 test("P023-06 the auto-created folder default is \"AI Assistant\" and taken names get a number", async t => {
@@ -163,7 +157,7 @@ test("P023-07 an old card that still sends a valid role keeps that name", async 
 test("P023-08 an old card with an unusable role falls back to the default name instead of failing", async t => {
   const f = await wizardFixture(t);
   const { op } = await f.finish({ role: "bad\u0007", directoryKey: "w", providerModel: pm });
-  assert.equal(op.name, "Work Assistant");
+  assert.equal(op.name, "AI Assistant");
 });
 
 test("P023-09 the confirmation card shows the default name and says it can change there", () => {

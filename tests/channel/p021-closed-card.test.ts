@@ -97,7 +97,7 @@ async function createMenuFixture(
     config: async () => ({
       directories: {
         version: 1,
-        directories: [{ key: "work", name: "Work", path: root }],
+        directories: [{ key: "work", name: "Work", path: root }], autoCreateRoot: root,
       },
     }),
     catalog: async () => catalog,
@@ -166,7 +166,7 @@ for (const locale of ["zh-CN", "en"] as const) {
       locale,
       store: storeOp,
       identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: rootOp }] } }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: rootOp }], autoCreateRoot: rootOp } }),
       catalog: async () => catalog,
       send: async (_owner, card) => {
         const messageId = `op-msg-${sentOp.length + 1}`;
@@ -426,7 +426,7 @@ for (const locale of ["zh-CN", "en"] as const) {
       locale,
       store,
       identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }] } }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: root }], autoCreateRoot: root } }),
       catalog: async () => catalog,
       send: async (_owner, card) => {
         const messageId = `c-msg-${sent.length + 1}`;

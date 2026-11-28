@@ -126,7 +126,7 @@ test("X1 busy wizard reports reason and remaining confirmation time in both lang
     let id = 0;
     const wizard = createManagerMenu({ appId: "cli_manager", locale, store: f.store, now: () => now,
       identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "time" }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }] } }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root } }),
       catalog: async () => [{ provider: "codex", label: "Codex", enabled: true, status: "ready", modes: [], models: [{ id: "m", label: "Model", isDefault: true, thinkingOptions: [] }] }],
       send: async (_owner, card) => { sent.push(card); if (sent.length > 1) finished(); return { messageId: "msg", chatId: "private" }; },
       start: async () => { throw new Error("unexpected start"); }, cancel: async () => {}, randomId: () => `id${++id}` });
@@ -181,7 +181,7 @@ test("Y1 M11 setup acceptance catch branch reports m3FailedBody rather than inva
     const wizard = createManagerMenu({
       appId: "cli_manager", locale, store: f.store, now: () => now,
       identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "time" }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }] } }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root } }),
       catalog: async () => [{ provider: "codex", label: "Codex", enabled: true, status: "ready", modes: [], models: [{ id: "m", label: "Model", isDefault: true, thinkingOptions: [] }] }],
       send: async (_owner, card) => { sent.push(card); if (sent.length > 1) finished(); return { messageId: "msg", chatId: "private" }; },
       start: async () => { throw new Error("unexpected start failure"); },

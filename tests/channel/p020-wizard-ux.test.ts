@@ -205,16 +205,17 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   assert.match(step1.header.subtitle.content, /第\s*1\s*\/\s*2\s*步/);
   const step1Json = JSON.stringify(step1);
   assert.doesNotMatch(step1Json, /secret-path|secret-root/);
-  // P023：不再在卡片里起名，改为提示名字和头像在飞书页面里设置。
-  assert.match(step1Json, /名字和头像在后面打开的飞书页面里设置/);
-  assert.match(step1Json, /工作目录/);
+  // P024：名字输入框放回第 1 步；不再选工作目录，一律建在自动新建目录下。
+  assert.match(step1Json, /在飞书里显示的名字/);
+  assert.doesNotMatch(step1Json, /工作目录|名字和头像在后面打开的飞书页面里设置/);
 
   const step1Nodes = collectNodes(step1);
   const roleInput = step1Nodes.find(n => n.tag === "input" && n.name === "role") as any;
   const dirSelect = step1Nodes.find(n => n.tag === "select_static" && n.name === "directoryKey") as any;
   const pmSelect = step1Nodes.find(n => n.tag === "select_static" && n.name === "providerModel") as any;
-  assert.equal(roleInput, undefined, "P023: Step 1 has no role input");
-  assert.ok(dirSelect, "Step 1 must have directoryKey select_static");
+  assert.ok(roleInput, "Step 1 must have role input");
+  assert.equal(roleInput.required, true);
+  assert.equal(dirSelect, undefined, "P024: Step 1 has no directoryKey select");
   assert.ok(pmSelect, "Step 1 must have merged providerModel select_static");
   assert.equal(step1Nodes.some(n => n.tag === "select_static" && n.name === "provider"), false);
 
@@ -268,12 +269,12 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   const step2Json = JSON.stringify(step2);
   assert.doesNotMatch(step2Json, /）（|\)\(/, "Must not stack adjacent parentheses in labels");
   assert.match(step2Json, /已填写/);
-  // 第 1 步摘要：顶部「标签 | 值」两栏，只有名字、目录、模型三行，不含第 2 步的选项。
+  // 第 1 步摘要：顶部「标签 | 值」两栏，只有名字、模型两行（P024 起没有目录），不含第 2 步的选项。
   const formElements = (step2.body.elements[0] as any).elements as any[];
   const summaryRows = formElements.slice(0, formElements.findIndex(e => e.tag === "hr")).filter(e => e.tag === "column_set");
   const summary = summaryRows.map(row => row.columns.map((c: any) => c.elements[0].text.content));
   // P023：创建前名字只是预填，注明可在飞书页面里修改。
-  assert.deepEqual(summary, [["名字", "测试小助（可在飞书页面里修改）"], ["目录", "项目目录"], ["模型", "Antigravity · Gemini 4 Hydrogen"]]);
+  assert.deepEqual(summary, [["名字", "测试小助（可在飞书页面里修改）"], ["模型", "Antigravity · Gemini 4 Hydrogen"]]);
   assert.doesNotMatch(JSON.stringify(summary), /思考强度|操作权限|推荐|可在上方/);
   assert.doesNotMatch(step2Json, /secret-path|secret-root/);
 
@@ -314,7 +315,7 @@ test("P020-01 two-step wizard card has Chinese labels/descriptions, merged provi
   });
   const grokJson = JSON.stringify(grokStep2);
   assert.match(grokJson, /GrokBot/);
-  assert.match(grokJson, /自动新建/);
+  assert.doesNotMatch(grokJson, /自动新建/, "P024: no folder in the summary");
   assert.match(grokJson, /Grok.*Grok 3/);
   assert.equal(findButtons(grokStep2).length, 2);
 });
@@ -440,7 +441,7 @@ test("P020-03 Continue button resumes at original step with preserved draft acro
   assert.equal(resumed.card?.type, "raw");
   assert.match(JSON.stringify(resumed.card?.data), /第\s*2\s*\/\s*2\s*步/);
   assert.match(JSON.stringify(resumed.card?.data), /研发小助/);
-  assert.match(JSON.stringify(resumed.card?.data), /工作区/);
+  assert.doesNotMatch(JSON.stringify(resumed.card?.data), /工作区/, "P024: no folder in the summary");
   assert.match(JSON.stringify(resumed.card?.data), /Antigravity.*Gemini 4 Hydrogen/);
   assert.equal(Object.values(reopened.get().wizardForms ?? {}).filter(x => !x.closed).length, 1);
 
@@ -475,10 +476,9 @@ test("P020-03 Continue button resumes at original step with preserved draft acro
   });
   assert.match(JSON.stringify(resumedStep1.card?.data), /第\s*1\s*\/\s*2\s*步/);
   const nodes1 = collectNodes(resumedStep1.card?.data);
-  // P023：第 1 步没有起名输入框；之前填过的名字仍留在草稿里。
-  assert.equal(nodes1.some(n => n.tag === "input"), false);
-  assert.equal(reopened.get().wizardForms?.[formId]?.draft.role, "研发小助");
-  assert.equal((nodes1.find(n => n.tag === "select_static" && n.name === "directoryKey") as any).initial_option, "work");
+  // P024：名字输入框带回之前填的名字；没有目录下拉。
+  assert.equal((nodes1.find(n => n.tag === "input" && n.name === "role") as any).default_value, "研发小助");
+  assert.equal(nodes1.some(n => n.tag === "select_static" && n.name === "directoryKey"), false);
   assert.equal(
     (nodes1.find(n => n.tag === "select_static" && n.name === "providerModel") as any).initial_option,
     encodeProviderModel("antigravity", "gemini-4-hydrogen"),
@@ -508,11 +508,8 @@ test("P020-04 Abandon and restart closes old wizard form or cancels awaiting ope
   });
   assert.equal(restarted.card?.type, "raw");
   assert.match(JSON.stringify(restarted.card?.data), /第\s*1\s*\/\s*2\s*步/);
-  // P023：第 1 步没有起名输入框；新表单的目录下拉不带旧草稿的选择。
-  const freshNodes = collectNodes(restarted.card?.data);
-  assert.equal(freshNodes.some(n => n.tag === "input"), false);
-  assert.equal((freshNodes.find(n => n.tag === "select_static" && n.name === "directoryKey") as any).initial_option, undefined,
-    "Fresh form must not carry abandoned draft");
+  const roleInput = collectNodes(restarted.card?.data).find(n => n.tag === "input" && n.name === "role") as any;
+  assert.equal(roleInput.default_value, undefined, "Fresh form must not carry abandoned draft");
   assert.equal(f.store.get().wizardForms?.[oldFormId]?.closed, true);
 
   // Clicking old abandoned form gives "这张表单已失效"
@@ -540,7 +537,7 @@ test("P020-04 Abandon and restart closes old wizard form or cancels awaiting ope
     locale: "zh-CN",
     store: storeB,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootB }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootB }], autoCreateRoot: rootB } }),
     catalog: async () => richCatalog,
     send: async (_owner, card) => {
       const messageId = `b-msg-${sentB.length + 1}`;
@@ -742,7 +739,7 @@ test("P020-07 FeishuChannel + 2-step completion saves exact internal provider, m
     locale: "zh-CN",
     store,
     identity: () => ({ appId, openId: "owner", verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: root }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: root }], autoCreateRoot: root } }),
     catalog: async () => richCatalog,
     send: async (_owner, card) => {
       const messageId = `e2e-${sent.length + 1}`;
@@ -968,7 +965,7 @@ test("P020-RW1-Major2: abandon blocks fresh form unless cancelled without appId 
     locale: "zh-CN",
     store: storeA,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootA }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootA }], autoCreateRoot: rootA } }),
     catalog: async () => richCatalog,
     send: async (_owner, card) => {
       const messageId = `m2a-${sentA.length + 1}`;
@@ -1025,7 +1022,7 @@ test("P020-RW1-Major2: abandon blocks fresh form unless cancelled without appId 
     locale: "zh-CN",
     store: storeB,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootB }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootB }], autoCreateRoot: rootB } }),
     catalog: async () => richCatalog,
     send: async (_owner, card) => {
       const messageId = `m2b-${sentB.length + 1}`;
@@ -1087,7 +1084,7 @@ test("P020-RW1-Major2: abandon blocks fresh form unless cancelled without appId 
     locale: "zh-CN",
     store: storeC,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootC }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootC }], autoCreateRoot: rootC } }),
     catalog: async () => richCatalog,
     send: async (_owner, card) => {
       const messageId = `m2c-${sentC.length + 1}`;
@@ -1149,7 +1146,7 @@ test("P020-RW1-Major2: abandon blocks fresh form unless cancelled without appId 
   const menuD = createManagerMenu({
     appId: "cli_manager", locale: "zh-CN", store: storeD,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootD }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootD }], autoCreateRoot: rootD } }),
     catalog: async () => richCatalog,
     send: async (_o, card) => {
       const messageId = `m2d-${sentD.length + 1}`;

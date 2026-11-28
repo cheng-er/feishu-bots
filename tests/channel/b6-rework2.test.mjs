@@ -24,7 +24,7 @@ async function fixture(t, { realHandoff = false } = {}) {
   const ports = {
     appId: "cli_manager", locale: "en", store, now: () => state.now,
     identity: () => ({ appId: "cli_manager", openId: state.owner, verifiedAt: state.verifiedAt }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }] } }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root } }),
     catalog: async () => [{
       provider: "codex", label: "Codex", enabled: true, status: "ready",
       models: [{ id: "m", label: "Model" }], modes: [{ id: "auto", label: "Default" }],

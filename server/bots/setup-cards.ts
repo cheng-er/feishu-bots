@@ -1,5 +1,4 @@
 import {
-  AUTO_DIRECTORY_KEY,
   encodeProviderModel,
   recommendedModeId,
   recommendedProviderModel,
@@ -69,12 +68,6 @@ function translateMode(modeId: string, fallback: string, m: Messages): string {
 /** 表单字段标题：粗体标题 + 灰色说明。 */
 function fieldHeader(title: string, description: string): object {
   return markdown(`**${title}**\n<font color='grey'>${description}</font>`);
-}
-
-/** 表单里「目录」的显示名：预设目录用它的名字，自动新建用「自动新建」。 */
-function directoryLabel(snapshot: WizardSnapshot, key: string | undefined, m: Messages): string {
-  if (key === AUTO_DIRECTORY_KEY) return m.m3Auto;
-  return snapshot.directories.directories.find(d => d.key === key)?.name ?? key ?? m.m3Unnamed;
 }
 
 /** P023: before the bot exists its name is a prefill the owner can still change on the Feishu page. */
@@ -173,9 +166,6 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
 
   let elements: object[];
   if (effectiveStep === 1) {
-    const directories = snapshot.directories.directories.map(d => ({ id: d.key, label: d.name }));
-    if (snapshot.directories.autoCreateRoot) directories.push({ id: AUTO_DIRECTORY_KEY, label: m.m3Auto });
-
     const recPm = recommendedProviderModel(snapshot);
     const recValue = recPm ? encodeProviderModel(recPm.provider, recPm.model) : undefined;
     const providerModels = snapshot.providers.flatMap(provider =>
@@ -194,14 +184,20 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
     const draftPm = draft.provider && draft.model ? encodeProviderModel(draft.provider, draft.model) : undefined;
     const initialPm = draftPm && providerModels.some(item => item.id === draftPm) ? draftPm : recValue;
 
-    // P023: no text input here. On phones a card input opens a separate editing window, so the name
-    // and avatar are set on the Feishu confirmation page instead; the form only picks folder and model.
+    // P024: the name input is back (on phones Feishu opens its editing window for it; the owner accepted
+    // that). There is no folder choice: every bot gets its own sub-folder under the auto-create root.
     elements = [
-      fieldHeader(m.m3Directory, m.m3DirectoryDesc),
-      select("directoryKey", m.m3DirectoryPlaceholder, directories, draft.directoryKey),
+      fieldHeader(m.m3Role, m.m3RoleDesc),
+      {
+        tag: "input",
+        name: "role",
+        required: true,
+        width: "fill",
+        placeholder: plain(m.m3RolePlaceholder),
+        ...(draft.role ? { default_value: draft.role } : {}),
+      },
       fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
       select("providerModel", m.b6ProviderModelPlaceholder, providerModels, initialPm),
-      note(m.m3NameLater),
       buttonRow(wizardButton(m.b6Next, "next", true)),
     ];
   } else {
@@ -209,11 +205,10 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
     const model = provider?.models.find(x => x.id === draft.model);
     if (!provider || !model) throw new Error("Model unavailable");
 
-    // 第 1 步已填的内容放在最上面，两栏显示。
+    // 第 1 步已填的内容放在最上面，两栏显示（P024 起没有目录）。
     elements = [
       markdown(`**${m.m3SummaryTitle}**`),
       field(m.m3SummaryName, editableName(draft.role, m)),
-      field(m.m3SummaryDir, directoryLabel(snapshot, draft.directoryKey, m)),
       field(m.m3SummaryModel, `${provider.label} · ${model.label}`),
       hr(),
     ];
@@ -266,7 +261,6 @@ export function setupSubmittedCard({ locale, snapshot, selection }: {
   const mode = provider?.modes.find(x => x.id === selection.modeId);
   const elements: object[] = [
     field(m.m3SummaryName, editableName(selection.role, m)),
-    field(m.m3SummaryDir, directoryLabel(snapshot, selection.directoryKey, m)),
     field(m.m3SummaryModel, provider && model ? `${provider.label} · ${model.label}` : selection.model ?? m.m3Unnamed),
   ];
   if (thinking) elements.push(field(m.m3SummaryThinking, translateThinking(thinking.id, thinking.label, m)));

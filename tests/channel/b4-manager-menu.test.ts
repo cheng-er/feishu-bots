@@ -14,7 +14,7 @@ async function fixture(){const root=await mkdtemp(join(tmpdir(),"b4-wizard-")),s
 
 test("B4-01 authenticated menu and form accept once while registration blocks",async()=>{
  const f=await fixture();let calls=0,sent=0,release!:()=>void;const gate=new Promise<void>(r=>{release=r;});
- const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}]}}),catalog:async()=>catalog,
+ const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}], autoCreateRoot: f.root}}),catalog:async()=>catalog,
   send:async()=>{sent++;return {messageId:"msg",chatId:"private"};},start:async()=>{calls++;await gate;},cancel:async()=>{},randomId:()=>"id"});
  try{await menu.menu({eventKey:"new_bot",operatorOpenId:"other"});assert.equal(sent,0);await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});assert.equal(sent,1);
   assert.equal((await menu.action({...first,chatId:"group"})).toast?.type,"error");assert.equal((await menu.action({...first,operatorOpenId:"other"})).toast?.type,"error");assert.equal((await menu.action({...first,messageId:"old"})).toast?.type,"error");
@@ -23,16 +23,17 @@ test("B4-01 authenticated menu and form accept once while registration blocks",a
  }finally{release();await menu.stop();await f.close();}
 });
 
-test("B6-返工1-05 tampered directory is rejected without creating an operation",async()=>{
- const f=await fixture();let starts=0;const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"});
- try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});const response=await menu.action(event(0,{role:"Bot",directoryKey:"/tampered",providerModel:JSON.stringify(["codex","model"])}));assert.match(JSON.stringify(response.card?.data),/restart/);assert.equal(starts,0);assert.deepEqual(Object.keys(f.store.get().operations),[]);}
+// P024: the wizard has no folder choice any more, so a tampered directoryKey is ignored: the draft uses the auto folder.
+test("B6-返工1-05 tampered directory is ignored and never reaches the operation",async()=>{
+ const f=await fixture();let starts=0;const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}], autoCreateRoot: f.root}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{starts++;},cancel:async()=>{},randomId:()=>"id"});
+ try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});const response=await menu.action(event(0,{role:"Bot",directoryKey:"/tampered",providerModel:JSON.stringify(["codex","model"])}));assert.doesNotMatch(JSON.stringify(response.card?.data),/tampered/);assert.equal(f.store.get().wizardForms?.id?.draft.directoryKey,"__auto__");assert.equal(starts,0);assert.deepEqual(Object.keys(f.store.get().operations),[]);}
  finally{await menu.stop();await f.close();}
 });
 
 test("B4-05 accepted operation records private chat for authenticated replay",async()=>{
- const f=await fixture();let started=0;const ports={appId:"cli_manager",locale:"en" as const,store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}]}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"};
+ const f=await fixture();let started=0;const ports={appId:"cli_manager",locale:"en" as const,store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}], autoCreateRoot: f.root}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{started++;},cancel:async()=>{},randomId:()=>"id"};
  const menu=createManagerMenu(ports);try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});await menu.action(first);await menu.action(second);for(let i=0;i<100&&!started;i++)await new Promise(r=>setTimeout(r,10));
- assert.equal(f.store.get().operations.id.formChatId,"private");assert.equal(f.store.get().operations.id.directoryKey,"work");const restart=createManagerMenu(ports);assert.equal((await restart.action(second)).toast?.type,"info");assert.equal((await restart.action({...second,chatId:"group"})).toast?.type,"error");await restart.stop();
+ assert.equal(f.store.get().operations.id.formChatId,"private");assert.equal(f.store.get().operations.id.directoryKey,"__auto__");/* P024：一律自动新建目录 */const restart=createManagerMenu(ports);assert.equal((await restart.action(second)).toast?.type,"info");assert.equal((await restart.action({...second,chatId:"group"})).toast?.type,"error");await restart.stop();
  }finally{await menu.stop();await f.close();}
 });
 
@@ -45,7 +46,7 @@ test("B4-07 cancel checks private chat, manager identity and original confirmati
 });
 
 test("B4-10 old form cannot be submitted after owner identity generation changes",async()=>{
- const f=await fixture();let at=verifiedAt,sent=0;const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:at}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}]}}),catalog:async()=>catalog,send:async()=>{sent++;return {messageId:"msg",chatId:"private"};},start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
+ const f=await fixture();let at=verifiedAt,sent=0;const menu=createManagerMenu({appId:"cli_manager",locale:"en",store:f.store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:at}),config:async()=>({directories:{version:1,directories:[{key:"work",name:"W",path:f.root}], autoCreateRoot: f.root}}),catalog:async()=>catalog,send:async()=>{sent++;return {messageId:"msg",chatId:"private"};},start:async()=>{},cancel:async()=>{},randomId:()=>"id"});
  try{await menu.menu({eventKey:"new_bot",operatorOpenId:"owner"});at="2026-01-02T00:00:00Z";assert.equal((await menu.action(first)).toast?.type,"error");assert.equal(sent,1);assert.equal(Object.keys(f.store.get().operations).length,0);}finally{await menu.stop();await f.close();}
 });
 

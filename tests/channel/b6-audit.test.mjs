@@ -18,7 +18,7 @@ async function fixture(t) {
   const f={
     store, root, current:0, providers:fixtureCatalog, latestGate:null,
     stamp:"owner-generation-1", started:[], sent:[], updates:[], reads:0,
-    directories:{version:1,directories:[{key:"w",name:"Work",path:root}]},
+    directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root},
   };
   const wizard=createManagerMenu({
     appId:"cli_manager",locale:"en",store,
@@ -110,7 +110,7 @@ test("B6-返工1-04 idle expiry persists closure and patches original message on
 
 test("B6-返工1-04b failed withdrawal remains closed and retries original message",async t=>{
   const root=await mkdtemp(join(tmpdir(),"b6-withdraw-retry-"));const store=new BotOperationsStore({root});await store.load();let now=0,attempts=0,failed=true;
-  const ports={appId:"cli_manager",locale:"en",store,now:()=>now,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"stamp"}),catalog:async()=>fixtureCatalog,config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}]}}),send:async()=>({messageId:"original",chatId:"private"}),update:async(id,card)=>{attempts++;assert.equal(id,"original");assert.doesNotMatch(JSON.stringify(card),/callback/);if(failed)throw Error("patch failed");},start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
+  const ports={appId:"cli_manager",locale:"en",store,now:()=>now,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"stamp"}),catalog:async()=>fixtureCatalog,config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),send:async()=>({messageId:"original",chatId:"private"}),update:async(id,card)=>{attempts++;assert.equal(id,"original");assert.doesNotMatch(JSON.stringify(card),/callback/);if(failed)throw Error("patch failed");},start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
   let wizard=createManagerMenu(ports);
   try{await wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});now=30*60_000;await assert.rejects(wizard.expireForms(),/patch failed/);
     assert.equal(store.get().wizardForms.id.closed,true);assert.notEqual(store.get().wizardForms.id.withdrawn,true);
@@ -139,7 +139,7 @@ test("AUD-06 revoked and renewed verification generation during live lookup cann
 test("AUD-07 directory change before acceptance prevents registration",async t=>{
   const f=await fixture(t);
   await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","custom2"])});
-  f.state.directories={version:1,directories:[{key:"w",name:"Changed",path:f.root}]};
+  f.state.directories={version:1,directories:[{key:"w",name:"Changed",path:f.root}], autoCreateRoot: f.root};
   assert.equal((await f.act(1,{modeId:"auto"})).toast.type,"info");
   await f.drain();
   assert.deepEqual(Object.keys(f.store.get().operations),[]);

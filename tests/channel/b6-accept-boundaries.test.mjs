@@ -18,7 +18,7 @@ async function fixture(t) {
   const f={
     store, root, current:0, providers:fixtureCatalog, latestGate:null,
     stamp:"owner-generation-1", started:[], sent:[], reads:0,
-    directories:{version:1,directories:[{key:"w",name:"Work",path:root}]},
+    directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root},
   };
   const wizard=createManagerMenu({
     appId:"cli_manager",locale:"en",store,

@@ -21,7 +21,7 @@ test("AUD-01 real dispatcher rejects a cross-provider model, then accepts a vali
   const root = await mkdtemp(join(tmpdir(), "b4-runtime-")); const appId = "cli_0000000000000001";
   const legacy = assembleStorage(root); await legacy.secrets.write({ appId, appSecret: "fixture" });
   await legacy.state.update(s => { s.f6AppId = appId; s.verifiedFeishuIdentity = { appId, openId: "owner", verifiedAt: "2026-01-01T00:00:00.000Z" }; }); await legacy.close();
-  await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({ version: 1, directories: [{ key: "w", name: "Work", path: root }] }));
+  await writeFile(join(root, "bot-dirs.v1.json"), JSON.stringify({ version: 1, directories: [{ key: "w", name: "Work", path: root }], autoCreateRoot: root }));
   const fake = new FakeLark(), sent = []; let calls = 0;
   const deps = { ...fake.deps, createClient: (cred, signal, purpose) => {
     const c = fake.deps.createClient(cred, signal, purpose); const old = c.im.v1.message.create;

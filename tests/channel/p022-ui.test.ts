@@ -137,7 +137,7 @@ async function menuFixture(t: { after(fn: () => Promise<void>): void }, locale: 
   return { store, sent, act };
 }
 
-test("P022-B1 提交后表单原地换成「已提交」摘要卡，写明名字、目录、模型、思考、权限", async t => {
+test("P022-B1 提交后表单原地换成「已提交」摘要卡，写明名字、模型、思考、权限（P024 起没有目录）", async t => {
   const f = await menuFixture(t);
   await f.act(0, { role: "测试bot", directoryKey: "__auto__", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) });
   const res: any = await f.act(1, { thinkingOptionId: "high", modeId: "full-access" });
@@ -146,7 +146,8 @@ test("P022-B1 提交后表单原地换成「已提交」摘要卡，写明名字
   assert.deepEqual(headerOf(card), { title: "已提交", subtitle: "新建机器人 · 测试bot", template: "green", icon: "succeed_filled" });
   const all = texts(card);
   // P023：创建前名字只是预填，摘要里注明可在飞书页面里修改。
-  for (const v of ["测试bot（可在飞书页面里修改）", "自动新建", "Antigravity · Gemini 4 Hydrogen", "高", "直接执行 · 不用问我", "正在准备确认链接，马上发到下方。"]) assert.ok(all.includes(v), v);
+  assert.equal(all.includes("自动新建"), false, "P024：不再显示目录");
+  for (const v of ["测试bot（可在飞书页面里修改）", "Antigravity · Gemini 4 Hydrogen", "高", "直接执行 · 不用问我", "正在准备确认链接，马上发到下方。"]) assert.ok(all.includes(v), v);
   assert.equal(JSON.stringify(card).includes("正在核对所选配置"), false);
   await waitUntil(() => Object.values(f.store.get().operations).length === 1, "operation accepted");
   assert.equal(Object.values(f.store.get().operations)[0].description, "由 Paseo 驱动的 AI 机器人");

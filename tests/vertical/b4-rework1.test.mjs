@@ -96,7 +96,7 @@ test("B4-RV-02 revoked menu operator is withheld a form after config returns", a
       began.resolve();
       await gate.promise;
       return { profiles: [{ id: "p", name: "P", config: { provider: "codex" } }],
-        directories: { version: 1, directories: [{ key: "w", name: "W", path: root }] } };
+        directories: { version: 1, directories: [{ key: "w", name: "W", path: root }], autoCreateRoot: root } };
     },
     send: async () => { sent++; return { messageId: "form", chatId: "private" }; },
     start: async () => assert.fail("unexpected registration"),
@@ -120,7 +120,7 @@ test("B4-RV-03 setup callback acknowledges durable acceptance before SDK work be
   const gate = Promise.withResolvers(); let calls = 0;
   const service = await createSetupService({ appId, locale: "en", store,
     identity: () => ({ appId, openId: "owner", verifiedAt: "2026-01-01T00:00:00Z" }),
-    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "W", path: root }] } }), catalog: async () => catalog,
+    config: async () => ({ directories: { version: 1, directories: [{ key: "w", name: "W", path: root }], autoCreateRoot: root } }), catalog: async () => catalog,
     send: async () => ({ messageId: "form", chatId: "private" }), update: async () => {},
     secrets: () => ({ read: async () => null, write: async () => {} }),
     registerApp: async () => { calls++; await gate.promise; throw new Error("fixture"); }, randomId: () => "id" });
