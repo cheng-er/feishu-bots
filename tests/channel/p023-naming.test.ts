@@ -15,6 +15,7 @@ import { zhCN } from "../../shared/i18n/zh-CN.ts";
 
 const naming = await import("../../server/bots/default-name.ts").catch(() => ({})) as Record<string, any>;
 const register = await import("../../server/channel/feishu/register-app.ts") as Record<string, any>;
+const channel = await import("../../server/channel/feishu/feishu-channel.ts") as Record<string, any>;
 
 const catalog = [{ provider: "codex", label: "Codex", enabled: true, status: "ready",
   modes: [{ id: "auto", label: "Ask" }],
@@ -52,13 +53,52 @@ test("P023-03 default name: auto-created or unsuitable folders give \"AI 助手\
 
 test("P023-04 default name: an existing bot with the same name gets a number", () => {
   assert.equal(typeof naming.defaultBotName, "function");
-  assert.equal(naming.defaultBotName({ locale: "zh-CN", directoryName: null, taken: ["AI 助手"] }), "AI 助手 2");
-  assert.equal(naming.defaultBotName({ locale: "zh-CN", directoryName: null, taken: ["AI 助手", "AI 助手 2"] }), "AI 助手 3");
-  assert.equal(naming.defaultBotName({ locale: "zh-CN", directoryName: "研发", taken: [" 研发助手 "] }), "研发助手 2");
-  assert.equal(naming.defaultBotName({ locale: "en", directoryName: "Work", taken: ["work assistant"] }), "Work Assistant 2");
-  for (const name of ["AI 助手 2", "研发助手 3", "Work Assistant 2"]) {
-    assert.ok(name.length <= 200 && !/[\u0000-\u001f\u007f]/.test(name));
+  // 返工 1（Minor-4）：断言落在 defaultBotName 的真实返回值上。
+  const cases: [any, string][] = [
+    [{ locale: "zh-CN", directoryName: null, taken: ["AI 助手"] }, "AI 助手 2"],
+    [{ locale: "zh-CN", directoryName: null, taken: ["AI 助手", "AI 助手 2"] }, "AI 助手 3"],
+    [{ locale: "zh-CN", directoryName: "研发", taken: [" 研发助手 ", "研发助手 2"] }, "研发助手 3"],
+    [{ locale: "en", directoryName: "Work", taken: ["work assistant"] }, "Work Assistant 2"],
+  ];
+  for (const [input, expected] of cases) {
+    const name = naming.defaultBotName(input);
+    assert.equal(name, expected);
+    assert.ok(name.length <= 200 && !/[\u0000-\u001f\u007f]/.test(name), name);
   }
+});
+
+test("P023-10 default name edge cases: control characters around the folder name and many duplicates", () => {
+  // 目录名首尾带换行、制表符也算不合适，退回「AI 助手」，不是裁掉后照用。
+  assert.equal(naming.defaultBotName({ locale: "zh-CN", directoryName: "\n研发\t", taken: [] }), "AI 助手");
+  assert.equal(naming.defaultBotName({ locale: "en", directoryName: "Work ", taken: [] }), "AI Assistant");
+  // 编号用到四位数也不能超过 200 字。
+  const folder = "a".repeat(193);
+  const base = folder + "助手";
+  const taken = [base, ...Array.from({ length: 1200 }, (_, i) => base + " " + (i + 2))];
+  const name = naming.defaultBotName({ locale: "zh-CN", directoryName: folder, taken });
+  assert.ok(name.length <= 200, String(name.length));
+  assert.ok(naming.isUsableBotName(name));
+  assert.ok(!taken.includes(name));
+});
+
+test("P023-11 name check rejects C1 controls and line/paragraph separators, never looser than 3902412", () => {
+  for (const bad of ["Bot\u0085", "Bot\u009f", "Bot x", "Bot x", "Bot\u0007", "Bot\nx", "   ", "", "a".repeat(201)]) {
+    assert.equal(naming.isUsableBotName(bad), false, JSON.stringify(bad));
+  }
+  for (const good of ["研发助手", "Bot 🤖", "a".repeat(200), " padded "]) assert.equal(naming.isUsableBotName(good), true, good);
+});
+
+const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+test("P023-12 the bot name read from Feishu is cut on whole characters", () => {
+  const cut = channel.botName({ bot: { app_name: "a".repeat(99) + "🤖tail" } });
+  assert.equal(cut, "a".repeat(99));
+  assert.doesNotMatch(cut, loneSurrogate);
+  const family = "👨‍👩‍👧";
+  const cutFamily = channel.botName({ bot: { app_name: "a".repeat(95) + family } });
+  assert.equal(cutFamily, "a".repeat(95), "a ZWJ sequence crossing the limit is dropped whole");
+  assert.equal(channel.botName({ bot: { app_name: "a".repeat(300) } }), "a".repeat(100));
+  assert.equal(channel.botName({ bot: { app_name: "飞书名" } }), "飞书名");
+  assert.equal(channel.botName({ bot: {} }), null);
 });
 
 async function wizardFixture(t: { after(fn: () => Promise<void>): void }, opts: { auto?: boolean; existingNames?: string[]; locale?: "en" | "zh-CN" } = {}) {

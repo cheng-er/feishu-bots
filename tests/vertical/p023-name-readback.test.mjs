@@ -34,7 +34,7 @@ async function until(check) {
 }
 
 async function fixture(t, { manualReady = false, lostReceipt = false, patchFails = false, createAgent = false, beforeWelcome,
-  welcomeResponse, beforePatch, beforeRoleHost, beforeAgentClose, operationFields, botInfo, autoDirectory = false,
+  welcomeResponse, beforePatch, beforeRoleHost, beforeAgentClose, operationFields, botInfo, autoDirectory = false, catalogName, botInfoFor,
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "b7-"));
   const roles = {};
@@ -47,7 +47,7 @@ async function fixture(t, { manualReady = false, lostReceipt = false, patchFails
     });
     await storage.close();
     if (appId !== manager) roles[appId] = {
-      appId, name: "Fixture", description: "", enabled: true, origin: appId === app ? "register" : "import",
+      appId, name: appId === app && catalogName ? catalogName : "Fixture", description: "", enabled: true, origin: appId === app ? "register" : "import",
       managedBy: { appId: manager, openId: "manager-owner" },
       target: { agentId: appId === app ? "reserved-agent" : "other-agent", cwd: root, ownerOpenId: openId, boundAt: verifiedAt },
     };
@@ -82,6 +82,8 @@ async function fixture(t, { manualReady = false, lostReceipt = false, patchFails
   const larks = Object.fromEntries([manager, app, other].map(id => [id, new FakeLark()]));
   larks[app].autoReady = !manualReady;
   if (botInfo !== undefined) larks[app].botInfo = botInfo;
+  // P023 返工 1: answer bot/v3/info per call (first call is the pre-agent read-back, later ones the connection start).
+  if (botInfoFor) { let calls = 0; Object.defineProperty(larks[app], "botInfo", { get: () => botInfoFor(++calls), set: () => {} }); }
   const welcomes = [];
   if (patchFails) larks[manager].patchResults.push({ code: 230001 });
   const attempts = [], delivered = new Map(), dispatches = [], creates = [];
@@ -220,4 +222,100 @@ test("P023-V3 a renamed bot in an auto-created folder still passes the folder ch
   assert.equal(op.phase, "complete", "phase " + op.phase + " " + (op.errorCode ?? ""));
   assert.equal(op.name, "New Name");
   assert.match(op.cwd, /Fixture-/, "the folder keeps the prefilled name");
+});
+
+// ---- P023 返工 1 (Major-2) ----
+const info = name => ({ code: 0, bot: { open_id: "bot", app_name: name } });
+const welcomeText = f => JSON.stringify(f.welcomes[0]);
+const readyCard = f => JSON.stringify(f.larks[manager].patched.filter(p => p.messageId === "original-card").at(-1)?.card);
+
+test("P023-V4 a name the owner changed in My bots is not overwritten by the name read back from Feishu", async t => {
+  // Kills mutation M3 (coordinator adoptName without `row.name === previous`).
+  const f = await fixture(t, { catalogName: "Renamed by owner", botInfo: info("飞书里的名字") });
+  await f.launch();
+  const op = await settle(f);
+  assert.equal(op.phase, "complete");
+  assert.equal(await catalogName(f), "Renamed by owner", "local display name chosen in My bots wins");
+  assert.equal(op.name, "飞书里的名字", "the operation still records the real Feishu name");
+});
+
+test("P023-V5 the read-back at connection ready adopts the Feishu name (operation already past agent creation)", async t => {
+  // Fixture starts at phase connecting, so only the ready-time read-back (coordinator :651) can adopt the name.
+  const f = await fixture(t, { botInfo: info("Ready Name") });
+  await f.launch();
+  const op = await settle(f);
+  assert.equal(op.phase, "complete");
+  assert.equal(op.name, "Ready Name");
+  assert.equal(op.presetName, "Fixture");
+  assert.ok(op.nameCheckedAt, "read-back recorded");
+  assert.equal(await catalogName(f), "Ready Name");
+  assert.match(welcomeText(f), /Ready Name/);
+  assert.match(readyCard(f), /Ready Name/);
+});
+
+test("P023-V6 a failed read before agent creation is retried when the connection is ready", async t => {
+  const f = await fixture(t, { createAgent: true, botInfoFor: call => call === 1 ? new Error("network") : info("Late Name") });
+  await f.launch();
+  const op = await settle(f);
+  assert.equal(op.phase, "complete");
+  assert.equal(op.name, "Late Name");
+  assert.equal(await catalogName(f), "Late Name");
+  assert.match(welcomeText(f), /Late Name/);
+  assert.match(readyCard(f), /Late Name/);
+  // Known limit (Minor-1, follow-up): the agent was already created with the prefilled title.
+  assert.equal(f.creates[0].title, "Fixture");
+});
+
+for (const [label, raw] of [["a control character", "Bot\u0007"], ["a newline", "Bot\nName"], ["only spaces", "   "],
+  ["a C1 control", "Bot\u0085"], ["a line separator", "Bot\u2028Name"], ["a paragraph separator", "Bot\u2029Name"]]) {
+  test(`P023-V7 an untrusted Feishu name with ${label} is ignored and the prefill stays`, async t => {
+    const f = await fixture(t, { botInfo: info(raw) });
+    await f.launch();
+    const op = await settle(f);
+    assert.equal(op.phase, "complete");
+    assert.equal(op.name, "Fixture");
+    assert.equal(op.presetName, undefined);
+    assert.equal(await catalogName(f), "Fixture");
+    assert.match(welcomeText(f), /Fixture/);
+  });
+}
+
+test("P023-V8 an over-long Feishu name is cut on whole characters before it is used", async t => {
+  const f = await fixture(t, { botInfo: info("a".repeat(99) + "🤖tail") });
+  await f.launch();
+  const op = await settle(f);
+  assert.equal(op.phase, "complete");
+  assert.equal(op.name, "a".repeat(99));
+  assert.equal(await catalogName(f), "a".repeat(99));
+});
+
+test("P023-V9 a Feishu name with mentions or markdown is shown as plain text and escaped in My bots", async t => {
+  const raw = "<at id=all></at> **bold** [link](https://x.test) _x_";
+  const f = await fixture(t, { botInfo: info(raw) });
+  await f.launch();
+  const op = await settle(f);
+  assert.equal(op.phase, "complete");
+  assert.equal(op.name, raw);
+  // Welcome and ready cards only carry the name in plain_text nodes.
+  const plainOnly = card => {
+    const hits = [];
+    (function walk(node) {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== "object") return;
+      for (const [k, v] of Object.entries(node)) {
+        if (typeof v === "string" && v.includes("<at id=all>")) hits.push({ key: k, tag: node.tag });
+        else walk(v);
+      }
+    })(card);
+    return hits;
+  };
+  for (const card of [f.welcomes[0], f.larks[manager].patched.filter(p => p.messageId === "original-card").at(-1).card]) {
+    const hits = plainOnly(card);
+    assert.ok(hits.length > 0, "name shown");
+    for (const hit of hits) assert.equal(hit.tag, "plain_text", JSON.stringify(hit));
+  }
+  const { managementListCard } = await import("../../server/bots/management-cards.ts");
+  const list = JSON.stringify(managementListCard([{ appId: app, name: await catalogName(f), status: "online", model: "codex/m", cwd: f.root, generation: "g" }], { locale: "zh-CN" }));
+  assert.doesNotMatch(list, /<at id=all>/);
+  assert.doesNotMatch(list, /\*\*bold\*\*|\[link\]\(/);
 });

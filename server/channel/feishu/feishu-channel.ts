@@ -341,9 +341,19 @@ export function fields(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
 }
 
+const BOT_NAME_LIMIT = 100;
 export function botName(info: Record<string, unknown>) {
   const name = fields(info.bot).app_name;
-  return typeof name === "string" && name ? name.slice(0, 100) : null;
+  if (typeof name !== "string" || !name) return null;
+  if (name.length <= BOT_NAME_LIMIT) return name;
+  // P023 rework 1: cut on whole user-perceived characters (never split a surrogate pair or an emoji
+  // sequence) and keep the old bound of 100 UTF-16 code units.
+  let cut = "";
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(name)) {
+    if (cut.length + segment.length > BOT_NAME_LIMIT) break;
+    cut += segment;
+  }
+  return cut || null;
 }
 
 function retryDelay(headers: unknown, now: () => number): number | null {

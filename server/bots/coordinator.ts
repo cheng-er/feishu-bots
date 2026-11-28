@@ -563,20 +563,24 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     // P023: the owner may rename the bot on the Feishu confirmation page. Adopt the name Feishu
     // reports everywhere it was recorded at creation (operation, bot directory, later the agent
     // title, welcome and ready cards). An unreadable or unusable name keeps the prefill.
-    const adoptName = async (real: string | null) => {
+    // The catalog row keeps a name the owner already changed in My bots (`row.name === previous`).
+    // The two files are written one after the other; if the process dies in between, the next start
+    // reads the name again (nameCheckedAt is still unset) and finishes the operation record.
+    const adoptName = async (real: string | null, canPublish = current) => {
       if (!isUsableBotName(real)) return;
+      const guard = () => { if (!canPublish()) throw new UserFacingError("STOPPED"); };
       const name = real.trim(), previous = op.name;
       if (name !== previous) {
         await catalog.update(draft => {
-          assertCurrent();
+          guard();
           const row = draft.apps[appId];
           if (row?.origin === "register" && row.name === previous) row.name = name;
-        }, assertCurrent);
+        }, guard);
       }
       await change(row => {
         if (row.name !== name) { row.presetName ??= row.name; row.name = name; }
         row.nameCheckedAt = new Date(now()).toISOString();
-      });
+      }, canPublish);
     };
 
     if (!op.nameCheckedAt && (op.phase === "verifying_owner" || op.phase === "creating_agent")) {
@@ -648,7 +652,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           return;
         }
         waitingForRoleReady.delete(appId);
-        if (!op.nameCheckedAt) await adoptName(app.connection.botName());
+        if (!op.nameCheckedAt) await adoptName(app.connection.botName(), mayRun);
         if (op.welcomeMessageId) {
           await change(row => { row.phase = "updating_confirmation"; }, mayRun);
         } else {
