@@ -8,7 +8,7 @@ import { setImmediate as tick, setTimeout as delay } from "node:timers/promises"
 import { createRuntime } from "../../server/runtime.ts";
 import { statusAssets } from "../../server/channel/feishu/status-assets.ts";
 import { createStatusImages } from "../../server/cards/status-images.ts";
-import { createStatusLane } from "../../server/cards/status-lane.ts";
+import { createStatusLane, resetPanelFallbackForTest } from "../../server/cards/status-lane.ts";
 import { createJob } from "../../server/core/jobs.ts";
 import { renderStatusCard, statusCardUuid } from "../../server/core/status-card.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
@@ -415,6 +415,8 @@ test("F3-B06 unknown create retries same uuid, closes after 3 failures, abandons
 });
 
 test("F3-B07 active patch cools down 60s after 3 failures; final patch closes after 3 failures", async t => {
+  resetPanelFallbackForTest();
+  t.after(() => resetPanelFallbackForTest());
   t.mock.method(console, "warn", () => {});
   const f = await setup(t);
   f.paseo.finish = "timeout";

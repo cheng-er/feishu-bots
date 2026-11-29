@@ -548,7 +548,7 @@ export function createAgentPort(conn: {
           tracker.onEntry(item);
         },
       });
-      const extra = { ...(waiting ? { pendingIds } : {}), ...(found && tracker.steps.length > 0 ? { steps: tracker.steps } : {}) };
+      const steps = tracker.steps(); const extra = { ...(waiting ? { pendingIds } : {}), ...(found && steps.length > 0 ? { steps } : {}) };
       return found ? { turnFound: true, phase: tracker.phase(), waiting, ...extra }
         : { turnFound: false, phase: "thinking", waiting, ...extra };
     },
@@ -720,48 +720,81 @@ function firstNonEmptyLine(text: string): string | null {
   return null;
 }
 
+type TrackedEntry =
+  | { kind: "tool"; step: ProgressStep }
+  | { kind: "text"; text: string; followedByTool: boolean };
+
 function createProgressTracker() {
   let phase: AgentProgress["phase"] = "thinking";
-  const steps: ProgressStep[] = [];
+  const entries: TrackedEntry[] = [];
   const toolIndex = new Map<string, number>();
   const messageText = new Map<string | undefined, string>();
-  let pendingText = "";
+  let activeText: Extract<TrackedEntry, { kind: "text" }> | null = null;
 
   return {
-    steps,
     phase: () => phase,
+    steps(): ProgressStep[] {
+      // Match scan(): the latest non-empty assistant segment can become the formal reply,
+      // so narration only enters the panel when followed by both a tool call and later assistant text.
+      let lastTextIdx = -1;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry.kind === "text" && firstNonEmptyLine(entry.text) !== null) {
+          lastTextIdx = i;
+          break;
+        }
+      }
+      const out: ProgressStep[] = [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry.kind === "tool") {
+          out.push(entry.step);
+        } else if (entry.followedByTool && i < lastTextIdx) {
+          const narration = firstNonEmptyLine(entry.text);
+          if (narration !== null) out.push({ kind: "text", text: narration });
+        }
+      }
+      return out;
+    },
     onEntry(item: TimelineEntry["item"]) {
-      if (item.type === "reasoning" || item.type === "user_message") return;
       if (item.type === "assistant_message") {
         phase = "writing";
+        if (activeText === null) {
+          activeText = { kind: "text", text: "", followedByTool: false };
+          entries.push(activeText);
+          messageText.clear();
+        }
         const previous = messageText.get(item.messageId) ?? "";
         const cumulative = item.text.length > previous.length && item.text.startsWith(previous);
         const delta = cumulative ? item.text.slice(previous.length) : item.text;
         messageText.set(item.messageId, previous + delta);
-        pendingText += delta;
+        activeText.text += delta;
         return;
       }
-      if (item.type === "tool_call") {
-        phase = "tool";
-        const step = extractToolStep(item);
-        const callId = typeof item.callId === "string" && item.callId.length > 0 ? item.callId : null;
-        if (callId !== null && toolIndex.has(callId)) {
-          const idx = toolIndex.get(callId)!;
-          const prev = steps[idx];
-          if (prev.kind === "tool") {
-            steps[idx] = { ...step, target: step.target ?? prev.target };
-          }
-          return;
+      // Match scan(): any non-assistant_message item ends the current assistant text segment.
+      activeText = null;
+      messageText.clear();
+      if (item.type !== "tool_call") return;
+      phase = "tool";
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const prev = entries[i];
+        if (prev.kind === "text") {
+          if (prev.followedByTool) break;
+          prev.followedByTool = true;
         }
-        const narration = firstNonEmptyLine(pendingText);
-        if (narration !== null) {
-          steps.push({ kind: "text", text: narration });
-          pendingText = "";
-          messageText.clear();
-        }
-        steps.push(step);
-        if (callId !== null) toolIndex.set(callId, steps.length - 1);
       }
+      const step = extractToolStep(item);
+      const callId = typeof item.callId === "string" && item.callId.length > 0 ? item.callId : null;
+      if (callId !== null && toolIndex.has(callId)) {
+        const idx = toolIndex.get(callId)!;
+        const prev = entries[idx];
+        if (prev.kind === "tool" && prev.step.kind === "tool") {
+          prev.step = { ...step, target: step.target ?? prev.step.target };
+        }
+        return;
+      }
+      entries.push({ kind: "tool", step });
+      if (callId !== null) toolIndex.set(callId, entries.length - 1);
     },
   };
 }

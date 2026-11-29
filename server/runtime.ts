@@ -1519,8 +1519,8 @@ export function createRuntime(deps: Dependencies) {
       intent = entry;
       return null;
     }
-    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job) && core.jobMatchesBinding(job, binding) && (!targetJobId || job.id === targetJobId));
-    return executeStop({ binding, jobs, agent, clock, signal, stillCurrent, ...(targetJobId ? { stopPending: job => stopSinglePending(job, binding, token) } : {}),
+    const readJobs = () => store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job) && core.jobMatchesBinding(job, binding) && (!targetJobId || job.id === targetJobId));
+    return executeStop({ binding, jobs: readJobs(), agent, clock, signal, stillCurrent, ...(targetJobId ? { stopPending: job => stopSinglePending(job, binding, token), reloadJobs: readJobs } : {}),
       prepareCancel: prepareIntent,
       checkCancel: checkTarget,
       onStopped: async job => {
@@ -1969,7 +1969,7 @@ export function createRuntime(deps: Dependencies) {
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
           isStopped,
-          isStopInFlight: id => stopLatches.get(id) === "inFlight" || cardStopInFlight.has(id), onCardCreated: (id, mid) => { liveStopCards.set(id, mid); }, onCardClosed: id => { liveStopCards.delete(id); progressMap.delete(id); },
+          isStopInFlight: id => stopLatches.get(id) === "inFlight" || cardStopInFlight.has(id), onCardCreated: (id, mid) => { liveStopCards.set(id, mid); }, onCardClosed: id => { liveStopCards.delete(id); progressMap.delete(id); }, ...(deps.cardBudget ? { cardBudget: deps.cardBudget, appId: () => channelAppId, budgetNow: deps.monotonic ?? (deps.clock ? () => Date.parse(clock.now()) : () => performance.now()) } : {}),
           onCreateFailed: job => {
             const current = resumableJobs().find(row => row.id === job.id);
             if (current?.media && current.reply === null && current.turnEnded === undefined &&
@@ -2480,7 +2480,7 @@ function createRoleQueue(
   mediaCapabilities: MediaCapabilitySource, uploadFile: Port["uploadFile"], statusCardsEnabled: boolean, locale: () => Locale,
   initiallyPaused: boolean, cardLimiter: RateLimiter | undefined, canDispatch: () => boolean,
   extensions?: ReturnType<typeof createExtensions>, injectedClock?: Clock, onDispatchCode?: (next: ErrorCode | null) => void,
-  initiallyHeld = false, onOwnerPrivateChat?: (chatId: string) => void,
+  initiallyHeld = false, onOwnerPrivateChat?: (chatId: string) => void, cardBudget?: SharedCardBudget,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2677,6 +2677,7 @@ function createRoleQueue(
       uploadImage: (bytes, name) => source.uploadImage(bytes, name),
     },
     clock, limiter,
+    ...(cardBudget ? { cardBudget, appId, budgetNow: injectedClock ? () => Date.parse(clock.now()) : () => performance.now() } : {}),
     texts,
     progressOf: id => {
       // P022-B4: a waiting flag whose requests the plugin has since seen answered no longer shows.
@@ -3234,15 +3235,16 @@ function createRoleQueue(
       return Promise.resolve();
     }
     const run = async () => {
-      const jobs = store.get().jobs.filter(job => job.chatId === chatId && allowed(job) &&
+      const readJobs = () => store.get().jobs.filter(job => job.chatId === chatId && allowed(job) &&
         core.jobMatchesBinding(job, binding, generation) && (!targetJobId || job.id === targetJobId));
+      const jobs = readJobs();
       const hasPending = targetJobId !== undefined && jobs.some(job => job.dispatch === "pending");
       if (!jobs.length || (!hasPending && (!agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent)) ||
           hasStopInGeneration(chatId, generation)) {
         notices.notify(chatId, jobs.length ? texts().stopChanged : texts().stopIdle, noticeKey, stillCurrent);
         return;
       }
-      const requestKey = (id: string) => jobs.find(job => job.id === id)?.requestKey ?? id;
+      const requestKey = (id: string) => store.get().jobs.find(job => job.id === id)?.requestKey ?? id;
       const beforePublish = () => { if (!stillCurrent()) throw new UserFacingError("STOPPED"); };
       let intent: PendingStop | undefined;
       const port: StopAgent = {
@@ -3257,6 +3259,7 @@ function createRoleQueue(
       try {
         const result = await executeStop({ binding, generation, jobs, agent: port, clock, signal, stillCurrent,
           ...(targetJobId ? {
+            reloadJobs: readJobs,
             stopPending: async job => {
               let stoppedPending = false;
               let racedToDispatched = false;
@@ -3816,7 +3819,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           next => {
             if (next === "AGENT_UNAVAILABLE") { if (code === null || code === "AGENT_UNAVAILABLE") code = "AGENT_UNAVAILABLE"; }
             else if (code === "AGENT_UNAVAILABLE") code = null;
-          }, welcomeHeld, chatId => { ownerPrivateChatId = chatId; });
+          }, welcomeHeld, chatId => { ownerPrivateChatId = chatId; }, deps.cardBudget);
       }
       const markF6Live = () => {
         if (f6Prepared && state === "ready" && channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,

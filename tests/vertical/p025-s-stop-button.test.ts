@@ -448,7 +448,7 @@ test("P025-S-A02-01 owner click returns stopping toast immediately, runs existin
 
   cancelGate.resolve();
   await f.until(async () => Boolean((await f.savedJob("m_a02"))?.stoppedAt), "job marked stopped", 100);
-  await f.until(() => f.lark.patched.some(p => p.messageId === messageId), "status card patched to cancelled", 1000);
+  await f.until(async () => (await f.savedJob("m_a02"))?.card?.closed === true, "status card closed to cancelled", 1000);
 
   const finalPatch = f.lark.patched.findLast(p => p.messageId === messageId)!;
   assert.match(JSON.stringify(finalPatch.card), /\*\*已停止\*\*/);
@@ -855,8 +855,9 @@ test("P025-S-A08-01 multi-bot role runtime handles owner Stop click, rejects non
   const accepted = await roleLark.invoke(okAction) as { toast?: { type: string; content: string } };
   assert.deepEqual(accepted, { toast: { type: "info", content: "正在停止…" } });
 
-  await until(() => port.cancelCalls.length === 1 && roleLark.patched.some(p => p.messageId === statusMsgId),
-    "role cancel executed and card patched", 1000);
+  await until(() => port.cancelCalls.length === 1 &&
+    roleStorage.state.get().jobs.find(j => j.id === "m_role_1")?.card?.closed === true,
+    "role cancel executed and card closed", 1000);
   assert.deepEqual(port.cancelCalls, [AGENT]);
   assert.equal(port.turnOfCalls.length, 1);
   assert.ok(port.turnOfCalls[0].requestId.startsWith("fb-role:"), "role stop must use job.requestKey");

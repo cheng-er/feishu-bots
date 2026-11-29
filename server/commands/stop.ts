@@ -175,6 +175,7 @@ export async function executeStop(input: {
   binding: Binding;
   generation?: string;
   jobs: readonly Job[];
+  reloadJobs?: () => readonly Job[];
   agent: StopAgent;
   clock: TimerClock & { now(): string };
   signal?: AbortSignal;
@@ -189,8 +190,9 @@ export async function executeStop(input: {
   const { binding, agent, signal, stillCurrent } = input;
   if (!stillCurrent()) return "stopChanged";
 
+  let activeJobs: readonly Job[] = input.jobs;
   if (input.stopPending) {
-    const pending = pendingStopCandidate(binding, input.jobs, input.generation);
+    const pending = pendingStopCandidate(binding, activeJobs, input.generation);
     if (pending) {
       try {
         const outcome = await input.stopPending(pending);
@@ -199,6 +201,7 @@ export async function executeStop(input: {
         return stillCurrent() ? "stopRecordFailed" : "stopChanged";
       }
       if (!stillCurrent()) return "stopChanged";
+      if (input.reloadJobs) activeJobs = input.reloadJobs();
     }
   }
 
@@ -214,7 +217,7 @@ export async function executeStop(input: {
   let unknownOrigin = false;
   if (snapshot && !snapshot.archived) {
     const turnOrigin = agent.turnOrigin;
-    for (const job of stopCandidates(binding, input.jobs, input.generation)) {
+    for (const job of stopCandidates(binding, activeJobs, input.generation)) {
       try {
         if (turnOrigin) {
           const origin = await turnOrigin(binding.agentId, job.after!, job.id, signal);
@@ -234,7 +237,7 @@ export async function executeStop(input: {
     }
   }
 
-  const decision = decideStop(binding, input.jobs, snapshot, turnIds, input.generation);
+  const decision = decideStop(binding, activeJobs, snapshot, turnIds, input.generation);
   if (decision.kind === "result" && decision.result !== "stopDone") {
     if (decision.result === "stopChanged" && unknownOrigin) return "stopUnverified";
     return decision.result;
@@ -244,7 +247,7 @@ export async function executeStop(input: {
   // path names the job directly; an idle "done" uses the newest attributed turn.
   const stoppedJob = (): Job | null => {
     if (decision.kind === "cancel") return decision.job;
-    return stopCandidates(binding, input.jobs, input.generation).find(job => turnIds.get(job.id) != null) ?? null;
+    return stopCandidates(binding, activeJobs, input.generation).find(job => turnIds.get(job.id) != null) ?? null;
   };
   const confirmStopped = async (): Promise<StopResult> => {
     const job = stoppedJob();

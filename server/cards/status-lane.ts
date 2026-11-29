@@ -10,7 +10,7 @@ import type { StateStore } from "../store/state-store.ts";
 import type { CardView, Job, StatusCard } from "../../shared/state.ts";
 import { createRateLimiter, type RateLimiter } from "./rate-gate.ts";
 import { createStatusImages } from "./status-images.ts";
-
+import type { SharedCardBudget } from "../extensions/budget.ts";
 const DIAG_COOLDOWN_MS = 300_000;
 const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "cancelled", "failed"]);
 
@@ -31,7 +31,7 @@ export interface StatusLaneDeps {
   streaming?: boolean;
   previewOf?: (jobId: string) => string | null;
   isStopped?: (job: Job) => boolean;
-  isStopInFlight?: (jobId: string) => boolean;
+  isStopInFlight?: (jobId: string) => boolean; cardBudget?: SharedCardBudget; appId?: string | (() => string | undefined); budgetNow?: () => number;
   onCreateFailed?: (job: Job) => void; onCardCreated?: (jobId: string, messageId: string) => void; onCardClosed?: (jobId: string) => void;
 }
 
@@ -55,7 +55,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const collapseFailures = new Map<string, CollapseFailure>();
   const jobSteps = new Map<string, readonly ProgressStep[]>();
   const shownStepCounts = new Map<string, number>();
-  let panelsDisabled = false;
+  const pendingFallbackBudget = new Set<string>();
+  const BUDGET_BUSY_WAIT_MS = 250;
+  const PANEL_BUDGET_INTERVALS = { globalMs: 0, chatMs: 0 };
   const channel = deps.channel;
   const entity = deps.streaming === true && channel.createCardEntity && channel.sendCardEntity &&
     channel.updateCardEntity && channel.streamCardContent && channel.setCardStreaming
@@ -71,6 +73,39 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
   function nowMs(): number {
     return Date.parse(deps.clock.now());
+  }
+
+  const budgetNow = deps.budgetNow ?? nowMs;
+
+  function tryPanelBudget(chatId: string): { ok: true; release: () => void } | { ok: false; waitMs: number } {
+    const budget = deps.cardBudget;
+    if (!budget || typeof budget.admit !== "function") return { ok: true, release: () => {} };
+    const appId = typeof deps.appId === "function" ? deps.appId() : deps.appId;
+    if (!appId) return { ok: true, release: () => {} };
+    const admitted = budget.admit(appId, chatId, budgetNow(), PANEL_BUDGET_INTERVALS);
+    if (admitted.kind === "ok") {
+      let released = false;
+      return {
+        ok: true,
+        release() {
+          if (released) return;
+          released = true;
+          budget.release(appId);
+        },
+      };
+    }
+    return {
+      ok: false,
+      waitMs: admitted.kind === "rate_limited" ? Math.max(1, admitted.retryAfterMs) : BUDGET_BUSY_WAIT_MS,
+    };
+  }
+
+  function disablePanelsProcessWide(errorCode: string, messageId: string) {
+    processPanelsDisabled = true;
+    if (!processPanelFallbackLogged) {
+      processPanelFallbackLogged = true;
+      logDiagnostic("FEISHU_REJECTED", { operation: "statusCard.panelFallback", errorCode, messageId });
+    }
   }
 
   function reportDiag(code: ErrorCode, operation: string) {
@@ -126,7 +161,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
         ? { kind: "stopped", endedAt: job.card?.shown?.endedAt ?? now }
         : core.desiredView(job, { ahead, progress, now });
     let steps: readonly ProgressStep[] | undefined;
-    if (!entity && !panelsDisabled) {
+    if (!entity && !processPanelsDisabled) {
       if (!FINAL_KINDS.has(view.kind)) {
         if (progress?.turnFound && Array.isArray(progress.steps)) jobSteps.set(jobId, progress.steps);
       } else if (progress?.turnFound && Array.isArray(progress.steps) && progress.steps.length > (jobSteps.get(jobId)?.length ?? 0)) {
@@ -188,7 +223,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (FINAL_KINDS.has(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))) {
       return { kind: "abandon" as const };
     }
-    if (rawStep.kind === "none" && !entity && !panelsDisabled &&
+    if (rawStep.kind === "none" && !entity && !processPanelsDisabled &&
         ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null &&
         !FINAL_KINDS.has(ctx.view.kind)) {
       const count = ctx.steps?.length ?? 0;
@@ -236,7 +271,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (result?.kind === "sent") {
       shownStepCounts.set(jobId, ctx.steps?.length ?? 0);
+      pendingFallbackBudget.delete(jobId);
     }
+    if (nextCard.closed) pendingFallbackBudget.delete(jobId);
     if (step === "create" && result?.kind === "sent" && !nextCard.closed && nextCard.messageId !== null) {
       deps.onCardCreated?.(jobId, nextCard.messageId);
     }
@@ -252,7 +289,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     const post = readContext(jobId);
-    const stepsChanged = !entity && !panelsDisabled && post !== null &&
+    const stepsChanged = !entity && !processPanelsDisabled && post !== null &&
       !FINAL_KINDS.has(post.view.kind) &&
       (post.steps?.length ?? 0) > 0 &&
       (post.steps?.length ?? 0) !== (shownStepCounts.get(jobId) ?? 0);
@@ -357,7 +394,18 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
     // Stay synchronous from the final active/context/step check into the channel call.
     let latest = check.ctx;
-    const withPanel = !entity && !panelsDisabled && Boolean(latest.steps?.length);
+    const withPanel = !entity && !processPanelsDisabled && Boolean(latest.steps?.length);
+    const needsBudget = withPanel || pendingFallbackBudget.has(jobId);
+    let releaseBudget: (() => void) | null = null;
+    if (needsBudget) {
+      const admission = tryPanelBudget(latest.job.chatId);
+      if (!admission.ok) {
+        scheduleWait(jobId, new Date(nowMs() + admission.waitMs).toISOString(), latest.now);
+        return;
+      }
+      pendingFallbackBudget.delete(jobId);
+      releaseBudget = admission.release;
+    }
     const payload = core.renderStatusCard(latest.view, {
       texts: deps.texts(),
       timeZone: deps.timeZone,
@@ -366,14 +414,25 @@ export function createStatusLane(deps: StatusLaneDeps) {
       ...(withPanel ? { steps: latest.steps } : {}),
     });
     recordCall();
-    let result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
-    if (withPanel && result.kind === "rejected" && result.code !== "STOPPED" && !panelsDisabled) {
-      panelsDisabled = true;
-      logDiagnostic("FEISHU_REJECTED", { operation: "statusCard.panelFallback", errorCode: result.code, messageId: latest.job.id });
+    let result: SendResult;
+    try {
+      result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
+    } finally {
+      releaseBudget?.();
+      releaseBudget = null;
+    }
+    if (withPanel && result.kind === "rejected" && result.code !== "STOPPED") {
+      disablePanelsProcessWide(result.code, latest.job.id);
       await waitForSlot();
       const retry = recheckSync(jobId, "create");
       if (!retry.ok) {
         await abandonChecked(jobId, retry);
+        return;
+      }
+      const fallbackAdmission = tryPanelBudget(retry.ctx.job.chatId);
+      if (!fallbackAdmission.ok) {
+        pendingFallbackBudget.add(jobId);
+        scheduleWait(jobId, new Date(nowMs() + fallbackAdmission.waitMs).toISOString(), retry.ctx.now);
         return;
       }
       latest = { ...retry.ctx, steps: undefined };
@@ -384,9 +443,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
         jobId,
       });
       recordCall();
-      result = await deps.channel.sendCard(latest.job.chatId, fallback, core.statusCardUuid(latest.job.id), { silent: true });
+      try {
+        result = await deps.channel.sendCard(latest.job.chatId, fallback, core.statusCardUuid(latest.job.id), { silent: true });
+      } finally {
+        fallbackAdmission.release();
+      }
     }
-    await finishCardStep(jobId, withPanel && !panelsDisabled ? latest : { ...latest, steps: undefined }, "create", result);
+    await finishCardStep(jobId, withPanel && !processPanelsDisabled ? latest : { ...latest, steps: undefined }, "create", result);
   }
 
   function streamMemory(cardId: string): StreamMemory {
@@ -632,18 +695,40 @@ export function createStatusLane(deps: StatusLaneDeps) {
         ? { kind: "sent", messageId: card.messageId! } : result);
       return;
     }
-    const withPanel = !panelsDisabled && Boolean(latest.steps?.length);
+    const withPanel = !processPanelsDisabled && Boolean(latest.steps?.length);
+    const needsBudget = withPanel || pendingFallbackBudget.has(jobId);
+    let releaseBudget: (() => void) | null = null;
+    if (needsBudget) {
+      const admission = tryPanelBudget(latest.job.chatId);
+      if (!admission.ok) {
+        scheduleWait(jobId, new Date(nowMs() + admission.waitMs).toISOString(), latest.now);
+        return;
+      }
+      pendingFallbackBudget.delete(jobId);
+      releaseBudget = admission.release;
+    }
     const payload = core.renderStatusCard(latest.view, withPanel ? { ...options, steps: latest.steps } : options);
     recordCall();
-    let result = await deps.channel.patchCard(card.messageId!, payload);
+    let result: SendResult;
+    try {
+      result = await deps.channel.patchCard(card.messageId!, payload);
+    } finally {
+      releaseBudget?.();
+      releaseBudget = null;
+    }
     let settledCtx = withPanel ? latest : { ...latest, steps: undefined };
-    if (withPanel && result.kind === "rejected" && result.code !== "STOPPED" && !panelsDisabled) {
-      panelsDisabled = true;
-      logDiagnostic("FEISHU_REJECTED", { operation: "statusCard.panelFallback", errorCode: result.code, messageId: card.messageId! });
+    if (withPanel && result.kind === "rejected" && result.code !== "STOPPED") {
+      disablePanelsProcessWide(result.code, card.messageId!);
       await waitForSlot();
       if (!active()) return;
       const fresh = readContext(jobId);
       if (!fresh || !fresh.job.card?.messageId || fresh.job.card.closed) return;
+      const fallbackAdmission = tryPanelBudget(fresh.job.chatId);
+      if (!fallbackAdmission.ok) {
+        pendingFallbackBudget.add(jobId);
+        scheduleWait(jobId, new Date(nowMs() + fallbackAdmission.waitMs).toISOString(), fresh.now);
+        return;
+      }
       const freshBadge = core.badgeFor(fresh.view.kind);
       const fallback = core.renderStatusCard(fresh.view, {
         texts: cardTexts(fresh.job),
@@ -654,7 +739,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
       });
       settledCtx = { ...fresh, steps: undefined };
       recordCall();
-      result = await deps.channel.patchCard(fresh.job.card.messageId, fallback);
+      try {
+        result = await deps.channel.patchCard(fresh.job.card.messageId, fallback);
+      } finally {
+        fallbackAdmission.release();
+      }
     }
     await finishCardStep(jobId, settledCtx, "patch", result);
   }
@@ -734,6 +823,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const step = decideStep(ctx);
 
     if (step.kind === "none" || step.kind === "wait") {
+      if (step.kind === "none") pendingFallbackBudget.delete(jobId);
       if (step.kind === "wait") scheduleWait(jobId, step.at, ctx.now);
       if (entity && deps.previewOf) await runBody(jobId, ctx, step, deps.previewOf);
       return;
@@ -795,6 +885,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     collapseFailures.clear();
     jobSteps.clear();
     shownStepCounts.clear();
+    pendingFallbackBudget.clear();
     streamOffUntil = null;
     images.clear();
     return running ?? Promise.resolve();
@@ -832,4 +923,13 @@ export function createNoteSender(channel: StatusChannel, limiter?: RateLimiter):
     if (limiter) limiter.record();
     return channel.sendCard(chatId, card, uuid, { silent: true });
   };
+}
+
+// Process-wide thinking panel disable state shared by single-app and role status lanes.
+let processPanelsDisabled = false;
+let processPanelFallbackLogged = false;
+
+export function resetPanelFallbackForTest(): void {
+  processPanelsDisabled = false;
+  processPanelFallbackLogged = false;
 }

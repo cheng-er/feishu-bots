@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createStatusLane } from "../../server/cards/status-lane.ts";
+import { createStatusLane, resetPanelFallbackForTest } from "../../server/cards/status-lane.ts";
 import { renderStatusCard, statusCardUuid } from "../../server/core/status-card.ts";
 import type { AgentProgress, SendResult } from "../../server/core/types.ts";
 import { createAgentPort, type AgentPort } from "../../server/paseo/agents.ts";
@@ -678,7 +678,11 @@ test("P025-S-T10 stopped, cancelled, and failed cards with N>=1 keep standard he
 // ---------- T11: 飞书拒收带面板的卡（创建 & 更新）→ 退路 + 仅一条诊断 + 后续无面板 ----------
 
 test("P025-S-T11 Feishu business rejection on panel create or patch falls back cleanly, disables panels for future jobs, and logs one diagnostic", async t => {
+  t.after(() => resetPanelFallbackForTest());
+
   await t.test("create rejection fallback", async st => {
+    resetPanelFallbackForTest();
+    st.after(() => resetPanelFallbackForTest());
     const warns: unknown[][] = [];
     st.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args); });
     const f = await setupLane(st, { locale: "zh-CN" });
@@ -709,6 +713,8 @@ test("P025-S-T11 Feishu business rejection on panel create or patch falls back c
   });
 
   await t.test("patch rejection fallback", async st => {
+    resetPanelFallbackForTest();
+    st.after(() => resetPanelFallbackForTest());
     const warns: unknown[][] = [];
     st.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args); });
     const f = await setupLane(st, { locale: "zh-CN" });
@@ -911,10 +917,18 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
 
     const activePatch = f.lark.patched.findLast(p => p.messageId === msgId)!;
     assert.equal(buttonsOf(activePatch.card).length, 1, "active card keeps Stop button");
-    assert.equal(panelTitleOf(panelsOf(activePatch.card)[0]), "<font color='grey'>思考过程 · 3 步</font>");
+    assert.equal(panelTitleOf(panelsOf(activePatch.card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
     assert.equal(panelsOf(activePatch.card)[0].expanded, false);
 
+    // Once later assistant text arrives while running, earlier narration joins the panel while final text stays out.
     f.appendItem("m_e2e_single", { type: "assistant_message", text: "E2E_SINGLE_FINAL_REPLY" });
+    await f.until(() => f.lark.patched.some(p => p.messageId === msgId &&
+      panelsOf(p.card).length === 1 &&
+      panelTitleOf(panelsOf(p.card)[0]) === "<font color='grey'>思考过程 · 3 步</font>"),
+    "single-app patched card updates to 3 steps after later assistant text arrives", 500);
+    const activeThreePatch = f.lark.patched.findLast(p => p.messageId === msgId)!;
+    assert.ok(!JSON.stringify(activeThreePatch.card).includes("E2E_SINGLE_FINAL_REPLY"));
+
     f.paseo.finish = "idle";
     await f.until(async () => (await f.savedJob("m_e2e_single"))?.card?.closed === true, "single-app done closed", 500);
     const finalPatch = f.lark.patched.findLast(p => p.messageId === msgId)!;

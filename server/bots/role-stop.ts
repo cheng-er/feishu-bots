@@ -80,7 +80,7 @@ export async function stopRoleTasks(input: { root: string; appId: string; target
       },
     };
     try {
-      const result = await executeStop({ binding, jobs: [job], agent, clock: { ...systemClock, now: () => new Date().toISOString() }, signal: input.signal,
+      const result = await executeStop({ binding, generation, jobs: [job], agent, clock: { ...systemClock, now: () => new Date().toISOString() }, signal: input.signal,
         stillCurrent: current, prepareCancel: prepare, onStopped: async () => {
           if (!intent) { const blocked = await prepare(job); if (blocked) return blocked; }
           await store.update(draft => {
