@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { roleBindingGeneration, stopRoleTasks } from "../../server/bots/role-stop.ts";
 import * as statusLaneMod from "../../server/cards/status-lane.ts";
@@ -75,6 +75,9 @@ function resetPanelFallbackIfPresent() {
   if (typeof fn === "function") (fn as () => void)();
 }
 
+beforeEach(() => resetPanelFallbackIfPresent());
+afterEach(() => resetPanelFallbackIfPresent());
+
 function deferred<T = void>() {
   return Promise.withResolvers<T>();
 }
@@ -130,6 +133,16 @@ async function setupLane(t: TestContext, opts: { cardBudget?: SharedCardBudget; 
   const patched: Array<{ messageId: string; card: CardNode }> = [];
   const sendQueue: SendResult[] = [];
   const patchQueue: SendResult[] = [];
+  let inFlight = 0;
+  const rawUpdate = store.update.bind(store);
+  store.update = (async (...args: Parameters<StateStore["update"]>) => {
+    inFlight++;
+    try {
+      return await rawUpdate(...args);
+    } finally {
+      inFlight--;
+    }
+  }) as StateStore["update"];
 
   const lane = statusLaneMod.createStatusLane({
     store,
@@ -141,14 +154,31 @@ async function setupLane(t: TestContext, opts: { cardBudget?: SharedCardBudget; 
     ...(opts.cardBudget ? { cardBudget: opts.cardBudget, appId: opts.appId ?? APP_ID } : {}),
     channel: {
       sendCard: async (chatId, card, uuid) => {
-        sent.push({ chatId, card: card as CardNode, uuid });
-        return sendQueue.shift() ?? { kind: "sent", messageId: "om_" + sent.length };
+        inFlight++;
+        try {
+          sent.push({ chatId, card: card as CardNode, uuid });
+          return sendQueue.shift() ?? { kind: "sent", messageId: "om_" + sent.length };
+        } finally {
+          inFlight--;
+        }
       },
       patchCard: async (messageId, card) => {
-        patched.push({ messageId, card: card as CardNode });
-        return patchQueue.shift() ?? { kind: "sent", messageId };
+        inFlight++;
+        try {
+          patched.push({ messageId, card: card as CardNode });
+          return patchQueue.shift() ?? { kind: "sent", messageId };
+        } finally {
+          inFlight--;
+        }
       },
-      uploadImage: async () => "img_spin",
+      uploadImage: async () => {
+        inFlight++;
+        try {
+          return "img_spin";
+        } finally {
+          inFlight--;
+        }
+      },
     },
   } as Parameters<typeof statusLaneMod.createStatusLane>[0]);
   t.after(async () => {
@@ -168,13 +198,33 @@ async function setupLane(t: TestContext, opts: { cardBudget?: SharedCardBudget; 
 
   async function flush(advanceMs = 0) {
     if (advanceMs > 0) clock.advance(advanceMs);
-    for (let i = 0; i < 6; i++) {
-      clock.advance(0);
-      await delay(10);
+    const end = performance.now() + 20_000;
+    let quiet = 0;
+    while (performance.now() < end) {
+      if (clock.hasTimerAt(Date.parse(clock.now()))) {
+        clock.advance(0);
+        quiet = 0;
+      } else if (inFlight > 0) {
+        quiet = 0;
+      } else {
+        quiet++;
+        if (quiet >= 4) return;
+      }
+      await delay(5);
     }
+    throw new Error(`setupLane.flush(${advanceMs}) timed out (inFlight=${inFlight})`);
   }
 
-  return { store, clock, lane, progressMap, sent, patched, sendQueue, patchQueue, addJob, flush };
+  async function until(cond: () => boolean | Promise<boolean>, label = "lane condition", stepMs = 0) {
+    const end = performance.now() + 20_000;
+    while (!(await cond()) && performance.now() < end) {
+      clock.advance(stepMs);
+      await delay(5);
+    }
+    assert.ok(await cond(), label);
+  }
+
+  return { store, clock, lane, progressMap, sent, patched, sendQueue, patchQueue, addJob, flush, until };
 }
 
 class StopRacePort implements AgentPort {
@@ -378,6 +428,20 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     lark.chat = () => ({ body: { code: 0, data: { chat_mode: "group", name: "Group" } } });
     const settings = new FakeSettings("zh-CN");
     const cardBudget = createSharedCardBudget();
+    let observedSteps = 0;
+    const origProgress = paseo.progress.bind(paseo);
+    paseo.progress = async (...args) => {
+      const res = await origProgress(...args);
+      if (res.turnFound) observedSteps = Math.max(observedSteps, res.steps?.length ?? 0);
+      return res;
+    };
+    let busyChecks = 0;
+    const origAdmit = cardBudget.admit.bind(cardBudget);
+    cardBudget.admit = (...args) => {
+      const res = origAdmit(...args);
+      if (res.kind === "busy") busyChecks++;
+      return res;
+    };
 
     await writeAppSecret(root, { appId: APP_ID, appSecret: "fixture" });
     const seed = new StateStore({ root });
@@ -402,7 +466,7 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     await runtime.start();
 
     async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
-      const end = performance.now() + 8000;
+      const end = performance.now() + 20_000;
       while (!(await cond()) && performance.now() < end) {
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
@@ -426,21 +490,23 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
 
     // Hold same-App in-flight budget slot.
     const now = Date.parse(clock.now());
-    assert.equal(cardBudget.admit(APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "ok");
-    assert.equal(cardBudget.admit(APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "busy");
+    assert.equal(origAdmit(APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "ok");
+    assert.equal(origAdmit(APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "busy");
 
-    // Steps grow 1 -> 2 while budget is held; zero panel patches may be sent.
+    // Steps grow 1 -> 2 while budget is held; wait until BOTH progress snapshots are observed and deferred.
     paseo.append(AGENT, jobId, { type: "tool_call", callId: "b1", name: "read", detail: { type: "read", filePath: "budget.ts" }, status: "completed", error: null });
-    for (let i = 0; i < 4; i++) { clock.advance(1000); await delay(15); }
+    await until(() => observedSteps >= 1 && busyChecks >= 1, "step 1 observed and deferred by busy budget", 1000);
     paseo.append(AGENT, jobId, { type: "tool_call", callId: "b2", name: "shell", detail: { type: "shell", command: "npm test" }, status: "completed", error: null });
-    for (let i = 0; i < 6; i++) { clock.advance(1000); await delay(15); }
+    await until(() => observedSteps >= 2, "step 2 observed while budget is still held", 1000);
+    const busyAfterStep2 = busyChecks;
+    await until(() => busyChecks > busyAfterStep2, "status lane rechecked busy budget after step 2", 250);
 
     assert.equal(lark.patched.filter(p => panelsOf(p.card).length > 0).length, 0,
       "panel patch must not be sent while same-App SharedCardBudget slot is busy");
 
     // Release budget -> deferred patch must fire with the LATEST 2-step snapshot.
     cardBudget.release(APP_ID);
-    await until(() => lark.patched.some(p => panelsOf(p.card).length > 0), "deferred panel patch sent after release", 500);
+    await until(() => lark.patched.some(p => panelsOf(p.card).length > 0), "deferred panel patch sent after release", 250);
     const panelPatch = lark.patched.findLast(p => panelsOf(p.card).length > 0)!;
     assert.equal(panelTitleOf(panelsOf(panelPatch.card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
   });
@@ -528,14 +594,25 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
 
     const roleLark = new FakeLark();
     const cardBudget = createSharedCardBudget();
+    let busyChecks = 0;
+    const origRoleAdmit = cardBudget.admit.bind(cardBudget);
+    cardBudget.admit = (...args) => {
+      const res = origRoleAdmit(...args);
+      if (res.kind === "busy") busyChecks++;
+      return res;
+    };
     const steps: ProgressStep[] = [];
+    let observedSteps = 0;
     const port = new StopRacePort();
-    port.progress = async () => ({
-      turnFound: true,
-      phase: steps.length ? "tool" : "thinking",
-      waiting: false,
-      ...(steps.length ? { steps: [...steps] } : {}),
-    });
+    port.progress = async () => {
+      observedSteps = Math.max(observedSteps, steps.length);
+      return {
+        turnFound: true,
+        phase: steps.length ? "tool" : "thinking",
+        waiting: false,
+        ...(steps.length ? { steps: [...steps] } : {}),
+      };
+    };
     const roleStorage = assembleStorage(root, ROLE_APP_ID);
     const role = {
       appId: ROLE_APP_ID, name: "RoleBot", description: "", origin: "register" as const, enabled: true,
@@ -556,7 +633,7 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     await runtime.start();
 
     async function until(cond: () => boolean, label: string, stepMs = 0) {
-      const end = performance.now() + 8000;
+      const end = performance.now() + 20_000;
       while (!cond() && performance.now() < end) {
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
@@ -578,17 +655,19 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
       "role initial status card created", 100);
 
     const now = Date.parse(clock.now());
-    assert.equal(cardBudget.admit(ROLE_APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "ok");
+    assert.equal(origRoleAdmit(ROLE_APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "ok");
     steps.push({ kind: "tool", action: "read", name: "read", target: "role-a.ts" });
-    for (let i = 0; i < 4; i++) { clock.advance(1000); await delay(15); }
+    await until(() => observedSteps >= 1 && busyChecks >= 1, "role step 1 observed and deferred by busy budget", 1000);
     steps.push({ kind: "tool", action: "shell", name: "shell", target: "npm test" });
-    for (let i = 0; i < 6; i++) { clock.advance(1000); await delay(15); }
+    await until(() => observedSteps >= 2, "role step 2 observed while budget is still held", 1000);
+    const busyAfterStep2 = busyChecks;
+    await until(() => busyChecks > busyAfterStep2, "role lane rechecked busy budget after step 2", 250);
 
     assert.equal(roleLark.patched.filter(p => panelsOf(p.card).length > 0).length, 0,
       "role panel patch must wait while same-App SharedCardBudget is busy");
 
     cardBudget.release(ROLE_APP_ID);
-    await until(() => roleLark.patched.some(p => panelsOf(p.card).length > 0), "role deferred panel patch sent", 500);
+    await until(() => roleLark.patched.some(p => panelsOf(p.card).length > 0), "role deferred panel patch sent", 250);
     const panelPatch = roleLark.patched.findLast(p => panelsOf(p.card).length > 0)!;
     assert.equal(panelTitleOf(panelsOf(panelPatch.card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
   });
@@ -632,7 +711,7 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
     const savedJob = async (id: string) =>
       (JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState).jobs.find(j => j.id === id);
     async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
-      const end = performance.now() + 8000;
+      const end = performance.now() + 20_000;
       while (!(await cond()) && performance.now() < end) {
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
@@ -727,7 +806,7 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
     port.dispatchSnapshotGate = gate.promise;
 
     async function until(cond: () => boolean, label: string, stepMs = 0) {
-      const end = performance.now() + 8000;
+      const end = performance.now() + 20_000;
       while (!cond() && performance.now() < end) {
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
@@ -883,7 +962,7 @@ test("P025-S-R10 role stop card closes with cancelled terminal header and zero b
   await runtime.start();
 
   async function until(cond: () => boolean, label: string, stepMs = 0) {
-    const end = performance.now() + 8000;
+    const end = performance.now() + 20_000;
     while (!cond() && performance.now() < end) {
       if (stepMs > 0) clock.advance(stepMs);
       await delay(15);

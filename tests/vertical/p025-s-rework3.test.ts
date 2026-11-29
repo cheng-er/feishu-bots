@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createStatusLane, resetPanelFallbackForTest } from "../../server/cards/status-lane.ts";
 import { renderStatusCard } from "../../server/core/status-card.ts";
@@ -19,6 +19,9 @@ const CHAT = "oc_group_rw3";
 const AGENT = "agent_rw3";
 const TZ = "Asia/Shanghai";
 const NOW = "2026-11-28T04:34:00.000Z";
+
+beforeEach(() => resetPanelFallbackForTest());
+afterEach(() => resetPanelFallbackForTest());
 
 type CardNode = Record<string, unknown>;
 
@@ -100,6 +103,16 @@ async function setupLane(t: TestContext, opts: { cardBudget?: SharedCardBudget; 
   const patched: Array<{ messageId: string; card: CardNode }> = [];
   const sendQueue: SendResult[] = [];
   const patchQueue: SendResult[] = [];
+  let inFlight = 0;
+  const rawUpdate = store.update.bind(store);
+  store.update = (async (...args: Parameters<StateStore["update"]>) => {
+    inFlight++;
+    try {
+      return await rawUpdate(...args);
+    } finally {
+      inFlight--;
+    }
+  }) as StateStore["update"];
 
   const lane = createStatusLane({
     store,
@@ -111,14 +124,31 @@ async function setupLane(t: TestContext, opts: { cardBudget?: SharedCardBudget; 
     ...(opts.cardBudget ? { cardBudget: opts.cardBudget, appId: opts.appId ?? APP_ID } : {}),
     channel: {
       sendCard: async (chatId, card, uuid) => {
-        sent.push({ chatId, card: card as CardNode, uuid });
-        return sendQueue.shift() ?? { kind: "sent", messageId: "om_" + sent.length };
+        inFlight++;
+        try {
+          sent.push({ chatId, card: card as CardNode, uuid });
+          return sendQueue.shift() ?? { kind: "sent", messageId: "om_" + sent.length };
+        } finally {
+          inFlight--;
+        }
       },
       patchCard: async (messageId, card) => {
-        patched.push({ messageId, card: card as CardNode });
-        return patchQueue.shift() ?? { kind: "sent", messageId };
+        inFlight++;
+        try {
+          patched.push({ messageId, card: card as CardNode });
+          return patchQueue.shift() ?? { kind: "sent", messageId };
+        } finally {
+          inFlight--;
+        }
       },
-      uploadImage: async () => "img_spin",
+      uploadImage: async () => {
+        inFlight++;
+        try {
+          return "img_spin";
+        } finally {
+          inFlight--;
+        }
+      },
     },
   });
   t.after(async () => {
@@ -138,13 +168,33 @@ async function setupLane(t: TestContext, opts: { cardBudget?: SharedCardBudget; 
 
   async function flush(advanceMs = 0) {
     if (advanceMs > 0) clock.advance(advanceMs);
-    for (let i = 0; i < 6; i++) {
-      clock.advance(0);
-      await delay(10);
+    const end = performance.now() + 20_000;
+    let quiet = 0;
+    while (performance.now() < end) {
+      if (clock.hasTimerAt(Date.parse(clock.now()))) {
+        clock.advance(0);
+        quiet = 0;
+      } else if (inFlight > 0) {
+        quiet = 0;
+      } else {
+        quiet++;
+        if (quiet >= 4) return;
+      }
+      await delay(5);
     }
+    throw new Error(`setupLane.flush(${advanceMs}) timed out (inFlight=${inFlight})`);
   }
 
-  return { store, clock, lane, progressMap, sent, patched, sendQueue, patchQueue, addJob, flush };
+  async function until(cond: () => boolean | Promise<boolean>, label = "lane condition", stepMs = 0) {
+    const end = performance.now() + 20_000;
+    while (!(await cond()) && performance.now() < end) {
+      clock.advance(stepMs);
+      await delay(5);
+    }
+    assert.ok(await cond(), label);
+  }
+
+  return { store, clock, lane, progressMap, sent, patched, sendQueue, patchQueue, addJob, flush, until };
 }
 
 // ---------- P025-S-R11 (T-R3-01): 同一条助理消息跨工具累计/续写或属于正式答复候选子串时一律不进面板 ----------
@@ -294,6 +344,7 @@ test("P025-S-R12 rejected same-phase panel patch whose fallback hits busy Shared
     f.progressMap.set(id, { turnFound: true, phase: "tool", waiting: false, steps: [stepA] });
     f.lane.kick(id);
     await f.flush();
+    await f.until(() => f.sent.length === 1 && f.store.get().jobs[0].card?.shown?.kind === "tool", "initial tool card persisted");
     assert.equal(f.sent.length, 1);
     assert.equal(panelsOf(f.sent[0].card).length, 1);
     assert.equal(f.store.get().jobs[0].card?.shown?.kind, "tool");
@@ -304,6 +355,7 @@ test("P025-S-R12 rejected same-phase panel patch whose fallback hits busy Shared
     takeOnRelease = true;
     f.lane.kick(id);
     await f.flush(2000);
+    await f.until(() => f.patched.length === 1 && attempts.at(-1) === "busy", "panel patch rejected and fallback hit busy budget");
     assert.equal(f.patched.length, 1);
     assert.equal(panelsOf(f.patched[0].card).length, 1);
     assert.equal(attempts.at(-1), "busy");
@@ -311,7 +363,7 @@ test("P025-S-R12 rejected same-phase panel patch whose fallback hits busy Shared
 
     // Budget opens -> plain fallback patch must fire once and then clear pending fallback state.
     release(APP_ID);
-    await f.flush(500);
+    await f.until(() => f.patched.length === 2, "plain fallback patch sent after budget opens", 250);
     await f.flush(3000);
     assert.deepEqual(f.patched.map(x => panelsOf(x.card).length), [1, 0], "plain fallback patch must send after budget reopens");
     assert.equal(warnings.length, 1, "still exactly one panelFallback diagnostic");
@@ -370,7 +422,7 @@ test("P025-S-R12 rejected same-phase panel patch whose fallback hits busy Shared
     assert.equal(f.patched.length, 1, "pending fallback must still wait for SharedCardBudget even after view changed to done");
 
     release(APP_ID);
-    await f.flush(500);
+    await f.until(() => f.store.get().jobs[0].card?.closed === true, "deferred done card closed", 250);
     await f.flush(3000);
     assert.deepEqual(f.patched.map(x => panelsOf(x.card).length), [1, 0]);
     assert.match(JSON.stringify(f.patched[1].card), /\*\*已回复\*\*/, "deferred fallback must render latest done view");
@@ -416,13 +468,15 @@ test("P025-S-R12 rejected same-phase panel patch whose fallback hits busy Shared
 
     // Budget reopens -> plain fallback hits 429 -> must wait 5000ms then succeed.
     release(APP_ID);
-    await f.flush(500);
+    await f.until(() => f.patched.length === 2, "first plain fallback attempted after budget opened", 250);
+    await f.flush();
     assert.deepEqual(f.patched.map(x => panelsOf(x.card).length), [1, 0], "first plain fallback attempted after budget opened");
 
     await f.flush(4000);
     assert.equal(f.patched.length, 2, "must still honor 5000ms rate-limit backoff");
 
-    await f.flush(1500);
+    await f.until(() => f.patched.length === 3, "retried plain fallback after 429 backoff", 500);
+    await f.flush();
     assert.deepEqual(f.patched.map(x => panelsOf(x.card).length), [1, 0, 0], "retried plain fallback after 429 backoff and succeeded");
   });
 

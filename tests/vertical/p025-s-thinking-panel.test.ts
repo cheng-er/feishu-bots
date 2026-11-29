@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createStatusLane, resetPanelFallbackForTest } from "../../server/cards/status-lane.ts";
 import { renderStatusCard, statusCardUuid } from "../../server/core/status-card.ts";
@@ -29,6 +29,9 @@ const CHAT = "oc_group_p025s3";
 const AGENT = "agent_p025s3";
 const TZ = "Asia/Shanghai";
 const NOW = "2026-11-28T04:34:00.000Z";
+
+beforeEach(() => resetPanelFallbackForTest());
+afterEach(() => resetPanelFallbackForTest());
 const MAX_CARD_BYTES = 12288;
 
 type CardNode = Record<string, unknown>;
@@ -168,7 +171,7 @@ async function setupSingleApp(t: TestContext, opts: { locale?: "zh-CN" | "en"; s
   const savedJob = async (id: string) => (await state()).jobs.find(j => j.id === id);
 
   async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
-    const end = performance.now() + 8000;
+    const end = performance.now() + 20_000;
     while (!(await cond()) && performance.now() < end) {
       if (stepMs > 0) clock.advance(stepMs);
       await delay(15);
@@ -216,6 +219,16 @@ async function setupLane(t: TestContext, opts: { locale?: "zh-CN" | "en"; stream
   const patched: Array<{ messageId: string; card: CardNode }> = [];
   const sendQueue: SendResult[] = [];
   const patchQueue: SendResult[] = [];
+  let inFlight = 0;
+  const rawUpdate = store.update.bind(store);
+  store.update = (async (...args: Parameters<StateStore["update"]>) => {
+    inFlight++;
+    try {
+      return await rawUpdate(...args);
+    } finally {
+      inFlight--;
+    }
+  }) as StateStore["update"];
 
   const lane = createStatusLane({
     store,
@@ -227,14 +240,31 @@ async function setupLane(t: TestContext, opts: { locale?: "zh-CN" | "en"; stream
     streaming: opts.streaming === true,
     channel: {
       sendCard: async (chatId, card, uuid) => {
-        sent.push({ chatId, card: card as CardNode, uuid });
-        return sendQueue.shift() ?? { kind: "sent", messageId: "om_" + sent.length };
+        inFlight++;
+        try {
+          sent.push({ chatId, card: card as CardNode, uuid });
+          return sendQueue.shift() ?? { kind: "sent", messageId: "om_" + sent.length };
+        } finally {
+          inFlight--;
+        }
       },
       patchCard: async (messageId, card) => {
-        patched.push({ messageId, card: card as CardNode });
-        return patchQueue.shift() ?? { kind: "sent", messageId };
+        inFlight++;
+        try {
+          patched.push({ messageId, card: card as CardNode });
+          return patchQueue.shift() ?? { kind: "sent", messageId };
+        } finally {
+          inFlight--;
+        }
       },
-      uploadImage: async () => "img_spin",
+      uploadImage: async () => {
+        inFlight++;
+        try {
+          return "img_spin";
+        } finally {
+          inFlight--;
+        }
+      },
     },
   });
   t.after(async () => {
@@ -263,13 +293,33 @@ async function setupLane(t: TestContext, opts: { locale?: "zh-CN" | "en"; stream
 
   async function flush(advanceMs = 0) {
     if (advanceMs > 0) clock.advance(advanceMs);
-    for (let i = 0; i < 6; i++) {
-      clock.advance(0);
-      await delay(10);
+    const end = performance.now() + 20_000;
+    let quiet = 0;
+    while (performance.now() < end) {
+      if (clock.hasTimerAt(Date.parse(clock.now()))) {
+        clock.advance(0);
+        quiet = 0;
+      } else if (inFlight > 0) {
+        quiet = 0;
+      } else {
+        quiet++;
+        if (quiet >= 4) return;
+      }
+      await delay(5);
     }
+    throw new Error(`setupLane.flush(${advanceMs}) timed out (inFlight=${inFlight})`);
   }
 
-  return { store, clock, lane, progressMap, sent, patched, sendQueue, patchQueue, addJob, flush };
+  async function until(cond: () => boolean | Promise<boolean>, label = "lane condition", stepMs = 0) {
+    const end = performance.now() + 20_000;
+    while (!(await cond()) && performance.now() < end) {
+      clock.advance(stepMs);
+      await delay(5);
+    }
+    assert.ok(await cond(), label);
+  }
+
+  return { store, clock, lane, progressMap, sent, patched, sendQueue, patchQueue, addJob, flush, until };
 }
 
 // ---------- T01: 只有一段文字 → 无面板，与 b0eb81f 逐字一致 ----------
@@ -594,6 +644,7 @@ test("P025-S-T09 done card keeps collapsed panel with no button/body when N>=1 a
   });
   f.lane.kick("j_done_n");
   await f.flush(2000);
+  await f.until(() => f.store.get().jobs.find(j => j.id === "j_done_n")?.card?.closed === true, "j_done_n card closed");
   const doneWithSteps = f.patched.at(-1)!.card;
   assert.match(JSON.stringify(doneWithSteps), /\*\*已回复\*\*/);
   assert.deepEqual(buttonsOf(doneWithSteps), []);
@@ -606,6 +657,7 @@ test("P025-S-T09 done card keeps collapsed panel with no button/body when N>=1 a
   await f.addJob("j_done_0");
   f.lane.kick("j_done_0");
   await f.flush();
+  await f.until(() => Boolean(f.store.get().jobs.find(j => j.id === "j_done_0")?.card?.messageId), "j_done_0 card created");
   await f.store.update(draft => {
     draft.jobs.find(j => j.id === "j_done_0")!.reply = {
       text: "ok",
@@ -620,6 +672,7 @@ test("P025-S-T09 done card keeps collapsed panel with no button/body when N>=1 a
   });
   f.lane.kick("j_done_0");
   await f.flush(2000);
+  await f.until(() => f.store.get().jobs.find(j => j.id === "j_done_0")?.card?.closed === true, "j_done_0 card closed");
   const doneZero = f.patched.at(-1)!.card;
   assert.deepEqual(panelsOf(doneZero), []);
   assert.deepEqual(buttonsOf(doneZero), []);
@@ -1002,7 +1055,7 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
     await roleLark.invoke(msg);
 
     async function until(cond: () => boolean, label: string, stepMs = 0) {
-      const end = performance.now() + 8000;
+      const end = performance.now() + 20_000;
       while (!cond() && performance.now() < end) {
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);

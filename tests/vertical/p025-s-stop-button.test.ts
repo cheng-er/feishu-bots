@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
+import { resetPanelFallbackForTest } from "../../server/cards/status-lane.ts";
 import { renderStatusCard, statusCardUuid } from "../../server/core/status-card.ts";
 import type { AgentProgress, RespondResult, TurnRead } from "../../server/core/types.ts";
 import type { StopSnapshot } from "../../server/commands/stop.ts";
@@ -28,6 +29,9 @@ const OTHER = "ou_other_p025s";
 const CHAT = "oc_group_p025s";
 const AGENT = "agent_p025s";
 const TZ = "Asia/Shanghai";
+
+beforeEach(() => resetPanelFallbackForTest());
+afterEach(() => resetPanelFallbackForTest());
 
 type CardNode = Record<string, unknown>;
 
@@ -187,7 +191,7 @@ async function setupSingleApp(t: TestContext, opts: {
   const savedJob = async (id: string) => (await state()).jobs.find(j => j.id === id);
 
   async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
-    const end = performance.now() + 8000;
+    const end = performance.now() + 20_000;
     while (!(await cond()) && performance.now() < end) {
       clock.advance(stepMs);
       await delay(15);
@@ -804,7 +808,7 @@ test("P025-S-A08-01 multi-bot role runtime handles owner Stop click, rejects non
   assert.equal(runtime.status().connection, "ready", "role runtime must reach ready");
 
   async function until(cond: () => boolean, label: string, stepMs = 0) {
-    const end = performance.now() + 8000;
+    const end = performance.now() + 20_000;
     while (!cond() && performance.now() < end) {
       clock.advance(stepMs);
       await delay(15);

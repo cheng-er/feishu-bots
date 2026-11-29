@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { afterEach, beforeEach, type TestContext } from "node:test";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
-import { createStatusLane, type StatusChannel } from "../../server/cards/status-lane.ts";
+import { createStatusLane, resetPanelFallbackForTest, type StatusChannel } from "../../server/cards/status-lane.ts";
 import { executeStop, type StopAgent, type StopSnapshot } from "../../server/commands/stop.ts";
 import { judgeStopCardAction, renderStatusCard } from "../../server/core/status-card.ts";
 import type { AgentProgress, CardkitResult, EntityResult, RespondResult, TurnRead } from "../../server/core/types.ts";
@@ -30,6 +30,9 @@ const CHAT = "oc_group_rw1";
 const AGENT = "agent_rw1";
 const TZ = "Asia/Shanghai";
 const NOW = "2026-11-28T04:34:00.000Z";
+
+beforeEach(() => resetPanelFallbackForTest());
+afterEach(() => resetPanelFallbackForTest());
 
 type CardNode = Record<string, unknown>;
 
@@ -165,7 +168,7 @@ async function setupSingleApp(t: TestContext, opts: { locale?: "zh-CN" | "en"; s
   const savedJob = async (id: string) => (await state()).jobs.find(j => j.id === id);
 
   async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
-    const end = performance.now() + 8000;
+    const end = performance.now() + 20_000;
     while (!(await cond()) && performance.now() < end) {
       if (stepMs > 0) clock.advance(stepMs);
       await delay(15);
@@ -334,7 +337,7 @@ test("P025-S-R1 rebound owner or binding generation cannot stop old binding job,
     });
     (msg.header as Record<string, unknown>).app_id = ROLE_APP_ID;
     await roleLark.invoke(msg);
-    const end = performance.now() + 8000;
+    const end = performance.now() + 20_000;
     while (performance.now() < end && !roleStorage.state.get().jobs.find(r => r.id === "m_rw1_role_oldgen")?.card?.messageId) {
       clock.advance(200);
       await delay(15);
@@ -477,7 +480,7 @@ test("P025-S-R2 queued stop persistence failure produces zero unhandledRejection
     port.dispatchSnapshotGate = dispatchGate.promise;
 
     async function until(cond: () => boolean, label: string, stepMs = 0) {
-      const end = performance.now() + 8000;
+      const end = performance.now() + 20_000;
       while (!cond() && performance.now() < end) {
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
@@ -581,7 +584,8 @@ test("P025-S-R3 streaming terminal recovery preserves preview when body unconfir
       });
     });
     lane.kick("job");
-    for (let i = 0; i < 10 && !store.get().jobs[0].card?.messageId; i++) {
+    const createDeadline = performance.now() + 20_000;
+    while (!store.get().jobs[0].card?.messageId && performance.now() < createDeadline) {
       clock.advance(500);
       await tick();
       await delay(5);
@@ -595,7 +599,8 @@ test("P025-S-R3 streaming terminal recovery preserves preview when body unconfir
     clock.advance(15_000);
     await store.update(draft => { draft.jobs[0].stoppedAt = clock.now(); });
     lane.kick("job");
-    for (let i = 0; i < 20 && !store.get().jobs[0].card?.closed; i++) {
+    const closeDeadline = performance.now() + 20_000;
+    while (!store.get().jobs[0].card?.closed && performance.now() < closeDeadline) {
       clock.advance(1000);
       await tick();
       await delay(5);
