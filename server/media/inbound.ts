@@ -38,22 +38,21 @@ export type AcquireInboundResult =
   | { kind: "cancelled" }
   | { kind: "retry"; retryAfterMs?: number | null };
 
-export async function acquireInbound(
-  media: JobMedia,
-  jobId: string,
+async function readInbound(
+  media: MediaAttachment,
+  messageId: string,
   source: MediaSourcePort,
-  files: MediaFileStore,
-  clock: TimerClock & { now(): string },
+  clock: TimerClock,
   signal?: AbortSignal,
   isCurrent?: () => boolean,
-  commitSaved?: (saved: SavedInbound) => Promise<void>,
-): Promise<AcquireInboundResult> {
+): Promise<Exclude<AcquireInboundResult, SavedInbound> |
+  { kind: "ready"; bytes: Uint8Array; extension: string; mimeType: string; fileName: string }> {
   const cancelled = () => signal?.aborted || isCurrent?.() === false;
   if (cancelled()) return { kind: "cancelled" };
   const limit = mediaLimit(media.kind);
   let opened;
   try {
-    opened = await source.openResource({ messageId: jobId, fileKey: media.fileKey, kind: media.kind }, signal);
+    opened = await source.openResource({ messageId, fileKey: media.fileKey, kind: media.kind }, signal);
   } catch {
     return cancelled() ? { kind: "cancelled" } : { kind: "retry" };
   }
@@ -91,6 +90,24 @@ export async function acquireInbound(
     fileName = safeUploadName(media.fileName, extension);
   }
 
+  return { kind: "ready", bytes: read.bytes, extension, mimeType, fileName };
+}
+
+export async function acquireInbound(
+  media: JobMedia,
+  jobId: string,
+  source: MediaSourcePort,
+  files: MediaFileStore,
+  clock: TimerClock & { now(): string },
+  signal?: AbortSignal,
+  isCurrent?: () => boolean,
+  commitSaved?: (saved: SavedInbound) => Promise<void>,
+): Promise<AcquireInboundResult> {
+  const cancelled = () => signal?.aborted || isCurrent?.() === false;
+  const read = await readInbound(media, jobId, source, clock, signal, isCurrent);
+  if (read.kind !== "ready") return read;
+  if (cancelled()) return { kind: "cancelled" };
+  const { extension, mimeType, fileName } = read;
   let result: SavedInbound;
   try {
     const saved = await files.save({
@@ -145,22 +162,40 @@ export async function uploadInbound(
   if (read.kind === "missing") return { kind: "expired" };
   if (read.bytes.byteLength === 0) return { kind: "rejected" };
 
+  return uploadBytes(host, {
+    fileName: media.fileName ?? safeUploadName(null, fileExtension(media.path) || "bin"),
+    mimeType: media.mimeType, bytes: read.bytes, requestId: jobId,
+  }, signal, cancelled);
+}
+
+async function uploadBytes(
+  host: HostMediaPort, input: Parameters<HostMediaPort["uploadFile"]>[0],
+  signal: AbortSignal | undefined, cancelled: () => boolean,
+): Promise<Exclude<UploadInboundResult, { kind: "expired" }>> {
+  if (cancelled()) return { kind: "cancelled" };
   let uploaded: HostUploadResult;
   try {
-    uploaded = await host.uploadFile({
-      fileName: media.fileName ?? safeUploadName(null, fileExtension(media.path) || "bin"),
-      mimeType: media.mimeType,
-      bytes: read.bytes,
-      requestId: jobId,
-    }, signal);
+    uploaded = await host.uploadFile(input, signal);
   } catch {
     return cancelled() ? { kind: "cancelled" } : { kind: "retry" };
   }
   if (cancelled()) return { kind: "cancelled" };
   if (!uploaded || uploaded.kind === "unknown") return { kind: "retry" };
   if (uploaded.kind === "failed") return { kind: "rejected" };
-  if (!validUpload(uploaded.file, read.bytes.byteLength)) return { kind: "retry" };
+  if (!validUpload(uploaded.file, input.bytes.byteLength)) return { kind: "retry" };
   return { kind: "uploaded", file: uploaded.file };
+}
+
+/** Group attachments belong to the live queue. Reuse the same limits and host validation without persisting an inbox file. */
+export async function uploadGroupInbound(
+  media: MediaAttachment, messageId: string, requestId: string, source: MediaSourcePort,
+  host: HostMediaPort, clock: TimerClock, signal: AbortSignal, current: () => boolean,
+): Promise<Exclude<AcquireInboundResult, SavedInbound> | Extract<UploadInboundResult, { kind: "uploaded" }>> {
+  const read = await readInbound(media, messageId, source, clock, signal, current);
+  if (read.kind !== "ready") return read;
+  const uploaded = await uploadBytes(host, { bytes: read.bytes, fileName: read.fileName, mimeType: read.mimeType, requestId },
+    signal, () => signal.aborted || !current());
+  return uploaded.kind === "rejected" ? { kind: "rejected", reason: "source_rejected" } : uploaded;
 }
 
 export function mediaExpired(media: JobMedia, now: string): boolean {

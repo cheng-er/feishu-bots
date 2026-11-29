@@ -395,7 +395,7 @@ test("P019-B1 legacy bound group and DM notify visibly when inbound media lacks 
   assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
 });
 
-test("P019-B2 role bot bound group and private chat notify visibly on ungranted media while non-owner and unbound group stay silent", async t => {
+test("P019-B2 role bot queues a bare owner group attachment silently and still notifies for ungranted private media", async t => {
   const { createBotCoordinator } = await import("../../server/bots/coordinator.ts");
   const { createRuntime } = await import("../../server/runtime.ts");
   const { BotCatalogStore } = await import("../../server/store/bot-catalog.ts");
@@ -475,17 +475,18 @@ test("P019-B2 role bot bound group and private chat notify visibly on ungranted 
   await delay(50);
   assert.equal(roleLark.sent.length, 0);
 
-  // Positive cases: owner in bound group without receive_media grant, and owner in role p2p DM.
+  // The group receipt is silent. Only the ungranted private attachment gets a notice.
   await emitImage("om_role_grp_img", "oc_role_grp", "group", "owner0");
   await emitImage("om_role_dm_img", "oc_role_dm", "p2p", "owner0");
 
   await waitUntil(
-    () => roleLark.sent.some(s => s.chatId === "oc_role_grp") && roleLark.sent.some(s => s.chatId === "oc_role_dm"),
+    () => roleLark.sent.some(s => s.chatId === "oc_role_dm"),
     1500,
-    "role bound group and role DM must receive explicit media-denied notices",
+    "role DM must receive an explicit media-denied notice",
   );
   await delay(50);
 
+  assert.ok(roleLark.sent.every(s => s.chatId === "oc_role_dm"));
   assert.equal(resourceReads.length, 0);
   assert.equal(uploads.length, 0);
   const roleState = JSON.parse(await readFile(join(root, "apps", roleAppId, "state.json"), "utf8"));

@@ -42,6 +42,7 @@ async function roleFixture(t: TestContext, input: {
   readConfig?: NonNullable<RoleRuntimeDependencies["botSettings"]>["port"]["readConfig"];
   validateTarget?: () => boolean;
   roleGeneration?: () => string;
+  connected?: () => boolean;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "p026-y-role-"));
   const clock = new FakeClock(boundAt);
@@ -74,7 +75,7 @@ async function roleFixture(t: TestContext, input: {
         return client;
       },
     }),
-    connectRole: async () => ({ connected: () => true, close: async () => {}, agent: host }),
+    connectRole: async () => ({ connected: input.connected ?? (() => true), close: async () => {}, agent: host }),
     botSettings: {
       validateTarget: input.validateTarget ?? (() => true),
       roleGeneration: input.roleGeneration ?? (() => "generation"),
@@ -150,6 +151,15 @@ test("P026-Y-05 主人请求状态时回复原消息所在话题", async t => {
   await waitUntil(() => f.replies.length === 2, "new status thread", { timeoutMs: 2000 });
   assert.equal(f.replies[1].messageId, "om_new_root");
   assert.equal(f.replies[1].replyInThread, true);
+});
+
+test("P026-Y-05 群状态显示宿主实时断连", async t => {
+  let connected = true;
+  const f = await roleFixture(t, { connected: () => connected });
+  connected = false;
+  await f.lark.emit(message("om_disconnected", "状态", { group: true, mention: true }));
+  await waitUntil(() => f.replies.length === 1, "disconnected status", { timeoutMs: 2000 });
+  assert.match(JSON.stringify(f.replies[0].card), /连接：已断开/);
 });
 
 test("P026-Y-06 非主人请求状态时没有出站", async t => {

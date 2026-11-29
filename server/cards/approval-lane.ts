@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, parse, resolve, sep } from "node:path";
-import type { Approval } from "../../shared/state.ts";
+import type { Approval, UploadedFileRef } from "../../shared/state.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
 import {
   ALLOW_TASK_CHOICE_ID,
@@ -170,6 +170,7 @@ export interface ApprovalLaneDeps {
   gate: RateGate;
   isActive(): boolean;
   isJobCurrent?(jobId: string): boolean;
+  taskUploads?(jobId: string): readonly UploadedFileRef[] | undefined;
   onDropped?(approval: Approval): void;
 }
 
@@ -293,16 +294,21 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (typeof request.expiresAt === "string" && Number.isFinite(Date.parse(request.expiresAt)) && Date.parse(request.expiresAt) <= nowMs()) {
       return false;
     }
-    const taskAttachment = () => deps.store.get().jobs.find(row => row.id === job.id && row.agentId === job.agentId)?.media?.upload;
     let attachmentName: string | undefined;
     if (request.detailType === "read" && request.targetPath && opts?.isLocal !== false && deps.isJobCurrent) {
-      const attachment = taskAttachment();
-      if (attachment && isAbsolute(attachment.path)) {
+      const attachments = () => {
+        const stored = deps.store.get().jobs.find(row => row.id === job.id && row.agentId === job.agentId);
+        if (!stored) return [];
+        return [...(stored.media?.upload ? [stored.media.upload] : []), ...(deps.taskUploads?.(job.id) ?? [])];
+      };
+      const candidates = attachments();
+      if (candidates.length) {
         const path = request.targetPath;
         const targetPath = isAbsolute(path) ? path :
           cwd && isAbsolute(cwd) && !DRIVE_RELATIVE_RE.test(path) ? cwd + sep + path : null;
         const targetReal = targetPath === null ? null : await realpath(targetPath).catch(() => null);
-        if (targetReal === normalize(attachment.path) && taskAttachment()?.path === attachment.path) {
+        const attachment = candidates.find(file => isAbsolute(file.path) && targetReal === normalize(file.path));
+        if (attachment && attachments().some(file => file.id === attachment.id && file.path === attachment.path)) {
           attachmentName = attachment.fileName;
         }
       }

@@ -20,6 +20,7 @@ export type NormalizedMessage = {
   createdAt: string;
   // G1: one attachment per message. fileKey is only valid for this message.
   media?: MediaAttachment | null;
+  postImages?: MediaAttachment[];
   // P025-R3: optional thread coordinates from Feishu receive event.
   threadId?: string;
   rootId?: string;

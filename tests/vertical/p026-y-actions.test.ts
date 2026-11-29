@@ -17,6 +17,7 @@ import { FakeClock } from "../fakes/fake-clock.ts";
 import { wireCardAction } from "../fakes/fake-lark.ts";
 import { appId, declaration, FakeMediaLarkHttp, installDeclaration, tempHome, TEXT } from "../g/media/media-support.ts";
 import { FeishuChannel } from "../../server/channel/feishu/feishu-channel.ts";
+import type { UploadedFileRef } from "../../shared/state.ts";
 import { waitUntil } from "../helpers/wait.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
@@ -48,11 +49,13 @@ async function approvalFixture(t: TestContext) {
   const current = job("current", mine);
   await store.update(state => { state.jobs.push(current, job("other", other)); });
   const responses: { requestId: string; reply: unknown }[] = [];
+  const memoryUploads = new Map<string, UploadedFileRef[]>();
   const cards: object[] = [];
   const clock = new FakeClock(now);
   const lane = createApprovalLane({
     store, clock, gate: { wait: async () => {} }, isActive: () => true,
     isJobCurrent: id => id === current.id,
+    taskUploads: id => memoryUploads.get(id),
     channel: {
       sendCard: async (_chat, card) => { cards.push(card); return { kind: "sent", messageId: "sent" }; },
       patchCard: async () => ({ kind: "sent", messageId: "sent" }),
@@ -72,12 +75,23 @@ async function approvalFixture(t: TestContext) {
     title: null, description: null, detail: path, actions: [{ id: "allow", label: "Allow", behavior: "allow" }],
     planText: null, questions: [], ...fields,
   });
-  return { root, cwd, uploads, mine, other, lane, store, clock, current, responses, cards, read };
+  return { root, cwd, uploads, mine, other, lane, store, clock, current, responses, cards, read, memoryUploads };
 }
 
 test("P026-Y-13 本任务附件的结构化读自动允许并记录文件名", async t => {
   const warn = t.mock.method(console, "warn", () => {});
   const f = await approvalFixture(t);
+  assert.deepEqual(await f.lane.filterAutoAllow(f.current, [f.read(f.mine)], f.cwd), { remaining: [], autoAllowedIds: ["permission"] });
+  assert.deepEqual(f.responses, [{ requestId: "permission", reply: { behavior: "allow" } }]);
+  assert.deepEqual(f.cards, []);
+  assert.ok(warn.mock.calls.some(call => JSON.stringify(call.arguments).includes("读你发来的文件：original.txt")));
+});
+
+test("P026-Y-13 当前任务仅在内存里的群附件也直接允许并记诊断", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const f = await approvalFixture(t);
+  await f.store.update(draft => { delete draft.jobs[0].media; });
+  f.memoryUploads.set(f.current.id, [f.current.media.upload]);
   assert.deepEqual(await f.lane.filterAutoAllow(f.current, [f.read(f.mine)], f.cwd), { remaining: [], autoAllowedIds: ["permission"] });
   assert.deepEqual(f.responses, [{ requestId: "permission", reply: { behavior: "allow" } }]);
   assert.deepEqual(f.cards, []);
