@@ -1,0 +1,39 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "新建机器人"
+    },
+    "text_tag_list": [
+      {
+        "tag": "text_tag",
+        "text": {
+          "tag": "plain_text",
+          "content": "已失效"
+        },
+        "color": "neutral"
+      }
+    ],
+    "template": "grey",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "robot-add_outlined",
+      "color": "grey"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "已放弃这次新建。"
+        }
+      }
+    ]
+  }
+}

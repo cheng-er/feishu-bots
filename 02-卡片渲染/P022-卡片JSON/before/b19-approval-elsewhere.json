@@ -1,0 +1,26 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "normal",
+        "content": "**运行命令：npm test**"
+      },
+      {
+        "tag": "markdown",
+        "text_size": "normal",
+        "content": "在 D:\\Work\\daily 下运行 npm test"
+      },
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "已在其他地方处理"
+      }
+    ]
+  }
+}

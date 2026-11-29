@@ -1,0 +1,52 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "padding": "8px 12px 8px 12px",
+    "elements": [
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "markdown",
+                "icon": {
+                  "tag": "standard_icon",
+                  "token": "warning_filled",
+                  "color": "orange"
+                },
+                "content": "**已中断**"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "div",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "12:34",
+                  "text_size": "notation",
+                  "text_color": "grey"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

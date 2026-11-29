@@ -1,0 +1,21 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "normal",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "succeed_filled",
+          "color": "green"
+        },
+        "content": "已转给 编码bot"
+      }
+    ]
+  }
+}

@@ -1,0 +1,277 @@
+[
+  {
+    "id": "m01-list-loading",
+    "source": "server/bots/management-handler.ts:35",
+    "note": "inline"
+  },
+  {
+    "id": "m02-list",
+    "source": "managementListCard (server/bots/management-cards.ts:13)",
+    "note": ""
+  },
+  {
+    "id": "m03-list-empty",
+    "source": "managementListCard (server/bots/management-cards.ts:13)",
+    "note": ""
+  },
+  {
+    "id": "m04-confirm-disable",
+    "source": "managementConfirmCard (server/bots/management-cards.ts:29)",
+    "note": ""
+  },
+  {
+    "id": "m05-confirm-delete",
+    "source": "managementConfirmCard (server/bots/management-cards.ts:29)",
+    "note": ""
+  },
+  {
+    "id": "m06-wizard-step1",
+    "source": "setupWizardCard step 1 (server/bots/setup-cards.ts:134)",
+    "note": ""
+  },
+  {
+    "id": "m07-wizard-step2",
+    "source": "setupWizardCard step 2 (server/bots/setup-cards.ts:134)",
+    "note": ""
+  },
+  {
+    "id": "m08-submitted",
+    "source": "server/bots/manager-menu.ts:797-799",
+    "note": "inline"
+  },
+  {
+    "id": "m09-wizard-changed",
+    "source": "setupWizardInvalidCard (server/bots/setup-cards.ts:327)",
+    "note": ""
+  },
+  {
+    "id": "m10-wizard-busy",
+    "source": "setupWizardInvalidCard + reason (server/bots/manager-menu.ts:772-774)",
+    "note": ""
+  },
+  {
+    "id": "m11-wizard-failed",
+    "source": "setupWizardInvalidCard + reason (server/bots/manager-menu.ts:791)",
+    "note": ""
+  },
+  {
+    "id": "m12-setup-unavailable",
+    "source": "server/bots/manager-menu.ts:237-241",
+    "note": "inline"
+  },
+  {
+    "id": "m13-incomplete-prompt",
+    "source": "setupIncompletePromptCard (server/bots/setup-cards.ts:268)",
+    "note": ""
+  },
+  {
+    "id": "m14-op-in-progress",
+    "source": "setupOperationStatusCard (server/bots/setup-cards.ts:311)",
+    "note": ""
+  },
+  {
+    "id": "m15-op-needs-attention",
+    "source": "setupOperationStatusCard (server/bots/setup-cards.ts:311)",
+    "note": ""
+  },
+  {
+    "id": "m16-confirm-link",
+    "source": "setupConfirmationCard (server/bots/setup-cards.ts:85)",
+    "note": ""
+  },
+  {
+    "id": "m17-cancelled",
+    "source": "setupWithdrawnCard (server/bots/setup-cards.ts:111)",
+    "note": ""
+  },
+  {
+    "id": "m18-link-expired",
+    "source": "setupWithdrawnCard (server/bots/setup-cards.ts:111)",
+    "note": ""
+  },
+  {
+    "id": "m19-confirmed-starting",
+    "source": "server/channel/feishu/register-app.ts:28-33 applicationCreatedCard",
+    "note": "inline（未导出，按源码同样三步生成）"
+  },
+  {
+    "id": "m20-created",
+    "source": "setupResultCard created (server/bots/setup-cards.ts:102)",
+    "note": ""
+  },
+  {
+    "id": "m21-create-failed",
+    "source": "setupResultCard failed (server/bots/setup-cards.ts:102)",
+    "note": ""
+  },
+  {
+    "id": "m22-welcome-failed",
+    "source": "setupWelcomeFailureCard (server/bots/setup-cards.ts:126)",
+    "note": ""
+  },
+  {
+    "id": "m23-form-moved",
+    "source": "server/bots/manager-menu.ts:141-147 closedCard('moved')",
+    "note": "inline"
+  },
+  {
+    "id": "m24-form-abandoned",
+    "source": "server/bots/manager-menu.ts:141-147 closedCard('abandoned')",
+    "note": "inline"
+  },
+  {
+    "id": "m25-form-expired",
+    "source": "server/bots/manager-menu.ts:141-147 closedCard('expired')",
+    "note": "inline"
+  },
+  {
+    "id": "b01-welcome",
+    "source": "setupWelcomeCard (server/bots/setup-cards.ts:122)",
+    "note": ""
+  },
+  {
+    "id": "b02-status-queued",
+    "source": "renderStatusCard (server/core/status-card.ts:100)",
+    "note": ""
+  },
+  {
+    "id": "b03-status-thinking",
+    "source": "renderStatusCard (server/core/status-card.ts:100)",
+    "note": "现网左侧有转圈动图（上传图片），渲染时无法带出"
+  },
+  {
+    "id": "b04-status-tool",
+    "source": "renderStatusCard",
+    "note": ""
+  },
+  {
+    "id": "b05-status-writing",
+    "source": "renderStatusCard entity+body（流式正文）",
+    "note": ""
+  },
+  {
+    "id": "b06-status-waiting",
+    "source": "renderStatusCard",
+    "note": ""
+  },
+  {
+    "id": "b07-status-done",
+    "source": "renderStatusCard",
+    "note": "现网用上传的绿色对勾图片；无图片时退回文字符号"
+  },
+  {
+    "id": "b08-status-interrupted",
+    "source": "renderStatusCard",
+    "note": ""
+  },
+  {
+    "id": "b09-status-stopped",
+    "source": "renderStatusCard entity+body",
+    "note": ""
+  },
+  {
+    "id": "b10-status-failed",
+    "source": "renderStatusCard",
+    "note": ""
+  },
+  {
+    "id": "b11-reply",
+    "source": "renderReply (server/core/render.ts:62)",
+    "note": ""
+  },
+  {
+    "id": "b12-reply-error",
+    "source": "renderReply（出错时 queueReply 的文字，runtime.ts:1159）",
+    "note": ""
+  },
+  {
+    "id": "b13-approval-open",
+    "source": "renderApprovalCard (server/core/approval.ts:166)",
+    "note": ""
+  },
+  {
+    "id": "b14-approval-plan",
+    "source": "renderApprovalCard plan",
+    "note": ""
+  },
+  {
+    "id": "b15-approval-question",
+    "source": "renderApprovalCard question",
+    "note": ""
+  },
+  {
+    "id": "b16-approval-answering",
+    "source": "renderApprovalCard answering",
+    "note": ""
+  },
+  {
+    "id": "b17-approval-allowed",
+    "source": "renderApprovalCard answered",
+    "note": ""
+  },
+  {
+    "id": "b18-approval-denied",
+    "source": "renderApprovalCard answered",
+    "note": ""
+  },
+  {
+    "id": "b19-approval-elsewhere",
+    "source": "renderApprovalCard elsewhere",
+    "note": ""
+  },
+  {
+    "id": "b20-approval-retry",
+    "source": "renderApprovalCard open+retry",
+    "note": ""
+  },
+  {
+    "id": "b21-approval-in-paseo",
+    "source": "renderApprovalCard dropped",
+    "note": ""
+  },
+  {
+    "id": "b22-notice-media-off",
+    "source": "pairing/notices.ts:16 → renderReply(mediaDisabled)",
+    "note": ""
+  },
+  {
+    "id": "b23-notice-stopped",
+    "source": "runtime.ts:1553 → renderReply(stopDone)",
+    "note": ""
+  },
+  {
+    "id": "b24-notice-unbound",
+    "source": "pairing/notices.ts:47 → renderReply(unboundHint)",
+    "note": ""
+  },
+  {
+    "id": "b25-notice-too-large",
+    "source": "runtime.ts:349 → renderReply(mediaTooLarge)",
+    "note": ""
+  },
+  {
+    "id": "b26-group-status",
+    "source": "renderGroupStatus (server/commands/status.ts:209) → sendText",
+    "note": "纯文本消息，不是卡片"
+  },
+  {
+    "id": "b27-ext-card",
+    "source": "renderExtensionCard (server/core/extension-card.ts:20)",
+    "note": ""
+  },
+  {
+    "id": "b28-ext-view",
+    "source": "renderGCard (server/core/extension-view.ts:72)",
+    "note": ""
+  },
+  {
+    "id": "b29-ext-outdated",
+    "source": "server/extensions/cards.ts:403-407",
+    "note": "inline"
+  },
+  {
+    "id": "b30-transfer",
+    "source": "renderTransferCard (shared/g-transfer.ts:96)",
+    "note": ""
+  }
+]

@@ -1,0 +1,137 @@
+<title>P022 实测对比</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+:root{--bg:#f5f6f7;--panel:#fff;--text:#1f2329;--muted:#646a73;--line:#dee0e3;--accent:#3370ff;--ok:#2ea121;--bad:#d83931;--warn-soft:#fff3e8;--warn:#ff8800}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#17181a;--panel:#232427;--text:#ebebeb;--muted:#a6a6a6;--line:#3a3c40;--accent:#4c88ff;--ok:#51d03f;--bad:#ff6b5f;--warn-soft:#3a2a18;--warn:#ff9a2e;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#17181a;--panel:#232427;--text:#ebebeb;--muted:#a6a6a6;--line:#3a3c40;--accent:#4c88ff;--ok:#51d03f;--bad:#ff6b5f;--warn-soft:#3a2a18;--warn:#ff9a2e;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif}
+main{max-width:1080px;margin:0 auto;padding-block:16px;padding-left:max(16px, env(safe-area-inset-left, 0px));padding-right:max(16px, env(safe-area-inset-right, 0px))}
+h1{font-size:22px;margin:8px 0 4px}h2{font-size:19px;margin:28px 0 12px;padding-bottom:6px;border-bottom:2px solid var(--line)}h3{font-size:16px;margin:0 0 4px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0}
+.item{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:14px 0}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+figure{margin:0;min-width:0}figcaption{font-size:13px;font-weight:600;color:var(--muted);margin-bottom:6px}
+figure:last-child figcaption{color:var(--accent)}
+img{display:block;max-width:100%;height:auto;border-radius:8px;border:1px solid var(--line);background:#f2f3f5;margin-bottom:8px}
+.v{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--bad)}
+.note{margin:8px 0 0;font-size:14px;color:var(--muted)}
+.q{background:var(--warn-soft);border-left:4px solid var(--warn);padding:10px 12px;border-radius:6px;margin:10px 0}
+ul{padding-left:20px;margin:6px 0}li{margin:3px 0}.q b{display:block}
+@media (max-width:640px){.pair{grid-template-columns:1fr}h1{font-size:20px}}
+</style>
+<main>
+<h1>P022 实测对比</h1>
+<p style="color:var(--muted);margin:0">P022-B2 · 2026-11-28 · 左：渲染稿（飞书卡片搭建工具预览）；右：现网（235536a）在网页版飞书里的截图</p>
+<div class="panel">
+<h3>结论</h3>
+<ul>
+<li>走到的 22 种卡，版式、颜色、图标、文字都和渲染稿一致。</li>
+<li>特殊字符名字 <b>实测P022 A&amp;B_(1)*</b> 在列表、确认卡、欢迎卡、提交摘要卡里都显示正确，没有出现 <code>&amp;#42;</code> 这类字面文字。</li>
+<li>较新的图标 robot-add_outlined、edit-continue_outlined、reject_filled 都发送成功；pause_filled（已停止）这次没走到。插件日志里没有 230099 或其他发卡报错。</li>
+<li>管家已改名「机器人管家」，简介是「新建和管理你的 AI 机器人」；新机器人的简介是「由 Paseo 驱动的 AI 机器人」。</li>
+</ul>
+<div class="q"><b>一个需要处理的问题</b>群里第 1 条消息的状态卡在显示「已回复」之后又变回「等你确认」，并一直转圈。见下面 b06。</div>
+</div>
+<h2>管家私聊 ·「我的机器人」</h2>
+<div class="item"><h3>m01 · 读取中 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m01-list-loading.jpg" alt="渲染稿 m01" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m01-list-loading.jpg" alt="实测 m01-list-loading" loading="lazy"></figure></div>
+<p class="note">这次读取中卡停留约 17 秒后才换成列表（第一次点只有约 3 秒）。</p></div>
+<div class="item"><h3>m02 · 列表 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m02-list.jpg" alt="渲染稿 m02" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m02-list.jpg" alt="实测 m02-list" loading="lazy"></figure></div>
+<p class="note">现网有两只同名「测试bot」，模型和目录短名完全一样，列表里分不出是哪一只（数据问题，不是版式问题）。</p></div>
+<div class="item"><h3>m04 · 停用确认卡 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m04-confirm-disable.jpg" alt="渲染稿 m04" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m04-confirm-disable.jpg" alt="实测 m04-confirm-disable" loading="lazy"></figure></div>
+</div>
+<div class="item"><h3>m05c · 点「取消」后 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m05c-confirm-cancelled.jpg" alt="渲染稿 m05c" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m05c-confirm-cancelled.jpg" alt="实测 m05c-confirm-cancelled" loading="lazy"></figure></div>
+<p class="note">卡片原地变灰；截图右上角的小工具条是飞书的悬浮菜单，不属于卡片。</p></div>
+<div class="item"><h3>m05 · 移除确认卡 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m05-confirm-delete.jpg" alt="渲染稿 m05" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m05-confirm-delete.jpg" alt="实测 m05-confirm-delete" loading="lazy"></figure></div>
+<p class="note">底部灰字给出完整工作目录。</p></div>
+<div class="item"><h3>m02 · 列表 · 含新建的那只（收尾时） <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m02-list.jpg" alt="渲染稿 m02" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="w20-list-with-new-bot.jpg" alt="实测 w20-list-with-new-bot" loading="lazy"></figure></div>
+<p class="note">列表里的名字走 markdown（已转义成数字实体），显示为 实测P022 A&amp;B_(1)*，没有字面的 &amp;#42; 等。</p></div>
+<div class="item"><h3>m05b · 确认停用后（收尾时对新建那只） <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m05b-confirm-done.jpg" alt="渲染稿 m05b" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m05b-confirm-done.jpg" alt="实测 m05b-confirm-done" loading="lazy"></figure></div>
+<p class="note">名字 实测P022 A&amp;B_(1)* 显示正确。</p></div>
+<h2>管家私聊 · 新建机器人</h2>
+<div class="item"><h3>m06 · 第 1 步 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m06-wizard-step1.jpg" alt="渲染稿 m06" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m06-wizard-step1.jpg" alt="实测 m06-wizard-step1" loading="lazy"></figure></div>
+<p class="note">模型一栏现网默认选中「Antigravity · Gemini 4 Hydrogen（推荐）」，渲染稿是空的占位字——属于数据差异。</p></div>
+<div class="item"><h3>m13 · 还有一个没建完 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m13-incomplete-prompt.jpg" alt="渲染稿 m13" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m13-incomplete-prompt.jpg" alt="实测 m13-incomplete-prompt" loading="lazy"></figure></div>
+<p class="note">edit-continue_outlined 图标正常显示。名字还没填时写「未命名」。</p></div>
+<div class="item"><h3>m23 · 旧表单（已移到下方） <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m23-form-moved.jpg" alt="渲染稿 m23" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m23-form-moved.jpg" alt="实测 m23-form-moved" loading="lazy"></figure></div>
+<p class="note">robot-add_outlined 图标正常显示。</p></div>
+<div class="item"><h3>m07 · 第 2 步 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m07-wizard-step2.jpg" alt="渲染稿 m07" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m07-wizard-step2.jpg" alt="实测 m07-wizard-step2" loading="lazy"></figure></div>
+<p class="note">顶部摘要里的名字 实测P022 A&amp;B_(1)* 显示正确。</p></div>
+<div class="item"><h3>m08 · 已提交 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m08-submitted.jpg" alt="渲染稿 m08" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m08-submitted.jpg" alt="实测 m08-submitted" loading="lazy"></figure></div>
+<p class="note">副标题和名字一栏的特殊字符都显示正确。</p></div>
+<div class="item"><h3>m16 · 去确认 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m16-confirm-link.jpg" alt="渲染稿 m16" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m16-confirm-link.jpg" alt="实测 m16-confirm-link" loading="lazy"></figure></div>
+<p class="note">有效期现网是 60 分钟，渲染稿样例写 10 分钟——数据差异。</p></div>
+<div class="item"><h3>m19 · 飞书已确认，正在启动 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m19-confirmed-starting.jpg" alt="渲染稿 m19" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m19-confirmed-starting.jpg" alt="实测 m19-confirmed-starting" loading="lazy"></figure></div>
+</div>
+<div class="item"><h3>m20 · 已就绪 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-m20-created.jpg" alt="渲染稿 m20" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="m20-created.jpg" alt="实测 m20-created" loading="lazy"></figure></div>
+</div>
+<h2>新机器人私聊</h2>
+<div class="item"><h3>b01 · 欢迎 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b01-welcome.jpg" alt="渲染稿 b01" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b01-welcome.jpg" alt="实测 b01-welcome" loading="lazy"></figure></div>
+<p class="note">标题栏简介显示「由 Paseo 驱动的 AI 机器人」（截图 w05-bot-dm-header）。</p></div>
+<div class="item"><h3>b03 · 状态卡 · 思考中 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b03-status-thinking.jpg" alt="渲染稿 b03" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b03-status-thinking.jpg" alt="实测 b03-status-thinking" loading="lazy"></figure></div>
+<p class="note">现网多一个转圈动图（渲染稿画不出动图）。</p></div>
+<div class="item"><h3>b07 · 状态卡 · 已回复 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b07-status-done.jpg" alt="渲染稿 b07" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b07-status-done.jpg" alt="实测 b07-status-done" loading="lazy"></figure></div>
+<p class="note">succeed_filled 图标正常。</p></div>
+<div class="item"><h3>b11 · 回复 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b11-reply.jpg" alt="渲染稿 b11" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b11-reply.jpg" alt="实测 b11-reply" loading="lazy"></figure></div>
+</div>
+<h2>「程环宇」群</h2>
+<div class="item"><h3>b13 · 审批卡 · 待处理 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b13-approval-open.jpg" alt="渲染稿 b13" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b13-approval-open.jpg" alt="实测 b13-approval-open" loading="lazy"></figure></div>
+<p class="note">agent 给的标题和说明都是「echo P022」，所以两行一样（数据）。</p></div>
+<div class="item"><h3>b17 · 审批卡 · 已允许 <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b17-approval-allowed.jpg" alt="渲染稿 b17" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b17-approval-allowed.jpg" alt="实测 b17-approval-allowed" loading="lazy"></figure></div>
+<p class="note">提交中（b16）一闪而过，没截到。</p></div>
+<div class="item"><h3>b18 · 审批卡 · 已拒绝（第 3 条消息触发） <span class="v ok">一致</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b18-approval-denied.jpg" alt="渲染稿 b18" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b18-approval-denied.jpg" alt="实测 b18-approval-denied" loading="lazy"></figure></div>
+<p class="note">reject_filled 图标正常显示。</p></div>
+<div class="item"><h3>b06 · 状态卡 · 等你确认 <span class="v bad">不一致（行为）</span></h3>
+<div class="pair"><figure><figcaption>渲染稿</figcaption><img src="after/after-b06-status-waiting.jpg" alt="渲染稿 b06" loading="lazy"></figure>
+<figure><figcaption>实测</figcaption><img src="b06-status-waiting.jpg" alt="实测 b06-status-waiting" loading="lazy"><img src="w14-g1-status-recheck.jpg" alt="实测 w14-g1-status-recheck" loading="lazy"></figure></div>
+<p class="note">版式和渲染稿一致。但第 1 条群消息已经显示「已回复」之后，状态卡又变回了「等你确认 · 确认后继续」并一直转圈；重新打开网页后仍是这样（右图 w14-g1-status-recheck）。第 2 条消息的状态卡停在「已回复」，正常。</p></div>
+<h2>开放平台改名</h2>
+<div class="item"><div class="pair"><figure><figcaption>改名前</figcaption><img src="p01-platform-before.jpg" alt="改名前"></figure>
+<figure><figcaption>发布 1.0.4 后</figcaption><img src="p05-platform-after.jpg" alt="改名后"><img src="p04-version-after.jpg" alt="版本列表"></figure></div></div>
+<h2>这次没走到的卡</h2>
+<p>m03 空列表、m09～m12 表单失效和读不到配置、m14 进行中、m15 需要处理、m17 已取消、m18 链接过期、m21 失败、m22 欢迎发不出、m24 放弃、m25 过期；b02 排队、b04 正在操作、b05 正在写、b08 已中断、b09 已停止（pause_filled）、b10 出错、b12 出错回复、b14 计划、b15 问题、b16 提交中、b19～b21、b22～b30 各类提示和扩展卡。</p>
+</main>

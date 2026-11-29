@@ -1,0 +1,84 @@
+{
+  "capturedAt": "2026-11-27T09:22:44.842Z",
+  "appId": "cli_REDACTED",
+  "pages": {
+    "version": {
+      "at": "2026-11-27T09:22:53.415Z",
+      "url": "https://open.feishu.cn/app/cli_REDACTED/version",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-version.png",
+      "textFile": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-version.txt",
+      "lines": [
+        "客户案例",
+        "应用中心",
+        "开发文档",
+        "智能助手",
+        "更新日志",
+        "开发者后台",
+        "飞书Bot",
+        "已启用",
+        "正式应用@飞书个人版",
+        "当前修改均已发布",
+        "版本管理与发布",
+        "创建版本",
+        "若企业自建应用需要供企业内其他用户使用，或商店应用需要上架飞书应用中心，均需先发布版本",
+        "版本号",
+        "版本状态",
+        "发布人",
+        "发布通过时间",
+        "操作",
+        "1.0.2",
+        "已发布",
+        "程环宇",
+        "2026-11-25 4:27\t-",
+        "历史版本（2）",
+        "凭证与基础信息",
+        "协作者管理",
+        "添加应用能力",
+        "机器人",
+        "权限管理",
+        "事件与回调",
+        "安全设置",
+        "测试企业和人员",
+        "版本管理与发布",
+        "日志检索",
+        "技术支持",
+        "收起",
+        "展开"
+      ]
+    },
+    "events": {
+      "at": "2026-11-27T09:22:59.345Z",
+      "url": "https://open.feishu.cn/app/cli_REDACTED/event",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-events.png",
+      "textFile": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-events.txt",
+      "subscriptionLongConn": true,
+      "eventKeys": [
+        "im.chat.member.bot.added_v1",
+        "im.chat.member.bot.deleted_v1",
+        "im.message.receive_v1"
+      ],
+      "hasMenuEvent": false,
+      "hasPagination": false,
+      "extraPages": []
+    },
+    "callbacks": {
+      "at": "2026-11-27T09:23:03.452Z",
+      "url": "https://open.feishu.cn/app/cli_REDACTED/event?tab=callback",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-callbacks.png",
+      "textFile": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-callbacks.txt",
+      "subscriptionLongConn": true,
+      "callbackKeys": [
+        "card.action.trigger"
+      ],
+      "hasCardActionTrigger": true
+    },
+    "botMenu": {
+      "at": "2026-11-27T09:23:10.194Z",
+      "url": "https://open.feishu.cn/app/cli_REDACTED/bot",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-bot-menu.png",
+      "textFile": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\01-before-bot-menu.txt",
+      "menuSectionSnippet": "机器人自定义菜单\n开启机器人菜单能力后，用户可以在与机器人的单聊中访问菜单，更高效地使用机器人功能 了解更多\n凭证与基础信息\n \n协作者管理\n \n添加应用能力\n \n机器人\n \n权限管理\n \n事件与回调\n \n安全设置\n \n测试企业和人员\n \n版本管理与发布\n \n日志检索\n \n \n技术支持\n收起\n展开"
+    }
+  },
+  "finishedAt": "2026-11-27T09:23:10.194Z"
+}

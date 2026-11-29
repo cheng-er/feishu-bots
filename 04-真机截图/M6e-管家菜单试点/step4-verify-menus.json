@@ -1,0 +1,36 @@
+{
+  "startedAt": "2026-11-27T09:35:44.454Z",
+  "headerSummary": "飞书Bot | 将Agent接入飞书。 | 机器人 | 01:12",
+  "pollAttempts": 1,
+  "menusVisibleAt": "2026-11-27T09:36:10.377Z",
+  "btnList": {
+    "text": "我的机器人",
+    "x": 679,
+    "y": 720
+  },
+  "btnNew": {
+    "text": "新建机器人",
+    "x": 783,
+    "y": 720
+  },
+  "listBots": {
+    "clickedAt": "2026-11-27T09:36:10.427Z",
+    "visibleMs": 4632,
+    "cardText": "我的机器人\n暂无机器人",
+    "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\04b-menu-list-bots.png"
+  },
+  "newBot": {
+    "clickedAt": "2026-11-27T09:36:16.637Z",
+    "visibleMs": 3084,
+    "cardText": "创建需要处理\n厂商、模型或工作目录不可用，请检查宿主配置后重试。",
+    "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\04c-menu-new-bot.png"
+  },
+  "normalDm": {
+    "sentAt": "2026-11-27T09:36:21.885Z",
+    "observedAt": "2026-11-27T09:36:40.018Z",
+    "textSent": "M6e 菜单发布后私聊核对",
+    "tailAfterSent": "M6e 菜单发布后私聊核对\n01:36\n这个群还没绑定 Paseo agent。请在 Paseo 里生成配对码，发到这里。\n01:36\n我的机器人\n暂无机器人\n我的机器人\n新建机器人\n我的机器人\n新建机器人",
+    "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\04d-normal-dm.png"
+  },
+  "finishedAt": "2026-11-27T09:36:40.018Z"
+}

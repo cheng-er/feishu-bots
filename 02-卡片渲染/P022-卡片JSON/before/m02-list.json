@@ -1,0 +1,169 @@
+{
+  "schema": "2.0",
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "我的机器人"
+    },
+    "template": "blue"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "div",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "测试bot\n在线 · gemini-4-hydrogen\nD:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1"
+                }
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "停用"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "disable",
+                      "appId": "cli_REDACTED",
+                      "generation": "g7"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "删除本地记录"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "delete",
+                      "appId": "cli_REDACTED",
+                      "generation": "g7"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "div",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "日报助手\n停用 · gpt-5.4\nD:\\Work\\daily"
+                }
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "启用"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "enable",
+                      "appId": "cli_REDACTED",
+                      "generation": "g3"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "删除本地记录"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "delete",
+                      "appId": "cli_REDACTED",
+                      "generation": "g3"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "下一页"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "page",
+              "token": "pg_sample_token_0002"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

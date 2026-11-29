@@ -1,0 +1,29 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "「测试bot」已就绪"
+    },
+    "template": "green",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "succeed_filled",
+      "color": "green"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "它已经给你发了一条欢迎消息，去和它聊聊吧。"
+        }
+      }
+    ]
+  }
+}

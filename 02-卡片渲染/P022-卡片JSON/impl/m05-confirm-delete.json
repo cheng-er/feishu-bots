@@ -1,0 +1,95 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "移除「测试bot」？"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "warning_filled",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "工作目录：D:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "移除"
+                },
+                "type": "danger_filled",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "confirm",
+                      "token": "mc_sample_token_0001"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "取消"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "cancel",
+                      "token": "mc_sample_token_0001"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,267 @@
+<title>飞书能力地图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* 布局：单栏阅读，先结论、再分三组建议、再看效果图；宽屏时分组和画廊并排 */
+:root {
+  --bg: #ffffff;
+  --fg: #1f2329;
+  --muted: #646a73;
+  --line: #e4e6e9;
+  --panel: #f6f7f9;
+  --accent: #3370ff;
+  --go: #1f7a3e;
+  --go-soft: #e6f4ea;
+  --ask: #9a5a00;
+  --ask-soft: #fff2de;
+  --no: #6b7079;
+  --no-soft: #eef0f2;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #16171a;
+    --fg: #e7e8ea;
+    --muted: #a2a6ad;
+    --line: #313338;
+    --panel: #1f2125;
+    --accent: #6b97ff;
+    --go: #63c98a;
+    --go-soft: #173022;
+    --ask: #f0a84a;
+    --ask-soft: #382913;
+    --no: #a2a6ad;
+    --no-soft: #262a30;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #16171a;
+  --fg: #e7e8ea;
+  --muted: #a2a6ad;
+  --line: #313338;
+  --panel: #1f2125;
+  --accent: #6b97ff;
+  --go: #63c98a;
+  --go-soft: #173022;
+  --ask: #f0a84a;
+  --ask-soft: #382913;
+  --no: #a2a6ad;
+  --no-soft: #262a30;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.75;
+}
+.page {
+  max-width: 980px;
+  margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 72px;
+}
+h1, h2, h3 { text-wrap: balance; line-height: 1.35; margin: 0; }
+h1 { font-size: 1.85rem; }
+h2 { font-size: 1.35rem; margin-top: 56px; }
+h3 { font-size: 1.05rem; }
+p { margin: 8px 0; max-width: 40em; }
+.lead { color: var(--muted); margin-top: 8px; }
+
+/* 两句话结论 */
+.answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 24px; }
+.answer { background: var(--panel); border-radius: 8px; padding: 16px 18px; min-width: 0; }
+.answer .q { font-size: 0.9rem; color: var(--muted); }
+.answer .a { font-size: 1.08rem; font-weight: 600; margin-top: 4px; }
+.answer p { margin: 6px 0 0; font-size: 0.95rem; }
+
+/* 三组建议 */
+.groups { display: grid; gap: 18px; margin-top: 16px; }
+.group { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; min-width: 0; }
+.group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 12px 18px; }
+.group.go .group-head { background: var(--go-soft); }
+.group.ask .group-head { background: var(--ask-soft); }
+.group.no .group-head { background: var(--no-soft); }
+.group.go h3 { color: var(--go); }
+.group.ask h3 { color: var(--ask); }
+.group.no h3 { color: var(--no); }
+.group-head span { font-size: 0.9rem; color: var(--muted); }
+.items { list-style: none; margin: 0; padding: 4px 18px 10px; }
+.items li { padding: 10px 0; border-bottom: 1px solid var(--line); max-width: none; }
+.items li:last-child { border-bottom: 0; }
+.items b { font-weight: 600; }
+.items .say { color: var(--muted); display: block; font-size: 0.95rem; }
+.tag {
+  display: inline-block;
+  font-size: 0.76rem;
+  line-height: 1.6;
+  padding: 0 7px;
+  margin-left: 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.tag.top { color: var(--accent); border-color: var(--accent); }
+
+/* 画廊 */
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 20px; margin-top: 16px; }
+figure { margin: 0; min-width: 0; }
+.shot {
+  display: flex; align-items: center; justify-content: center;
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 10px;
+  height: 240px;
+}
+.shot img { max-width: 100%; max-height: 100%; height: auto; width: auto; display: block; }
+figcaption { margin-top: 8px; font-size: 0.95rem; }
+figcaption b { display: block; }
+figcaption span { color: var(--muted); }
+.used { font-size: 0.76rem; color: var(--go); margin-left: 6px; font-weight: 400; }
+
+/* 注意事项 */
+.notes { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 10px; }
+.notes li { background: var(--panel); border-radius: 8px; padding: 12px 16px; max-width: none; }
+.notes b { font-weight: 600; }
+
+footer { margin-top: 56px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.88rem; }
+footer code { font-family: ui-monospace, Consolas, monospace; font-size: 0.85em; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+</style>
+
+<div class="page">
+
+<header>
+  <h1>飞书能力地图</h1>
+  <p class="lead">飞书里的机器人消息能做多好看、机器人还能多做哪些事，以及我们的机器人下一步值得加什么。2026-11-28 调研，只查了飞书公开文档。</p>
+</header>
+
+<section class="answers" aria-label="结论">
+  <div class="answer">
+    <div class="q">消息和卡片最多能做多好看？</div>
+    <div class="a">能做得像一个小网页。</div>
+    <p>彩色标题、图标、表格、图表、头像、可以折叠的段落，文字还能一个字一个字地打出来。我们现在只用了其中一小部分。</p>
+  </div>
+  <div class="answer">
+    <div class="q">机器人加上权限能做什么？</div>
+    <div class="a">飞书的大部分功能都能接。</div>
+    <p>群、文档、表格、日历、任务都能操作。但每加一种权限，都要发新版本，可能还要管理员批准；需要网页的功能，还得有一台外网服务器。</p>
+  </div>
+</section>
+
+<section aria-labelledby="todo">
+  <h2 id="todo">我们下一步可以加什么</h2>
+  <p>按难易分成三组。标「推荐」的是效果最明显的。</p>
+
+  <div class="groups">
+    <div class="group go">
+      <div class="group-head"><h3>马上能做</h3><span>不用加权限，也不用重新发版</span></div>
+      <ul class="items">
+        <li><b>「去聊天」按钮</b><span class="tag top">推荐</span>
+          <span class="say">机器人建好后，卡片上和「我的机器人」列表里多一个按钮，一点就进入和它的对话，不用自己去找。</span></li>
+        <li><b>把思考过程折叠起来</b><span class="tag top">推荐</span>
+          <span class="say">回复卡只露出最终回答，想看它中间做了什么再点开，卡片短很多。</span></li>
+        <li><b>回答完给几个「一点就发」的建议</b><span class="tag top">推荐</span>
+          <span class="say">回答下方出现「继续」「总结一下」这样的小气泡，点一下就等于你发了这句话。只在私聊里有。</span></li>
+        <li><b>删除、停用用系统确认框</b>
+          <span class="say">点「删除」直接弹出确认框，不用再多发一张确认卡。</span></li>
+        <li><b>「我的机器人」列表更清爽</b>
+          <span class="say">每行只留一个主按钮，其他操作收进「…」里。</span></li>
+        <li><b>群里的问答收成话题</b>
+          <span class="say">每次问答收成一串回复，群里不刷屏。</span></li>
+      </ul>
+    </div>
+
+    <div class="group ask">
+      <div class="group-head"><h3>加个权限就能做</h3><span>要发新版本，可能要管理员批准；已建好的机器人要重新授权一次</span></div>
+      <ul class="items">
+        <li><b>收到消息先回个「收到」表情</b>
+          <span class="say">你一发完，机器人马上在你的消息上打个表情，做完再换成「完成」。</span></li>
+        <li><b>「新会话」分割线</b>
+          <span class="say">开新任务时，聊天里出现一条分割线，前后的内容分开。</span></li>
+        <li><b>听懂语音</b>
+          <span class="say">在手机上直接发语音，机器人先转成文字再处理。60 秒以内。</span></li>
+        <li><b>审批等太久就提醒</b>
+          <span class="say">有审批一直没人点，就给你发一条加急提醒。要能关掉，免得打扰。</span></li>
+        <li><b>几个机器人在群里互相 @</b>
+          <span class="say">一个机器人可以把活派给另一个。工作量大，还要防止它们互相刷屏。</span></li>
+        <li><b>读写飞书文档、建任务</b>
+          <span class="say">把结果直接写成飞书文档，或者建成飞书任务。工作量大。</span></li>
+      </ul>
+    </div>
+
+    <div class="group no">
+      <div class="group-head"><h3>暂时做不了</h3><span>需要一台外网能访问的服务器，插件现在只跑在这台电脑上</span></div>
+      <ul class="items">
+        <li><b>在飞书里打开网页表单</b>
+          <span class="say">电脑上能在聊天右侧开一个侧边栏；手机上只能整页打开。</span></li>
+        <li><b>链接自动变成预览卡片</b>
+          <span class="say">消息里的网址显示成带标题和图标的小卡片。</span></li>
+        <li><b>长按消息的快捷操作</b>
+          <span class="say">长按任意一条消息，菜单里出现「交给机器人处理」。</span></li>
+        <li><b>用我们自己设计的头像</b>
+          <span class="say">新建时，飞书页面里能挑的头像换成我们自己的图。</span></li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="looks">
+  <h2 id="looks">飞书卡片还能长这样</h2>
+  <p>下面都是飞书官方文档里的示例图，标「已用」的是我们已经在用的。</p>
+  <div class="gallery">
+    <figure>
+      <div class="shot"><img src="img/03-折叠面板.gif" width="762" height="660" loading="lazy" alt="卡片里一段可以展开、收起的内容"></div>
+      <figcaption><b>可以折叠的段落</b><span>点标题展开，再点收起。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/02-跟随气泡.png" width="1808" height="450" loading="lazy" alt="机器人消息下方出现一个可点击的建议气泡"></div>
+      <figcaption><b>一点就发的建议气泡</b><span>出现在机器人消息下方，只在私聊里有。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/01-流式打字机效果.gif" width="942" height="952" loading="lazy" alt="回答在卡片里一个字一个字地出现"></div>
+      <figcaption><b>逐字打出来<span class="used">已用</span></b><span>回答边写边显示，不用干等。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/13-标题样式.png" width="714" height="205" loading="lazy" alt="带颜色、图标和标签的卡片标题"></div>
+      <figcaption><b>彩色标题、图标和标签<span class="used">已用</span></b><span>13 种颜色，绿色表示完成，红色表示出错。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/04-表格组件.gif" width="610" height="608" loading="lazy" alt="卡片里的表格，可以翻页"></div>
+      <figcaption><b>表格</b><span>能翻页，格子里可以放彩色标签和人名。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/06-图表组件.png" width="2160" height="1112" loading="lazy" alt="卡片里的折线图和柱状图"></div>
+      <figcaption><b>图表</b><span>折线、柱状、饼图都有，手机上点开全屏看。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/05-人员列表.gif" width="862" height="950" loading="lazy" alt="头像加名字的人员列表"></div>
+      <figcaption><b>头像和人名</b><span>显示谁参与了，只是展示，不会去提醒对方。</span></figcaption>
+    </figure>
+    <figure>
+      <div class="shot"><img src="img/08-机器人菜单-可切换.gif" width="1922" height="1080" loading="lazy" alt="私聊输入框上方的机器人菜单"></div>
+      <figcaption><b>私聊菜单<span class="used">已用</span></b><span>机器人管家的「新建机器人」就在这里。</span></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section aria-labelledby="limits">
+  <h2 id="limits">几个绕不开的限制</h2>
+  <ul class="notes">
+    <li><b>飞书版本太旧会看不全。</b>对方的飞书要 7.20 以上，不然新式卡片只显示一个标题。</li>
+    <li><b>手机上，卡片里的输入框会单独弹出一个窗口。</b>这就是你遇到的「大白窗口」，飞书自己就是这么设计的。所以我们尽量不在卡片里放输入框：新建机器人时的名字，已经改到飞书自己的建应用页面里填了。</li>
+    <li><b>卡片发出 14 天后就不能再改。</b>很早以前的状态卡不会再更新。</li>
+    <li><b>一张卡片装不下太长的内容。</b>上限大约 30 KB，超长的回答要分成几张发。</li>
+  </ul>
+</section>
+
+<footer>
+  详细版（每条的出处、权限名、手机和电脑上的差别）在 <code>D:\CCSwitch\AI-bot\jobs\2026-11-25-multi-bot\research\飞书能力上限\报告.md</code>。
+</footer>
+
+</div>

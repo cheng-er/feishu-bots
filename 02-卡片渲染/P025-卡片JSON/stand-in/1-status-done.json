@@ -1,0 +1,82 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "padding": "8px 12px 8px 12px",
+    "elements": [
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "markdown",
+                "icon": {
+                  "tag": "standard_icon",
+                  "token": "succeed_filled",
+                  "color": "green"
+                },
+                "content": "**已回复**"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "div",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "12:34",
+                  "text_size": "notation",
+                  "text_color": "grey"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "interactive_container",
+        "width": "fill",
+        "height": "auto",
+        "background_style": "grey-50",
+        "has_border": true,
+        "border_color": "grey",
+        "corner_radius": "6px",
+        "padding": "4px 8px 4px 8px",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "standIn": true
+            }
+          }
+        ],
+        "elements": [
+          {
+            "tag": "markdown",
+            "text_size": "notation",
+            "icon": {
+              "tag": "standard_icon",
+              "token": "right-small-ccm_outlined",
+              "color": "grey"
+            },
+            "content": "<font color='grey'>思考过程 · 3 步</font>"
+          }
+        ]
+      }
+    ]
+  }
+}

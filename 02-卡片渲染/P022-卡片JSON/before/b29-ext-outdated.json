@@ -1,0 +1,17 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "这张卡已过期，请打开最新卡片。"
+        }
+      }
+    ]
+  }
+}

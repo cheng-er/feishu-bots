@@ -1,0 +1,14 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "当前会话暂不支持接收图片或文件（当前绑定未获准接收媒体能力）。"
+      }
+    ]
+  }
+}

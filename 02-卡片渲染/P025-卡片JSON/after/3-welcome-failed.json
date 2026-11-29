@@ -1,0 +1,57 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "机器人已建好"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "warning_filled",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "机器人已经建好，但欢迎消息没发出去。可以直接给它发条消息试试。"
+        }
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "去聊天"
+        },
+        "type": "primary_filled",
+        "behaviors": [
+          {
+            "type": "open_url",
+            "default_url": "https://applink.feishu.cn/client/bot/open?appId=cli_REDACTED"
+          }
+        ],
+        "width": "fill"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "错误代码：FEISHU_230002",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      }
+    ]
+  }
+}

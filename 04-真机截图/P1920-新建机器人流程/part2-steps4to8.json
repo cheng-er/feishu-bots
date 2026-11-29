@@ -1,0 +1,85 @@
+{
+  "startedAt": "2026-11-28T00:27:45.219Z",
+  "steps": {
+    "step4": {
+      "verifiedAt": "2026-11-28T00:28:03.410Z",
+      "cardText": "新建机器人 · 第 1/2 步\n机器人名字\n在飞书里显示的名字\n工作目录\nagent 干活的文件夹；选「自动新建」会自动建专属目录\n \n请选择工作目录\n厂商与模型\n机器人使用的模型提供方与具体模型\n \nAntigravity · Gemini 4 Hydrogen（推荐）\n下一步",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\04-continue-back-to-step1.png"
+    },
+    "step5": {
+      "clickedNextAt": "2026-11-28T00:28:06.313Z",
+      "visibleAt": "2026-11-28T00:28:11.704Z",
+      "dirChoice": {
+        "selected": "自动新建",
+        "visibleOpts": [
+          "Antigravity · Gemini 4 Hydrogen（推荐）",
+          "自动新建"
+        ]
+      },
+      "cardText": "新建机器人 · 第 2/2 步\n思考强度\n思考越深越仔细，但回复会稍慢一些\n \n高（推荐）\n权限模式\n控制机器人修改文件或执行命令前是否需要你审批\n \n完全放行 · 不弹审批（推荐）\n第 1 步已填\n机器人名字：实测P1920\n工作目录：自动新建\n厂商与模型：Antigravity · Gemini 4 Hydrogen\n上一步\n创建",
+      "buttons": [
+        {
+          "text": "上一步",
+          "x": 685,
+          "y": 636,
+          "w": 220,
+          "h": 32
+        },
+        {
+          "text": "创建",
+          "x": 913,
+          "y": 636,
+          "w": 220,
+          "h": 32
+        }
+      ],
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\05-wizard-step2.png"
+    },
+    "step6": {
+      "backClickedAt": "2026-11-28T00:28:11.704Z",
+      "preservedName": "实测P1920",
+      "backStep1Text": "新建机器人 · 第 1/2 步\n机器人名字\n在飞书里显示的名字\n工作目录\nagent 干活的文件夹；选「自动新建」会自动建专属目录\n \n自动新建\n厂商与模型\n机器人使用的模型提供方与具体模型\n \nAntigravity · Gemini 4 Hydrogen（推荐）\n下一步",
+      "createClickedAt": "2026-11-28T00:28:19.573Z",
+      "firstFeedbackAt": "2026-11-28T00:28:21.193Z",
+      "firstFeedbackElapsedMs": 1620,
+      "firstFeedbackText": "正在核对/准备文本",
+      "confirmCardVisibleAt": "2026-11-28T00:28:24.778Z",
+      "confirmCardElapsedMs": 5205,
+      "confirmCardText": "确认创建\n打开链接，在飞书中确认创建。\n链接有效期（秒）: 3600\n确认创建\n取消",
+      "confirmButtons": [
+        "确认创建",
+        "取消"
+      ],
+      "screenshots": [
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\06a-back-to-step1.png",
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\06b-confirm-card.png"
+      ]
+    },
+    "step7": {
+      "linkClickedAt": "2026-11-28T00:28:25.877Z",
+      "T1": "2026-11-28T00:28:48.530Z",
+      "screenshots": [
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\07a-platform-form.png",
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\07d-platform-success.png"
+      ]
+    },
+    "step8": {
+      "T1": "2026-11-28T00:28:48.530Z",
+      "T2": "2026-11-28T00:29:08.439Z",
+      "diffSeconds": 19.909,
+      "welcomeMethod": "auto",
+      "welcomeText": "1 条新消息\n1 条新消息\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。\n我已就绪，可以直接在这里给我发消息。在群里请 @我 提问，群内回复对群成员可见。",
+      "cardCreatedAt": "2026-11-28T00:28:49.421Z",
+      "fallbackInfo": null,
+      "newBot": {
+        "appId": "cli_REDACTED",
+        "name": "实测P1920",
+        "enabled": true,
+        "agentId": "c7ad034d-d15e-4560-9e54-82cfc4677d08",
+        "cwd": "D:\\Assistant\\bots\\实测P1920-43b64adff2df74882f47ac552c3e44d1"
+      }
+    }
+  },
+  "timings": {},
+  "finishedAt": "2026-11-28T00:29:09.276Z"
+}

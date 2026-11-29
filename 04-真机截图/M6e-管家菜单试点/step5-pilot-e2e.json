@@ -1,0 +1,82 @@
+{
+  "operationId": "b1b6cc18-e285-408a-8c24-1cc8292af538",
+  "pilotName": "管家试点-M6e-2026-11-27",
+  "directoryKey": "m6e-pilot",
+  "expectedCwd": "D:\\CCSwitch\\tmp\\m6e-pilot\\work",
+  "provider": "antigravity",
+  "model": "gemini-4-neon",
+  "thinkingOptionId": "high",
+  "modeId": "full-access",
+  "timings": {
+    "menuToStep1Ms": 4143,
+    "step1ToStep2Ms": 6191,
+    "step2ToStep3Ms": 5174,
+    "submitClickedAt": "2026-11-27T09:45:52.123Z",
+    "firstFeedbackAt": "2026-11-27T09:45:54.121Z",
+    "firstFeedbackKind": "正在核对所选配置。",
+    "submitToFirstFeedbackMs": 1998,
+    "confirmCardVisibleAt": "2026-11-27T09:45:57.925Z",
+    "submitToConfirmCardMs": 5802,
+    "linkClickedAt": "2026-11-27T09:49:53.289Z",
+    "platformFormAt": "2026-11-27T09:50:03.427Z",
+    "continueClickedAt": "2026-11-27T09:50:04.932Z",
+    "extraConfirmClickedAt": "2026-11-27T09:50:07.224Z",
+    "platformSuccessAt": "2026-11-27T09:50:22.921Z",
+    "linkToPlatformSuccessMs": 29632,
+    "cardCreatedAt": "2026-11-27T09:50:49.958Z",
+    "platformSuccessToCardCreatedMs": 27037,
+    "welcomeVisibleAt": "2026-11-27T09:50:54.556Z",
+    "platformSuccessToWelcomeMs": 31635
+  },
+  "steps": {
+    "directoryChoice": {
+      "selected": "M6e 试点（临时）",
+      "visibleOpts": [
+        "M6e 试点（临时）",
+        "自动新建"
+      ]
+    },
+    "providerChoice": {
+      "selected": "Antigravity",
+      "visibleOpts": [
+        "Claude",
+        "Codex",
+        "OpenCode",
+        "Antigravity",
+        "终端 Claude",
+        "Grok"
+      ]
+    },
+    "step2Text": "新建机器人 / Gemini 4 Neon",
+    "step3Text": "新建机器人 / High / Full access",
+    "pilotDm": {
+      "sentAt": "2026-11-27T09:50:56.015Z",
+      "repliedAt": "2026-11-27T09:51:08.194Z",
+      "elapsedMs": 12179,
+      "prompt": "不要使用任何工具，请只回复 M6E-PILOT-OK，不要加别的字。",
+      "jobIdTrunc": "om_x100b...4952",
+      "dispatch": "sent",
+      "replyState": "sent",
+      "replyText": "M6E-PILOT-OK",
+      "turnEnded": "completed",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\05j-pilot-dm-reply.png"
+    },
+    "listWithPilot": {
+      "clickedAt": "2026-11-27T09:51:11.228Z",
+      "containsPilotName": true,
+      "cardText": "我的机器人\n管家试点-M6e-2026-11-27\n在线 · gemini-4-neon\nD:\\CCSwitch\\tmp\\m6e-pilot\\work\n停用\n删除本地记录",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\05k-list-with-pilot.png"
+    }
+  },
+  "pilot": {
+    "appId": "cli_REDACTED",
+    "name": "管家试点-M6e-2026-11-27",
+    "origin": "register",
+    "enabled": true,
+    "agentId": "95c28ddb-3500-46a6-aa16-9be59b3d37dd",
+    "agentIdTrunc": "95c28ddb...37dd",
+    "cwd": "D:\\CCSwitch\\tmp\\m6e-pilot\\work",
+    "boundAt": "2026-11-27T09:50:29.262Z"
+  },
+  "finishedAt": "2026-11-27T09:51:17.927Z"
+}

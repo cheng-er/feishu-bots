@@ -1,0 +1,41 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "创建需要处理"
+    },
+    "template": "red"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "请先核对操作状态，再决定是否重试。"
+      },
+      {
+        "tag": "button",
+        "type": "primary",
+        "width": "fill",
+        "text": {
+          "tag": "plain_text",
+          "content": "重新选择"
+        },
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "new_bot_submit",
+              "formId": "6f1c2b9e-8a41-4c55-9d0e-1f2a3b4c5d6e",
+              "revision": 2,
+              "direction": "restart"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

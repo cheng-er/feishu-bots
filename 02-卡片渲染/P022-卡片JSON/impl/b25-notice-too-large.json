@@ -1,0 +1,19 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "附件太大了：图片最大 10 MB，文件最大 30 MB。",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "warning_filled",
+          "color": "orange"
+        }
+      }
+    ]
+  }
+}

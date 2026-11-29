@@ -1,0 +1,19 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "已停止当前任务。",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "succeed_filled",
+          "color": "green"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "warning_filled",
+          "color": "orange"
+        },
+        "content": "这个机器人暂时无法回复：它在电脑上的会话已关闭。请到 Paseo 检查。"
+      }
+    ]
+  }
+}

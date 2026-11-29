@@ -1,0 +1,1742 @@
+[
+  {
+    "at": "2026-11-28T07:23:17.597Z",
+    "step": "sidebar",
+    "titles": [
+      "3 / 开发者小助手 / 机器人",
+      "测试bot / 智能体 / 20:36",
+      "飞书Bot / 机器人 / 16:38",
+      "程环宇 / 20:03 / 飞书Bot: 已收到您上传的图片 test.png。 图片内容识别：",
+      "实测P1920 / 智能体 / 16:34",
+      "资讯bot / 机器人 / 11月25日",
+      "编码bot / 机器人 / 07:19",
+      "测试bot / 智能体 / 07:18",
+      "1 / 助理bot / 机器人",
+      "3 / 问答bot / 机器人"
+    ]
+  },
+  {
+    "at": "2026-11-28T07:23:20.117Z",
+    "step": "chat",
+    "matched": "飞书Bot"
+  },
+  {
+    "at": "2026-11-28T07:23:20.120Z",
+    "step": "header",
+    "header": "机器人管家 新建和管理你的 AI 机器人 机器人 | 机器人管家 | 新建和管理你的 AI 机器人 机器人 | 新建和管理你的 AI 机器人 | 机器人 | 正在加载..."
+  },
+  {
+    "at": "2026-11-28T07:23:20.142Z",
+    "step": "shot",
+    "file": "s4-manager.jpg",
+    "bytes": 78595,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:23:20.144Z",
+    "step": "cards",
+    "cards": []
+  },
+  {
+    "at": "2026-11-28T07:23:20.148Z",
+    "step": "classes",
+    "classes": [
+      [
+        "chatSidebar",
+        2
+      ],
+      [
+        "chatSidebar_content",
+        2
+      ],
+      [
+        "chatMainContent",
+        2
+      ],
+      [
+        "page-view-messenger-chat",
+        1
+      ],
+      [
+        "page-content-messenger-chat",
+        1
+      ],
+      [
+        "page-content-wrapper",
+        1
+      ],
+      [
+        "larklet-extension-component",
+        1
+      ],
+      [
+        "larklet-extension",
+        1
+      ],
+      [
+        "windows",
+        1
+      ],
+      [
+        "lark-chat",
+        1
+      ],
+      [
+        "main-box",
+        1
+      ],
+      [
+        "lark-chat-right-box",
+        1
+      ],
+      [
+        "js-lark-chat-right-box",
+        1
+      ],
+      [
+        "lark-chat-right",
+        1
+      ],
+      [
+        "chatContainer",
+        1
+      ],
+      [
+        "post-container",
+        1
+      ],
+      [
+        "p2pChat",
+        1
+      ],
+      [
+        "chatContainer_contentWrapper",
+        1
+      ],
+      [
+        "chatContainer__headerWrapper",
+        1
+      ],
+      [
+        "chatWindow_tabHeader",
+        1
+      ],
+      [
+        "chatNewWindow_headerMain",
+        1
+      ],
+      [
+        "chat-panel-wrapper",
+        1
+      ],
+      [
+        "chat-panel-content",
+        1
+      ],
+      [
+        "chat-tabPanel",
+        1
+      ],
+      [
+        "chat-tabPanel-active",
+        1
+      ],
+      [
+        "larkw-drag-panel",
+        1
+      ],
+      [
+        "chatMessageContainer",
+        1
+      ],
+      [
+        "bizChat",
+        1
+      ],
+      [
+        "chatMessages",
+        1
+      ],
+      [
+        "messageContainer",
+        1
+      ],
+      [
+        "messageList",
+        1
+      ],
+      [
+        "scroller",
+        1
+      ],
+      [
+        "messageList-loading",
+        1
+      ],
+      [
+        "chatEditor",
+        1
+      ],
+      [
+        "chatEditorMargin",
+        1
+      ]
+    ]
+  },
+  {
+    "at": "2026-11-28T07:24:18.046Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:24:27.056Z",
+    "step": "shot",
+    "file": "s4-manager2.jpg",
+    "bytes": 121624,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:24:27.059Z",
+    "step": "dom",
+    "count": 6,
+    "last": [
+      {
+        "cls": "messageItem-wrapper message-last",
+        "attrs": [
+          "class=messageItem-wrapper message-last",
+          "data-id=7713015396382575906",
+          "data-a11y-arrow-key=true"
+        ],
+        "y": 426,
+        "h": 169,
+        "text": "我的机器人\n测试bot\n在线 · gemini-4-hydrogen\nD:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1\n停用\n删除本地记录",
+        "inner": [
+          {
+            "cls": "js-message-item message-item message-not-self message-is-p2p message-me-read text-card-message card-",
+            "w": 653,
+            "h": 169
+          },
+          {
+            "cls": "NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message",
+            "w": 553,
+            "h": 165
+          },
+          {
+            "cls": "universal-card-native-container",
+            "w": 551,
+            "h": 163
+          },
+          {
+            "cls": "universal-card-root",
+            "w": 551,
+            "h": 163
+          },
+          {
+            "cls": "universal-card-header",
+            "w": 551,
+            "h": 49
+          },
+          {
+            "cls": "universal-card-header__bg",
+            "w": 551,
+            "h": 49
+          },
+          {
+            "cls": "universal-card-header__content",
+            "w": 527,
+            "h": 25
+          },
+          {
+            "cls": "universal-card-header__text",
+            "w": 527,
+            "h": 25
+          }
+        ]
+      },
+      {
+        "cls": "messageItem-wrapper",
+        "attrs": [
+          "class=messageItem-wrapper",
+          "data-id=7713076140985847059",
+          "data-a11y-arrow-key=true"
+        ],
+        "y": 595,
+        "h": 67,
+        "text": "这张表单已失效，请点菜单「新建机器人」重新开始。",
+        "inner": [
+          {
+            "cls": "js-message-item message-item message-not-self message-item-first message-is-p2p message-me-read text",
+            "w": 653,
+            "h": 67
+          },
+          {
+            "cls": "NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message",
+            "w": 553,
+            "h": 48
+          },
+          {
+            "cls": "universal-card-native-container",
+            "w": 551,
+            "h": 46
+          },
+          {
+            "cls": "universal-card-root",
+            "w": 551,
+            "h": 46
+          },
+          {
+            "cls": "universal-card-body universal-card-element-shell universal-card-element-shell__container",
+            "w": 551,
+            "h": 46
+          },
+          {
+            "cls": "universal-card-markdown universal-card-element-shell",
+            "w": 527,
+            "h": 22
+          },
+          {
+            "cls": "universal-card-markdown__children_wrapper",
+            "w": 527,
+            "h": 22
+          },
+          {
+            "cls": "universal-card-text",
+            "w": 336,
+            "h": 17
+          }
+        ]
+      },
+      {
+        "cls": "messageItem-wrapper message-last",
+        "attrs": [
+          "class=messageItem-wrapper message-last",
+          "data-id=7713076271873281279",
+          "data-a11y-arrow-key=true"
+        ],
+        "y": 662,
+        "h": 101,
+        "text": "已创建\n机器人已创建。",
+        "inner": [
+          {
+            "cls": "js-message-item message-item message-not-self message-is-p2p message-me-read text-card-message card-",
+            "w": 653,
+            "h": 101
+          },
+          {
+            "cls": "NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message",
+            "w": 553,
+            "h": 97
+          },
+          {
+            "cls": "universal-card-native-container",
+            "w": 551,
+            "h": 95
+          },
+          {
+            "cls": "universal-card-root",
+            "w": 551,
+            "h": 95
+          },
+          {
+            "cls": "universal-card-header",
+            "w": 551,
+            "h": 49
+          },
+          {
+            "cls": "universal-card-header__bg",
+            "w": 551,
+            "h": 49
+          },
+          {
+            "cls": "universal-card-header__content",
+            "w": 527,
+            "h": 25
+          },
+          {
+            "cls": "universal-card-header__text",
+            "w": 527,
+            "h": 25
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "at": "2026-11-28T07:25:37.859Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:25:37.863Z",
+    "step": "header",
+    "header": "机器人管家 新建和管理你的 AI 机器人 机器人 | 机器人管家 | 新建和管理你的 AI 机器人 机器人 | 新建和管理你的 AI 机器人 | 机器人 | 启用 | 删除本地记录 | 停用"
+  },
+  {
+    "at": "2026-11-28T07:25:40.415Z",
+    "step": "shot",
+    "file": "w01-manager-header.jpg",
+    "bytes": 5738,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:25:40.430Z",
+    "step": "menu",
+    "label": "我的机器人"
+  },
+  {
+    "at": "2026-11-28T07:25:44.988Z",
+    "step": "new-message",
+    "label": "list",
+    "id": "7713120206310083856",
+    "text": "我的机器人\n正在加载…"
+  },
+  {
+    "at": "2026-11-28T07:25:48.016Z",
+    "step": "shot",
+    "file": "m01-list-loading.jpg",
+    "bytes": 19451,
+    "id": "7713120206310083856"
+  },
+  {
+    "at": "2026-11-28T07:25:48.019Z",
+    "step": "updated",
+    "label": "m02",
+    "id": "7713120206310083856",
+    "text": "我的机器人\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除"
+  },
+  {
+    "at": "2026-11-28T07:25:49.824Z",
+    "step": "shot",
+    "file": "m02-list.jpg",
+    "bytes": 19451,
+    "id": "7713120206310083856"
+  },
+  {
+    "at": "2026-11-28T07:25:49.824Z",
+    "step": "list-rows",
+    "text": "我的机器人\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除"
+  },
+  {
+    "at": "2026-11-28T07:26:36.703Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:26:36.708Z",
+    "step": "header",
+    "header": "机器人管家 新建和管理你的 AI 机器人 机器人 | 机器人管家 | 新建和管理你的 AI 机器人 机器人 | 新建和管理你的 AI 机器人 | 机器人 | 启用 | 删除本地记录 | 停用"
+  },
+  {
+    "at": "2026-11-28T07:26:39.259Z",
+    "step": "shot",
+    "file": "w01-manager-header.jpg",
+    "bytes": 5738,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:26:39.274Z",
+    "step": "menu",
+    "label": "我的机器人"
+  },
+  {
+    "at": "2026-11-28T07:26:43.834Z",
+    "step": "new-message",
+    "label": "list",
+    "id": "7713120461499960587",
+    "text": "我的机器人\n正在加载…"
+  },
+  {
+    "at": "2026-11-28T07:26:43.933Z",
+    "step": "shot",
+    "file": "m01-list-loading.jpg",
+    "bytes": 4566
+  },
+  {
+    "at": "2026-11-28T07:27:01.325Z",
+    "step": "updated",
+    "label": "m02",
+    "id": "7713120461499960587",
+    "text": "我的机器人\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除"
+  },
+  {
+    "at": "2026-11-28T07:27:03.143Z",
+    "step": "shot",
+    "file": "m02-list.jpg",
+    "bytes": 19438,
+    "id": "7713120461499960587"
+  },
+  {
+    "at": "2026-11-28T07:27:03.143Z",
+    "step": "list-rows",
+    "text": "我的机器人\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除"
+  },
+  {
+    "at": "2026-11-28T07:27:03.145Z",
+    "step": "rows",
+    "disableButtons": 2
+  },
+  {
+    "at": "2026-11-28T07:27:03.239Z",
+    "step": "click",
+    "id": "7713120461499960587",
+    "label": "停用",
+    "nth": 0,
+    "count": 2
+  },
+  {
+    "at": "2026-11-28T07:27:11.289Z",
+    "step": "new-message",
+    "label": "m04",
+    "id": "7713120571801799937",
+    "text": "停用「测试bot」？\n停用后它不再回复消息，之后可以随时启用。\n停用\n取消"
+  },
+  {
+    "at": "2026-11-28T07:27:12.906Z",
+    "step": "shot",
+    "file": "m04-confirm-disable.jpg",
+    "bytes": 10272,
+    "id": "7713120571801799937"
+  },
+  {
+    "at": "2026-11-28T07:27:12.994Z",
+    "step": "click",
+    "id": "7713120571801799937",
+    "label": "取消",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:27:16.352Z",
+    "step": "updated",
+    "label": "m05c",
+    "id": "7713120571801799937",
+    "text": "23:27\n取消\n已取消，没有做任何改动"
+  },
+  {
+    "at": "2026-11-28T07:27:17.967Z",
+    "step": "shot",
+    "file": "m05c-confirm-cancelled.jpg",
+    "bytes": 4429,
+    "id": "7713120571801799937"
+  },
+  {
+    "at": "2026-11-28T07:27:18.062Z",
+    "step": "click",
+    "id": "7713120461499960587",
+    "label": "移除",
+    "nth": 0,
+    "count": 2
+  },
+  {
+    "at": "2026-11-28T07:27:23.415Z",
+    "step": "new-message",
+    "label": "m05",
+    "id": "7713120629439892785",
+    "text": "移除「测试bot」？\n移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。\n工作目录：D:\\Assistant\\bots\\测试bot-d900f2b006cae1d0d8a70782e8eb8715\n移除\n取消"
+  },
+  {
+    "at": "2026-11-28T07:27:25.067Z",
+    "step": "shot",
+    "file": "m05-confirm-delete.jpg",
+    "bytes": 19767,
+    "id": "7713120629439892785"
+  },
+  {
+    "at": "2026-11-28T07:27:25.147Z",
+    "step": "click",
+    "id": "7713120629439892785",
+    "label": "取消",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:27:27.997Z",
+    "step": "updated",
+    "label": "m05c-2",
+    "id": "7713120629439892785",
+    "text": "23:27\n取消\n已取消，没有做任何改动"
+  },
+  {
+    "at": "2026-11-28T07:27:29.642Z",
+    "step": "shot",
+    "file": "m05c-confirm-cancelled-2.jpg",
+    "bytes": 4429,
+    "id": "7713120629439892785"
+  },
+  {
+    "at": "2026-11-28T07:27:29.642Z",
+    "step": "done",
+    "disableCount": 2
+  },
+  {
+    "at": "2026-11-28T07:28:49.648Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:28:52.168Z",
+    "step": "menu",
+    "label": "新建机器人"
+  },
+  {
+    "at": "2026-11-28T07:28:56.745Z",
+    "step": "new-message",
+    "label": "m06",
+    "id": "7713121030927027457",
+    "text": "新建机器人\n第 1/2 步 · 名字、目录和模型\n机器人名字\n在飞书里显示的名字\n工作目录\n机器人读写文件的地方；选「自动新建」会为它单独建一个\n \n请选择工作目录\n模型\n决定机器人的能力和回复速度\n \nAntigravity · Gemini 4 Hydrogen（推荐）\n下一步"
+  },
+  {
+    "at": "2026-11-28T07:28:58.679Z",
+    "step": "shot",
+    "file": "m06-wizard-step1.jpg",
+    "bytes": 29548,
+    "id": "7713121030927027457"
+  },
+  {
+    "at": "2026-11-28T07:28:58.687Z",
+    "step": "menu",
+    "label": "新建机器人（第二次）"
+  },
+  {
+    "at": "2026-11-28T07:29:03.244Z",
+    "step": "new-message",
+    "label": "m13",
+    "id": "7713121056629722300",
+    "text": "还有一个机器人没建完\n「未命名」上次没有建完。可以接着填，也可以放弃后重新开始。\n继续填写\n放弃重来"
+  },
+  {
+    "at": "2026-11-28T07:29:05.192Z",
+    "step": "shot",
+    "file": "m13-incomplete-prompt.jpg",
+    "bytes": 12573,
+    "id": "7713121056629722300"
+  },
+  {
+    "at": "2026-11-28T07:29:05.285Z",
+    "step": "click",
+    "id": "7713121056629722300",
+    "label": "继续填写",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:29:10.702Z",
+    "step": "updated",
+    "label": "prompt→form",
+    "id": "7713121056629722300",
+    "text": "23:29\n新建机器人\n第 1/2 步 · 名字、目录和模型\n机器人名字\n在飞书里显示的名字\n工作目录\n机器人读写文件的地方；选「自动新建」会为它单独建一个\n \n请选择工作目录\n模型\n决定机器人的能力和回复速度\n \nAntigravity · Gemini 4 Hydrogen（推荐）\n下一步"
+  },
+  {
+    "at": "2026-11-28T07:29:10.704Z",
+    "step": "updated",
+    "label": "m23",
+    "id": "7713121030927027457",
+    "text": "新建机器人\n已失效\n表单已移到下方最新的消息，请在那里继续。"
+  },
+  {
+    "at": "2026-11-28T07:29:12.663Z",
+    "step": "shot",
+    "file": "m23-form-moved.jpg",
+    "bytes": 7001,
+    "id": "7713121030927027457"
+  },
+  {
+    "at": "2026-11-28T07:29:13.428Z",
+    "step": "shot",
+    "file": "w02-continued-form.jpg",
+    "bytes": 29548,
+    "id": "7713121056629722300"
+  },
+  {
+    "at": "2026-11-28T07:29:13.986Z",
+    "step": "typed",
+    "value": "实测P022 A&B_(1)*"
+  },
+  {
+    "at": "2026-11-28T07:29:15.059Z",
+    "step": "options",
+    "trigger": "请选择工作目录",
+    "texts": []
+  },
+  {
+    "at": "2026-11-28T07:30:01.085Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:30:04.109Z",
+    "step": "typed",
+    "value": "实测P022 A&B_(1)*"
+  },
+  {
+    "at": "2026-11-28T07:30:05.382Z",
+    "step": "shot",
+    "file": "s4b2-dropdown.jpg",
+    "bytes": 126551,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:30:05.389Z",
+    "step": "dropdown",
+    "cands": [
+      {
+        "tag": "DIV",
+        "cls": "universal-card-element-shell",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -675
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column-set universal-card-column-set--none universal-card-element",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -675
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column universal-card-element-shell universal-card-element-shell_",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -675
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div universal-card-element-shell",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -675
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__content",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -675
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__text universal-card-div__text--left",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -675
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universal-card-text",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -673
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-element-shell",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -519
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column-set universal-card-column-set--none universal-card-element",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -519
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column universal-card-element-shell universal-card-element-shell_",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -519
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div universal-card-element-shell",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -519
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__content",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -519
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__text universal-card-div__text--left",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -519
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universal-card-text",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -517
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-element-shell",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -309
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column-set universal-card-column-set--none universal-card-element",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -309
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column universal-card-element-shell universal-card-element-shell_",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -309
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div universal-card-element-shell",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -309
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__content",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -309
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__text universal-card-div__text--left",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -309
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universal-card-text",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -307
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-element-shell",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -153
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column-set universal-card-column-set--none universal-card-element",
+        "role": null,
+        "text": "目录测试bot（自动新建）",
+        "y": -153
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-column universal-card-element-shell universal-card-element-shell_",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -153
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div universal-card-element-shell",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -153
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__content",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -153
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-div__text universal-card-div__text--left",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -153
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universal-card-text",
+        "role": null,
+        "text": "测试bot（自动新建）",
+        "y": -151
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-markdown universal-card-element-shell",
+        "role": null,
+        "text": "工作目录机器人读写文件的地方；选「自动新建」会为它单独建一个",
+        "y": 515
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universal-card-text universal-card-text--grey",
+        "role": null,
+        "text": "机器人读写文件的地方；选「自动新建」会为它单独建一个",
+        "y": 539
+      },
+      {
+        "tag": "DIV",
+        "cls": "ud__select__dropdown universal-card-select-static__dropdown ud__select__dropdown",
+        "role": null,
+        "text": "自动新建",
+        "y": 607
+      },
+      {
+        "tag": "DIV",
+        "cls": "",
+        "role": null,
+        "text": "自动新建",
+        "y": 607
+      },
+      {
+        "tag": "DIV",
+        "cls": "ud__select__list",
+        "role": null,
+        "text": "自动新建",
+        "y": 607
+      },
+      {
+        "tag": "DIV",
+        "cls": "ud__select__list__menu",
+        "role": null,
+        "text": "自动新建",
+        "y": 608
+      },
+      {
+        "tag": "DIV",
+        "cls": "rc-virtual-list",
+        "role": null,
+        "text": "自动新建",
+        "y": 610
+      },
+      {
+        "tag": "DIV",
+        "cls": "rc-virtual-list-holder",
+        "role": null,
+        "text": "自动新建",
+        "y": 610
+      },
+      {
+        "tag": "DIV",
+        "cls": "",
+        "role": null,
+        "text": "自动新建",
+        "y": 610
+      },
+      {
+        "tag": "DIV",
+        "cls": "rc-virtual-list-holder-inner",
+        "role": null,
+        "text": "自动新建",
+        "y": 610
+      },
+      {
+        "tag": "DIV",
+        "cls": "",
+        "role": null,
+        "text": "自动新建",
+        "y": 610
+      },
+      {
+        "tag": "DIV",
+        "cls": "ud__select__list__item ud__select__list__item-active",
+        "role": null,
+        "text": "自动新建",
+        "y": 611
+      },
+      {
+        "tag": "DIV",
+        "cls": "ud__text ud__select__list__item__content ud-typography-body-0 uhx3js9 uokg9q4 us",
+        "role": null,
+        "text": "自动新建",
+        "y": 615
+      },
+      {
+        "tag": "DIV",
+        "cls": "universal-card-select-static__option",
+        "role": null,
+        "text": "自动新建",
+        "y": 615
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universal-card-select-static__label",
+        "role": null,
+        "text": "自动新建",
+        "y": 615
+      }
+    ]
+  },
+  {
+    "at": "2026-11-28T07:30:07.163Z",
+    "step": "shot",
+    "file": "w03-step1-filled.jpg",
+    "bytes": 31146,
+    "id": "7713121056629722300"
+  },
+  {
+    "at": "2026-11-28T07:30:07.305Z",
+    "step": "click",
+    "id": "7713121056629722300",
+    "label": "下一步",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:30:12.707Z",
+    "step": "updated",
+    "label": "m07",
+    "id": "7713121056629722300",
+    "text": "23:29\n新建机器人\n第 2/2 步 · 工作方式\n已填写\n名字\n实测P022 A&B_(1)*\n目录\n自动新建\n模型\nAntigravity · Gemini 4 Hydrogen\n思考强度\n思考越深越仔细，但回复会稍慢一些\n \n高（推荐）\n操作权限\n机器人改文件、运行命令前要不要先问你\n \n直接执行 · 不用问我"
+  },
+  {
+    "at": "2026-11-28T07:30:14.643Z",
+    "step": "shot",
+    "file": "m07-wizard-step2.jpg",
+    "bytes": 31243,
+    "id": "7713121056629722300"
+  },
+  {
+    "at": "2026-11-28T07:30:14.724Z",
+    "step": "click",
+    "id": "7713121056629722300",
+    "label": "创建机器人",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:30:18.093Z",
+    "step": "updated",
+    "label": "m08",
+    "id": "7713121056629722300",
+    "text": "23:29\n已提交\n新建机器人 · 实测P022 A&B_(1)*\n名字\n实测P022 A&B_(1)*\n目录\n自动新建\n模型\nAntigravity · Gemini 4 Hydrogen\n思考\n高\n权限\n直接执行 · 不用问我\n正在准备确认链接，马上发到下方。"
+  },
+  {
+    "at": "2026-11-28T07:30:19.823Z",
+    "step": "shot",
+    "file": "m08-submitted.jpg",
+    "bytes": 17018,
+    "id": "7713121056629722300"
+  },
+  {
+    "at": "2026-11-28T07:30:20.437Z",
+    "step": "new-message",
+    "label": "m16",
+    "id": "7713121391435844858",
+    "text": "还差一步：确认创建\n实测P022 A&B_(1)*\n点「去确认」，在打开的飞书页面上点确认，机器人就会建好。\n链接 60 分钟内有效\n去确认\n取消"
+  },
+  {
+    "at": "2026-11-28T07:30:22.661Z",
+    "step": "shot",
+    "file": "m16-confirm-link.jpg",
+    "bytes": 15151,
+    "id": "7713121391435844858"
+  },
+  {
+    "at": "2026-11-28T07:34:32.137Z",
+    "step": "sidebar",
+    "titles": [
+      "1 / 实测P022 A&B_(1)* / 智能体",
+      "5 / 开发者小助手 / 机器人",
+      "机器人管家 / 机器人 / 23:31",
+      "测试bot / 智能体 / 20:36",
+      "程环宇 / 20:03 / 机器人管家: 已收到您上传的图片 test.png。 图片内容识别：",
+      "实测P1920 / 智能体 / 16:34",
+      "资讯bot / 机器人 / 16:09",
+      "编码bot / 机器人 / 07:19",
+      "测试bot / 智能体 / 07:18",
+      "1 / 助理bot / 机器人",
+      "3 / 问答bot / 机器人"
+    ]
+  },
+  {
+    "at": "2026-11-28T07:34:32.173Z",
+    "step": "shot",
+    "file": "s4-side.jpg",
+    "bytes": 66530,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:35:38.884Z",
+    "step": "chat",
+    "matched": "实测P022 A&B_(1)*"
+  },
+  {
+    "at": "2026-11-28T07:35:50.988Z",
+    "step": "bot-dm",
+    "rows": [
+      {
+        "id": "7713121860635905318",
+        "text": "你好，我是「实测P022 A&B_(1)*」\n直接在这里给我发消息就行。\n拉我进群后，@我 提问；我在群里的回复，群成员都能看到。"
+      }
+    ]
+  },
+  {
+    "at": "2026-11-28T07:35:51.715Z",
+    "step": "shot",
+    "file": "b01-welcome.jpg",
+    "bytes": 11391,
+    "id": "7713121860635905318"
+  },
+  {
+    "at": "2026-11-28T07:35:51.749Z",
+    "step": "shot",
+    "file": "w05-bot-dm-header.jpg",
+    "bytes": 6462,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:35:52.712Z",
+    "step": "sent",
+    "text": "你好，介绍一下你自己"
+  },
+  {
+    "at": "2026-11-28T07:35:57.630Z",
+    "step": "stage",
+    "stage": "thinking",
+    "text": "思考中"
+  },
+  {
+    "at": "2026-11-28T07:35:58.376Z",
+    "step": "shot",
+    "file": "b03-status-thinking.jpg",
+    "bytes": 1896,
+    "id": "7713122843113852198"
+  },
+  {
+    "at": "2026-11-28T07:36:20.156Z",
+    "step": "stage",
+    "stage": "done",
+    "text": "已回复\n23:36"
+  },
+  {
+    "at": "2026-11-28T07:36:20.886Z",
+    "step": "shot",
+    "file": "b07-status-done.jpg",
+    "bytes": 2350,
+    "id": "7713122843113852198"
+  },
+  {
+    "at": "2026-11-28T07:36:20.886Z",
+    "step": "reply",
+    "id": "7713122933786348801",
+    "text": "你好！我是 Antigravity，由 Google DeepMind 团队设计的智能 AI 助手。\n\n我可以为你提供多方面的协助，包括但不限于：\n\n日常问答与信息整理：解答各类问题、梳理复杂概念、总结资料与辅助决策。\n编程与技术支持：编写、阅读、调试与优化代码，排查软件或工程问题。\n文本处理与创作：撰写、润色、改写和翻译各类文档与内容。\n复杂任务拆解与执行：将多步骤需求拆解为清晰的计划，并一步步协助推进完成。\n请问今天有什么我可以帮你的吗？"
+  },
+  {
+    "at": "2026-11-28T07:36:21.628Z",
+    "step": "shot",
+    "file": "b11-reply.jpg",
+    "bytes": 35246,
+    "id": "7713122933786348801"
+  },
+  {
+    "at": "2026-11-28T07:36:22.353Z",
+    "step": "shot",
+    "file": "w06-dm-status-final.jpg",
+    "bytes": 2352,
+    "id": "7713122843113852198"
+  },
+  {
+    "at": "2026-11-28T07:36:22.405Z",
+    "step": "shot",
+    "file": "w07-bot-dm-after.jpg",
+    "bytes": 132425,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:37:27.282Z",
+    "step": "chat",
+    "matched": "程环宇"
+  },
+  {
+    "at": "2026-11-28T07:37:27.286Z",
+    "step": "group-header",
+    "h": "程环宇 1 1 消息 文件 | 程环宇 1 1 | 程环宇 | 1 1 | 1 | 消息 文件 | 消息 | 文件"
+  },
+  {
+    "at": "2026-11-28T07:37:31.299Z",
+    "step": "sent",
+    "text": "请运行命令 echo P022 并告诉我输出"
+  },
+  {
+    "at": "2026-11-28T07:37:40.568Z",
+    "step": "stage",
+    "stage": "thinking",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n思考中"
+  },
+  {
+    "at": "2026-11-28T07:37:41.340Z",
+    "step": "shot",
+    "file": "w10-group-status-thinking.jpg",
+    "bytes": 1948,
+    "id": "7713123283691900173"
+  },
+  {
+    "at": "2026-11-28T07:37:50.036Z",
+    "step": "approval",
+    "id": "7713123316822740225",
+    "text": "需要你确认\necho P022\necho P022\n允许\n拒绝"
+  },
+  {
+    "at": "2026-11-28T07:37:51.584Z",
+    "step": "shot",
+    "file": "b13-approval-open.jpg",
+    "bytes": 8792,
+    "id": "7713123316822740225"
+  },
+  {
+    "at": "2026-11-28T07:37:51.670Z",
+    "step": "click",
+    "id": "7713123316822740225",
+    "label": "允许",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:37:52.564Z",
+    "step": "b16-missed",
+    "text": "23:37\n需要你确认\necho P022\necho P022\n允许\n拒绝"
+  },
+  {
+    "at": "2026-11-28T07:38:00.253Z",
+    "step": "updated",
+    "label": "b17",
+    "id": "7713123316822740225",
+    "text": "23:37\n已允许\necho P022\necho P022"
+  },
+  {
+    "at": "2026-11-28T07:38:01.789Z",
+    "step": "shot",
+    "file": "b17-approval-allowed.jpg",
+    "bytes": 4817,
+    "id": "7713123316822740225"
+  },
+  {
+    "at": "2026-11-28T07:38:02.659Z",
+    "step": "stage",
+    "stage": "waiting",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n等你确认\n 确认后继续"
+  },
+  {
+    "at": "2026-11-28T07:38:03.389Z",
+    "step": "shot",
+    "file": "b06-status-waiting.jpg",
+    "bytes": 2408,
+    "id": "7713123283691900173"
+  },
+  {
+    "at": "2026-11-28T07:38:05.124Z",
+    "step": "reply",
+    "id": "7713123383965142293",
+    "text": "命令 echo P022 运行成功，输出结果为：\nP022"
+  },
+  {
+    "at": "2026-11-28T07:38:05.992Z",
+    "step": "stage",
+    "stage": "done",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n已回复\n23:38"
+  },
+  {
+    "at": "2026-11-28T07:38:06.735Z",
+    "step": "shot",
+    "file": "w13-group-status-done.jpg",
+    "bytes": 2354,
+    "id": "7713123283691900173"
+  },
+  {
+    "at": "2026-11-28T07:38:07.475Z",
+    "step": "shot",
+    "file": "g1-reply.jpg",
+    "bytes": 6522,
+    "id": "7713123383965142293"
+  },
+  {
+    "at": "2026-11-28T07:38:08.219Z",
+    "step": "shot",
+    "file": "g1-status-final.jpg",
+    "bytes": 2354,
+    "id": "7713123283691900173"
+  },
+  {
+    "at": "2026-11-28T07:38:08.269Z",
+    "step": "shot",
+    "file": "g1-group-after.jpg",
+    "bytes": 124547,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:38:44.781Z",
+    "step": "chat",
+    "matched": "程环宇"
+  },
+  {
+    "at": "2026-11-28T07:38:44.785Z",
+    "step": "group-header",
+    "h": "程环宇 1 1 消息 文件 | 程环宇 1 1 | 程环宇 | 1 1 | 1 | 消息 文件 | 消息 | 文件"
+  },
+  {
+    "at": "2026-11-28T07:38:49.023Z",
+    "step": "sent",
+    "text": "请运行命令 echo P022-deny 并告诉我输出"
+  },
+  {
+    "at": "2026-11-28T07:38:53.967Z",
+    "step": "stage",
+    "stage": "thinking",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n思考中"
+  },
+  {
+    "at": "2026-11-28T07:38:54.730Z",
+    "step": "shot",
+    "file": "g2-status-thinking.jpg",
+    "bytes": 1723,
+    "id": "7713123594720513318"
+  },
+  {
+    "at": "2026-11-28T07:39:01.676Z",
+    "step": "approval",
+    "id": "7713123629478726961",
+    "text": "需要你确认\necho P022-deny\necho P022-deny\n允许\n拒绝"
+  },
+  {
+    "at": "2026-11-28T07:39:03.270Z",
+    "step": "shot",
+    "file": "b13-approval-open-2.jpg",
+    "bytes": 9637,
+    "id": "7713123629478726961"
+  },
+  {
+    "at": "2026-11-28T07:39:03.361Z",
+    "step": "click",
+    "id": "7713123629478726961",
+    "label": "拒绝",
+    "nth": 0,
+    "count": 1
+  },
+  {
+    "at": "2026-11-28T07:39:04.255Z",
+    "step": "b16-missed",
+    "text": "23:38\n需要你确认\necho P022-deny\necho P022-deny\n允许\n拒绝"
+  },
+  {
+    "at": "2026-11-28T07:39:11.931Z",
+    "step": "updated",
+    "label": "b18",
+    "id": "7713123629478726961",
+    "text": "已拒绝\necho P022-deny\necho P022-deny"
+  },
+  {
+    "at": "2026-11-28T07:39:13.461Z",
+    "step": "shot",
+    "file": "b18-approval-denied.jpg",
+    "bytes": 5830,
+    "id": "7713123629478726961"
+  },
+  {
+    "at": "2026-11-28T07:39:14.326Z",
+    "step": "stage",
+    "stage": "waiting",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n等你确认\n 确认后继续"
+  },
+  {
+    "at": "2026-11-28T07:39:15.071Z",
+    "step": "shot",
+    "file": "g2-status-waiting.jpg",
+    "bytes": 2355,
+    "id": "7713123594720513318"
+  },
+  {
+    "at": "2026-11-28T07:39:15.071Z",
+    "step": "reply",
+    "id": "7713123676698217724",
+    "text": "（这次没有文字回复）"
+  },
+  {
+    "at": "2026-11-28T07:39:15.938Z",
+    "step": "stage",
+    "stage": "done",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n已回复\n23:39"
+  },
+  {
+    "at": "2026-11-28T07:39:16.654Z",
+    "step": "shot",
+    "file": "g2-status-done.jpg",
+    "bytes": 2355,
+    "id": "7713123594720513318"
+  },
+  {
+    "at": "2026-11-28T07:39:17.382Z",
+    "step": "shot",
+    "file": "g2-reply.jpg",
+    "bytes": 3023,
+    "id": "7713123676698217724"
+  },
+  {
+    "at": "2026-11-28T07:39:18.126Z",
+    "step": "shot",
+    "file": "g2-status-final.jpg",
+    "bytes": 2355,
+    "id": "7713123594720513318"
+  },
+  {
+    "at": "2026-11-28T07:39:18.161Z",
+    "step": "shot",
+    "file": "g2-group-after.jpg",
+    "bytes": 115236,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:40:08.438Z",
+    "step": "chat",
+    "matched": "程环宇"
+  },
+  {
+    "at": "2026-11-28T07:40:08.442Z",
+    "step": "header",
+    "h": "程环宇 1 1 消息 文件 | 程环宇 1 1 | 程环宇 | 1 1 | 1 | 消息 文件 | 消息 | 文件 | 正在加载... | 机器人管家 机器人 新建和管理你的 AI 机器人"
+  },
+  {
+    "at": "2026-11-28T07:40:13.066Z",
+    "step": "status-now",
+    "k": "g1",
+    "id": "7713123283691900173",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n等你确认\n 确认后继续"
+  },
+  {
+    "at": "2026-11-28T07:40:15.221Z",
+    "step": "shot",
+    "file": "w14-g1-status-recheck.jpg",
+    "bytes": 2414,
+    "id": "7713123283691900173"
+  },
+  {
+    "at": "2026-11-28T07:40:15.225Z",
+    "step": "status-now",
+    "k": "g2",
+    "id": "7713123594720513318",
+    "text": "机器人管家\n机器人\n新建和管理你的 AI 机器人\n已回复\n23:39"
+  },
+  {
+    "at": "2026-11-28T07:40:15.963Z",
+    "step": "shot",
+    "file": "w14-g2-status-recheck.jpg",
+    "bytes": 2351,
+    "id": "7713123594720513318"
+  },
+  {
+    "at": "2026-11-28T07:40:16.002Z",
+    "step": "shot",
+    "file": "w15-group-recheck.jpg",
+    "bytes": 115605,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:41:47.275Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:41:53.048Z",
+    "step": "new-message",
+    "label": "list",
+    "id": "7713124369639165114",
+    "text": "我的机器人\n正在加载…"
+  },
+  {
+    "at": "2026-11-28T07:41:54.604Z",
+    "step": "updated",
+    "label": "list-with-bot",
+    "id": "7713124369639165114",
+    "text": "我的机器人\n实测P022 A&B_(1)*\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n实测P022 A&B_(1)_（自动新建）\n停用\n移除\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除\n测试bo"
+  },
+  {
+    "at": "2026-11-28T07:41:56.851Z",
+    "step": "shot",
+    "file": "w20-list-with-new-bot.jpg",
+    "bytes": 29453,
+    "id": "7713124369639165114"
+  },
+  {
+    "at": "2026-11-28T07:41:56.887Z",
+    "step": "row",
+    "label": "停用",
+    "pos": {
+      "me": {
+        "t": "实测P022 A&B_(1)*",
+        "y": 306
+      },
+      "next": {
+        "t": "测试bot",
+        "y": 462.171875
+      },
+      "btns": [
+        {
+          "y": 407.171875,
+          "x": 714,
+          "cy": 421.171875
+        }
+      ],
+      "names": [
+        {
+          "t": "实测P022 A&B_(1)*",
+          "y": 306
+        },
+        {
+          "t": "测试bot",
+          "y": 462.171875
+        },
+        {
+          "t": "测试bot",
+          "y": 618.34375
+        }
+      ]
+    }
+  },
+  {
+    "at": "2026-11-28T07:41:56.911Z",
+    "step": "click",
+    "row": "实测P022 A&B_(1)*",
+    "label": "停用"
+  },
+  {
+    "at": "2026-11-28T07:42:02.805Z",
+    "step": "new-message",
+    "label": "confirm-disable",
+    "id": "7713124407375367420",
+    "text": "停用「实测P022 A&B_(1)*」？\n停用后它不再回复消息，之后可以随时启用。\n停用\n取消"
+  },
+  {
+    "at": "2026-11-28T07:42:04.383Z",
+    "step": "shot",
+    "file": "w21-confirm-disable-new-bot.jpg",
+    "bytes": 11334,
+    "id": "7713124407375367420"
+  },
+  {
+    "at": "2026-11-28T07:42:04.442Z",
+    "step": "click",
+    "confirm": "停用",
+    "card": "7713124407375367420"
+  },
+  {
+    "at": "2026-11-28T07:42:08.533Z",
+    "step": "updated",
+    "label": "m05b",
+    "id": "7713124407375367420",
+    "text": "23:42\n已停用「实测P022 A&B_(1)*」\n可以在「我的机器人」里随时启用。"
+  },
+  {
+    "at": "2026-11-28T07:42:10.279Z",
+    "step": "shot",
+    "file": "m05b-confirm-done.jpg",
+    "bytes": 6418,
+    "id": "7713124407375367420"
+  },
+  {
+    "at": "2026-11-28T07:42:10.281Z",
+    "step": "updated",
+    "label": "list-refreshed",
+    "id": "7713124369639165114",
+    "text": "我的机器人\n实测P022 A&B_(1)*\n已停用\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n实测P022 A&B_(1)_（自动新建）\n启用\n移除\n测试bot\n在线\n模型\nAntigravity · Gemini 4 Hydrogen\n目录\n测试bot（自动新建）\n停用\n移除\n测试b"
+  },
+  {
+    "at": "2026-11-28T07:42:12.017Z",
+    "step": "shot",
+    "file": "w22-list-new-bot-disabled.jpg",
+    "bytes": 29732,
+    "id": "7713124369639165114"
+  },
+  {
+    "at": "2026-11-28T07:42:12.048Z",
+    "step": "row",
+    "label": "移除",
+    "pos": {
+      "me": {
+        "t": "实测P022 A&B_(1)*",
+        "y": 207
+      },
+      "next": {
+        "t": "测试bot",
+        "y": 363.171875
+      },
+      "btns": [
+        {
+          "y": 308.171875,
+          "x": 780,
+          "cy": 322.171875
+        }
+      ],
+      "names": [
+        {
+          "t": "实测P022 A&B_(1)*",
+          "y": 207
+        },
+        {
+          "t": "测试bot",
+          "y": 363.171875
+        },
+        {
+          "t": "测试bot",
+          "y": 519.34375
+        }
+      ]
+    }
+  },
+  {
+    "at": "2026-11-28T07:42:12.064Z",
+    "step": "click",
+    "row": "实测P022 A&B_(1)*",
+    "label": "移除"
+  },
+  {
+    "at": "2026-11-28T07:42:16.631Z",
+    "step": "new-message",
+    "label": "confirm-delete",
+    "id": "7713124468511542577",
+    "text": "移除「实测P022 A&B_(1)*」？\n移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。\n工作目录：D:\\Assistant\\bots\\实测P022 A&B_(1)_-a96b069db82622f0a0906106a258518b\n移除\n取消"
+  },
+  {
+    "at": "2026-11-28T07:42:18.197Z",
+    "step": "shot",
+    "file": "w23-confirm-delete-new-bot.jpg",
+    "bytes": 21385,
+    "id": "7713124468511542577"
+  },
+  {
+    "at": "2026-11-28T07:42:18.243Z",
+    "step": "click",
+    "confirm": "移除",
+    "card": "7713124468511542577"
+  },
+  {
+    "at": "2026-11-28T07:42:22.321Z",
+    "step": "updated",
+    "label": "removed",
+    "id": "7713124468511542577",
+    "text": "23:42\n已移除「实测P022 A&B_(1)*」\n工作目录和飞书里的应用都已保留。"
+  },
+  {
+    "at": "2026-11-28T07:42:24.052Z",
+    "step": "shot",
+    "file": "w24-removed-done.jpg",
+    "bytes": 6496,
+    "id": "7713124468511542577"
+  },
+  {
+    "at": "2026-11-28T07:42:27.795Z",
+    "step": "shot",
+    "file": "w25-list-after-remove.jpg",
+    "bytes": 19453,
+    "id": "7713124369639165114"
+  },
+  {
+    "at": "2026-11-28T07:42:35.383Z",
+    "step": "apps",
+    "found": [],
+    "total": 0
+  },
+  {
+    "at": "2026-11-28T07:42:35.384Z",
+    "step": "apps-text",
+    "cards": [
+      "实测P022 A&B_(1)*"
+    ]
+  },
+  {
+    "at": "2026-11-28T07:43:11.823Z",
+    "step": "app-id",
+    "appId": "cli_REDACTED"
+  },
+  {
+    "at": "2026-11-28T07:43:56.955Z",
+    "step": "sidebar",
+    "titles": [
+      "机器人管家 / 机器人 / 23:42",
+      "程环宇 / 23:39 / 机器人管家: （这次没有文字回复）",
+      "实测P022 A&B_(1)* / 智能体 / 23:36",
+      "2 / 开发者小助手 / 机器人",
+      "测试bot / 智能体 / 20:36",
+      "实测P1920 / 智能体 / 16:34",
+      "资讯bot / 机器人 / 16:09",
+      "编码bot / 机器人 / 07:19",
+      "测试bot / 智能体 / 07:18",
+      "1 / 助理bot / 机器人",
+      "3 / 问答bot / 机器人"
+    ]
+  },
+  {
+    "at": "2026-11-28T07:43:59.477Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:44:03.143Z",
+    "step": "chat-final",
+    "chat": "机器人管家",
+    "header": "机器人管家 新建和管理你的 AI 机器人 机器人 | 机器人管家 | 新建和管理你的 AI 机器人 机器人 | 新建和管理你的 AI 机器人 | 机器人 | 测试bot 在线 | 测试bot | 在线 | 模型 Antigravity · ",
+    "editorEmpty": false
+  },
+  {
+    "at": "2026-11-28T07:44:05.664Z",
+    "step": "chat",
+    "matched": "实测P022 A&B_(1)*"
+  },
+  {
+    "at": "2026-11-28T07:44:09.300Z",
+    "step": "chat-final",
+    "chat": "实测P022 A&B_(1)*",
+    "header": "实测P022 A&B_(1)* 由 Paseo 驱动的 AI 机器人 智能体 | 实测P022 A&B_(1)* | 由 Paseo 驱动的 AI 机器人 智能体 | 由 Paseo 驱动的 AI 机器人 | 智能体 | 23:32",
+    "editorEmpty": false
+  },
+  {
+    "at": "2026-11-28T07:44:09.302Z",
+    "step": "dm-status-reload",
+    "text": "已回复\n23:36"
+  },
+  {
+    "at": "2026-11-28T07:44:10.055Z",
+    "step": "shot",
+    "file": "w30-dm-status-reload.jpg",
+    "bytes": 2350,
+    "id": "7713122843113852198"
+  },
+  {
+    "at": "2026-11-28T07:44:12.571Z",
+    "step": "chat",
+    "matched": "程环宇"
+  },
+  {
+    "at": "2026-11-28T07:44:16.215Z",
+    "step": "chat-final",
+    "chat": "程环宇",
+    "header": "程环宇 1 1 消息 文件 | 程环宇 1 1 | 程环宇 | 1 1 | 1 | 消息 文件 | 消息 | 文件 | 请运行命令 echo P022 并告诉我输出 | 机器人管家 机器人 新建和管理你的 AI 机器人",
+    "editorEmpty": false
+  },
+  {
+    "at": "2026-11-28T07:44:18.736Z",
+    "step": "chat",
+    "matched": "机器人管家"
+  },
+  {
+    "at": "2026-11-28T07:44:20.784Z",
+    "step": "shot",
+    "file": "w31-final-manager.jpg",
+    "bytes": 119332,
+    "quality": 80
+  }
+]

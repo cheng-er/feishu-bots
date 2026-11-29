@@ -1,0 +1,44 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "「测试bot」已就绪"
+    },
+    "template": "green",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "succeed_filled",
+      "color": "green"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "它已经给你发了一条欢迎消息。"
+        }
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "去聊天"
+        },
+        "type": "primary_filled",
+        "behaviors": [
+          {
+            "type": "open_url",
+            "default_url": "https://applink.feishu.cn/client/bot/open?appId=cli_REDACTED"
+          }
+        ],
+        "width": "fill"
+      }
+    ]
+  }
+}

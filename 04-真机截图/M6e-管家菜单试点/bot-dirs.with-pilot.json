@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "directories": [
+    {
+      "key": "m6e-pilot",
+      "name": "M6e 试点（临时）",
+      "path": "D:\\CCSwitch\\tmp\\m6e-pilot\\work"
+    }
+  ],
+  "autoCreateRoot": "D:\\Assistant\\bots"
+}

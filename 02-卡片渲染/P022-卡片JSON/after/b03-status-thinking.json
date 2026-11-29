@@ -1,0 +1,17 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "element_id": "st",
+        "content": "<text_tag color='blue'>思考中</text_tag>"
+      }
+    ]
+  }
+}

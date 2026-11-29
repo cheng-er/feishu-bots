@@ -1,0 +1,27 @@
+{
+  "schema": "2.0",
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "资讯早报"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "摘要\n• 今天 3 条更新"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "要闻\n• 飞书卡片支持流式更新\n• 新模型发布\n• 开源项目周报"
+        }
+      }
+    ]
+  }
+}

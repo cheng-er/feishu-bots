@@ -1,0 +1,75 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "正在提交…"
+    },
+    "template": "blue",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "loading_outlined",
+      "color": "blue"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**运行命令：npm test**"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "在 D:\\Work\\daily 下运行 npm test"
+        }
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "允许"
+                },
+                "type": "primary_filled",
+                "disabled": true,
+                "width": "fill"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "拒绝"
+                },
+                "type": "danger",
+                "disabled": true,
+                "width": "fill"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

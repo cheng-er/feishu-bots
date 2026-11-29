@@ -1,0 +1,19 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "这张卡片已过期，请看最新的一张。",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "info_filled",
+          "color": "grey"
+        }
+      }
+    ]
+  }
+}

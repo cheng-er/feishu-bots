@@ -1,0 +1,124 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "需要你确认"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "approval_outlined",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**运行命令：npm test**"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "在 D:\\Work\\daily 下运行 npm test"
+        }
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "允许"
+                },
+                "type": "primary_filled",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+                      "c": "allow"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "拒绝"
+                },
+                "type": "danger",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+                      "c": "deny"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "这次都允许"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "fb": 1,
+              "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+              "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+              "c": "allow_task"
+            }
+          }
+        ],
+        "width": "fill"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "这次任务里，同类操作不再问你",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      }
+    ]
+  }
+}

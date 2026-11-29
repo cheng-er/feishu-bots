@@ -1,0 +1,42 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "确认链接已过期"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "grey",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "time_outlined",
+      "color": "grey"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "没有在有效期内完成确认。需要的话，请点菜单「新建机器人」重新开始。"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "如果你已经在飞书页面上点了确认，机器人可能已经建好，请打开「我的机器人」看一下。",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      }
+    ]
+  }
+}

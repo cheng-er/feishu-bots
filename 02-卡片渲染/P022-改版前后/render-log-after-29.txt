@@ -1,0 +1,10 @@
+after/m01-list-loading ok
+after/m02-list ok
+after/m03-list-empty ok
+after/m04-confirm-disable ok
+after/m05-confirm-delete ok
+after/m05b-confirm-done ok
+after/m05c-confirm-cancelled ok
+after/m06-wizard-step1 ok
+after/m07-wizard-step2 ok
+after/m08-submitted ok

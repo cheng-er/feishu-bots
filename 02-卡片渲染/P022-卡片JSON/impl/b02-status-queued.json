@@ -1,0 +1,17 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<text_tag color='neutral'>排队中</text_tag> <font color='grey'>前面还有消息在处理</font>",
+        "element_id": "st"
+      }
+    ]
+  }
+}

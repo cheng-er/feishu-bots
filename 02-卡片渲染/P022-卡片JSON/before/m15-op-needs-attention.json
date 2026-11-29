@@ -1,0 +1,21 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "创建需要处理"
+    },
+    "template": "orange"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "「测试bot」创建需要处理，请先核对原操作状态。"
+      }
+    ]
+  }
+}

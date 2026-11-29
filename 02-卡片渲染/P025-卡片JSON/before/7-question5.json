@@ -1,0 +1,166 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "有个问题想问你"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "approval_outlined",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**新文件放在哪个目录？**"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "- server/bots\n- server/core\n- shared\n- 新建一个目录\n- 先不建"
+        }
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "server/bots"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+                      "c": "opt:0"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "server/core"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+                      "c": "opt:1"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "shared"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+                      "c": "opt:2"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "新建一个目录"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+                      "c": "opt:3"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "先不建"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+                      "c": "opt:4"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

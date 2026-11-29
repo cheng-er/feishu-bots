@@ -1,0 +1,173 @@
+<title>界面改进效果图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+  :root { --bg: #ffffff; --fg: #1f2329; --muted: #646a73; --line: #dee0e3; --accent: #3370ff; --card: #f5f6f7;
+    --ok-bg: #d9f5d6; --ok-fg: #237b19; --free-bg: #e1eaff; --free-fg: #245bdb; --perm-bg: #feead2; --perm-fg: #b35900;
+    --wait-bg: #eff0f1; --wait-fg: #646a73; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #17181a; --fg: #e8e9eb; --muted: #a0a5ad; --line: #34363b; --accent: #6b97ff; --card: #222327;
+      --ok-bg: #1f3a1c; --ok-fg: #8fd486; --free-bg: #1d2a4a; --free-fg: #9db8ff; --perm-bg: #45301a; --perm-fg: #ffb866;
+      --wait-bg: #2b2d32; --wait-fg: #b4b9c2; color-scheme: dark; }
+  }
+  :root[data-theme="dark"] { --bg: #17181a; --fg: #e8e9eb; --muted: #a0a5ad; --line: #34363b; --accent: #6b97ff; --card: #222327;
+    --ok-bg: #1f3a1c; --ok-fg: #8fd486; --free-bg: #1d2a4a; --free-fg: #9db8ff; --perm-bg: #45301a; --perm-fg: #ffb866;
+    --wait-bg: #2b2d32; --wait-fg: #b4b9c2; color-scheme: dark; }
+  body { background: var(--bg); color: var(--fg); margin: 0;
+    font: 16px/1.7 "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding-block: 32px 48px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+  h1 { font-size: 26px; line-height: 1.3; margin: 0 0 8px; text-wrap: balance; }
+  h2 { font-size: 20px; line-height: 1.4; margin: 0 0 6px; text-wrap: balance; }
+  .badge { display: inline-block; vertical-align: 3px; margin-left: 8px; padding: 0 8px; border-radius: 4px;
+    font-size: 13px; font-weight: 500; line-height: 22px; white-space: nowrap; }
+  .agreed { background: var(--ok-bg); color: var(--ok-fg); }
+  .pending { background: var(--wait-bg); color: var(--wait-fg); }
+  .free { background: var(--free-bg); color: var(--free-fg); }
+  .perm { background: var(--perm-bg); color: var(--perm-fg); }
+  .new { background: transparent; color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  p { margin: 0; max-width: 40em; }
+  .lead { color: var(--muted); }
+  section { margin-top: 36px; padding-top: 28px; border-top: 1px solid var(--line); }
+  .shots { display: grid; grid-template-columns: repeat(2, minmax(0, 340px)); gap: 24px; margin-top: 18px; }
+  .shots.three { grid-template-columns: repeat(3, minmax(0, 340px)); }
+  figure { margin: 0; min-width: 0; }
+  figure img { display: block; width: 100%; max-width: 340px; height: auto; border-radius: 8px; background: var(--card); }
+  figcaption { margin-top: 8px; font-size: 15px; color: var(--muted); }
+  figcaption b { color: var(--fg); }
+  .sub { margin-top: 22px; font-size: 15px; color: var(--muted); }
+  .sub + .shots { margin-top: 10px; }
+  .end { max-width: none; margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--line); font-weight: 600; }
+  @media (max-width: 760px) {
+    .shots, .shots.three { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
+
+<main class="wrap">
+  <h1>界面改进效果图</h1>
+  <p class="lead">1～3 你已看过并同意。A、E、F、H、I 是你挑的 5 项，这次新出了效果图，请看看行不行；6、7、9 还等你挑。</p>
+
+  <section>
+    <h2>1. 回答时更清爽<span class="badge agreed">已同意</span></h2>
+    <p>现在机器人一边干活一边说的话，会一条条堆在卡片里。改后收成一行「思考过程 · 3 步」，只露出它最新写的内容；想看过程，点一下就展开。（标「示意」的图是照样子画的，真实效果要在手机上看。）</p>
+    <div class="shots three">
+      <figure><img src="img/1-now.jpg" alt="现在：过程和答案全部堆在一起"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/1-new.jpg" alt="改后：过程收成一行"><figcaption><b>改后</b></figcaption></figure>
+      <figure><img src="img/1-open.jpg" alt="改后点开：看到 3 个步骤"><figcaption><b>展开后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 点一下就能接着问<span class="badge agreed">已同意</span></h2>
+    <p>机器人回答完，消息下方出现几个小按钮。点一下，就等于你发了这句话。只在私聊里有。</p>
+    <div class="shots">
+      <figure><img src="img/2-now.jpg" alt="现在：回答下方没有按钮"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/2-new.jpg" alt="改后：回答下方有「继续」「总结一下」「说详细点」"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>3. 一键去聊天<span class="badge agreed">已同意</span></h2>
+    <p>机器人建好后的卡片和「我的机器人」列表，都多一个「去聊天」按钮，点了直接打开和它的对话。列表里的「停用」「移除」收进「…」，每行不挤。</p>
+    <p class="sub">建好后的卡片</p>
+    <div class="shots">
+      <figure><img src="img/3-created-now.jpg" alt="现在：只有一句话"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/3-created-new.jpg" alt="改后：多一个「去聊天」按钮"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+    <p class="sub">「我的机器人」列表</p>
+    <div class="shots">
+      <figure><img src="img/3-list-now.jpg" alt="现在：每行「停用」「移除」两个按钮"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/3-list-new.jpg" alt="改后：每行「去聊天」和「…」"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+  </section>
+
+
+  <section>
+    <h2>A. 「停止」按钮<span class="badge new">新出图</span></h2>
+    <p>机器人干活时，状态卡右上角直接多一个「停止」按钮，不用再手动打字发「停止」。点了以后卡片变成「已停止」，回答完以后按钮自动消失；在群里只有建这个机器人的人能点。</p>
+    <div class="shots">
+      <figure><img src="img/A-now.jpg" alt="现在：状态卡没有按钮，要打字停止"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/A-running.jpg" alt="改后运行中：右上角带停止按钮"><figcaption><b>改后 · 运行中</b></figcaption></figure>
+      <figure><img src="img/A-stopped.jpg" alt="点了停止后：变成已停止，按钮消失"><figcaption><b>点了以后 · 已停止</b></figcaption></figure>
+      <figure><img src="img/A-done.jpg" alt="回答完成后：变成已回复，按钮消失"><figcaption><b>回答完 · 按钮消失</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>E. 随时换模型<span class="badge new">新出图</span></h2>
+    <p>不用删掉重建，在管家「我的机器人」每行的「…」里点「设置」，或在机器人私聊里发「设置」，就能换同一家厂商里的模型、思考强度和操作权限。对话记录都会保留，下一条消息起生效。</p>
+    <div class="shots">
+      <figure><img src="img/E-settings.jpg" alt="改后：设置卡，列出当前设置和下拉框"><figcaption><b>改后 · 打开设置</b></figcaption></figure>
+      <figure><img src="img/E-updated.jpg" alt="保存后：原地显示设置已更新"><figcaption><b>保存后 · 已更新</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>F. 「这次都允许」<span class="badge new">新出图</span></h2>
+    <p>确认卡在「允许」「拒绝」下面多一个「这次都允许」按钮。点一次，这次任务里同类的操作就自动允许、不再反复问你；任务结束后恢复正常确认（高风险命令仍会单独问）。</p>
+    <div class="shots three">
+      <figure><img src="img/F-now.jpg" alt="现在：只有允许和拒绝两个按钮"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/F-new.jpg" alt="改后：多一个这次都允许按钮"><figcaption><b>改后</b></figcaption></figure>
+      <figure><img src="img/F-done.jpg" alt="点了以后：显示已允许，这次不再问"><figcaption><b>点了以后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>H. 定时任务<span class="badge new">新出图</span></h2>
+    <p>在私聊里直接用中文说「每天早上 9 点帮我整理新闻」，机器人设好后发一张带「暂停」「删除」按钮的卡片；发「定时任务」可看全部列表；到点结果顶部标「定时任务 · 每天 09:00」。前提是到点时机器人空闲、中途不需要你点确认，所以适合设成「直接执行」的机器人。</p>
+    <p class="sub">设好以后 &amp; 我的定时任务</p>
+    <div class="shots">
+      <figure><img src="img/H-created.jpg" alt="改后：已设好定时任务卡片"><figcaption><b>设好以后</b></figcaption></figure>
+      <figure><img src="img/H-list.jpg" alt="改后：我的定时任务列表卡"><figcaption><b>我的定时任务</b></figcaption></figure>
+    </div>
+    <p class="sub">到点发出的结果</p>
+    <div class="shots">
+      <figure><img src="img/H-result-now.jpg" alt="普通回答：顶部没有定时标记"><figcaption><b>普通回答</b></figcaption></figure>
+      <figure><img src="img/H-result-new.jpg" alt="定时任务结果：顶部标定时任务 · 每天 09:00"><figcaption><b>定时任务结果</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>I. 表格和代码更好看<span class="badge new">新出图</span></h2>
+    <p>实测现在的表格在卡片里已经是带边框的真表格，所以表格保持原样，只把长代码收起来：默认只露前 8 行，点「展开全部 120 行」再看全，不再一次刷满几屏。（标「示意」的图是照样子画的，真实效果要在手机上看。）</p>
+    <div class="shots three">
+      <figure><img src="img/I-now.jpg" alt="现在：表格正常，但 120 行代码全部摊开"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/I-new.jpg" alt="改后：长代码默认收起，显示展开全部 120 行"><figcaption><b>改后</b></figcaption></figure>
+      <figure><img src="img/I-open.jpg" alt="展开后：看到剩余代码，可点收起"><figcaption><b>展开后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>6. 群里问答收成话题<span class="badge pending">待定</span><span class="badge free">不用加权限</span></h2>
+    <p>在群里，机器人的进度、确认和回答都放进提问那条消息的话题里。群里每个问题只占一条，不再刷屏，点「2 条回复」再看。</p>
+    <div class="shots">
+      <figure><img src="img/6-now.jpg" alt="现在：机器人的卡片一条条刷屏"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/6-new.jpg" alt="改后：每个问题只占一条，回答收在话题里"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>7. 确认卡更清楚<span class="badge pending">待定</span><span class="badge free">不用加权限</span></h2>
+    <p>机器人要你确认时，先说要做什么，命令单独放一块，用颜色标出风险。提问卡不再把选项写两遍，选项一个一行，长的也看得全。</p>
+    <p class="sub">要你确认一条命令</p>
+    <div class="shots">
+      <figure><img src="img/7-tool-now.jpg" alt="现在：命令混在句子里"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/7-tool-new.jpg" alt="改后：命令单独一块，带风险标签"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+    <p class="sub">选项多的提问</p>
+    <div class="shots">
+      <figure><img src="img/7-many-now.jpg" alt="现在：选项写了两遍"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/7-many-new.jpg" alt="改后：只有问题和一排按钮"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>9. 能听懂语音<span class="badge pending">待定</span><span class="badge perm">要加权限</span></h2>
+    <p>在手机上发一条语音，机器人先转成文字再回答，回答顶部用一行小字写「听到的是：……」，听错了一眼能看出来。现在发语音，机器人不理。已经建好的机器人要重新授权一次。</p>
+    <div class="shots">
+      <figure><img src="img/9-now.jpg" alt="现在：发语音没有反应"><figcaption><b>现在</b></figcaption></figure>
+      <figure><img src="img/9-new.jpg" alt="改后：回答顶部写着听到的内容"><figcaption><b>改后</b></figcaption></figure>
+    </div>
+  </section>
+
+  <p class="end">A、E、F、H、I 行不行，6、7、9 要不要，直接回复编号；其他地方不满意直接说。</p>
+</main>

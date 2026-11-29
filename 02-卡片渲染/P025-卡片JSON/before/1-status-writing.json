@@ -1,0 +1,23 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<text_tag color='blue'>正在写回复</text_tag>",
+        "element_id": "st"
+      },
+      {
+        "tag": "markdown",
+        "element_id": "body",
+        "text_size": "normal",
+        "content": "我先看看 `server/bots` 目录里有哪些文件。\n\n找到 3 个相关文件：setup-cards.ts、management-cards.ts、manager-menu.ts，逐个读一下。\n\n已读完 `server/bots` 目录，结论如下：\n\n1. **新建流程**分两步，表单 30 分钟内有效；\n2. 停用、删除都会先发一张确认卡；\n3. 列表里的模型名直接取自会话设置。\n\n需要我接着改哪一处？"
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "schema": "2.0",
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "正在核对所选配置。"
+      }
+    ]
+  }
+}

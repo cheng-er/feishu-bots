@@ -1,0 +1,13 @@
+﻿{
+ "ok": true,
+ "bindings": [
+  {
+   "chatId": "oc_REDACTED",
+   "agentId": "17d6a361-eecc-46ef-a311-9edcccaacb66",
+   "ownerOpenId": "ou_REDACTED",
+   "boundAt": "2026-11-27T13:43:31.249Z",
+   "chatName": "程环宇"
+  }
+ ],
+ "pairings": []
+}

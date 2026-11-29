@@ -1,0 +1,166 @@
+[
+  {
+    "at": "2026-11-28T07:18:36.245Z",
+    "step": "section",
+    "box": {
+      "x": 319,
+      "y": 733,
+      "width": 897,
+      "height": 244
+    },
+    "text": "国际化配置\n应用名称\n飞书Bot\n应用描述\n将Agent接入飞书。\n帮助文档\n暂无"
+  },
+  {
+    "at": "2026-11-28T07:18:36.298Z",
+    "step": "shot",
+    "file": "p01-platform-before.jpg",
+    "bytes": 6552,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:18:36.304Z",
+    "step": "icons",
+    "icons": [
+      {
+        "tag": "BUTTON",
+        "cls": "ud__button ud__button--icon ud__button--icon-primary ud__but",
+        "cx": 431,
+        "cy": 747
+      },
+      {
+        "tag": "SPAN",
+        "cls": "universe-icon",
+        "cx": 431,
+        "cy": 747
+      },
+      {
+        "tag": "svg",
+        "cls": "",
+        "cx": 431,
+        "cy": 747
+      }
+    ]
+  },
+  {
+    "at": "2026-11-28T07:18:38.875Z",
+    "step": "shot",
+    "file": "s3-edit-form.jpg",
+    "bytes": 75234,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:18:38.876Z",
+    "step": "inputs",
+    "inputs": [
+      {
+        "tag": "INPUT",
+        "value": "",
+        "placeholder": "你可以输入文档关键词、开发问题、Log ID、错误码",
+        "x": 716,
+        "y": 21
+      },
+      {
+        "tag": "INPUT",
+        "value": "飞书Bot",
+        "placeholder": "",
+        "x": 331,
+        "y": 864
+      },
+      {
+        "tag": "TEXTAREA",
+        "value": "将Agent接入飞书。",
+        "placeholder": "",
+        "x": 319,
+        "y": 949
+      },
+      {
+        "tag": "TEXTAREA",
+        "value": "",
+        "placeholder": "请填写 HTTP/HTTPS URL",
+        "x": 319,
+        "y": 1085
+      }
+    ]
+  },
+  {
+    "at": "2026-11-28T07:19:08.878Z",
+    "step": "dialog",
+    "text": ""
+  },
+  {
+    "at": "2026-11-28T07:19:40.278Z",
+    "step": "form-buttons",
+    "labels": [
+      "保存",
+      "取消"
+    ]
+  },
+  {
+    "at": "2026-11-28T07:19:41.165Z",
+    "step": "shot",
+    "file": "s3-filled.jpg",
+    "bytes": 75144,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:19:41.195Z",
+    "step": "saved-click"
+  },
+  {
+    "at": "2026-11-28T07:19:51.232Z",
+    "step": "after-save",
+    "text": "国际化配置\n应用名称\n机器人管家\n应用描述\n新建和管理你的 AI 机器人\n帮助文档\n暂无"
+  },
+  {
+    "at": "2026-11-28T07:19:51.233Z",
+    "step": "banner",
+    "banner": "版本发布后，当前修改方可生效"
+  },
+  {
+    "at": "2026-11-28T07:19:51.280Z",
+    "step": "shot",
+    "file": "s3-after-save.jpg",
+    "bytes": 76754,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:20:23.625Z",
+    "step": "shot",
+    "file": "p02-version-before.jpg",
+    "bytes": 71484,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:20:37.087Z",
+    "step": "shot",
+    "file": "p03-version-form.jpg",
+    "bytes": 84279,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:20:41.138Z",
+    "step": "saved",
+    "url": "https://open.feishu.cn/app/cli_REDACTED/version/7713118257159589051"
+  },
+  {
+    "at": "2026-11-28T07:21:44.076Z",
+    "step": "shot",
+    "file": "p04-version-after.jpg",
+    "bytes": 70258,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:21:49.201Z",
+    "step": "shot",
+    "file": "p05-platform-after.jpg",
+    "bytes": 7448,
+    "quality": 80
+  },
+  {
+    "at": "2026-11-28T07:21:50.065Z",
+    "step": "shot",
+    "file": "p06-platform-header-after.jpg",
+    "bytes": 7712,
+    "quality": 80
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "startedAt": "2026-11-27T09:53:51.487Z",
+  "pilotName": "管家试点-M6e-2026-11-27",
+  "pilotAppId": "cli_REDACTED",
+  "disabledAt": "2026-11-27T09:54:22.565Z",
+  "enabledAfterDisable": false,
+  "listTextWhenDisabled": "我的机器人\n管家试点-M6e-2026-11-27\n停用 · gemini-4-neon\nD:\\CCSwitch\\tmp\\m6e-pilot\\work\n启用\n删除本地记录",
+  "deleteConfirmCardText": "二次确认\n删除本地记录：管家试点-M6e-2026-11-27\n仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。\n确认\n取消",
+  "deletedAt": "2026-11-27T09:54:35.167Z",
+  "pilotStillInCatalog": false,
+  "remainingCatalogAppIds": [],
+  "listTextAfterDelete": "我的机器人\n暂无机器人",
+  "boundGroupReadonly": {
+    "checkedAt": "2026-11-27T09:54:45.154Z",
+    "sentAnyMessage": false,
+    "showsBot": true,
+    "bindingsCount": 1,
+    "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\06d-bound-group-final-readonly.png"
+  },
+  "finishedAt": "2026-11-27T09:54:45.154Z"
+}

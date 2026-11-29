@@ -1,0 +1,53 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<text_tag color='blue'>正在写回复</text_tag>",
+        "element_id": "st"
+      },
+      {
+        "tag": "interactive_container",
+        "width": "fill",
+        "height": "auto",
+        "background_style": "grey-50",
+        "has_border": true,
+        "border_color": "grey",
+        "corner_radius": "6px",
+        "padding": "4px 8px 4px 8px",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "standIn": true
+            }
+          }
+        ],
+        "elements": [
+          {
+            "tag": "markdown",
+            "text_size": "notation",
+            "icon": {
+              "tag": "standard_icon",
+              "token": "right-small-ccm_outlined",
+              "color": "grey"
+            },
+            "content": "<font color='grey'>思考过程 · 3 步</font>"
+          }
+        ]
+      },
+      {
+        "tag": "markdown",
+        "element_id": "body",
+        "text_size": "normal",
+        "content": "已读完 `server/bots` 目录，结论如下：\n\n1. **新建流程**分两步，表单 30 分钟内有效；\n2. 停用、删除都会先发一张确认卡；\n3. 列表里的模型名直接取自会话设置。\n\n需要我接着改哪一处？"
+      }
+    ]
+  }
+}

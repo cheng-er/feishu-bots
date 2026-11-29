@@ -1,0 +1,29 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "你好，我是「测试bot」"
+    },
+    "template": "wathet",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "robot_outlined",
+      "color": "blue"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "直接在这里给我发消息就行。\n拉我进群后，@我 提问；我在群里的回复，群成员都能看到。"
+        }
+      }
+    ]
+  }
+}

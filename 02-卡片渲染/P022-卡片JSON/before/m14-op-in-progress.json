@@ -1,0 +1,21 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "新建机器人"
+    },
+    "template": "blue"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "「测试bot」正在创建中，请留意原确认卡片或等待完成通知。"
+      }
+    ]
+  }
+}

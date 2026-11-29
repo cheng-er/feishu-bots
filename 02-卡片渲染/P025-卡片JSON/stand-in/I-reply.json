@@ -1,0 +1,44 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "三个模型对比如下：\n\n| 模型 | 速度 | 适合 |\n| --- | --- | --- |\n| Gemini 4 Hydrogen | 快 | 日常问答 |\n| Gemini 4 Neon | 中 | 写代码 |\n| GPT-5.4 | 慢 | 难题 |\n\n整理脚本（共 120 行）："
+      },
+      {
+        "tag": "markdown",
+        "content": "```python\nimport json\nfrom pathlib import Path\n\n\ndef step_1(data):\n    \"\"\"第 1 步：整理字段\"\"\"\n    data[\"step\"] = 1\n    return data\n```"
+      },
+      {
+        "tag": "interactive_container",
+        "width": "fill",
+        "height": "auto",
+        "padding": "2px 0px 2px 0px",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "standIn": true
+            }
+          }
+        ],
+        "elements": [
+          {
+            "tag": "markdown",
+            "text_size": "notation",
+            "icon": {
+              "tag": "standard_icon",
+              "token": "down-small-ccm_outlined",
+              "color": "blue"
+            },
+            "content": "<font color='blue'>展开全部 120 行</font>"
+          }
+        ]
+      }
+    ]
+  }
+}

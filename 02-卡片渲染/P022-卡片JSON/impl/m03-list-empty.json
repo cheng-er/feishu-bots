@@ -1,0 +1,31 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "我的机器人"
+    },
+    "template": "blue",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "robot_outlined",
+      "color": "blue"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "还没有机器人。点下方菜单「新建机器人」创建第一个。",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "robot-add_outlined",
+          "color": "grey"
+        }
+      }
+    ]
+  }
+}

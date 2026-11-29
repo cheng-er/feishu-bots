@@ -1,0 +1,58 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "上一个机器人还没建完"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "warning_filled",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "上一个机器人还没建完，请先在它的确认卡片里完成或取消，再新建。"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "它的确认链接还剩 7 分钟有效。",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "重新填写"
+        },
+        "type": "primary_filled",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "new_bot_submit",
+              "formId": "6f1c2b9e-8a41-4c55-9d0e-1f2a3b4c5d6e",
+              "revision": 2,
+              "direction": "restart"
+            }
+          }
+        ],
+        "width": "fill"
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+after/m09-wizard-changed ok
+after/m10-wizard-busy ok
+after/m11-wizard-failed ok
+after/m12-setup-unavailable ok
+after/m13-incomplete-prompt ok
+after/m14-op-in-progress ok
+after/m15-op-needs-attention ok
+after/m16-confirm-link ok
+after/m17-cancelled ok
+after/m18-link-expired ok

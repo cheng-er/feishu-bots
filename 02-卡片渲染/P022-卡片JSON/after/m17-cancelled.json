@@ -1,0 +1,42 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "已取消创建"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "grey",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "close_outlined",
+      "color": "grey"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "这次新建已取消。"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "如果你已经在飞书页面上点了确认，机器人可能已经建好，请打开「我的机器人」看一下。",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      }
+    ]
+  }
+}

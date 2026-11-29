@@ -1,0 +1,55 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "确认创建"
+    },
+    "template": "orange"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "打开链接，在飞书中确认创建。\n链接有效期（秒）: 600"
+      },
+      {
+        "tag": "button",
+        "type": "primary",
+        "text": {
+          "tag": "plain_text",
+          "content": "确认创建"
+        },
+        "behaviors": [
+          {
+            "type": "open_url",
+            "default_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE",
+            "pc_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE",
+            "android_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE",
+            "ios_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE"
+          }
+        ]
+      },
+      {
+        "tag": "button",
+        "type": "default",
+        "text": {
+          "tag": "plain_text",
+          "content": "取消"
+        },
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "new_bot_cancel",
+              "operationId": "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "三个模型对比如下：\n\n| 模型 | 速度 | 适合 |\n| --- | --- | --- |\n| Gemini 4 Hydrogen | 快 | 日常问答 |\n| Gemini 4 Neon | 中 | 写代码 |\n| GPT-5.4 | 慢 | 难题 |\n\n整理脚本（共 120 行）："
+      },
+      {
+        "tag": "markdown",
+        "content": "```python\nimport json\nfrom pathlib import Path\n\n\ndef step_1(data):\n    \"\"\"第 1 步：整理字段\"\"\"\n    data[\"step\"] = 1\n    return data\n```"
+      },
+      {
+        "tag": "collapsible_panel",
+        "expanded": true,
+        "header": {
+          "title": {
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": "<font color='blue'>展开全部 120 行</font>"
+          },
+          "vertical_align": "center",
+          "icon": {
+            "tag": "standard_icon",
+            "token": "down-small-ccm_outlined",
+            "color": "blue",
+            "size": "16px 16px"
+          },
+          "icon_position": "follow_text",
+          "icon_expanded_angle": -180
+        },
+        "vertical_spacing": "4px",
+        "padding": "0px 0px 0px 0px",
+        "elements": [
+          {
+            "tag": "markdown",
+            "content": "```python\n\ndef step_2(data):\n    \"\"\"第 2 步：整理字段\"\"\"\n    data[\"step\"] = 2\n    return data\n\ndef step_3(data):\n    \"\"\"第 3 步：整理字段\"\"\"\n    data[\"step\"] = 3\n    return data\n\ndef step_4(data):\n    \"\"\"第 4 步：整理字段\"\"\"\n    data[\"step\"] = 4\n    return data\n\ndef step_5(data):\n    \"\"\"第 5 步：整理字段\"\"\"\n    data[\"step\"] = 5\n    return data\n\ndef step_6(data):\n    \"\"\"第 6 步：整理字段\"\"\"\n    data[\"step\"] = 6\n    return data\n\ndef step_7(data):\n    \"\"\"第 7 步：整理字段\"\"\"\n    data[\"step\"] = 7\n    return data\n\ndef step_8(data):\n    \"\"\"第 8 步：整理字段\"\"\"\n    data[\"step\"] = 8\n    return data\n\ndef step_9(data):\n    \"\"\"第 9 步：整理字段\"\"\"\n    data[\"step\"] = 9\n    return data\n\ndef step_10(data):\n    \"\"\"第 10 步：整理字段\"\"\"\n    data[\"step\"] = 10\n    return data\n\ndef step_11(data):\n    \"\"\"第 11 步：整理字段\"\"\"\n    data[\"step\"] = 11\n    return data\n\ndef step_12(data):\n    \"\"\"第 12 步：整理字段\"\"\"\n    data[\"step\"] = 12\n    return data\n\ndef step_13(data):\n    \"\"\"第 13 步：整理字段\"\"\"\n    data[\"step\"] = 13\n    return data\n\ndef step_14(data):\n    \"\"\"第 14 步：整理字段\"\"\"\n    data[\"step\"] = 14\n    return data\n\ndef step_15(data):\n    \"\"\"第 15 步：整理字段\"\"\"\n    data[\"step\"] = 15\n    return data\n\ndef step_16(data):\n    \"\"\"第 16 步：整理字段\"\"\"\n    data[\"step\"] = 16\n    return data\n\ndef step_17(data):\n    \"\"\"第 17 步：整理字段\"\"\"\n    data[\"step\"] = 17\n    return data\n\ndef step_18(data):\n    \"\"\"第 18 步：整理字段\"\"\"\n    data[\"step\"] = 18\n    return data\n\ndef step_19(data):\n    \"\"\"第 19 步：整理字段\"\"\"\n    data[\"step\"] = 19\n    return data\n\ndef step_20(data):\n    \"\"\"第 20 步：整理字段\"\"\"\n    data[\"step\"] = 20\n    return data\n\ndef step_21(data):\n    \"\"\"第 21 步：整理字段\"\"\"\n    data[\"step\"] = 21\n    return data\n\ndef step_22(data):\n    \"\"\"第 22 步：整理字段\"\"\"\n    data[\"step\"] = 22\n    return data\n\ndef step_23(data):\n    \"\"\"第 23 步：整理字段\"\"\"\n    data[\"step\"] = 23\n    return data\n\ndef step_24(data):\n```"
+          }
+        ]
+      }
+    ]
+  }
+}

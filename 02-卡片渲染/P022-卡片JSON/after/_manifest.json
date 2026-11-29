@@ -1,0 +1,230 @@
+[
+  {
+    "id": "m01-list-loading",
+    "notes": "加载卡与列表同一标题，换成列表时不跳"
+  },
+  {
+    "id": "m02-list",
+    "notes": "模型显示友好名；目录显示短名；状态用彩色标签；按钮小号横排"
+  },
+  {
+    "id": "m03-list-empty",
+    "notes": "空状态给出下一步"
+  },
+  {
+    "id": "m04-confirm-disable",
+    "notes": "标题直接问；两按钮横排；value 不变"
+  },
+  {
+    "id": "m05-confirm-delete",
+    "notes": "完整路径只在这里展开；「应用」只在必须去开放平台时出现"
+  },
+  {
+    "id": "m05b-confirm-done",
+    "notes": "新增结果态：点「停用」后确认卡原地变成这样（需要 handler 在回调里返回 card，见 需要改流程的建议.md 第 1 条附注）"
+  },
+  {
+    "id": "m05c-confirm-cancelled",
+    "notes": "新增结果态：点「取消」后确认卡原地变成这样"
+  },
+  {
+    "id": "m06-wizard-step1",
+    "notes": "标题+副标题分开；字段说明灰字；form/input/select 的 name 与按钮 value 不变"
+  },
+  {
+    "id": "m07-wizard-step2",
+    "notes": "「已填写」摘要移到顶部，用两栏；按钮横排"
+  },
+  {
+    "id": "m08-submitted",
+    "notes": "替换「正在核对所选配置。」裸文字卡：提交后原地变成摘要，之后不再需要更新也不会过时"
+  },
+  {
+    "id": "m09-wizard-changed",
+    "notes": "橙色提醒，不再用红色「创建需要处理」"
+  },
+  {
+    "id": "m10-wizard-busy",
+    "notes": "秒改分钟"
+  },
+  {
+    "id": "m11-wizard-failed",
+    "notes": ""
+  },
+  {
+    "id": "m12-setup-unavailable",
+    "notes": ""
+  },
+  {
+    "id": "m13-incomplete-prompt",
+    "notes": "两按钮等宽横排"
+  },
+  {
+    "id": "m14-op-in-progress",
+    "notes": ""
+  },
+  {
+    "id": "m15-op-needs-attention",
+    "notes": ""
+  },
+  {
+    "id": "m16-confirm-link",
+    "notes": "副标题需要 name（register-app.ts:179 处 op.name 可得）；有效期改分钟；两按钮横排"
+  },
+  {
+    "id": "m17-cancelled",
+    "notes": ""
+  },
+  {
+    "id": "m18-link-expired",
+    "notes": ""
+  },
+  {
+    "id": "m19-confirmed-starting",
+    "notes": "去掉「应用」「主人」；标题正文不再重复"
+  },
+  {
+    "id": "m20-created",
+    "notes": "标题带名字（coordinator.ts:673 处 op.name）"
+  },
+  {
+    "id": "m21-create-failed",
+    "notes": ""
+  },
+  {
+    "id": "m22-welcome-failed",
+    "notes": "机器人其实已建好，从红色失败改成橙色提醒；错误代码放底部灰字"
+  },
+  {
+    "id": "m23-form-moved",
+    "notes": "旧表单被替换后：灰色标题 + 「已失效」标签"
+  },
+  {
+    "id": "m24-form-abandoned",
+    "notes": ""
+  },
+  {
+    "id": "m25-form-expired",
+    "notes": ""
+  },
+  {
+    "id": "b01-welcome",
+    "notes": "加标题，正文分两行；setupWelcomeCard 需要多传 name"
+  },
+  {
+    "id": "b02-status-queued",
+    "notes": ""
+  },
+  {
+    "id": "b03-status-thinking",
+    "notes": "左侧转圈动图照旧（渲染里带不出）；标签直接写阶段，不再「处理中 思考中」两层"
+  },
+  {
+    "id": "b04-status-tool",
+    "notes": ""
+  },
+  {
+    "id": "b05-status-writing",
+    "notes": "流式正文 element_id 不变"
+  },
+  {
+    "id": "b06-status-waiting",
+    "notes": "不再说「请在 Paseo 里处理」，与飞书里的确认卡一致"
+  },
+  {
+    "id": "b07-status-done",
+    "notes": "终态图标改用飞书标准图标（请用户拍板，问题 3）"
+  },
+  {
+    "id": "b08-status-interrupted",
+    "notes": ""
+  },
+  {
+    "id": "b09-status-stopped",
+    "notes": ""
+  },
+  {
+    "id": "b10-status-failed",
+    "notes": ""
+  },
+  {
+    "id": "b11-reply",
+    "notes": "回复正文不变"
+  },
+  {
+    "id": "b12-reply-error",
+    "notes": "出错类回复改成带图标的提示卡（runtime 已知 outcome=error，可分流）"
+  },
+  {
+    "id": "b13-approval-open",
+    "notes": "像飞书审批：橙色标题写要你做什么，请求内容在正文，按钮等宽横排"
+  },
+  {
+    "id": "b14-approval-plan",
+    "notes": ""
+  },
+  {
+    "id": "b15-approval-question",
+    "notes": "多个选项保持自动换行排布"
+  },
+  {
+    "id": "b16-approval-answering",
+    "notes": ""
+  },
+  {
+    "id": "b17-approval-allowed",
+    "notes": "结果写进标题并变色，一眼看出处理结果"
+  },
+  {
+    "id": "b18-approval-denied",
+    "notes": ""
+  },
+  {
+    "id": "b19-approval-elsewhere",
+    "notes": ""
+  },
+  {
+    "id": "b20-approval-retry",
+    "notes": ""
+  },
+  {
+    "id": "b21-approval-in-paseo",
+    "notes": ""
+  },
+  {
+    "id": "b22-notice-media-off",
+    "notes": "提示卡统一：前缀图标表示语气"
+  },
+  {
+    "id": "b23-notice-stopped",
+    "notes": ""
+  },
+  {
+    "id": "b24-notice-unbound",
+    "notes": ""
+  },
+  {
+    "id": "b25-notice-too-large",
+    "notes": ""
+  },
+  {
+    "id": "b26-group-status",
+    "notes": "仍是纯文本，只改用词；改成卡片见 需要改流程的建议.md"
+  },
+  {
+    "id": "b27-ext-card",
+    "notes": ""
+  },
+  {
+    "id": "b28-ext-view",
+    "notes": ""
+  },
+  {
+    "id": "b29-ext-outdated",
+    "notes": ""
+  },
+  {
+    "id": "b30-transfer",
+    "notes": ""
+  }
+]

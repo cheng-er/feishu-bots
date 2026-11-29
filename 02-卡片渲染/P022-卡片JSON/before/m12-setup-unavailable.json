@@ -1,0 +1,18 @@
+{
+  "schema": "2.0",
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "创建需要处理"
+    },
+    "template": "red"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "厂商、模型或工作目录不可用，请检查宿主配置后重试。"
+      }
+    ]
+  }
+}

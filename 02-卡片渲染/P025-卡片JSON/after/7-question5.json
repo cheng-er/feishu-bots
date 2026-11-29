@@ -1,0 +1,136 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "有个问题想问你"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "approval_outlined",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**新文件放在哪个目录？**"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "点一个选项回答",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "server/bots"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "fb": 1,
+              "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+              "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+              "c": "opt:0"
+            }
+          }
+        ],
+        "width": "fill"
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "server/core"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "fb": 1,
+              "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+              "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+              "c": "opt:1"
+            }
+          }
+        ],
+        "width": "fill"
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "shared"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "fb": 1,
+              "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+              "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+              "c": "opt:2"
+            }
+          }
+        ],
+        "width": "fill"
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "新建一个目录"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "fb": 1,
+              "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+              "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+              "c": "opt:3"
+            }
+          }
+        ],
+        "width": "fill"
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "先不建"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "fb": 1,
+              "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+              "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+              "c": "opt:4"
+            }
+          }
+        ],
+        "width": "fill"
+      }
+    ]
+  }
+}

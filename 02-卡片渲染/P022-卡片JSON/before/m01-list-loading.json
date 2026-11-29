@@ -1,0 +1,14 @@
+{
+  "schema": "2.0",
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "正在加载机器人…"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,323 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "设置"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "blue",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "setting_outlined",
+      "color": "blue"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "form",
+        "name": "bot_settings_form",
+        "elements": [
+          {
+            "tag": "markdown",
+            "content": "**现在用的**"
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "56px",
+                "vertical_align": "top",
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "模型",
+                      "text_color": "grey"
+                    }
+                  }
+                ]
+              },
+              {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "top",
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "Antigravity · Gemini 4 Hydrogen"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "56px",
+                "vertical_align": "top",
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "思考",
+                      "text_color": "grey"
+                    }
+                  }
+                ]
+              },
+              {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "top",
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "高"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "56px",
+                "vertical_align": "top",
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "权限",
+                      "text_color": "grey"
+                    }
+                  }
+                ]
+              },
+              {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_align": "top",
+                "elements": [
+                  {
+                    "tag": "div",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "直接执行"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "hr"
+          },
+          {
+            "tag": "markdown",
+            "content": "**模型**\n<font color='grey'>只能在同一家的模型里换</font>"
+          },
+          {
+            "tag": "select_static",
+            "name": "model",
+            "required": true,
+            "width": "fill",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "请选择模型"
+            },
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Antigravity · Gemini 4 Hydrogen"
+                },
+                "value": "gemini-4-hydrogen"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Antigravity · Gemini 4 Neon"
+                },
+                "value": "gemini-4-neon"
+              }
+            ],
+            "initial_option": "gemini-4-hydrogen"
+          },
+          {
+            "tag": "markdown",
+            "content": "**思考强度**\n<font color='grey'>思考越深越仔细，但回复会稍慢一些</font>"
+          },
+          {
+            "tag": "select_static",
+            "name": "thinkingOptionId",
+            "required": true,
+            "width": "fill",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "请选择思考强度"
+            },
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "低"
+                },
+                "value": "low"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "中"
+                },
+                "value": "medium"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "高"
+                },
+                "value": "high"
+              }
+            ],
+            "initial_option": "high"
+          },
+          {
+            "tag": "markdown",
+            "content": "**操作权限**\n<font color='grey'>机器人改文件、运行命令前要不要先问你</font>"
+          },
+          {
+            "tag": "select_static",
+            "name": "modeId",
+            "required": true,
+            "width": "fill",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "请选择操作权限"
+            },
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "每步先问我 · 会发确认卡"
+                },
+                "value": "default"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "直接执行 · 不用问我"
+                },
+                "value": "full-access"
+              }
+            ],
+            "initial_option": "full-access"
+          },
+          {
+            "tag": "div",
+            "text": {
+              "tag": "plain_text",
+              "content": "对话记录会保留，从下一条消息起按新设置回答",
+              "text_size": "notation",
+              "text_color": "grey"
+            }
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                  {
+                    "tag": "button",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "保存"
+                    },
+                    "type": "primary_filled",
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "action": "bot_settings",
+                          "appId": "cli_REDACTED",
+                          "generation": "g7",
+                          "op": "save"
+                        }
+                      }
+                    ],
+                    "name": "save",
+                    "form_action_type": "submit",
+                    "width": "fill"
+                  }
+                ]
+              },
+              {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                  {
+                    "tag": "button",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "取消"
+                    },
+                    "type": "default",
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "action": "bot_settings",
+                          "appId": "cli_REDACTED",
+                          "generation": "g7",
+                          "op": "cancel"
+                        }
+                      }
+                    ],
+                    "name": "cancel",
+                    "width": "fill"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "padding": "8px 12px 8px 12px",
+    "elements": [
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "markdown",
+                "icon": {
+                  "tag": "standard_icon",
+                  "token": "succeed_filled",
+                  "color": "green"
+                },
+                "content": "**已回复**"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "vertical_align": "center",
+            "elements": [
+              {
+                "tag": "div",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "12:34",
+                  "text_size": "notation",
+                  "text_color": "grey"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "collapsible_panel",
+        "element_id": "steps",
+        "expanded": false,
+        "background_color": "grey-50",
+        "header": {
+          "title": {
+            "tag": "markdown",
+            "content": "<font color='grey'>思考过程 · 3 步</font>",
+            "text_size": "notation"
+          },
+          "vertical_align": "center",
+          "icon": {
+            "tag": "standard_icon",
+            "token": "down-small-ccm_outlined",
+            "color": "grey",
+            "size": "16px 16px"
+          },
+          "icon_position": "follow_text",
+          "icon_expanded_angle": -180
+        },
+        "border": {
+          "color": "grey",
+          "corner_radius": "6px"
+        },
+        "vertical_spacing": "4px",
+        "padding": "6px 8px 6px 8px",
+        "elements": [
+          {
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": "<font color='grey'>1. 查看目录 `server/bots`\n2. 读了 3 个文件：setup-cards.ts、management-cards.ts、manager-menu.ts\n3. 对照列表卡和确认卡，整理结论</font>"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "没能建好机器人"
+    },
+    "template": "red",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "error_filled",
+      "color": "red"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "这次没有建成。请重新点菜单「新建机器人」再试；如果一直不行，请到电脑上的 Paseo 查看插件状态。"
+        }
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "重新填写"
+        },
+        "type": "primary_filled",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "new_bot_submit",
+              "formId": "6f1c2b9e-8a41-4c55-9d0e-1f2a3b4c5d6e",
+              "revision": 2,
+              "direction": "restart"
+            }
+          }
+        ],
+        "width": "fill"
+      }
+    ]
+  }
+}

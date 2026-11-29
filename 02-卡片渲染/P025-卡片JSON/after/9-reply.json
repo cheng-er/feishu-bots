@@ -1,0 +1,27 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "voice_outlined",
+          "color": "grey"
+        },
+        "content": "<font color='grey'>听到的是：帮我看看 server/bots 目录里有什么</font>"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "markdown",
+        "content": "已读完 `server/bots` 目录，结论如下：\n\n1. **新建流程**分两步，表单 30 分钟内有效；\n2. 停用、删除都会先发一张确认卡；\n3. 列表里的模型名直接取自会话设置。\n\n需要我接着改哪一处？"
+      }
+    ]
+  }
+}

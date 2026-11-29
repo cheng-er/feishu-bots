@@ -1,0 +1,29 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "暂时无法新建机器人"
+    },
+    "template": "red",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "error_filled",
+      "color": "red"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "没读到可用的模型或工作目录。请确认电脑上的 Paseo 正在运行，稍后再试。"
+        }
+      }
+    ]
+  }
+}

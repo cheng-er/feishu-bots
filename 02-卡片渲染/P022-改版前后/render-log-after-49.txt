@@ -1,0 +1,7 @@
+after/m19-confirmed-starting ok
+after/m20-created ok
+after/m21-create-failed ok
+after/m22-welcome-failed ok
+after/m23-form-moved ok
+after/m24-form-abandoned ok
+after/m25-form-expired ok

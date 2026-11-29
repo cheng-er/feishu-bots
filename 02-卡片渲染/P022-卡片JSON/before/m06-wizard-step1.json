@@ -1,0 +1,144 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "新建机器人 · 第 1/2 步"
+    },
+    "template": "blue"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "form",
+        "name": "new_bot_form",
+        "elements": [
+          {
+            "tag": "markdown",
+            "text_size": "normal",
+            "content": "**机器人名字**\n在飞书里显示的名字"
+          },
+          {
+            "tag": "input",
+            "name": "role",
+            "required": true,
+            "width": "fill",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "例如：研发助手"
+            }
+          },
+          {
+            "tag": "markdown",
+            "text_size": "normal",
+            "content": "**工作目录**\nagent 干活的文件夹；选「自动新建」会自动建专属目录"
+          },
+          {
+            "tag": "select_static",
+            "name": "directoryKey",
+            "required": true,
+            "width": "fill",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "请选择工作目录"
+            },
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "日常助手工作区"
+                },
+                "value": "daily"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "自动新建"
+                },
+                "value": "__auto__"
+              }
+            ]
+          },
+          {
+            "tag": "markdown",
+            "text_size": "normal",
+            "content": "**厂商与模型**\n机器人使用的模型提供方与具体模型"
+          },
+          {
+            "tag": "select_static",
+            "name": "providerModel",
+            "required": true,
+            "width": "fill",
+            "placeholder": {
+              "tag": "plain_text",
+              "content": "请选择厂商与模型"
+            },
+            "options": [
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Antigravity · Gemini 4 Hydrogen（推荐）"
+                },
+                "value": "[\"antigravity\",\"gemini-4-hydrogen\"]"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Antigravity · Gemini 4 Neon"
+                },
+                "value": "[\"antigravity\",\"gemini-4-neon\"]"
+              },
+              {
+                "text": {
+                  "tag": "plain_text",
+                  "content": "Codex · GPT-5.4"
+                },
+                "value": "[\"codex\",\"gpt-5.4\"]"
+              }
+            ],
+            "initial_option": "[\"antigravity\",\"gemini-4-hydrogen\"]"
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "8px",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "elements": [
+                  {
+                    "tag": "button",
+                    "name": "next",
+                    "type": "primary",
+                    "width": "fill",
+                    "form_action_type": "submit",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "下一步"
+                    },
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "action": "new_bot_submit",
+                          "formId": "6f1c2b9e-8a41-4c55-9d0e-1f2a3b4c5d6e",
+                          "revision": 0,
+                          "direction": "next"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

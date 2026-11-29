@@ -1,0 +1,230 @@
+[
+  {
+    "id": "m01-list-loading",
+    "source": "management-cards.ts managementLoadingCard（management-handler.ts menu 先发）"
+  },
+  {
+    "id": "m02-list",
+    "source": "managementListCard + display"
+  },
+  {
+    "id": "m03-list-empty",
+    "source": "managementListCard 空"
+  },
+  {
+    "id": "m04-confirm-disable",
+    "source": "managementConfirmCard disable"
+  },
+  {
+    "id": "m05-confirm-delete",
+    "source": "managementConfirmCard delete"
+  },
+  {
+    "id": "m05b-confirm-done",
+    "source": "managementResultCard disable（handler 确认回调响应）"
+  },
+  {
+    "id": "m05c-confirm-cancelled",
+    "source": "managementResultCard cancel（handler 取消回调响应）"
+  },
+  {
+    "id": "m06-wizard-step1",
+    "source": "setupWizardCard step 1"
+  },
+  {
+    "id": "m07-wizard-step2",
+    "source": "setupWizardCard step 2"
+  },
+  {
+    "id": "m08-submitted",
+    "source": "setupSubmittedCard（manager-menu.ts 提交后回调响应）"
+  },
+  {
+    "id": "m09-wizard-changed",
+    "source": "setupWizardInvalidCard changed"
+  },
+  {
+    "id": "m10-wizard-busy",
+    "source": "setupWizardInvalidCard busy"
+  },
+  {
+    "id": "m11-wizard-failed",
+    "source": "setupWizardInvalidCard failed"
+  },
+  {
+    "id": "m12-setup-unavailable",
+    "source": "setupUnavailableCard"
+  },
+  {
+    "id": "m13-incomplete-prompt",
+    "source": "setupIncompletePromptCard"
+  },
+  {
+    "id": "m14-op-in-progress",
+    "source": "setupOperationStatusCard in_progress"
+  },
+  {
+    "id": "m15-op-needs-attention",
+    "source": "setupOperationStatusCard needs_attention"
+  },
+  {
+    "id": "m16-confirm-link",
+    "source": "setupConfirmationCard"
+  },
+  {
+    "id": "m17-cancelled",
+    "source": "setupWithdrawnCard cancelled"
+  },
+  {
+    "id": "m18-link-expired",
+    "source": "setupWithdrawnCard expired"
+  },
+  {
+    "id": "m19-confirmed-starting",
+    "source": "setupStartingCard（register-app.ts 确认后）"
+  },
+  {
+    "id": "m20-created",
+    "source": "setupResultCard created"
+  },
+  {
+    "id": "m21-create-failed",
+    "source": "setupResultCard failed"
+  },
+  {
+    "id": "m22-welcome-failed",
+    "source": "setupWelcomeFailureCard"
+  },
+  {
+    "id": "m23-form-moved",
+    "source": "setupClosedCard moved"
+  },
+  {
+    "id": "m24-form-abandoned",
+    "source": "setupClosedCard abandoned"
+  },
+  {
+    "id": "m25-form-expired",
+    "source": "setupClosedCard expired"
+  },
+  {
+    "id": "b01-welcome",
+    "source": "setupWelcomeCard"
+  },
+  {
+    "id": "b02-status-queued",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b03-status-thinking",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b04-status-tool",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b05-status-writing",
+    "source": "renderStatusCard entity + body"
+  },
+  {
+    "id": "b06-status-waiting",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b07-status-done",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b08-status-interrupted",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b09-status-stopped",
+    "source": "renderStatusCard entity + body"
+  },
+  {
+    "id": "b10-status-failed",
+    "source": "renderStatusCard entity"
+  },
+  {
+    "id": "b11-reply",
+    "source": "replyCards reply"
+  },
+  {
+    "id": "b12-reply-error",
+    "source": "replyCards error（runtime.ts 回复发送处）"
+  },
+  {
+    "id": "b13-approval-open",
+    "source": "renderApprovalCard open"
+  },
+  {
+    "id": "b14-approval-plan",
+    "source": "renderApprovalCard plan"
+  },
+  {
+    "id": "b15-approval-question",
+    "source": "renderApprovalCard question"
+  },
+  {
+    "id": "b16-approval-answering",
+    "source": "renderApprovalCard answering"
+  },
+  {
+    "id": "b17-approval-allowed",
+    "source": "renderApprovalCard answered allow"
+  },
+  {
+    "id": "b18-approval-denied",
+    "source": "renderApprovalCard answered deny"
+  },
+  {
+    "id": "b19-approval-elsewhere",
+    "source": "renderApprovalCard elsewhere"
+  },
+  {
+    "id": "b20-approval-retry",
+    "source": "renderApprovalCard open + retry"
+  },
+  {
+    "id": "b21-approval-in-paseo",
+    "source": "renderApprovalCard dropped"
+  },
+  {
+    "id": "b22-notice-media-off",
+    "source": "noticeCard warn（notices.ts mediaDenied）"
+  },
+  {
+    "id": "b23-notice-stopped",
+    "source": "noticeCard ok（runtime.ts stopTone(stopDone)）"
+  },
+  {
+    "id": "b24-notice-unbound",
+    "source": "noticeCard info（notices.ts hint）"
+  },
+  {
+    "id": "b25-notice-too-large",
+    "source": "replyCards error（附件过大的回复）"
+  },
+  {
+    "id": "b26-group-status",
+    "source": "renderGroupStatus → sendText"
+  },
+  {
+    "id": "b27-ext-card",
+    "source": "renderExtensionCard"
+  },
+  {
+    "id": "b28-ext-view",
+    "source": "renderGCard"
+  },
+  {
+    "id": "b29-ext-outdated",
+    "source": "noticeCard muted（extensions/cards.ts notice cardOutdated）"
+  },
+  {
+    "id": "b30-transfer",
+    "source": "renderTransferCard"
+  }
+]

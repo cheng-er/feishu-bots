@@ -1,0 +1,33 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "没有顺利建完"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "warning_filled",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "「测试bot」没有顺利建完。请打开「我的机器人」看看它是否已经建好。"
+        }
+      }
+    ]
+  }
+}

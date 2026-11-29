@@ -1,0 +1,78 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "normal",
+        "content": "**ExitPlanMode**"
+      },
+      {
+        "tag": "markdown",
+        "text_size": "normal",
+        "content": "1. 读取 server/bots 下的卡片代码\n2. 按用词表替换文案\n3. 跑卡片测试"
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "允许"
+                },
+                "type": "primary",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4",
+                      "c": "allow"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "auto",
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "拒绝"
+                },
+                "type": "danger",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4",
+                      "c": "deny"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "compact"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "content": "<text_tag color='blue'>处理中</text_tag> 整理回复中",
+        "element_id": "st"
+      },
+      {
+        "tag": "markdown",
+        "element_id": "body",
+        "text_size": "normal",
+        "content": "正在逐个检查 `server/bots` 下的文件……\n\n- setup-cards.ts：新建表单与确认卡\n- management-cards.ts：我的机器人列表"
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "schema": "2.0",
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "这张表单已失效，请点菜单「新建机器人」重新开始。"
+      }
+    ]
+  }
+}

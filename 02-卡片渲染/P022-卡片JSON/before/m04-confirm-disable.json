@@ -1,0 +1,55 @@
+{
+  "schema": "2.0",
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "二次确认"
+    },
+    "template": "orange"
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "停用：测试bot\n在途任务可能受到影响。\n还有 2 个任务在进行，停用会先停止这些任务"
+        }
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "确认"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "confirm",
+              "token": "mc_sample_token_0001"
+            }
+          }
+        ]
+      },
+      {
+        "tag": "button",
+        "text": {
+          "tag": "plain_text",
+          "content": "取消"
+        },
+        "type": "default",
+        "behaviors": [
+          {
+            "type": "callback",
+            "value": {
+              "action": "cancel",
+              "token": "mc_sample_token_0001"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "text_size": "notation",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "time_outlined",
+          "color": "blue"
+        },
+        "content": "<font color='blue'>定时任务 · 每天 09:00</font>"
+      },
+      {
+        "tag": "hr"
+      },
+      {
+        "tag": "markdown",
+        "content": "今天的科技新闻（3 条）：\n\n1. **某手机厂商**发布新款折叠屏，重量降到 220 克；\n2. **某开源项目**发布 2.0，启动速度提升一倍；\n3. **某云服务**下调对象存储价格 15%。\n\n需要展开哪一条？"
+      }
+    ]
+  }
+}

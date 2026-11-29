@@ -1,0 +1,19 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "info_filled",
+          "color": "blue"
+        },
+        "content": "这个群还没接入机器人。请在电脑上的 Paseo 里生成配对码，发到这里。"
+      }
+    ]
+  }
+}

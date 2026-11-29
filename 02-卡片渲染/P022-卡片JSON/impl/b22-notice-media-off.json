@@ -1,0 +1,19 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "我暂时收不了图片和文件，请先用文字描述。",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "warning_filled",
+          "color": "orange"
+        }
+      }
+    ]
+  }
+}

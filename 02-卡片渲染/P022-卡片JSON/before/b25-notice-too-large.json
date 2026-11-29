@@ -1,0 +1,14 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "附件超过大小上限：图片 10 MB、文件 30 MB。"
+      }
+    ]
+  }
+}

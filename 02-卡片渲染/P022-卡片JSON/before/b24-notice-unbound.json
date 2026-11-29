@@ -1,0 +1,14 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "这个群还没绑定 Paseo agent。请在 Paseo 里生成配对码，发到这里。"
+      }
+    ]
+  }
+}

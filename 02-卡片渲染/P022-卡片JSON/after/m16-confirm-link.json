@@ -1,0 +1,99 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "还差一步：确认创建"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "robot-add_outlined",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "点「去确认」，在打开的飞书页面上点确认，机器人就会建好。"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "链接 10 分钟内有效",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "type": "primary_filled",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "去确认"
+                },
+                "behaviors": [
+                  {
+                    "type": "open_url",
+                    "default_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE",
+                    "pc_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE",
+                    "android_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE",
+                    "ios_url": "https://open.feishu.cn/page/launcher?from=backend_oneclick&user_code=SAMPLE-CODE"
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "取消"
+                },
+                "type": "default",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "action": "new_bot_cancel",
+                      "operationId": "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

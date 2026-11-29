@@ -1,0 +1,43 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "需要你确认"
+    },
+    "template": "grey",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "info_filled",
+      "color": "grey"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**运行命令：npm test**"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "在 D:\\Work\\daily 下运行 npm test"
+        }
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "请到电脑上的 Paseo 里处理",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      }
+    ]
+  }
+}

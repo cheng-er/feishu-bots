@@ -1,0 +1,31 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "取消"
+    },
+    "template": "grey",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "close_outlined",
+      "color": "grey"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "已取消，没有做任何改动",
+          "text_size": "notation",
+          "text_color": "grey"
+        }
+      }
+    ]
+  }
+}

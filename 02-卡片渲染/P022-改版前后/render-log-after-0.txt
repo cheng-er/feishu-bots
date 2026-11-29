@@ -1,0 +1,9 @@
+after/b01-welcome ok
+after/b02-status-queued ok
+after/b03-status-thinking ok
+after/b04-status-tool ok
+after/b05-status-writing ok
+after/b06-status-waiting ok
+after/b07-status-done ok
+after/b08-status-interrupted ok
+after/b09-status-stopped ok

@@ -1,0 +1,46 @@
+{
+  "startedAt": "2026-11-27T09:31:54.368Z",
+  "appId": "cli_REDACTED",
+  "events": {
+    "verifiedAt": "2026-11-27T09:32:11.355Z",
+    "subscriptionLongConn": true,
+    "eventKeys": [
+      "im.chat.member.bot.added_v1",
+      "im.chat.member.bot.deleted_v1",
+      "im.message.receive_v1",
+      "application.bot.menu_v6"
+    ],
+    "allOldPreserved": true,
+    "hasMenuEvent": true,
+    "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\02-after-add-event.png"
+  },
+  "callbacks": {
+    "verifiedAt": "2026-11-27T09:32:13.804Z",
+    "subscriptionLongConn": true,
+    "hasCardActionTrigger": true,
+    "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\02-verify-callbacks.png"
+  },
+  "menu": {
+    "verifiedAt": "2026-11-27T09:32:48.279Z",
+    "status": "开启",
+    "displayType": "悬浮菜单",
+    "items": [
+      {
+        "name": "我的机器人",
+        "action": "推送事件",
+        "eventId": "list_bots",
+        "pushRadioChecked": true,
+        "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\02-reverify-list_bots.png"
+      },
+      {
+        "name": "新建机器人",
+        "action": "推送事件",
+        "eventId": "new_bot",
+        "pushRadioChecked": true,
+        "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\02-reverify-new_bot.png"
+      }
+    ],
+    "savedScreenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\M6e\\02-menu-saved.png"
+  },
+  "finishedAt": "2026-11-27T09:32:48.279Z"
+}

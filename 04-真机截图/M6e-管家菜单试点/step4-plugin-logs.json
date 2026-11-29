@@ -1,0 +1,50 @@
+[
+  {
+    "sequence": 1,
+    "timestamp": "2026-11-26T15:17:46.058Z",
+    "stream": "stdout",
+    "message": "[paseo] Loading plugin"
+  },
+  {
+    "sequence": 2,
+    "timestamp": "2026-11-26T15:17:58.232Z",
+    "stream": "stdout",
+    "message": "[paseo] Plugin ready"
+  },
+  {
+    "sequence": 3,
+    "timestamp": "2026-11-26T15:18:44.929Z",
+    "stream": "stderr",
+    "message": "[feishu-bots] FEISHU_UNAVAILABLE {}"
+  },
+  {
+    "sequence": 4,
+    "timestamp": "2026-11-27T09:14:27.974Z",
+    "stream": "stdout",
+    "message": "[paseo] Stopping plugin"
+  },
+  {
+    "sequence": 5,
+    "timestamp": "2026-11-27T09:14:28.010Z",
+    "stream": "stdout",
+    "message": "[paseo] Plugin stopped"
+  },
+  {
+    "sequence": 6,
+    "timestamp": "2026-11-27T09:14:28.011Z",
+    "stream": "stdout",
+    "message": "[paseo] Loading plugin"
+  },
+  {
+    "sequence": 7,
+    "timestamp": "2026-11-27T09:14:39.155Z",
+    "stream": "stdout",
+    "message": "[paseo] Plugin ready"
+  },
+  {
+    "sequence": 8,
+    "timestamp": "2026-11-27T09:36:17.530Z",
+    "stream": "stderr",
+    "message": "[feishu-bots] INTERNAL { operation: 'bot.setupConfig' }"
+  }
+]

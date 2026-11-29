@@ -1,0 +1,95 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true,
+    "width_mode": "fill"
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "请确认计划"
+    },
+    "template": "orange",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "approval_outlined",
+      "color": "orange"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "markdown",
+        "content": "**ExitPlanMode**"
+      },
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "1. 读取 server/bots 下的卡片代码\n2. 按用词表替换文案\n3. 跑卡片测试"
+        }
+      },
+      {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "允许"
+                },
+                "type": "primary_filled",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+                      "c": "allow"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          },
+          {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [
+              {
+                "tag": "button",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "拒绝"
+                },
+                "type": "danger",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "fb": 1,
+                      "a": "ap_aaaaaaaaaaaaaaaaaaaaaaaa",
+                      "n": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+                      "c": "deny"
+                    }
+                  }
+                ],
+                "width": "fill"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

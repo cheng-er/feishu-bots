@@ -1,0 +1,30 @@
+{
+  "startedAt": "2026-11-28T00:38:16.439Z",
+  "newBotAppId": "cli_REDACTED",
+  "steps": {
+    "step12": {
+      "clickedAt": "2026-11-28T00:38:34.621Z",
+      "visibleAt": "2026-11-28T00:38:39.672Z",
+      "containsBot": true,
+      "cardText": "我的机器人\n实测P1920\n在线 · gemini-4-hydrogen\nD:\\Assistant\\bots\\实测P1920-43b64adff2df74882f47ac552c3e44d1\n停用\n删除本地记录\n测试bot\n在线 · gemini-4-hydrogen\nD:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1\n停用\n删除本地记录",
+      "screenshot": "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\12-my-bots-list.png"
+    },
+    "step13": {
+      "disabledAt": "2026-11-28T00:39:02.477Z",
+      "listTextDisabled": "我的机器人\n实测P1920\n停用 · gemini-4-hydrogen\nD:\\Assistant\\bots\\实测P1920-43b64adff2df74882f47ac552c3e44d1\n启用\n删除本地记录\n测试bot\n在线 · gemini-4-hydrogen\nD:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1\n停用\n删除本地记录",
+      "delConfirmText": "二次确认\n删除本地记录：实测P1920\n仅清理本地记录和凭据；远端应用、工作目录和 agent 保留。\n确认\n取消",
+      "deletedAt": "2026-11-28T00:39:02.477Z",
+      "remainingAppIds": [
+        "cli_REDACTED"
+      ],
+      "finalListText": "我的机器人\n测试bot\n在线 · gemini-4-hydrogen\nD:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1\n停用\n删除本地记录",
+      "screenshots": [
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\13a-disable-confirm.png",
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\13b-disabled-list.png",
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\13c-delete-confirm.png",
+        "D:\\CCSwitch\\AI-bot\\jobs\\2026-11-25-multi-bot\\impl\\P1920\\13d-after-delete-list.png"
+      ]
+    }
+  },
+  "finishedAt": "2026-11-28T00:39:02.477Z"
+}

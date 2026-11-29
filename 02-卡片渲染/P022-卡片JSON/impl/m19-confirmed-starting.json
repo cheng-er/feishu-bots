@@ -1,0 +1,33 @@
+{
+  "schema": "2.0",
+  "config": {
+    "update_multi": true
+  },
+  "header": {
+    "title": {
+      "tag": "plain_text",
+      "content": "飞书已确认，正在启动机器人"
+    },
+    "subtitle": {
+      "tag": "plain_text",
+      "content": "测试bot"
+    },
+    "template": "blue",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "loading_outlined",
+      "color": "blue"
+    }
+  },
+  "body": {
+    "elements": [
+      {
+        "tag": "div",
+        "text": {
+          "tag": "plain_text",
+          "content": "机器人马上会给你发一条欢迎消息。"
+        }
+      }
+    ]
+  }
+}
