@@ -21,6 +21,7 @@ import { FakeLark, wireCardAction, wireEvent } from "../fakes/fake-lark.ts";
 import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 const APP_ID = "cli_00000000000000c9";
 const ROLE_APP_ID = "cli_00000000000000d9";
@@ -167,12 +168,16 @@ async function setupSingleApp(t: TestContext, opts: { locale?: "zh-CN" | "en"; s
   });
   await runtime.start();
 
-  const state = async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
+  const statePath = join(root, "state.json");
+  const state = async () => JSON.parse(await readFile(statePath, "utf8")) as PluginState;
   const savedJob = async (id: string) => (await state()).jobs.find(j => j.id === id);
+  const stateIfPresent = () => readJsonIfPresent<PluginState>(statePath);
+  const savedJobIfPresent = async (id: string) => (await stateIfPresent())?.jobs.find(j => j.id === id);
 
   async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
     const end = performance.now() + 20_000;
-    while (!(await cond()) && performance.now() < end) {
+    while (performance.now() < end) {
+      if (await cond()) return;
       if (stepMs > 0) clock.advance(stepMs);
       await delay(15);
     }
@@ -199,7 +204,7 @@ async function setupSingleApp(t: TestContext, opts: { locale?: "zh-CN" | "en"; s
   }
 
   return {
-    clock, paseo, lark, root, state, savedJob, until, sendText, appendItem,
+    clock, paseo, lark, root, state, savedJob, stateIfPresent, savedJobIfPresent, until, sendText, appendItem,
     get runtime() { return runtime; },
     async restart() {
       await runtime.stop();
@@ -855,10 +860,10 @@ test("P025-S-T13 stale async progress resolving after stop or supersede does not
     // Supersede m_old with m_new while m_old progress read is hanging.
     await f.sendText("m_new", "@_bot new job");
     await f.until(async () => {
-      const next = await f.savedJob("m_new");
+      const next = await f.savedJobIfPresent("m_new");
       return Boolean(next?.card?.messageId) && next?.dispatch === "sent" &&
         f.paseo.calls.some(c => c.messageId === "m_new") &&
-        Boolean((await f.savedJob("m_old"))?.supersededBy);
+        Boolean((await f.savedJobIfPresent("m_old"))?.supersededBy);
     }, "new job superseded old job and dispatched", 200);
 
     // Release stale m_old progress now!
@@ -914,12 +919,12 @@ test("P025-S-T13 stale async progress resolving after stop or supersede does not
     await f.lark.invoke(wireCardAction({ action: "stop_job", jobId: "m_stopped" }, {
       openId: OWNER, chatId: CHAT, messageId: msgId, eventId: "evt-t13-stop",
     }));
-    await f.until(async () => Boolean((await f.savedJob("m_stopped"))?.stoppedAt), "stoppedAt persisted before card closes", 50);
+    await f.until(async () => Boolean((await f.savedJobIfPresent("m_stopped"))?.stoppedAt), "stoppedAt persisted before card closes", 50);
 
     // Release stale progress after stop settled in state, while the terminal status card is still waiting out the 2s gap.
     gate.resolve();
     await delay(50);
-    await f.until(async () => (await f.savedJob("m_stopped"))?.card?.closed === true, "stopped card closed", 500);
+    await f.until(async () => (await f.savedJobIfPresent("m_stopped"))?.card?.closed === true, "stopped card closed", 500);
     f.clock.advance(2500);
     await delay(50);
 
@@ -933,7 +938,7 @@ test("P025-S-T13 stale async progress resolving after stop or supersede does not
 test("P025-S-T14 restart loses in-memory steps without error and renders N=0 or re-polled steps cleanly", async t => {
   const f = await setupSingleApp(t, { locale: "zh-CN", streaming: false });
   await f.sendText("m_restart", "@_bot work");
-  await f.until(async () => Boolean((await f.savedJob("m_restart"))?.card?.messageId) && f.paseo.waits >= 1,
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_restart"))?.card?.messageId) && f.paseo.waits >= 1,
     "initial job running", 100);
   f.appendItem("m_restart", {
     type: "tool_call", callId: "c1", name: "read", detail: { type: "read", filePath: "before-restart.ts" }, status: "completed", error: null,
@@ -946,7 +951,7 @@ test("P025-S-T14 restart loses in-memory steps without error and renders N=0 or 
   f.appendItem("m_restart", { type: "assistant_message", text: "done after restart" });
   const patchesBefore = f.lark.patched.length;
   await f.restart();
-  await f.until(async () => (await f.savedJob("m_restart"))?.card?.closed === true, "card closed after restart", 500);
+  await f.until(async () => (await f.savedJobIfPresent("m_restart"))?.card?.closed === true, "card closed after restart", 500);
   const afterPatch = f.lark.patched.slice(patchesBefore).at(-1)!;
   assert.match(JSON.stringify(afterPatch.card), /\*\*已回复\*\*/);
   assert.deepEqual(panelsOf(afterPatch.card), [], "no in-memory steps after restart -> N=0 without error");
@@ -958,7 +963,7 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
   await t.test("single-app non-streaming path", async st => {
     const f = await setupSingleApp(st, { locale: "zh-CN", streaming: false });
     await f.sendText("m_e2e_single", "@_bot inspect");
-    await f.until(async () => Boolean((await f.savedJob("m_e2e_single"))?.card?.messageId) && f.paseo.waits >= 1,
+    await f.until(async () => Boolean((await f.savedJobIfPresent("m_e2e_single"))?.card?.messageId) && f.paseo.waits >= 1,
       "single-app job running", 100);
     const msgId = (await f.savedJob("m_e2e_single"))!.card!.messageId!;
 
@@ -987,7 +992,7 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
     assert.ok(!JSON.stringify(activeThreePatch.card).includes("E2E_SINGLE_FINAL_REPLY"));
 
     f.paseo.finish = "idle";
-    await f.until(async () => (await f.savedJob("m_e2e_single"))?.card?.closed === true, "single-app done closed", 500);
+    await f.until(async () => (await f.savedJobIfPresent("m_e2e_single"))?.card?.closed === true, "single-app done closed", 500);
     const finalPatch = f.lark.patched.findLast(p => p.messageId === msgId)!;
     assert.match(JSON.stringify(finalPatch.card), /\*\*已回复\*\*/);
     assert.deepEqual(buttonsOf(finalPatch.card), []);
@@ -1105,15 +1110,15 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
 test("P025-S-T16 streaming path does not attach collapsible panel while non-streaming path does", async t => {
   const f = await setupSingleApp(t, { locale: "zh-CN", streaming: true });
   await f.sendText("m_stream_t16", "@_bot stream");
-  await f.until(async () => Boolean((await f.savedJob("m_stream_t16"))?.card?.cardId) && f.paseo.waits >= 1,
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_stream_t16"))?.card?.cardId) && f.paseo.waits >= 1,
     "streaming card created", 100);
   f.appendItem("m_stream_t16", {
     type: "tool_call", callId: "sc1", name: "search", detail: { type: "search", query: "stream-q" }, status: "completed", error: null,
   });
-  await f.until(async () => (await f.savedJob("m_stream_t16"))?.card?.shown?.kind === "tool", "streaming tool phase", 500);
+  await f.until(async () => (await f.savedJobIfPresent("m_stream_t16"))?.card?.shown?.kind === "tool", "streaming tool phase", 500);
   f.appendItem("m_stream_t16", { type: "assistant_message", text: "stream final" });
   f.paseo.finish = "idle";
-  await f.until(async () => (await f.savedJob("m_stream_t16"))?.previewCollapsed === true, "streaming done collapsed", 500);
+  await f.until(async () => (await f.savedJobIfPresent("m_stream_t16"))?.previewCollapsed === true, "streaming done collapsed", 500);
 
   for (const call of f.lark.cardkitCalls) {
     assert.ok(!JSON.stringify(call.body).includes("collapsible_panel"), "streaming cardkit calls must not add panel");

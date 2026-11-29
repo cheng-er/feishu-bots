@@ -21,6 +21,7 @@ import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark, wireCardAction, wireEvent, wireMembership, type CardkitCall } from "../fakes/fake-lark.ts";
 import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 const APP_ID = "cli_00000000000000e9";
 const ROLE_APP_ID = "cli_00000000000000f9";
@@ -164,12 +165,16 @@ async function setupSingleApp(t: TestContext, opts: { locale?: "zh-CN" | "en"; s
   });
   await runtime.start();
 
-  const state = async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
+  const statePath = join(root, "state.json");
+  const state = async () => JSON.parse(await readFile(statePath, "utf8")) as PluginState;
   const savedJob = async (id: string) => (await state()).jobs.find(j => j.id === id);
+  const stateIfPresent = () => readJsonIfPresent<PluginState>(statePath);
+  const savedJobIfPresent = async (id: string) => (await stateIfPresent())?.jobs.find(j => j.id === id);
 
   async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
     const end = performance.now() + 20_000;
-    while (!(await cond()) && performance.now() < end) {
+    while (performance.now() < end) {
+      if (await cond()) return;
       if (stepMs > 0) clock.advance(stepMs);
       await delay(15);
     }
@@ -202,16 +207,21 @@ async function setupSingleApp(t: TestContext, opts: { locale?: "zh-CN" | "en"; s
 
   async function startJobAndCard(id: string, text = "@_bot help") {
     await sendText(id, text);
+    let found: PluginState["jobs"][number] | undefined;
     await until(async () => {
-      const j = await savedJob(id);
-      return j?.dispatch === "sent" && Boolean(j.card?.messageId);
+      const j = await savedJobIfPresent(id);
+      if (j?.dispatch === "sent" && Boolean(j.card?.messageId)) {
+        found = j;
+        return true;
+      }
+      return false;
     }, "job dispatched and card created", 100);
-    const j = (await savedJob(id))!;
-    return { job: j, messageId: j.card!.messageId!, cardId: j.card!.cardId ?? null };
+    assert.ok(found, "job dispatched and card created");
+    return { job: found, messageId: found.card!.messageId!, cardId: found.card!.cardId ?? null };
   }
 
   return {
-    root, clock, port, lark, state, savedJob, until, sendText, clickStop, startJobAndCard,
+    root, clock, port, lark, state, savedJob, stateIfPresent, savedJobIfPresent, until, sendText, clickStop, startJobAndCard,
     get runtime() { return runtime; },
     async restart() {
       await runtime.stop();
@@ -238,7 +248,7 @@ test("P025-S-R1 rebound owner or binding generation cannot stop old binding job,
 
     const pendingId = "m_rw1_rebind_old";
     await f.sendText(pendingId, "@_bot first task");
-    await f.until(async () => reachedSnapshot && Boolean((await f.savedJob(pendingId))?.card?.messageId), "old pending card", 100);
+    await f.until(async () => reachedSnapshot && Boolean((await f.savedJobIfPresent(pendingId))?.card?.messageId), "old pending card", 100);
     const old = (await f.savedJob(pendingId))!;
     assert.equal(old.dispatch, "pending");
     assert.equal(old.ownerOpenId, OWNER);
@@ -250,7 +260,7 @@ test("P025-S-R1 rebound owner or binding generation cannot stop old binding job,
     f.clock.advance(3000);
     const { pairCode } = await f.runtime.pairing.create(AGENT);
     await f.sendText("m_rw1_rebind_pair", pairCode, OTHER);
-    await f.until(async () => (await f.state()).bindings.some(b => b.chatId === CHAT && b.ownerOpenId === OTHER),
+    await f.until(async () => (await f.stateIfPresent())?.bindings.some(b => b.chatId === CHAT && b.ownerOpenId === OTHER) ?? false,
       "rebound to OTHER", 100);
 
     // New owner clicks old binding's card -> must be treated as ended card with zero side effects.
@@ -274,7 +284,7 @@ test("P025-S-R1 rebound owner or binding generation cannot stop old binding job,
     f.port.dispatchSnapshotGate = gate.promise;
     const pendingId = "m_rw1_same_owner_rebind";
     await f.sendText(pendingId, "@_bot old generation task");
-    await f.until(async () => Boolean((await f.savedJob(pendingId))?.card?.messageId), "old card created", 100);
+    await f.until(async () => Boolean((await f.savedJobIfPresent(pendingId))?.card?.messageId), "old card created", 100);
     const msg = (await f.savedJob(pendingId))!.card!.messageId!;
 
     assert.deepEqual(await f.runtime.pairing.remove(CHAT), { removed: true });
@@ -282,7 +292,7 @@ test("P025-S-R1 rebound owner or binding generation cannot stop old binding job,
     f.clock.advance(5000);
     const { pairCode } = await f.runtime.pairing.create(AGENT);
     await f.sendText("m_rw1_pair_same", pairCode, OWNER);
-    await f.until(async () => (await f.state()).bindings.some(b => b.chatId === CHAT && b.ownerOpenId === OWNER), "rebound same owner", 100);
+    await f.until(async () => (await f.stateIfPresent())?.bindings.some(b => b.chatId === CHAT && b.ownerOpenId === OWNER) ?? false, "rebound same owner", 100);
 
     const res = await f.clickStop({ action: "stop_job", jobId: pendingId }, { messageId: msg, openId: OWNER });
     assert.deepEqual(res, { toast: { type: "info", content: zhCN.cardStopEnded } });
@@ -632,7 +642,7 @@ test("P025-S-R3 streaming terminal recovery preserves preview when body unconfir
     f.clock.advance(500);
     await delay(30);
     f.port.finalReplyResult = { kind: "attention", reason: "interrupted" };
-    await f.until(async () => (await f.savedJob(id))?.card?.closed === true, "interrupted closed after restart", 500);
+    await f.until(async () => (await f.savedJobIfPresent(id))?.card?.closed === true, "interrupted closed after restart", 500);
 
     const after = f.lark.cardkitCalls.slice(offset);
     assert.equal(after.filter(c => c.op === "update").length, 0, "must NOT full-update and wipe unconfirmed preview body");
@@ -659,7 +669,7 @@ test("P025-S-R3 streaming terminal recovery preserves preview when body unconfir
 
     const offset = f.lark.cardkitCalls.length;
     f.port.finalReplyResult = { kind: "attention", reason: "interrupted" };
-    await f.until(async () => (await f.savedJob(id))?.card?.closed === true, "interrupted closed", 500);
+    await f.until(async () => (await f.savedJobIfPresent(id))?.card?.closed === true, "interrupted closed", 500);
 
     const after = f.lark.cardkitCalls.slice(offset);
     const offIdx = after.findIndex(c => streamingModeOf(c) === false);

@@ -19,6 +19,7 @@ import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakeLark, wireCardAction, wireEvent } from "../fakes/fake-lark.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 type CardNode = Record<string, any>;
 function nodes(card: unknown, out: CardNode[] = []): CardNode[] {
@@ -108,14 +109,24 @@ async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?
 
   async function until(cond: () => boolean | Promise<boolean>, label: string) {
     const end = performance.now() + 5000;
-    while (!(await cond()) && performance.now() < end) { clock.advance(0); await delay(20); }
+    while (performance.now() < end) {
+      if (await cond()) return;
+      clock.advance(0);
+      await delay(20);
+    }
     assert.ok(await cond(), label);
   }
   async function advanceUntil(cond: () => boolean | Promise<boolean>, label: string, maxSteps = 40) {
-    for (let i = 0; i < maxSteps && !(await cond()); i++) { clock.advance(1000); await delay(20); }
+    for (let i = 0; i < maxSteps; i++) {
+      if (await cond()) return;
+      clock.advance(1000);
+      await delay(20);
+    }
     assert.ok(await cond(), label);
   }
-  const savedState = async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
+  const statePath = join(root, "state.json");
+  const savedState = async () => JSON.parse(await readFile(statePath, "utf8")) as PluginState;
+  const savedStateIfPresent = () => readJsonIfPresent<PluginState>(statePath);
   const approvalSent = () => lark.sent.filter(s => s.uuid.startsWith("ap:"));
   const replySent = (id: string) => lark.sent.filter(s => s.uuid === id + ":0");
 
@@ -133,7 +144,7 @@ async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?
     lark.invoke(wireCardAction(value, clickOpts));
 
   return {
-    root, clock, paseo, lark, until, advanceUntil, savedState, approvalSent, replySent, emit, click,
+    root, clock, paseo, lark, until, advanceUntil, savedState, savedStateIfPresent, approvalSent, replySent, emit, click,
     get runtime() { return runtime; },
     async restart() {
       await runtime.stop();
@@ -224,7 +235,7 @@ test("C-10 owner clicking allow_task persists choice before Paseo reply, updates
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
   await f.emit("m-c10");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "card open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "card open");
 
   const ap = (await f.savedState()).approvals[0];
   const card = f.approvalSent()[0].card as CardNode;
@@ -243,8 +254,8 @@ test("C-10 owner clicking allow_task persists choice before Paseo reply, updates
   // Resolve Paseo -> card patches to "已允许，这次不再问".
   gate.resolve({ accepted: true });
   await f.advanceUntil(async () => {
-    const st = await f.savedState();
-    return st.approvals[0]?.state === "answered" &&
+    const st = await f.savedStateIfPresent();
+    return st?.approvals[0]?.state === "answered" &&
       f.lark.patched.some(p => p.messageId === ap.messageId && (p.card as CardNode).header?.title?.content === "已允许，这次不再问");
   }, "patched to 已允许，这次不再问");
   assert.deepEqual(f.paseo.responds, [{ agentId: "agent", requestId: "r1", response: { behavior: "allow" }, via: "wait" }]);
@@ -260,11 +271,11 @@ test("C-11 same task auto-allows exact matching command with diagnostic log and 
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test -- --token=xyz")]);
   await f.emit("m-c11");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
   const ap1 = (await f.savedState()).approvals[0];
 
   await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
   assert.equal(f.approvalSent().length, 1);
 
   // Next request in same task: exact same command -> auto-allowed without sending card!
@@ -292,11 +303,11 @@ test("C-12 high-risk command still sends confirmation card even after allow_task
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "git status")]);
   await f.emit("m-c12");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
   const ap1 = (await f.savedState()).approvals[0];
 
   await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
 
   // Same program (git) but high-risk (git push -f) MUST NOT auto-allow!
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "git push -f origin main")]);
@@ -330,11 +341,11 @@ test("C-13 edit inside cwd auto-allows another edit inside cwd; edit outside cwd
   const f = await setupLegacy(t, { cwd });
   f.paseo.pendingPermissionsByAgent.set("agent", [editReq("e1", join(cwd, "src", "a.ts"), "edit")]);
   await f.emit("m-c13");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "e1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "e1 open");
   const ap1 = (await f.savedState()).approvals[0];
 
   await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "e1 answered");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "e1 answered");
 
   // Another edit inside cwd (long path > 80 chars to verify 80-char diagnostic truncation) -> auto-allowed!
   const longPath = join(cwd, ...Array.from({ length: 20 }, (_, i) => "sub" + i), "b.ts");
@@ -362,10 +373,10 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
     await f.emit("m-end-1");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
     const ap1 = (await f.savedState()).approvals[0];
     await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
 
     f.paseo.append("agent", "m-end-1", { type: "assistant_message", text: "Finished 1" });
     f.paseo.finish = "idle";
@@ -382,10 +393,10 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
     await f.emit("m-stop-1");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
     const ap1 = (await f.savedState()).approvals[0];
     await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
 
     // User sends stop command "停止"
     await f.lark.invoke(wireEvent({
@@ -393,7 +404,7 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
       message: { message_id: "m-stop-cmd", chat_id: "chat", chat_type: "group", message_type: "text",
         create_time: String(Date.parse(f.clock.now())), content: JSON.stringify({ text: "停止" }) },
     }));
-    await f.advanceUntil(async () => !!(await f.savedState()).jobs.find(j => j.id === "m-stop-1")?.stoppedAt, "job 1 stopped");
+    await f.advanceUntil(async () => !!(await f.savedStateIfPresent())?.jobs.find(j => j.id === "m-stop-1")?.stoppedAt, "job 1 stopped");
 
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test")]);
     await f.emit("m-stop-2");
@@ -405,10 +416,10 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
     await f.emit("m-err-1");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
     const ap1 = (await f.savedState()).approvals[0];
     await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
 
     f.paseo.finish = "error";
     await f.advanceUntil(() => f.replySent("m-err-1").length === 1, "task 1 errored out");
@@ -424,10 +435,10 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
     await f.emit("m-rebind-1");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
     const ap1 = (await f.savedState()).approvals[0];
     await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
 
     // Unbind chat via pairing.remove, then re-bind (simulating rebind).
     await f.runtime.pairing.remove("chat");
@@ -437,7 +448,7 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
       message: { message_id: "m-pair", chat_id: "chat", chat_type: "group", message_type: "text",
         create_time: "1700000002000", content: JSON.stringify({ text: pairCode }) },
     }));
-    await f.advanceUntil(async () => (await f.savedState()).bindings.some(b => b.chatId === "chat"), "rebound");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.bindings.some(b => b.chatId === "chat") ?? false, "rebound");
 
     // Advance clock: old job must NOT auto-allow r2 after rebind; then start a new task on the new binding.
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test")]);
@@ -454,10 +465,10 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
     await f.emit("m-restart-1");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
     const ap1 = (await f.savedState()).approvals[0];
     await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
 
     await f.restart();
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test")]);
@@ -511,7 +522,7 @@ test("C-16 non-owner clicking allow_task gets forbidden toast with zero reply an
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
   await f.emit("m-c16");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
   const ap = (await f.savedState()).approvals[0];
 
   const resp = await f.click(
@@ -534,14 +545,14 @@ test("C-17 failed Paseo reply on allow_task does not record auto-allow and falls
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
   await f.emit("m-c17");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
   const ap = (await f.savedState()).approvals[0];
 
   // Fail all 3 attempts with transient error -> returns to open with retry note.
   f.paseo.respondResults.push(new Error("boom 1"), new Error("boom 2"), new Error("boom 3"));
   await f.click({ fb: 1, a: ap.id, n: ap.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap.messageId! });
   await f.advanceUntil(async () => {
-    const cur = (await f.savedState()).approvals[0];
+    const cur = (await f.savedStateIfPresent())?.approvals[0];
     return cur?.state === "open" && cur.note === "retry";
   }, "reverted to open with retry");
 
@@ -556,7 +567,7 @@ test("C-18 double-clicking allow_task only replies to Paseo once", async t => {
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
   await f.emit("m-c18");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
   const ap = (await f.savedState()).approvals[0];
 
   const gate = Promise.withResolvers<unknown>();
@@ -568,7 +579,7 @@ test("C-18 double-clicking allow_task only replies to Paseo once", async t => {
   assert.ok((second as CardNode).card);
 
   gate.resolve({ accepted: true });
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
   assert.equal(f.paseo.responds.length, 1);
 });
 
@@ -585,11 +596,11 @@ test("C-19 provider suggestions and allow_always actions are never forwarded in 
   };
   f.paseo.pendingPermissionsByAgent.set("agent", [withSuggestions]);
   await f.emit("m-c19");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "r1 open");
   const ap = (await f.savedState()).approvals[0];
 
   await f.click({ fb: 1, a: ap.id, n: ap.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap.messageId! });
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered", "r1 answered");
   assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow" });
 
   f.paseo.pendingPermissionsByAgent.set("agent", [{ ...withSuggestions, id: "r2", detail: { type: "shell", command: "npm test", cwd: defaultShellCwd } }]);
@@ -601,7 +612,7 @@ test("C-20 end-to-end English locale approval card and allowed-task result card"
   const f = await setupLegacy(t, { locale: "en", cwd: defaultShellCwd });
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
   await f.emit("m-c20");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "en card open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "en card open");
 
   const card = f.approvalSent()[0].card as CardNode;
   assert.equal(card.header.title.content, en.approvalTitleTool);
@@ -613,8 +624,8 @@ test("C-20 end-to-end English locale approval card and allowed-task result card"
   const ap = (await f.savedState()).approvals[0];
   await f.click({ fb: 1, a: ap.id, n: ap.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap.messageId! });
   await f.advanceUntil(async () => {
-    const st = await f.savedState();
-    return st.approvals[0]?.state === "answered" &&
+    const st = await f.savedStateIfPresent();
+    return st?.approvals[0]?.state === "answered" &&
       f.lark.patched.some(p => p.messageId === ap.messageId && (p.card as CardNode).header?.title?.content === "Allowed for this task");
   }, "en allowed-task patched");
 });
@@ -622,20 +633,20 @@ test("C-20 end-to-end English locale approval card and allowed-task result card"
 async function rwGrant(f: Awaited<ReturnType<typeof setupLegacy>>, request: Record<string, unknown>, jobId: string) {
   f.paseo.pendingPermissionsByAgent.set("agent", [request]);
   await f.emit(jobId);
-  await f.advanceUntil(async () => (await f.savedState()).approvals.some(a => a.requestId === request.id && a.state === "open"), "grant card open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals.some(a => a.requestId === request.id && a.state === "open") ?? false, "grant card open");
   const row = (await f.savedState()).approvals.find(a => a.requestId === request.id)!;
   const card = f.approvalSent().find(s => s.uuid === "ap:" + row.id)?.card as CardNode;
   const val = callbacks(card).find(v => v.c === "allow_task");
   assert.ok(val, "grant card must have allow_task");
   await f.click(val, { openId: "owner", chatId: "chat", messageId: row.messageId! });
-  await f.advanceUntil(async () => (await f.savedState()).approvals.some(a => a.id === row.id && a.state === "answered"), "grant answered");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals.some(a => a.id === row.id && a.state === "answered") ?? false, "grant answered");
   return { row, val };
 }
 
 async function rwObserve(f: Awaited<ReturnType<typeof setupLegacy>>, requestId: string) {
   await f.advanceUntil(
     async () => f.paseo.responds.some(r => r.requestId === requestId) ||
-      (await f.savedState()).approvals.some(a => a.requestId === requestId && a.state === "open"),
+      ((await f.savedStateIfPresent())?.approvals.some(a => a.requestId === requestId && a.state === "open") ?? false),
     "observe " + requestId,
   );
   const row = (await f.savedState()).approvals.find(a => a.requestId === requestId);
@@ -738,7 +749,7 @@ test("P025-C-R4 vertical: post-restart old card registers allow_task only when j
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("open-before-restart", "npm test")]);
     await f.emit("m-rw1-r4-alive");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "open before restart");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "open before restart");
     const row = (await f.savedState()).approvals[0];
     const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
     assert.ok(value);
@@ -746,7 +757,7 @@ test("P025-C-R4 vertical: post-restart old card registers allow_task only when j
     await f.restart();
     await f.click(value, { openId: "owner", chatId: "chat", messageId: row.messageId! });
     await f.advanceUntil(
-      async () => (await f.savedState()).approvals[0]?.state === "answered" &&
+      async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered" &&
         f.lark.patched.some(p => p.messageId === row.messageId && (p.card as CardNode).header?.title?.content === zhCN.approvalAllowedTask),
       "restarted alive job answered with allowed-task header",
     );
@@ -760,7 +771,7 @@ test("P025-C-R4 vertical: post-restart old card registers allow_task only when j
     const f = await setupLegacy(st);
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("open-stale-job", "npm test")]);
     await f.emit("m-rw1-r4-stale");
-    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "open before stop");
+    await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "open before stop");
     const row = (await f.savedState()).approvals[0];
     const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
     assert.ok(value);
@@ -778,7 +789,7 @@ test("P025-C-R4 vertical: post-restart old card registers allow_task only when j
     await f.restart();
     await f.click(value, { openId: "owner", chatId: "chat", messageId: row.messageId! });
     await f.advanceUntil(
-      async () => (await f.savedState()).approvals[0]?.state === "answered" &&
+      async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "answered" &&
         f.lark.patched.some(p => p.messageId === row.messageId && (p.card as CardNode).header?.title?.content === zhCN.approvalAllowed),
       "non-current job card downgraded to plain 已允许",
     );
@@ -797,7 +808,7 @@ test("P025-C-R5 vertical: unconfirmed allow_task removed by provider reconciles 
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("uncertain", "npm test")]);
   await f.emit("m-rw1-r5");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "uncertain card open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "uncertain card open");
   const row = (await f.savedState()).approvals[0];
   const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
   assert.ok(value);
@@ -811,7 +822,7 @@ test("P025-C-R5 vertical: unconfirmed allow_task removed by provider reconciles 
   const next = shellReq("uncertain-after", "npm test");
   f.paseo.pendingPermissionsByAgent.set("agent", [next]);
   const actual = await rwObserve(f, next.id);
-  await f.advanceUntil(async () => (await f.savedState()).approvals.find(a => a.id === row.id)?.state === "elsewhere", "reconciled to elsewhere");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals.find(a => a.id === row.id)?.state === "elsewhere", "reconciled to elsewhere");
 
   const headers = f.lark.patched.filter(p => p.messageId === row.messageId).map(p => (p.card as CardNode).header?.title?.content);
   assert.equal(headers.includes(zhCN.approvalAllowedTask), false, "must never show 已允许，这次不再问");
@@ -823,7 +834,7 @@ test("P025-C-R7 vertical: click after provider drops request before poll does ze
   const f = await setupLegacy(t);
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("provider-expired", "npm test")]);
   await f.emit("m-rw1-r7");
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "approval open");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "open", "approval open");
   const row = (await f.savedState()).approvals[0];
   const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
   assert.ok(value);
@@ -843,7 +854,7 @@ test("P025-C-R7 vertical: click after provider drops request before poll does ze
   // Release refresh -> background pre-submit check sees request gone -> transitions to elsewhere with ZERO respondPermission calls.
   f.paseo.refreshGate = null;
   permGate.resolve();
-  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "elsewhere", "reconciled to elsewhere before submit");
+  await f.advanceUntil(async () => (await f.savedStateIfPresent())?.approvals[0]?.state === "elsewhere", "reconciled to elsewhere before submit");
   assert.equal(f.paseo.responds.filter(r => r.requestId === "provider-expired").length, 0);
 
   const next = shellReq("after-expired-before-poll", "npm test");

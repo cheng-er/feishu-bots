@@ -21,6 +21,7 @@ import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark, wireCardAction, wireEvent, type CardkitCall } from "../fakes/fake-lark.ts";
 import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 const APP_ID = "cli_00000000000000a9";
 const ROLE_APP_ID = "cli_00000000000000b9";
@@ -187,12 +188,16 @@ async function setupSingleApp(t: TestContext, opts: {
   });
   await runtime.start();
 
-  const state = async () => JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
+  const statePath = join(root, "state.json");
+  const state = async () => JSON.parse(await readFile(statePath, "utf8")) as PluginState;
   const savedJob = async (id: string) => (await state()).jobs.find(j => j.id === id);
+  const stateIfPresent = () => readJsonIfPresent<PluginState>(statePath);
+  const savedJobIfPresent = async (id: string) => (await stateIfPresent())?.jobs.find(j => j.id === id);
 
   async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
     const end = performance.now() + 20_000;
-    while (!(await cond()) && performance.now() < end) {
+    while (performance.now() < end) {
+      if (await cond()) return;
       clock.advance(stepMs);
       await delay(15);
     }
@@ -225,16 +230,21 @@ async function setupSingleApp(t: TestContext, opts: {
 
   async function startJobAndCard(id: string, text = "@_bot please help") {
     await sendText(id, text);
+    let found: PluginState["jobs"][number] | undefined;
     await until(async () => {
-      const j = await savedJob(id);
-      return j?.dispatch === "sent" && Boolean(j.card?.messageId);
+      const j = await savedJobIfPresent(id);
+      if (j?.dispatch === "sent" && Boolean(j.card?.messageId)) {
+        found = j;
+        return true;
+      }
+      return false;
     }, "job dispatched and status card created", 100);
-    const j = (await savedJob(id))!;
-    return { job: j, messageId: j.card!.messageId!, cardId: j.card!.cardId ?? null };
+    assert.ok(found, "job dispatched and status card created");
+    return { job: found, messageId: found.card!.messageId!, cardId: found.card!.cardId ?? null };
   }
 
   return {
-    clock, port, lark, state, savedJob, until, sendText, clickStop, startJobAndCard,
+    clock, port, lark, state, savedJob, stateIfPresent, savedJobIfPresent, until, sendText, clickStop, startJobAndCard,
     get runtime() { return runtime; },
     async restart() {
       await runtime.stop();
@@ -451,8 +461,8 @@ test("P025-S-A02-01 owner click returns stopping toast immediately, runs existin
   assert.deepEqual(f.port.turnOfCalls, [{ agentId: AGENT, after: { epoch: "e", seq: 1 }, requestId: "m_a02" }]);
 
   cancelGate.resolve();
-  await f.until(async () => Boolean((await f.savedJob("m_a02"))?.stoppedAt), "job marked stopped", 100);
-  await f.until(async () => (await f.savedJob("m_a02"))?.card?.closed === true, "status card closed to cancelled", 1000);
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_a02"))?.stoppedAt), "job marked stopped", 100);
+  await f.until(async () => (await f.savedJobIfPresent("m_a02"))?.card?.closed === true, "status card closed to cancelled", 1000);
 
   const finalPatch = f.lark.patched.findLast(p => p.messageId === messageId)!;
   assert.match(JSON.stringify(finalPatch.card), /\*\*已停止\*\*/);
@@ -468,7 +478,7 @@ test("P025-S-A02-01 owner click returns stopping toast immediately, runs existin
   f.port.cancelCalls.length = 0;
   await f.startJobAndCard("m_a02_text");
   await f.sendText("m_stop_cmd", "@_bot 停止");
-  await f.until(async () => Boolean((await f.savedJob("m_a02_text"))?.stoppedAt), "text stop settled", 100);
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_a02_text"))?.stoppedAt), "text stop settled", 100);
   assert.deepEqual(f.port.cancelCalls, [AGENT]);
   assert.deepEqual(f.port.turnOfCalls, [{ agentId: AGENT, after: { epoch: "e", seq: 1 }, requestId: "m_a02_text" }]);
 });
@@ -480,7 +490,7 @@ test("P025-S-A02-02 clicking Stop on a queued (pending) status card cancels the 
   f.port.dispatchSnapshotGate = gate.promise;
   await f.sendText("m_first", "@_bot first task");
   await f.sendText("m_queued", "@_bot queued task");
-  await f.until(async () => Boolean((await f.savedJob("m_queued"))?.card?.messageId), "queued status card sent", 100);
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_queued"))?.card?.messageId), "queued status card sent", 100);
   const queuedJob = (await f.savedJob("m_queued"))!;
   assert.equal(queuedJob.dispatch, "pending");
   assert.equal(queuedJob.card?.shown?.kind, "queued");
@@ -491,7 +501,7 @@ test("P025-S-A02-02 clicking Stop on a queued (pending) status card cancels the 
 
   const resp = await f.clickStop({ action: "stop_job", jobId: "m_queued" }, { messageId });
   assert.deepEqual(resp, { toast: { type: "info", content: "正在停止…" } });
-  await f.until(async () => (await f.savedJob("m_queued"))?.card?.closed === true, "queued card patched closed", 1000);
+  await f.until(async () => (await f.savedJobIfPresent("m_queued"))?.card?.closed === true, "queued card patched closed", 1000);
   assert.ok((await f.savedJob("m_queued"))?.stoppedAt, "queued job marked stopped");
   assert.equal((await f.savedJob("m_first"))?.stoppedAt, undefined, "earlier job must remain unaffected");
   assert.equal(f.port.cancelCalls.length, 0);
@@ -528,7 +538,7 @@ test("P025-S-A04-01 clicking Stop on an already finished job returns ended toast
   const f = await setupSingleApp(t, { locale: "zh-CN", streaming: false });
   const { messageId } = await f.startJobAndCard("m_a04_done");
   f.port.finalReplyResult = { kind: "reply", text: "all done" };
-  await f.until(async () => (await f.savedJob("m_a04_done"))?.reply?.state === "sent", "reply delivered", 1000);
+  await f.until(async () => (await f.savedJobIfPresent("m_a04_done"))?.reply?.state === "sent", "reply delivered", 1000);
 
   const response = await f.clickStop({ action: "stop_job", jobId: "m_a04_done" }, { messageId });
   assert.deepEqual(response, { toast: { type: "info", content: "这次回答已经结束" } });
@@ -596,7 +606,7 @@ test("P025-S-A05-01 rapid double click invokes the stop flow only once", async t
   );
 
   snapGate.resolve();
-  await f.until(async () => Boolean((await f.savedJob("m_a05"))?.stoppedAt), "stopped once", 100);
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_a05"))?.stoppedAt), "stopped once", 100);
   await delay(50);
 
   assert.equal(f.port.cancelCalls.length, 1);
@@ -630,7 +640,7 @@ test("P025-S-A06-01 stop failure and timeout leave no unhandled rejection and ca
 
     // Turn later finishes naturally; card must not be stuck and must transition to done without button.
     f.port.finalReplyResult = { kind: "reply", text: "finished anyway" };
-    await f.until(async () => (await f.savedJob("m_a06_err"))?.card?.closed === true, "card closed as done", 1000);
+    await f.until(async () => (await f.savedJobIfPresent("m_a06_err"))?.card?.closed === true, "card closed as done", 1000);
     const lastPatch = f.lark.patched.findLast(p => p.messageId === messageId)!;
     assert.match(JSON.stringify(lastPatch.card), /\*\*已回复\*\*/);
     assert.deepEqual(buttonsOf(lastPatch.card), []);
@@ -651,7 +661,7 @@ test("P025-S-A06-01 stop failure and timeout leave no unhandled rejection and ca
     await f.until(() => f.lark.sent.some(s => s.uuid.startsWith("stop:")), "timeout notice sent", 2000);
     assert.equal((await f.savedJob("m_a06_timeout"))?.stoppedAt, undefined);
     f.port.finalReplyResult = { kind: "reply", text: "completed after timeout" };
-    await f.until(async () => (await f.savedJob("m_a06_timeout"))?.card?.closed === true, "card still closes cleanly", 1000);
+    await f.until(async () => (await f.savedJobIfPresent("m_a06_timeout"))?.card?.closed === true, "card still closes cleanly", 1000);
     assert.deepEqual(buttonsOf(f.lark.patched.findLast(p => p.messageId === messageId)!.card), []);
   });
 });
@@ -676,7 +686,7 @@ test("P025-S-A07-01 streaming keepsPreview terminals (cancelled and stopped) dis
     const beforeStop = f.lark.cardkitCalls.length;
     const res = await f.clickStop({ action: "stop_job", jobId: "m_a07_cancel" }, { messageId });
     assert.deepEqual(res, { toast: { type: "info", content: "正在停止…" } });
-    await f.until(async () => (await f.savedJob("m_a07_cancel"))?.card?.closed === true, "cancelled card closed", 1000);
+    await f.until(async () => (await f.savedJobIfPresent("m_a07_cancel"))?.card?.closed === true, "cancelled card closed", 1000);
 
     const terminal = f.lark.cardkitCalls.slice(beforeStop);
     const offIdx = terminal.findIndex(c => streamingModeOf(c) === false);
@@ -701,7 +711,7 @@ test("P025-S-A07-01 streaming keepsPreview terminals (cancelled and stopped) dis
 
     const beforeEnd = f.lark.cardkitCalls.length;
     f.port.finalReplyResult = { kind: "attention", reason: "interrupted" };
-    await f.until(async () => (await f.savedJob("m_a07_int"))?.card?.closed === true, "interrupted card closed", 1000);
+    await f.until(async () => (await f.savedJobIfPresent("m_a07_int"))?.card?.closed === true, "interrupted card closed", 1000);
 
     const terminal = f.lark.cardkitCalls.slice(beforeEnd);
     const offIdx = terminal.findIndex(c => streamingModeOf(c) === false);
@@ -729,7 +739,7 @@ test("P025-S-A07-01 streaming keepsPreview terminals (cancelled and stopped) dis
 
     const beforeEnd = f.lark.cardkitCalls.length;
     f.port.finalReplyResult = { kind: "reply", text: "正式答复" };
-    await f.until(async () => (await f.savedJob("m_a07_done"))?.previewCollapsed === true, "done card collapsed", 1000);
+    await f.until(async () => (await f.savedJobIfPresent("m_a07_done"))?.previewCollapsed === true, "done card collapsed", 1000);
 
     const terminal = f.lark.cardkitCalls.slice(beforeEnd);
     const offIdx = terminal.findIndex(c => streamingModeOf(c) === false);
@@ -757,7 +767,7 @@ test("P025-S-A07-02 non-streaming production path removes Stop button on done, s
         : scenario === "stopped"
         ? { kind: "attention", reason: "interrupted" }
         : { kind: "attention", reason: "error" };
-      await f.until(async () => (await f.savedJob(id))?.card?.closed === true, `${scenario} closed`, 1000);
+      await f.until(async () => (await f.savedJobIfPresent(id))?.card?.closed === true, `${scenario} closed`, 1000);
       const patch = f.lark.patched.findLast(p => p.messageId === messageId)!;
       assert.deepEqual(buttonsOf(patch.card), [], `${scenario} non-streaming patch must remove button`);
     });
@@ -892,7 +902,7 @@ test("P025-S-A09-01 English locale renders Stop button and English toasts", asyn
 
   const stopping = await f.clickStop({ action: "stop_job", jobId: "m_a09" }, { messageId });
   assert.deepEqual(stopping, { toast: { type: "info", content: "Stopping…" } });
-  await f.until(async () => Boolean((await f.savedJob("m_a09"))?.stoppedAt), "en job stopped", 100);
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_a09"))?.stoppedAt), "en job stopped", 100);
 
   const ended = await f.clickStop({ action: "stop_job", jobId: "m_a09" }, { messageId });
   assert.deepEqual(ended, { toast: { type: "info", content: "This reply has already ended" } });

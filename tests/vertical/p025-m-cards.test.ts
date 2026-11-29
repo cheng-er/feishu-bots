@@ -21,6 +21,7 @@ import { createWizardSnapshot } from "../../shared/provision.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark } from "../fakes/fake-lark.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 type Node = Record<string, any>;
 function nodes(card: unknown, out: Node[] = []): Node[] {
@@ -593,14 +594,17 @@ async function coordinatorFixture(t: test.TestContext, opts: { welcomeResponse?:
   }, createRuntime);
   t.after(async () => { await coordinator.dispose(); await rm(root, { recursive: true, force: true }); });
   await coordinator.start();
-  const saved = async () => JSON.parse(await readFile(join(root, "bot-operations.v1.json"), "utf8")).operations.op;
-  return { larks, manager, createdApp, coordinator, saved };
+  const opsPath = join(root, "bot-operations.v1.json");
+  const saved = async () => JSON.parse(await readFile(opsPath, "utf8")).operations.op;
+  const savedIfPresent = async () =>
+    (await readJsonIfPresent<{ operations?: { op?: { phase?: string; welcomeFailureReported?: boolean } } }>(opsPath))?.operations?.op;
+  return { larks, manager, createdApp, coordinator, saved, savedIfPresent };
 }
 
 test("M-14 协调流程：已就绪卡与欢迎失败卡携带本次新建机器人的真实应用 ID 链接", async t => {
   // Path A: happy path -> ready card carries open_url with createdApp.
   const ok = await coordinatorFixture(t);
-  for (let i = 0; i < 40 && (await ok.saved()).phase !== "complete"; i++) {
+  for (let i = 0; i < 40 && (await ok.savedIfPresent())?.phase !== "complete"; i++) {
     await ok.coordinator.refreshProvisioning();
     await delay(10);
   }
@@ -614,7 +618,7 @@ test("M-14 协调流程：已就绪卡与欢迎失败卡携带本次新建机器
 
   // Path B: welcome rejected -> welcome failure card also carries open_url with createdApp.
   const fail = await coordinatorFixture(t, { welcomeResponse: () => ({ code: 230001 }) });
-  for (let i = 0; i < 40 && !(await fail.saved()).welcomeFailureReported; i++) {
+  for (let i = 0; i < 40 && !(await fail.savedIfPresent())?.welcomeFailureReported; i++) {
     await fail.coordinator.refreshProvisioning();
     await delay(10);
   }

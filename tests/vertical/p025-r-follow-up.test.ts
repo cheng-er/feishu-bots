@@ -16,6 +16,7 @@ import type { PreferenceSource } from "../../server/settings/preferences.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 type FollowUpCall = {
   messageId: string;
@@ -150,10 +151,11 @@ async function singleAppFixture(
     let last: { jobs: Job[] } = { jobs: [] };
     while (performance.now() < end) {
       if (opts.advanceMs) clock.advance(opts.advanceMs);
-      try {
-        last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+      const next = await readJsonIfPresent<{ jobs: Job[] }>(file);
+      if (next) {
+        last = next;
         if (pred(last)) return last;
-      } catch {}
+      }
       await delay(10);
     }
     last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
@@ -266,10 +268,11 @@ async function roleFixture(
     let last: { jobs: Job[] } = { jobs: [] };
     while (performance.now() < end) {
       clock.advance(0);
-      try {
-        last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+      const next = await readJsonIfPresent<{ jobs: Job[] }>(file);
+      if (next) {
+        last = next;
         if (pred(last)) return last;
-      } catch {}
+      }
       await delay(10);
     }
     last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };

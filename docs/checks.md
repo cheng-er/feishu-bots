@@ -70,3 +70,7 @@ node scripts/check.mjs --root . --rule IMPORT
 
 - `tests/docs/references.test.ts`：核对 `docs/范本.md` 引用的「文件:行号」仍指向原来的代码。行号漂了就按原行前后文改到新行号，不准删引用。
 
+### 测试写法
+
+等待循环（如 `until`、`untilSaved`、`advanceUntil`、`while` 轮询）里读 `state.json` 或其他插件数据文件时，一律使用 `tests/helpers/wait.ts` 导出的 `readJsonIfPresent`，拿到 `undefined` 视为尚未就绪继续等；不要直接 `readFile` + `JSON.parse` 或用裸 `catch {}` 吞掉所有异常。等待结束后做最终断言时可以继续使用严格读取。
+

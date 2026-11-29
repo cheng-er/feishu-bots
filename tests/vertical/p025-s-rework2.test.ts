@@ -23,6 +23,7 @@ import { FakeLark, wireCardAction, wireEvent } from "../fakes/fake-lark.ts";
 import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 const APP_ID = "cli_00000000000000e1";
 const ROLE_APP_ID = "cli_00000000000000f1";
@@ -467,7 +468,8 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
 
     async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
       const end = performance.now() + 20_000;
-      while (!(await cond()) && performance.now() < end) {
+      while (performance.now() < end) {
+        if (await cond()) return;
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
       }
@@ -484,8 +486,8 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
       },
     }));
     await until(async () => {
-      const s = JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
-      const job = s.jobs.find(j => j.id === jobId);
+      const s = await readJsonIfPresent<PluginState>(join(root, "state.json"));
+      const job = s?.jobs.find(j => j.id === jobId);
       return Boolean(job?.card?.messageId) && job?.dispatch === "sent" && paseo.waits >= 1;
     }, "initial non-streaming status card created and turn dispatched", 100);
 
@@ -711,11 +713,15 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
     });
     await runtime.start();
 
+    const statePath = join(root, "state.json");
     const savedJob = async (id: string) =>
-      (JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState).jobs.find(j => j.id === id);
+      (JSON.parse(await readFile(statePath, "utf8")) as PluginState).jobs.find(j => j.id === id);
+    const savedJobIfPresent = async (id: string) =>
+      (await readJsonIfPresent<PluginState>(statePath))?.jobs.find(j => j.id === id);
     async function until(cond: () => boolean | Promise<boolean>, label: string, stepMs = 0) {
       const end = performance.now() + 20_000;
-      while (!(await cond()) && performance.now() < end) {
+      while (performance.now() < end) {
+        if (await cond()) return;
         if (stepMs > 0) clock.advance(stepMs);
         await delay(15);
       }
@@ -737,7 +743,7 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
       },
     }));
     await until(async () => {
-      const j = await savedJob(id);
+      const j = await savedJobIfPresent(id);
       return blockedDispatch && j?.dispatch === "pending" && Boolean(j.card?.messageId);
     }, "queued card created before dispatch", 100);
 
@@ -747,7 +753,7 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
       if (!crossedBoundary && mutate.toString().includes("racedToDispatched")) {
         crossedBoundary = true;
         gate.resolve();
-        await until(async () => (await savedJob(id))?.dispatch === "sent" && port.sends.length === 1,
+        await until(async () => (await savedJobIfPresent(id))?.dispatch === "sent" && port.sends.length === 1,
           "same job finishes dispatch before stop transaction", 100);
       }
       return origUpdate.call(this, mutate, beforePublish);

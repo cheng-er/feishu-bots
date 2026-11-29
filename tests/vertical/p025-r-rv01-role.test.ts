@@ -13,6 +13,7 @@ import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 
 const larkMod = await loadLark();
 
@@ -165,17 +166,16 @@ test("P025-R-RV01 role group late-page panel rejection delivers complete tail wi
   });
   assert.deepEqual(await lark.emit({ ...raw, header: { ...raw.header, app_id: appId } }), { acked: true });
 
+  const statePath = join(root, "apps", appId, "state.json");
   const end = performance.now() + 15_000;
   while (performance.now() < end) {
-    try {
-      const saved = JSON.parse(await readFile(join(root, "apps", appId, "state.json"), "utf8"));
-      if (saved.jobs[0]?.reply?.state === "sent") break;
-    } catch {}
+    const saved = await readJsonIfPresent<{ jobs: Array<{ reply?: { state?: string } }> }>(statePath);
+    if (saved?.jobs[0]?.reply?.state === "sent") break;
     clock.advance(0);
     await delay(10);
   }
 
-  const saved = JSON.parse(await readFile(join(root, "apps", appId, "state.json"), "utf8"));
+  const saved = JSON.parse(await readFile(statePath, "utf8"));
   const replyAccepted = accepted.filter(c => c.uuid?.startsWith("om_role_late_panel:"));
   assert.equal(saved.jobs[0]?.reply?.state, "sent", "role reply must settle as sent");
   assert.equal(saved.jobs[0]?.reply?.cardsSent, 3);
