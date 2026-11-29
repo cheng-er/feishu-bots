@@ -127,16 +127,27 @@ function cardkitRoute(method: string, path: string): { op: CardkitOp; cardId: st
 export class FakeLarkHttp extends FakeLark {
   readonly requests: WireRequest[] = [];
   readonly clients: object[] = [];
+  readonly #messageChats = new Map<string, string>();
   token: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse> =
     () => ({ body: { code: 0, tenant_access_token: "fake-token", expire: 7200 } });
   info: () => FakeHttpResponse | Promise<FakeHttpResponse> = () => ({ body: { code: 0, bot: { open_id: "bot", app_name: "Test bot" } } });
   chat: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse> = req => ({ body: { code: 0, data: { name: req.path.split("/").pop() } } });
   send?: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  reply?: (req: WireRequest, messageId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
+  pushFollowUp?: (req: WireRequest, messageId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
   patch?: (req: WireRequest, messageId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
   upload?: (req: WireRequest, multipart: MultipartData) => FakeHttpResponse | Promise<FakeHttpResponse>;
   cardkit?: (req: WireRequest, op: CardkitOp, ids: { cardId: string | null; elementId: string | null }) => FakeHttpResponse | Promise<FakeHttpResponse>;
   createChat?: (req: WireRequest) => FakeHttpResponse | Promise<FakeHttpResponse>;
   chatMembers?: (req: WireRequest, chatId: string) => FakeHttpResponse | Promise<FakeHttpResponse>;
+
+  override async invoke(rawEvent: Parameters<FakeLark["invoke"]>[0]): Promise<unknown> {
+    const msg = (rawEvent as { event?: { message?: { message_id?: unknown; chat_id?: unknown } } })?.event?.message;
+    if (typeof msg?.message_id === "string" && typeof msg?.chat_id === "string") {
+      this.#messageChats.set(msg.message_id, msg.chat_id);
+    }
+    return super.invoke(rawEvent);
+  }
 
   async install(t: TestContext, timeoutMs?: number, options?: { synchronous?: boolean }) {
     const sdk = await loadLark();
@@ -236,6 +247,22 @@ export class FakeLarkHttp extends FakeLark {
             : this.patchResults.length
             ? toResponse(this.patchResults.shift())
             : { body: { code: 0 } };
+        } else if (method === "POST" && /^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(cleanPath)) {
+          const messageId = decodeURIComponent(cleanPath.slice("/open-apis/im/v1/messages/".length, -"/reply".length));
+          const chatId = this.#messageChats.get(messageId) ?? messageId;
+          this.sent.push({ chatId, uuid: req.data.uuid, card: JSON.parse(req.data.content) });
+          result = this.reply
+            ? await this.reply(req, messageId)
+            : this.send
+            ? await this.send(req)
+            : this.sendResults.length
+            ? toResponse(this.sendResults.shift())
+            : { body: { code: 0, data: { message_id: `out_${this.sent.length}`, thread_id: `omt_${messageId}` } } };
+        } else if (method === "POST" && /^\/open-apis\/im\/v1\/messages\/[^/]+\/push_follow_up$/.test(cleanPath)) {
+          const messageId = decodeURIComponent(cleanPath.slice("/open-apis/im/v1/messages/".length, -"/push_follow_up".length));
+          result = this.pushFollowUp
+            ? await this.pushFollowUp(req, messageId)
+            : { body: { code: 0, msg: "success", data: {} } };
         } else if (path.endsWith("/im/v1/messages")) {
           this.sent.push({ chatId: req.data.receive_id, uuid: req.data.uuid, card: JSON.parse(req.data.content) });
           result = this.send
