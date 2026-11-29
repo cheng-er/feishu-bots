@@ -40,7 +40,7 @@ import type { Outcome } from "./core/pairing.ts";
 import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
-import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyFollowUpBindingCurrent, replyFollowUpTexts } from "./channel/feishu/follow-up.ts";
+import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts";
 import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
@@ -940,17 +940,17 @@ export function createRuntime(deps: Dependencies) {
         await terminalizeLegacyJob(job.id);
         return 0;
       }
-      const cards = core.replyCards(job.reply.text, job.reply.outcome);
+      const foldEnabled = isReplyCodeFoldingEnabled();
+      let cards = core.replyCards(job.reply.text, job.reply.outcome, { texts: texts(), foldCode: foldEnabled });
       const i = job.reply.cardsSent;
       const latched = () => {
         const current = store.get().jobs.find(j => j.id === job.id);
         return !current || isTerminal(current) || stopLatches.has(current.id);
       };
       if (latched()) return 0;
-      const result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), {
-        beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job),
-        guard: "reply",
-      });
+      const replySendOpts = { beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job), guard: "reply" as const };
+      let result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts);
+      if (generation === token && live && !signal.aborted && !latched() && jobBindingCurrent(job) && shouldFallbackCodeFold(foldEnabled, cards[i], result)) { cards = tripReplyCodeFoldFallback(cards, i, job.reply.text, job.reply.outcome, texts()); result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts); }
       if (generation !== token || !live) return 0;
       if (!jobBindingCurrent(job)) {
         await terminalizeLegacyJob(job.id);
@@ -2736,11 +2736,18 @@ function createRoleQueue(
     if (job.reply) {
       const delay = Date.parse(job.reply.nextAt) - Date.parse(time);
       if (delay > 0) return delay;
-      const cards = core.replyCards(job.reply.text, job.reply.outcome);
+      const foldEnabled = isReplyCodeFoldingEnabled();
+      let cards = core.replyCards(job.reply.text, job.reply.outcome, { texts: texts(), foldCode: foldEnabled });
       const index = job.reply.cardsSent;
-      const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
+      let result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
         guard: "reply", beforePost: () => working(job),
       });
+      if (working(job) && shouldFallbackCodeFold(foldEnabled, cards[index], result)) {
+        cards = tripReplyCodeFoldFallback(cards, index, job.reply.text, job.reply.outcome, texts());
+        result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
+          guard: "reply", beforePost: () => working(job),
+        });
+      }
       const settled = core.applyCardResult(job, index, cards.length, result, now());
       // Quiescing waits for the worker so a posted reply can record its receipt.
       if (ownsRunnableJob(job)) await update(settled);

@@ -1,12 +1,38 @@
 import type { ErrorCode } from "../../../shared/errors.ts";
-import type { Binding, Job } from "../../../shared/state.ts";
+import type { Binding, Job, Reply } from "../../../shared/state.ts";
 import { UserFacingError } from "../../core/errors.ts";
+import { cardHasCollapsiblePanel, flattenCardPanels, replyCards, type ReplyRenderTexts } from "../../core/render.ts";
 import type { SendResult } from "../../core/types.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import type { messages } from "../../i18n.ts";
 import type { FeishuChannel } from "./feishu-channel.ts";
 
 const loggedFailures = new Set<string>();
+let codeFoldingDisabled = false;
+
+export function isReplyCodeFoldingEnabled(): boolean {
+  return !codeFoldingDisabled;
+}
+
+export function shouldFallbackCodeFold(foldEnabled: boolean, card: object, result: SendResult): boolean {
+  return foldEnabled && result.kind === "rejected" && result.code.startsWith("FEISHU_") && cardHasCollapsiblePanel(card);
+}
+
+export function tripReplyCodeFoldFallback(
+  cards: object[],
+  index: number,
+  text: string,
+  outcome: Reply["outcome"] | undefined,
+  texts: ReplyRenderTexts,
+): object[] {
+  if (!codeFoldingDisabled) {
+    codeFoldingDisabled = true;
+    logDiagnostic("FEISHU_REJECTED", { operation: "reply.codeFoldFallback" });
+  }
+  if (index === 0) return replyCards(text, outcome, { texts, foldCode: false });
+  const flat = flattenCardPanels(cards[index]);
+  return cards.map((entry, idx) => idx === index ? flat : entry);
+}
 
 export function replyFollowUpTexts(t: ReturnType<typeof messages>): [string, string, string] {
   return [t.replyFollowUpContinue, t.replyFollowUpSummarize, t.replyFollowUpDetail];
