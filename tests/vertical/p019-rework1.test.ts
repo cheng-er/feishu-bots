@@ -317,7 +317,7 @@ test("HOLD-TIMEOUT hung welcome auto-releases welcomeHeld after hold timeout so 
   await waitUntil(() => sends.length === 1, 2000, "HOLD-TIMEOUT must release held DM after timeout");
 });
 
-test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisabled notice per chat within cooldown", async t => {
+test("REPRO-1a and REPRO-1b denied legacy and explicitly denied role images throttle mediaDisabled notices", async t => {
   const warn = t.mock.method(console, "warn", () => {});
 
   // 1a: Legacy bound group
@@ -387,7 +387,7 @@ test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisab
     }
   }
 
-  // 1b: Role bound group
+  // 1b: Role bound group with an explicit capability declaration that omits receive_media.
   {
     const root = await mkdtemp(join(tmpdir(), "p019-rw1-1b-"));
     const clock = new FakeClock();
@@ -397,6 +397,9 @@ test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisab
       draft.f6AppId = roleAppId;
       draft.verifiedFeishuIdentity = { appId: roleAppId, openId: "owner0", verifiedAt };
       draft.bindings.push({ chatId: "oc_role_grp", agentId: "role-agent", ownerOpenId: "owner0", boundAt: verifiedAt });
+    });
+    await installDeclaration(roleStorage.sidecarRoot, {
+      ...declaration("role-agent", "oc_role_grp", verifiedAt), appId: roleAppId, capabilities: [],
     });
     await roleStorage.close();
     const catalog = new BotCatalogStore({ root });
@@ -430,7 +433,8 @@ test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisab
           sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
           message: {
             message_id: `om_role_${i}`, chat_id: "oc_role_grp", chat_type: "group", message_type: "image",
-            content: JSON.stringify({ image_key: imageKey }), mentions: [], create_time: String(Date.parse(clock.now())),
+            content: JSON.stringify({ image_key: imageKey }),
+            mentions: [{ key: "@_bot", name: "Bot", id: { open_id: "bot" } }], create_time: String(Date.parse(clock.now())),
           },
         });
         await roleLark.emit({ ...raw, header: { ...raw.header, app_id: roleAppId, event_id: `ev_r_${i}` } });
@@ -444,7 +448,8 @@ test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisab
         sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
         message: {
           message_id: "om_role_11", chat_id: "oc_role_grp", chat_type: "group", message_type: "image",
-          content: JSON.stringify({ image_key: imageKey }), mentions: [], create_time: String(Date.parse(clock.now())),
+          content: JSON.stringify({ image_key: imageKey }),
+          mentions: [{ key: "@_bot", name: "Bot", id: { open_id: "bot" } }], create_time: String(Date.parse(clock.now())),
         },
       });
       await roleLark.emit({ ...raw11, header: { ...raw11.header, app_id: roleAppId, event_id: "ev_r_11" } });
@@ -456,7 +461,7 @@ test("REPRO-1a and REPRO-1b burst of 10 ungranted images emits only 1 mediaDisab
   }
 });
 
-test("M7/M5 killers and Minor #4/#5: group without roleSessions stays denied, catalog disabled revokes while running, and welcomeChatId persists across restart without prior DM", async t => {
+test("M7/M5 killers and Minor #4/#5: bare group media stays silent, catalog disabled revokes while running, and welcomeChatId persists across restart without prior DM", async t => {
   t.mock.method(console, "warn", () => {});
   const root = await mkdtemp(join(tmpdir(), "p019-rw1-minors-"));
   await writeFile(join(root, "after-restart.txt"), "sent before any DM");
@@ -578,7 +583,7 @@ test("M7/M5 killers and Minor #4/#5: group without roleSessions stays denied, ca
   await c2.start();
   await waitUntil(() => c2.status(roleAppId)?.connection === "ready", 2000, "second boot ready");
 
-  // 1. M7 killer: group WITHOUT roleSessions must stay rejected for image.
+  // 1. A bare image in the bound group stays silent even before any roleSessions entry exists.
   const grpImg = wireEvent({
     sender: { sender_type: "user", sender_id: { open_id: "creator" } },
     message: {
@@ -587,7 +592,7 @@ test("M7/M5 killers and Minor #4/#5: group without roleSessions stays denied, ca
     },
   });
   await role2.emit({ ...grpImg, header: { ...grpImg.header, app_id: roleAppId, event_id: "ev-m7" } });
-  await waitUntil(() => role2.sent.some(s => s.chatId === "oc_fresh_f6_grp"), 1500, "M7: group without roleSessions must get denied notice");
+  assert.ok(role2.sent.every(s => s.chatId !== "oc_fresh_f6_grp"), "bare owner group image must not send a notice");
   assert.equal(sends.length, 0);
 
   // 2. Minor #4: tightening operation checks (cwd mismatch / confirmationClosedReason) revokes DM authorization.
