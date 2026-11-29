@@ -94,6 +94,21 @@ export const HIGH_RISK_RULES = {
     "xargs",
     "wsl",
   ] as const,
+  execRunners: [
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "fish",
+    "invoke-expression",
+    "start-process",
+    "invoke-command",
+  ] as const,
 } as const;
 
 const COMMAND_ALIAS_MAP = new Map<string, string>(
@@ -105,6 +120,10 @@ const REMOTE_FETCH_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.f
 const SHELL_EXEC_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.exec);
 const OUTSIDE_CWD_ACTIONS = new Set<string>(HIGH_RISK_RULES.outsideCwdActions);
 const WRAPPER_COMMANDS = new Set<string>(HIGH_RISK_RULES.wrapperCommands);
+const EXEC_LAYER_COMMANDS = new Set<string>([
+  ...HIGH_RISK_RULES.wrapperCommands,
+  ...HIGH_RISK_RULES.execRunners,
+]);
 const DATABASE_PATTERNS = HIGH_RISK_RULES.database.map(phrase => {
   const body = phrase.trim().split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
   return new RegExp(`(?<![A-Za-z0-9_.-])${body}(?![A-Za-z0-9_.-])`, "i");
@@ -270,7 +289,6 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubexpress
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     const next = command[i + 1];
-    if (ch === "(" || ch === "{" || ch === "`") hasSubexpression = true;
     if (quote === "'") {
       if (ch === "'") quote = null;
       current += ch;
@@ -282,6 +300,7 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubexpress
         i++;
         continue;
       }
+      if ((ch === "$" && next === "(") || ch === "`") hasSubexpression = true;
       if (ch === '"') quote = null;
       current += ch;
       continue;
@@ -291,6 +310,7 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubexpress
       current += ch;
       continue;
     }
+    if (ch === "(" || ch === "{" || ch === "`") hasSubexpression = true;
     if (ch === "\n" || ch === "\r" || ch === ";") {
       pushPipeline();
       continue;
@@ -472,64 +492,60 @@ function isHighRiskGit(args: string[]): boolean {
   return false;
 }
 
-function extractInlineSubcommands(program: string, args: string[]): string[] {
-  const subs: string[] = [];
-  if (program === "cmd") {
-    for (let i = 0; i < args.length; i++) {
-      const lower = args[i].toLowerCase();
-      if ((lower === "/c" || lower === "/k") && i + 1 < args.length) {
-        subs.push(args.slice(i + 1).join(" "));
-        break;
-      }
-    }
-  } else if (program === "sh" || program === "bash" || program === "zsh" || program === "dash" || program === "ash" || program === "ksh") {
-    for (let i = 0; i < args.length; i++) {
-      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i]) && i + 1 < args.length) {
-        subs.push(args[i + 1]);
-        break;
-      }
-    }
-  } else if (program === "powershell" || program === "pwsh") {
-    for (let i = 0; i < args.length; i++) {
-      const lower = args[i].toLowerCase();
-      if ((lower === "-c" || lower === "-command") && i + 1 < args.length) {
-        subs.push(args.slice(i + 1).join(" "));
-        break;
-      }
-    }
-  } else if (program === "invoke-expression") {
-    if (args.length > 0) subs.push(args.join(" "));
-  } else if (program === "start-process") {
-    const inner: string[] = [];
-    for (let i = 0; i < args.length; i++) {
-      const lower = args[i].toLowerCase();
-      if (lower === "-filepath" || lower === "-argumentlist" || lower === "-args") continue;
-      if (lower.startsWith("-") && inner.length === 0) continue;
-      inner.push(args[i]);
-    }
-    if (inner.length > 0) subs.push(inner.join(" "));
-  } else if (program === "find") {
-    for (let i = 0; i < args.length; i++) {
-      const lower = args[i].toLowerCase();
-      if (lower === "-exec" || lower === "-execdir" || lower === "-ok") {
-        const inner: string[] = [];
-        for (let j = i + 1; j < args.length; j++) {
-          if (args[j] === ";" || args[j] === "\\;" || args[j] === "+") break;
-          inner.push(args[j]);
-        }
-        if (inner.length > 0) subs.push(inner.join(" "));
-      }
-    }
+function firstCommandToken(tokens: string[]): { program: string; args: string[] } | null {
+  for (let i = 0; i < tokens.length; i++) {
+    const raw = tokens[i];
+    if (raw === "(" || raw === "{" || raw === "!" || ENV_ASSIGN_RE.test(raw)) continue;
+    const rawProg = normalizeProgramName(raw);
+    if (!rawProg) return null;
+    return { program: resolveCommandAlias(rawProg), args: tokens.slice(i + 1) };
   }
-  return subs;
+  return null;
 }
 
 function extractSubexpressions(command: string): string[] {
   const found: string[] = [];
+  let quote: "'" | '"' | null = null;
   let i = 0;
   while (i < command.length) {
     const ch = command[i];
     const next = command[i + 1];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next === '"') { i += 2; continue; }
+      if (ch === "$" && next === "(") {
+        let depth = 1;
+        let j = i + 2;
+        while (j < command.length && depth > 0) {
+          if (command[j] === "(") depth++;
+          else if (command[j] === ")") depth--;
+          j++;
+        }
+        found.push(depth === 0 ? command.slice(i + 2, j - 1) : command.slice(i + 2));
+        i = j;
+        continue;
+      }
+      if (ch === "`") {
+        const end = command.indexOf("`", i + 1);
+        if (end > i) {
+          found.push(command.slice(i + 1, end));
+          i = end + 1;
+          continue;
+        }
+      }
+      if (ch === '"') quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i++;
+      continue;
+    }
     if ((ch === "$" || ch === "@") && next === "(") {
       let depth = 1;
       let j = i + 2;
@@ -538,7 +554,7 @@ function extractSubexpressions(command: string): string[] {
         else if (command[j] === ")") depth--;
         j++;
       }
-      if (depth === 0) found.push(command.slice(i + 2, j - 1));
+      found.push(depth === 0 ? command.slice(i + 2, j - 1) : command.slice(i + 2));
       i = j;
       continue;
     }
@@ -551,7 +567,7 @@ function extractSubexpressions(command: string): string[] {
         else if (command[j] === close) depth--;
         j++;
       }
-      if (depth === 0) found.push(command.slice(i + 1, j - 1));
+      found.push(depth === 0 ? command.slice(i + 1, j - 1) : command.slice(i + 1));
       i = j;
       continue;
     }
@@ -568,6 +584,51 @@ function extractSubexpressions(command: string): string[] {
   return found;
 }
 
+function scanAllTokensHighRisk(tokens: readonly string[], parentTrimmed: string, depth: number): boolean {
+  if (depth > 4) return false;
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const token = tokens[idx];
+    const eqIdx = token.indexOf("=");
+    if (eqIdx > 0 && eqIdx < token.length - 1) {
+      const rhs = token.slice(eqIdx + 1).trim();
+      if (rhs && rhs !== parentTrimmed && scanTextAllWordsHighRisk(rhs, depth + 1)) return true;
+    }
+    if (/\s/.test(token) && token.trim() !== parentTrimmed && scanTextAllWordsHighRisk(token, depth + 1)) {
+      return true;
+    }
+    const rawWord = normalizeProgramName(token);
+    if (!rawWord) continue;
+    const word = resolveCommandAlias(rawWord);
+    if (isHighRiskProgram(word)) return true;
+    if (word === "git" && isHighRiskGit(tokens.slice(idx + 1))) return true;
+  }
+  return false;
+}
+
+function scanTextAllWordsHighRisk(text: string, depth: number): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || depth > 4) return false;
+  if (isHighRiskCommand(trimmed, depth)) return true;
+  const { pipelines } = splitPipelines(trimmed);
+  for (const pipeline of pipelines) {
+    for (const segment of pipeline) {
+      if (scanAllTokensHighRisk(tokenizeSegment(segment), trimmed, depth)) return true;
+    }
+  }
+  return false;
+}
+
+function hasHighRiskFindExec(args: readonly string[], parentTrimmed: string, depth: number): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const lower = args[i].toLowerCase();
+    if ((lower === "-exec" || lower === "-execdir" || lower === "-ok") &&
+        scanAllTokensHighRisk(args.slice(i + 1), parentTrimmed, depth)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isHighRiskCommand(command: string, depth = 0): boolean {
   const trimmedCommand = command.trim();
   if (!trimmedCommand || depth > 4) return false;
@@ -578,37 +639,24 @@ function isHighRiskCommand(command: string, depth = 0): boolean {
     let sawRemoteFetch = false;
     for (const segment of pipeline) {
       const tokens = tokenizeSegment(segment);
-      let segmentSawRemoteFetch = false;
-      const unwrapped = unwrapCommand(tokens);
-      if (unwrapped) {
-        const { program, args } = unwrapped;
-        if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(program)) return true;
-        if (REMOTE_FETCH_COMMANDS.has(program)) segmentSawRemoteFetch = true;
-        if (isHighRiskProgram(program)) return true;
-        if (program === "git" && isHighRiskGit(args)) return true;
-        for (const sub of extractInlineSubcommands(program, args)) {
-          if (isHighRiskCommand(sub, depth + 1)) return true;
-        }
-      }
-      for (let idx = 0; idx < tokens.length; idx++) {
-        const token = tokens[idx];
-        const eqIdx = token.indexOf("=");
-        if (eqIdx > 0 && eqIdx < token.length - 1) {
-          const rhs = token.slice(eqIdx + 1).trim();
-          if (rhs && rhs !== trimmedCommand && isHighRiskCommand(rhs, depth + 1)) return true;
-        }
-        if (/\s/.test(token) && token.trim() !== trimmedCommand && isHighRiskCommand(token, depth + 1)) {
+      const first = firstCommandToken(tokens);
+      if (first) {
+        if (EXEC_LAYER_COMMANDS.has(first.program) && scanAllTokensHighRisk(first.args, trimmedCommand, depth)) {
           return true;
         }
-        const rawWord = normalizeProgramName(token);
-        if (!rawWord) continue;
-        const word = resolveCommandAlias(rawWord);
-        if (isHighRiskProgram(word)) return true;
-        if (word === "git" && isHighRiskGit(tokens.slice(idx + 1))) return true;
-        if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(word)) return true;
-        if (REMOTE_FETCH_COMMANDS.has(word)) segmentSawRemoteFetch = true;
+        if (first.program === "find" && hasHighRiskFindExec(first.args, trimmedCommand, depth)) {
+          return true;
+        }
       }
-      if (segmentSawRemoteFetch) sawRemoteFetch = true;
+      const unwrapped = unwrapCommand(tokens);
+      if (!unwrapped) continue;
+      const { program, args } = unwrapped;
+      if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(program)) return true;
+      if (REMOTE_FETCH_COMMANDS.has(program)) sawRemoteFetch = true;
+      if (isHighRiskProgram(program)) return true;
+      if (program === "git" && isHighRiskGit(args)) return true;
+      if (EXEC_LAYER_COMMANDS.has(program) && scanAllTokensHighRisk(args, trimmedCommand, depth)) return true;
+      if (program === "find" && hasHighRiskFindExec(args, trimmedCommand, depth)) return true;
     }
   }
 
@@ -672,7 +720,11 @@ export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | 
     const command = structuredShellCommand(request);
     if (command === null) return null;
     const trimmed = command.trim();
-    return trimmed ? "shell:" + trimmed : null;
+    if (!trimmed) return null;
+    const effectiveCwd = pathCheck !== undefined ? pathCheck.resolvedCwd : request.cwd;
+    const cwdKey = normalizedCwdKey(effectiveCwd);
+    if (cwdKey === null) return null;
+    return "shell:" + cwdKey + "\n" + trimmed;
   }
   if (detailType !== null && OUTSIDE_CWD_ACTIONS.has(detailType)) {
     const targetPath = structuredTargetPath(request);

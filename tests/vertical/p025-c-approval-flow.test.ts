@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { after, before, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAgentPort } from "../../server/paseo/agents.ts";
 import { createRoleRuntime, createRuntime } from "../../server/runtime.ts";
@@ -33,7 +33,18 @@ function nodes(card: unknown, out: CardNode[] = []): CardNode[] {
 const callbacks = (card: unknown) =>
   nodes(card).flatMap(n => (n.behaviors ?? []).filter((b: CardNode) => b.type === "callback").map((b: CardNode) => b.value));
 
-function shellReq(id: string, command: string, cwd = "D:\\Work\\daily", extra: Record<string, unknown> = {}) {
+let defaultShellRoot = "";
+let defaultShellCwd = "";
+before(async () => {
+  defaultShellRoot = await mkdtemp(join(tmpdir(), "p025c-daily-"));
+  defaultShellCwd = join(defaultShellRoot, "daily");
+  await mkdir(defaultShellCwd);
+});
+after(async () => {
+  if (defaultShellRoot) await rm(defaultShellRoot, { recursive: true, force: true });
+});
+
+function shellReq(id: string, command: string, cwd = defaultShellCwd, extra: Record<string, unknown> = {}) {
   return {
     id, kind: "tool", name: "Bash", title: `Run ${command}`, description: `Run ${command}`,
     detail: { type: "shell", command, cwd },
@@ -53,7 +64,7 @@ async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?
   const root = await mkdtemp(join(tmpdir(), "p025c-legacy-"));
   const clock = new FakeClock();
   const paseo = new FakePaseo(clock);
-  const botCwd = opts.cwd ?? "D:\\Work\\daily";
+  const botCwd = opts.cwd ?? defaultShellCwd;
   let stopBusy = true;
   let activeTurnId: string | null = null;
   (paseo as any).agentInfo = async () => ({ archived: false, cwd: botCwd, ...(opts.isLocal === undefined ? {} : { isLocal: opts.isLocal }) });
@@ -456,10 +467,16 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
 });
 
 test("C-15 two role bots and two tasks of the same bot do not leak auto-allow to each other", async t => {
-  const botA = await setupRoleBot(t, { appId: "cli_0000000000000101", agentId: "agent-a", cwd: "D:\\Work\\a" });
-  const botB = await setupRoleBot(t, { appId: "cli_0000000000000102", agentId: "agent-b", cwd: "D:\\Work\\b" });
+  const dirRoot = await mkdtemp(join(tmpdir(), "p025c-c15-"));
+  t.after(() => rm(dirRoot, { recursive: true, force: true }));
+  const cwdA = join(dirRoot, "a");
+  const cwdB = join(dirRoot, "b");
+  await mkdir(cwdA);
+  await mkdir(cwdB);
+  const botA = await setupRoleBot(t, { appId: "cli_0000000000000101", agentId: "agent-a", cwd: cwdA });
+  const botB = await setupRoleBot(t, { appId: "cli_0000000000000102", agentId: "agent-b", cwd: cwdB });
 
-  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra1", "npm test", "D:\\Work\\a")]);
+  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra1", "npm test", cwdA)]);
   await botA.sendMsg("msg-a1");
   await botA.advanceUntil(() => botA.approvalSent().length === 1 && botA.storage.state.get().approvals[0]?.state === "open", "botA card open");
   const apA = botA.storage.state.get().approvals[0];
@@ -468,13 +485,13 @@ test("C-15 two role bots and two tasks of the same bot do not leak auto-allow to
   await botA.advanceUntil(() => botA.storage.state.get().approvals[0]?.state === "answered", "botA answered");
 
   // Bot B receives npm test -> must still send confirmation card!
-  botB.paseo.pendingPermissionsByAgent.set("agent-b", [shellReq("rb1", "npm test", "D:\\Work\\b")]);
+  botB.paseo.pendingPermissionsByAgent.set("agent-b", [shellReq("rb1", "npm test", cwdB)]);
   await botB.sendMsg("msg-b1");
   await botB.advanceUntil(() => botB.approvalSent().length === 1, "botB must still ask");
   assert.equal(botB.paseo.responds.length, 0);
 
   // Bot A receives exact npm test in same task -> auto-allowed!
-  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra2", "npm test", "D:\\Work\\a")]);
+  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra2", "npm test", cwdA)]);
   await botA.advanceUntil(() => botA.paseo.responds.some(r => r.requestId === "ra2"), "botA auto-allowed in same task");
   assert.equal(botA.approvalSent().length, 1);
 
@@ -484,7 +501,7 @@ test("C-15 two role bots and two tasks of the same bot do not leak auto-allow to
   await botA.advanceUntil(() => botA.storage.state.get().jobs[0].reply?.state === "sent", "botA task 1 done");
 
   botA.paseo.finish = "permission";
-  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra3", "npm test", "D:\\Work\\a")]);
+  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra3", "npm test", cwdA)]);
   await botA.sendMsg("msg-a2", "second task");
   await botA.advanceUntil(() => botA.approvalSent().length === 2, "botA task 2 asks again");
   assert.equal(botA.paseo.responds.some(r => r.requestId === "ra3"), false);
@@ -575,13 +592,13 @@ test("C-19 provider suggestions and allow_always actions are never forwarded in 
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
   assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow" });
 
-  f.paseo.pendingPermissionsByAgent.set("agent", [{ ...withSuggestions, id: "r2", detail: { type: "shell", command: "npm test", cwd: "D:\\Work\\daily" } }]);
+  f.paseo.pendingPermissionsByAgent.set("agent", [{ ...withSuggestions, id: "r2", detail: { type: "shell", command: "npm test", cwd: defaultShellCwd } }]);
   await f.advanceUntil(() => f.paseo.responds.length === 2, "r2 auto-allowed");
   assert.deepEqual(f.paseo.responds[1].response, { behavior: "allow" });
 });
 
 test("C-20 end-to-end English locale approval card and allowed-task result card", async t => {
-  const f = await setupLegacy(t, { locale: "en", cwd: "D:\\Work\\daily" });
+  const f = await setupLegacy(t, { locale: "en", cwd: defaultShellCwd });
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
   await f.emit("m-c20");
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "en card open");
@@ -854,7 +871,7 @@ test("P025-C-R10 vertical: granting a benign runner/program never auto-allows da
     ["wsl", "wsl ls", "wsl rm -rf ./dist", "red", false],
     ["bun", "bun --version", "bun -e \"require('fs').rmSync('dist')\"", "orange", true],
     ["deno", "deno --version", "deno eval \"Deno.removeSync('dist')\"", "orange", true],
-    ["perl", "perl -v", "perl -e \"unlink 'x'\"", "red", false],
+    ["perl", "perl -v", "perl -e \"unlink 'x'\"", "orange", true],
     ["uvx", "uvx --version", "uvx some-tool", "orange", true],
     ["unknown", "foo.exe --help", "foo.exe --delete-all", "orange", true],
     ["node", "node --version", "node -e \"process.exit(0)\"", "orange", true],
@@ -915,7 +932,7 @@ test("P025-C-R10 vertical: granting a benign runner/program never auto-allows da
     const f = await setupLegacy(st);
     await rwGrant(f, shellReq("g-git", "git status"), "m-rw2-git");
     for (const [id, cmd, color, allowTask] of [
-      ["git-c-alias", "git -c alias.x=\"!rm -rf dist\" x", "red", false],
+      ["git-c-alias", "git -c alias.x=\"!rm -rf dist\" x", "orange", true],
       ["git-config-env", "git --config-env=alias.x=VAL x", "orange", true],
       ["git-exec-path", "git --exec-path=/evil status", "orange", true],
       ["git-C", "git -C /other status", "orange", true],
@@ -1026,5 +1043,81 @@ test("P025-C-R11 vertical: exact-command auto-allow blocks C4-1 PowerShell subex
 
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("diff-args", "npm test -- --watch")]);
     assert.deepEqual(await rwObserve(f, "diff-args"), { card: true, color: "orange", allowTask: true, replies: [] });
+  });
+});
+
+test("P025-C-R12 vertical: shell auto-allow scopes to realpath cwd and risk tag scans command positions + exec wrappers only", async t => {
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "p025c-r12-"));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const dirA = join(fixtureRoot, "dirA");
+  const dirB = join(fixtureRoot, "dirB");
+  await mkdir(dirA);
+  await mkdir(dirB);
+  await symlink(dirB, join(dirA, "link-to-b"), "junction");
+
+  await t.test("Ruling 1: granting npm test in dirA auto-allows dirA, asks in dirB / junction-to-B / missing cwd / nonexistent cwd", async st => {
+    const f = await setupLegacy(st, { cwd: dirA });
+    await rwGrant(f, shellReq("r12-grant-a", "npm test", dirA), "m-rw4-cwd");
+
+    // Different directory B -> sends confirmation card (not auto-allowed).
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-dir-b", "npm test", dirB)]);
+    assert.deepEqual(await rwObserve(f, "r12-dir-b"), { card: true, color: "orange", allowTask: true, replies: [] });
+
+    // Junction pointing to B (even inside dirA) -> realpath resolves to B -> sends confirmation card.
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-link-b", "npm test", join(dirA, "link-to-b"))]);
+    assert.deepEqual(await rwObserve(f, "r12-link-b"), { card: true, color: "orange", allowTask: true, replies: [] });
+
+    // Same directory A -> auto-allowed!
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-dir-a-again", "npm test", dirA)]);
+    assert.deepEqual(await rwObserve(f, "r12-dir-a-again"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
+
+    // Missing cwd on request -> sends confirmation card without allow_task.
+    const noCwdReq = {
+      id: "r12-no-cwd", kind: "tool", name: "Bash", title: "Run npm test", description: "Run npm test",
+      detail: { type: "shell", command: "npm test" },
+    };
+    f.paseo.pendingPermissionsByAgent.set("agent", [noCwdReq]);
+    assert.deepEqual(await rwObserve(f, "r12-no-cwd"), { card: true, color: "orange", allowTask: false, replies: [] });
+
+    // Non-existent cwd on request (realpath fails) -> sends confirmation card without allow_task.
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-bad-cwd", "npm test", join(fixtureRoot, "no-such-dir"))]);
+    assert.deepEqual(await rwObserve(f, "r12-bad-cwd"), { card: true, color: "orange", allowTask: false, replies: [] });
+  });
+
+  await t.test("Ruling 1: non-local agent fails closed with no allow_task for shell commands", async st => {
+    const f = await setupLegacy(st, { cwd: dirA, isLocal: false });
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-remote-shell", "npm test", dirA)]);
+    await f.emit("m-rw4-remote");
+    assert.deepEqual(await rwObserve(f, "r12-remote-shell"), { card: true, color: "orange", allowTask: false, replies: [] });
+  });
+
+  await t.test("Ruling 2: common commands with non-command high-risk words stay orange while command-position & exec-wrapper commands stay red", async st => {
+    const f = await setupLegacy(st, { cwd: dirA });
+    await f.emit("m-rw4-risk");
+    for (const [id, cmd] of [
+      ["ok-npm-format", "npm run format"],
+      ["ok-yarn-format", "yarn format"],
+      ["ok-rg-format", "rg format src"],
+      ["ok-grep-del", "grep -n del src/a.ts"],
+      ["ok-echo-dd", "echo dd"],
+      ["ok-git-commit-rm", 'git commit -m "rm old files"'],
+    ] as const) {
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd, dirA)]);
+      assert.deepEqual(await rwObserve(f, id), { card: true, color: "orange", allowTask: true, replies: [] }, cmd);
+    }
+
+    for (const [id, cmd] of [
+      ["red-paren", "git status (Remove-Item -Recurse dist)"],
+      ["red-array", "git status @(Remove-Item x)"],
+      ["red-semi", "echo a; rm -rf x"],
+      ["red-cmd", 'cmd /c "del x"'],
+      ["red-ps", 'powershell -c "Remove-Item x"'],
+      ["red-sudo", "sudo rm -rf /"],
+      ["red-wsl", "wsl rm -rf ./dist"],
+      ["red-find-exec", "find . -exec rm {} \\;"],
+    ] as const) {
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd, dirA)]);
+      assert.deepEqual(await rwObserve(f, id), { card: true, color: "red", allowTask: false, replies: [] }, cmd);
+    }
   });
 });

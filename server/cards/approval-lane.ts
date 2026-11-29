@@ -90,10 +90,20 @@ async function resolveRealPathWithFallback(rawTarget: string, cwdReal: string): 
   }
 }
 
+async function resolveExistingRealPath(raw: string | null | undefined): Promise<string | null> {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed || DRIVE_RELATIVE_RE.test(trimmed) || !isAbsolute(trimmed)) return null;
+  try {
+    return await realpath(trimmed);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Verifies file-action containment against cwd using fs.realpath on both cwd and target
- * (falling back to the nearest existing ancestor when the target does not yet exist).
- * Any realpath failure, missing structured path, or non-local agent fails closed (outside cwd).
+ * Verifies approval paths using fs.realpath on this host:
+ * - shell: resolves request.cwd via realpath (fails closed with resolvedCwd: null if missing/unresolvable/non-local).
+ * - edit/write: resolves cwd and target (falling back to nearest existing ancestor) and verifies containment.
  */
 export async function verifyApprovalPath(
   request: PermissionRequest,
@@ -101,6 +111,10 @@ export async function verifyApprovalPath(
   opts?: { isLocal?: boolean },
 ): Promise<ApprovalPathCheck | undefined> {
   const detailType = request.detailType ?? null;
+  if (detailType === "shell") {
+    if (opts?.isLocal === false) return { resolvedCwd: null };
+    return { resolvedCwd: await resolveExistingRealPath(request.cwd) };
+  }
   if (detailType === null || !(HIGH_RISK_RULES.outsideCwdActions as readonly string[]).includes(detailType)) {
     return undefined;
   }
@@ -108,13 +122,9 @@ export async function verifyApprovalPath(
   const targetPath = typeof request.targetPath === "string" && request.targetPath.trim().length > 0
     ? request.targetPath
     : null;
-  if (targetPath === null || !cwd?.trim()) return { pathWithinCwd: false, resolvedCwd: null };
-  let cwdReal: string;
-  try {
-    cwdReal = await realpath(cwd);
-  } catch {
-    return { pathWithinCwd: false, resolvedCwd: null };
-  }
+  if (targetPath === null) return { pathWithinCwd: false, resolvedCwd: null };
+  const cwdReal = await resolveExistingRealPath(cwd);
+  if (cwdReal === null) return { pathWithinCwd: false, resolvedCwd: null };
   const targetReal = await resolveRealPathWithFallback(targetPath, cwdReal);
   if (targetReal === null) return { pathWithinCwd: false, resolvedCwd: cwdReal };
   return { pathWithinCwd: isPathWithinCwd(targetReal, cwdReal) === true, resolvedCwd: cwdReal };
