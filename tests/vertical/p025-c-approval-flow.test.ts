@@ -276,7 +276,7 @@ test("C-11 same task auto-allows matching program with diagnostic log and asks f
 
 test("C-12 high-risk command still sends confirmation card even after allow_task in same task", async t => {
   const f = await setupLegacy(t);
-  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test")]);
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "git status")]);
   await f.emit("m-c12");
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "r1 open");
   const ap1 = (await f.savedState()).approvals[0];
@@ -284,17 +284,25 @@ test("C-12 high-risk command still sends confirmation card even after allow_task
   await f.click({ fb: 1, a: ap1.id, n: ap1.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap1.messageId! });
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
 
-  // High-risk command rm -rf dist AND npm test && rm -rf dist must both ask!
-  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "rm -rf dist")]);
-  await f.advanceUntil(() => f.approvalSent().length === 2, "rm -rf card sent");
+  // Same program (git) but high-risk (git push -f) MUST NOT auto-allow!
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "git push -f origin main")]);
+  await f.advanceUntil(() => f.approvalSent().length === 2, "git push -f card sent");
   assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
-  const rmCard = f.approvalSent()[1].card as CardNode;
+  const pushCard = f.approvalSent()[1].card as CardNode;
+  assert.ok(pushCard.body.elements[0].content.includes("<text_tag color='red'>高风险</text_tag>"));
+  assert.equal(callbacks(pushCard).some(v => v.c === "allow_task"), false);
+
+  // High-risk command rm -rf dist AND git status && rm -rf dist must also ask!
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r3", "rm -rf dist")]);
+  await f.advanceUntil(() => f.approvalSent().length === 3, "rm -rf card sent");
+  assert.equal(f.paseo.responds.some(r => r.requestId === "r3"), false);
+  const rmCard = f.approvalSent()[2].card as CardNode;
   assert.ok(rmCard.body.elements[0].content.includes("<text_tag color='red'>高风险</text_tag>"));
   assert.equal(callbacks(rmCard).some(v => v.c === "allow_task"), false);
 
-  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r3", "npm test && rm -rf dist")]);
-  await f.advanceUntil(() => f.approvalSent().length === 3, "chained rm -rf card sent");
-  assert.equal(f.paseo.responds.some(r => r.requestId === "r3"), false);
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r4", "git status && rm -rf dist")]);
+  await f.advanceUntil(() => f.approvalSent().length === 4, "chained rm -rf card sent");
+  assert.equal(f.paseo.responds.some(r => r.requestId === "r4"), false);
 });
 
 test("C-13 edit inside cwd auto-allows another edit inside cwd; edit outside cwd still asks with high risk", async t => {
