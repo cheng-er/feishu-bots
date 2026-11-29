@@ -217,25 +217,15 @@ export function createAgentPort(conn: {
       cursor = page.endCursor;
     }
   }
-  async function scan(agent: ReturnType<typeof ref>, after: Cursor, key: string, signal?: AbortSignal): Promise<Outcome | null> {
-    let text = "";
-    let newSegment = true;
+  function createFormalReplyScanner(): FormalReplyScanner {
+    let text = ""; let newSegment = true;
     const messageText = new Map<string | undefined, string>();
-    let laterRequest = false;
-    const found = await walkTurn(agent, after, key, signal, {
-      onOtherTurnEntry(entry) {
-        if (entry.turnId && entry.item.type === "user_message") laterRequest = true;
-      },
-      onTurnEntry(item) {
-        if (item.type !== "assistant_message") {
-          newSegment = true;
-          return;
-        }
-        if (newSegment) {
-          text = "";
-          messageText.clear();
-          newSegment = false;
-        }
+    const messageIds = new Set<string>();
+    return {
+      onEntry(item) {
+        if (item.type !== "assistant_message") { newSegment = true; return; }
+        if (newSegment) { text = ""; messageText.clear(); messageIds.clear(); newSegment = false; }
+        if (typeof item.messageId === "string" && item.messageId.length > 0) messageIds.add(item.messageId);
         // Cumulative providers repeat the already emitted prefix for a message.
         const previous = messageText.get(item.messageId) ?? "";
         const cumulative = item.text.length > previous.length && item.text.startsWith(previous);
@@ -243,8 +233,18 @@ export function createAgentPort(conn: {
         messageText.set(item.messageId, previous + delta);
         text += delta;
       },
+      candidate: () => ({ text, messageIds }),
+    };
+  }
+  async function scan(agent: ReturnType<typeof ref>, after: Cursor, key: string, signal?: AbortSignal): Promise<Outcome | null> {
+    const reply = createFormalReplyScanner();
+    let laterRequest = false;
+    const found = await walkTurn(agent, after, key, signal, {
+      onOtherTurnEntry(entry) { if (entry.turnId && entry.item.type === "user_message") laterRequest = true; },
+      onTurnEntry(item) { reply.onEntry(item); },
     });
     if (!found) return null;
+    const { text } = reply.candidate();
     if (!text.trim() && laterRequest) return { kind: "attention", reason: "interrupted" };
     return { kind: "reply", text };
   }
@@ -541,7 +541,7 @@ export function createAgentPort(conn: {
       const pendingIds = waiting ? pending.map(entry => {
         try { return normalizePermission(entry)?.requestId ?? ""; } catch { return ""; }
       }) : [];
-      const tracker = createProgressTracker();
+      const tracker = createProgressTracker(createFormalReplyScanner());
       const found = await walkTurn(agent, after, requestKey, signal, {
         maxPages: PROGRESS_MAX_PAGES,
         onTurnEntry(item) {
@@ -720,11 +720,16 @@ function firstNonEmptyLine(text: string): string | null {
   return null;
 }
 
+type FormalReplyScanner = {
+  onEntry(item: TimelineEntry["item"]): void;
+  candidate(): { text: string; messageIds: ReadonlySet<string> };
+};
+
 type TrackedEntry =
   | { kind: "tool"; step: ProgressStep }
-  | { kind: "text"; text: string; followedByTool: boolean };
+  | { kind: "text"; text: string; messageIds: Set<string>; followedByTool: boolean };
 
-function createProgressTracker() {
+function createProgressTracker(replyScanner: FormalReplyScanner) {
   let phase: AgentProgress["phase"] = "thinking";
   const entries: TrackedEntry[] = [];
   const toolIndex = new Map<string, number>();
@@ -734,8 +739,10 @@ function createProgressTracker() {
   return {
     phase: () => phase,
     steps(): ProgressStep[] {
-      // Match scan(): the latest non-empty assistant segment can become the formal reply,
-      // so narration only enters the panel when followed by both a tool call and later assistant text.
+      // Derive the formal reply candidate from the exact same scanner logic used by scan():
+      // exclude any text belonging to the same assistant messageId or contained (trimmed) in the candidate.
+      const candidate = replyScanner.candidate();
+      const candidateText = candidate.text.replaceAll("\r\n", "\n");
       let lastTextIdx = -1;
       for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i];
@@ -750,20 +757,27 @@ function createProgressTracker() {
         if (entry.kind === "tool") {
           out.push(entry.step);
         } else if (entry.followedByTool && i < lastTextIdx) {
-          const narration = firstNonEmptyLine(entry.text);
-          if (narration !== null) out.push({ kind: "text", text: narration });
+          const sameMessage = [...entry.messageIds].some(id => candidate.messageIds.has(id));
+          const trimmed = entry.text.replaceAll("\r\n", "\n").trim();
+          const partOfCandidate = trimmed.length > 0 && candidateText.includes(trimmed);
+          if (!sameMessage && !partOfCandidate) {
+            const narration = firstNonEmptyLine(entry.text);
+            if (narration !== null) out.push({ kind: "text", text: narration });
+          }
         }
       }
       return out;
     },
     onEntry(item: TimelineEntry["item"]) {
+      replyScanner.onEntry(item);
       if (item.type === "assistant_message") {
         phase = "writing";
         if (activeText === null) {
-          activeText = { kind: "text", text: "", followedByTool: false };
+          activeText = { kind: "text", text: "", messageIds: new Set<string>(), followedByTool: false };
           entries.push(activeText);
           messageText.clear();
         }
+        if (typeof item.messageId === "string" && item.messageId.length > 0) activeText.messageIds.add(item.messageId);
         const previous = messageText.get(item.messageId) ?? "";
         const cumulative = item.text.length > previous.length && item.text.startsWith(previous);
         const delta = cumulative ? item.text.slice(previous.length) : item.text;

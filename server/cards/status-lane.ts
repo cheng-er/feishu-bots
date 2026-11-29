@@ -234,6 +234,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
           : { kind: "patch" as const };
       }
     }
+    if (rawStep.kind === "none" && !entity && pendingFallbackBudget.has(ctx.job.id) &&
+        ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null) {
+      return Date.parse(ctx.now) < Date.parse(ctx.job.card.nextAt)
+        ? { kind: "wait" as const, at: ctx.job.card.nextAt }
+        : { kind: "patch" as const };
+    }
     return rawStep;
   }
 
@@ -242,7 +248,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
   function recheckSync(jobId: string, expected: "create" | "patch"): RecheckResult {
     if (!active()) return { ok: false };
     const latest = readContext(jobId);
-    if (!latest || !active()) return { ok: false };
+    if (!latest) {
+      pendingFallbackBudget.delete(jobId);
+      return { ok: false };
+    }
+    if (!active()) return { ok: false };
+    if (latest.job.card?.closed) pendingFallbackBudget.delete(jobId);
     const step = decideStep(latest);
     if (step.kind === expected) return { ok: true, ctx: latest };
     if (step.kind === "abandon") return { ok: false, abandon: latest };
@@ -273,7 +284,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
       shownStepCounts.set(jobId, ctx.steps?.length ?? 0);
       pendingFallbackBudget.delete(jobId);
     }
-    if (nextCard.closed) pendingFallbackBudget.delete(jobId);
+    if (nextCard.closed || (result?.kind === "rejected" && result.code === "STOPPED")) {
+      pendingFallbackBudget.delete(jobId);
+    }
     if (step === "create" && result?.kind === "sent" && !nextCard.closed && nextCard.messageId !== null) {
       deps.onCardCreated?.(jobId, nextCard.messageId);
     }
@@ -293,8 +306,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
       !FINAL_KINDS.has(post.view.kind) &&
       (post.steps?.length ?? 0) > 0 &&
       (post.steps?.length ?? 0) !== (shownStepCounts.get(jobId) ?? 0);
+    const fallbackPending = !entity && pendingFallbackBudget.has(jobId);
     const previewReady = entity && deps.previewOf && nextCard.cardId !== null && result?.kind === "sent";
-    if (post && (!sameView(nextCard.shown, post.view) || stepsChanged || previewReady)) kick(jobId);
+    if (post && (!sameView(nextCard.shown, post.view) || stepsChanged || fallbackPending || previewReady)) kick(jobId);
   }
 
   async function runEntitySend(jobId: string) {
@@ -403,7 +417,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
         scheduleWait(jobId, new Date(nowMs() + admission.waitMs).toISOString(), latest.now);
         return;
       }
-      pendingFallbackBudget.delete(jobId);
       releaseBudget = admission.release;
     }
     const payload = core.renderStatusCard(latest.view, {
@@ -423,15 +436,17 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (withPanel && result.kind === "rejected" && result.code !== "STOPPED") {
       disablePanelsProcessWide(result.code, latest.job.id);
+      pendingFallbackBudget.add(jobId);
       await waitForSlot();
       const retry = recheckSync(jobId, "create");
       if (!retry.ok) {
         await abandonChecked(jobId, retry);
+        const cur = readContext(jobId);
+        if (!cur || cur.job.card?.closed || cur.job.card?.messageId !== null) pendingFallbackBudget.delete(jobId);
         return;
       }
       const fallbackAdmission = tryPanelBudget(retry.ctx.job.chatId);
       if (!fallbackAdmission.ok) {
-        pendingFallbackBudget.add(jobId);
         scheduleWait(jobId, new Date(nowMs() + fallbackAdmission.waitMs).toISOString(), retry.ctx.now);
         return;
       }
@@ -704,7 +719,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
         scheduleWait(jobId, new Date(nowMs() + admission.waitMs).toISOString(), latest.now);
         return;
       }
-      pendingFallbackBudget.delete(jobId);
       releaseBudget = admission.release;
     }
     const payload = core.renderStatusCard(latest.view, withPanel ? { ...options, steps: latest.steps } : options);
@@ -719,13 +733,16 @@ export function createStatusLane(deps: StatusLaneDeps) {
     let settledCtx = withPanel ? latest : { ...latest, steps: undefined };
     if (withPanel && result.kind === "rejected" && result.code !== "STOPPED") {
       disablePanelsProcessWide(result.code, card.messageId!);
+      pendingFallbackBudget.add(jobId);
       await waitForSlot();
       if (!active()) return;
       const fresh = readContext(jobId);
-      if (!fresh || !fresh.job.card?.messageId || fresh.job.card.closed) return;
+      if (!fresh || !fresh.job.card?.messageId || fresh.job.card.closed) {
+        pendingFallbackBudget.delete(jobId);
+        return;
+      }
       const fallbackAdmission = tryPanelBudget(fresh.job.chatId);
       if (!fallbackAdmission.ok) {
-        pendingFallbackBudget.add(jobId);
         scheduleWait(jobId, new Date(nowMs() + fallbackAdmission.waitMs).toISOString(), fresh.now);
         return;
       }
@@ -803,7 +820,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     const ctx = readContext(jobId);
-    if (!ctx) return;
+    if (!ctx) {
+      pendingFallbackBudget.delete(jobId);
+      return;
+    }
+    if (ctx.job.card?.closed) pendingFallbackBudget.delete(jobId);
     if (ctx.job.previewCollapseState === "abandoned") {
       if (ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined && FINAL_KINDS.has(ctx.view.kind)) {
         await partialFinalStatus(jobId, ctx);
@@ -823,7 +844,6 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const step = decideStep(ctx);
 
     if (step.kind === "none" || step.kind === "wait") {
-      if (step.kind === "none") pendingFallbackBudget.delete(jobId);
       if (step.kind === "wait") scheduleWait(jobId, step.at, ctx.now);
       if (entity && deps.previewOf) await runBody(jobId, ctx, step, deps.previewOf);
       return;
