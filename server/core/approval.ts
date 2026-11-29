@@ -34,7 +34,7 @@ export type ApprovalViewMeta = {
   autoAllowKey: string | null;
 };
 
-/** Single source of truth for high-risk classification, alias canonicalization, and auto-allow guards. */
+/** Single source of truth for high-risk classification and alias canonicalization. */
 export const HIGH_RISK_RULES = {
   aliases: {
     rm: "Remove-Item",
@@ -82,7 +82,6 @@ export const HIGH_RISK_RULES = {
     exec: ["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "pwsh", "powershell", "invoke-expression"] as const,
   } as const,
   outsideCwdActions: ["edit", "write"] as const,
-  nonSimpleTokens: [";", "&&", "||", "|", ">", "<", "`", "$(", "%(", "\n", "\r"] as const,
   wrapperCommands: [
     "sudo",
     "env",
@@ -95,116 +94,6 @@ export const HIGH_RISK_RULES = {
     "xargs",
     "wsl",
   ] as const,
-  autoAllowWhitelist: {
-    inspect: [
-      "ls",
-      "dir",
-      "get-childitem",
-      "cat",
-      "type",
-      "get-content",
-      "pwd",
-      "get-location",
-      "echo",
-      "write-output",
-      "rg",
-      "grep",
-      "findstr",
-      "select-string",
-      "wc",
-      "head",
-      "tail",
-      "which",
-      "where",
-      "get-command",
-    ] as const,
-    devTools: [
-      "git",
-      "npm",
-      "pnpm",
-      "yarn",
-      "tsc",
-      "eslint",
-      "prettier",
-    ] as const,
-  } as const,
-  autoAllowEvalFlags: [
-    "-c",
-    "-e",
-    "--eval",
-    "--exec",
-    "-command",
-    "--command",
-    "--script-shell",
-  ] as const,
-  subcommandPrograms: ["git", "npm", "pnpm", "yarn"] as const,
-  blockedSubcommands: {
-    npm: ["exec", "x", "create", "init"] as const,
-    pnpm: ["dlx", "exec", "create"] as const,
-    yarn: ["dlx", "exec", "create"] as const,
-  } as const,
-  gitBlockedGlobalFlags: [
-    "-c",
-    "-C",
-    "--config-env",
-    "--exec-path",
-    "--git-dir",
-    "--work-tree",
-  ] as const,
-  gitBuiltinSubcommands: [
-    "status",
-    "diff",
-    "log",
-    "show",
-    "branch",
-    "checkout",
-    "switch",
-    "restore",
-    "add",
-    "commit",
-    "fetch",
-    "pull",
-    "push",
-    "merge",
-    "rebase",
-    "cherry-pick",
-    "revert",
-    "reset",
-    "stash",
-    "tag",
-    "remote",
-    "rev-parse",
-    "rev-list",
-    "ls-files",
-    "ls-tree",
-    "ls-remote",
-    "blame",
-    "grep",
-    "shortlog",
-    "describe",
-    "reflog",
-    "mv",
-    "init",
-    "clone",
-    "worktree",
-    "apply",
-    "format-patch",
-    "am",
-    "notes",
-    "range-diff",
-    "check-ignore",
-    "cat-file",
-    "hash-object",
-    "merge-base",
-    "name-rev",
-    "show-ref",
-    "symbolic-ref",
-    "for-each-ref",
-    "help",
-    "version",
-    "whatchanged",
-    "sparse-checkout",
-  ] as const,
 } as const;
 
 const COMMAND_ALIAS_MAP = new Map<string, string>(
@@ -216,25 +105,6 @@ const REMOTE_FETCH_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.f
 const SHELL_EXEC_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.exec);
 const OUTSIDE_CWD_ACTIONS = new Set<string>(HIGH_RISK_RULES.outsideCwdActions);
 const WRAPPER_COMMANDS = new Set<string>(HIGH_RISK_RULES.wrapperCommands);
-const AUTO_ALLOW_WHITELIST = new Set<string>([
-  ...HIGH_RISK_RULES.autoAllowWhitelist.inspect,
-  ...HIGH_RISK_RULES.autoAllowWhitelist.devTools,
-]);
-const SUBCOMMAND_PROGRAMS = new Set<string>(HIGH_RISK_RULES.subcommandPrograms);
-const BLOCKED_SUBCOMMANDS = new Map<string, ReadonlySet<string>>(
-  Object.entries(HIGH_RISK_RULES.blockedSubcommands).map(([prog, subs]) => [prog, new Set<string>(subs)]),
-);
-const GIT_BUILTIN_SUBCOMMANDS = new Set<string>(HIGH_RISK_RULES.gitBuiltinSubcommands);
-const GIT_SAFE_NOARG_GLOBAL_FLAGS = new Set([
-  "--no-pager",
-  "--paginate",
-  "--no-replace-objects",
-  "--literal-pathspecs",
-  "--glob-pathspecs",
-  "--noglob-pathspecs",
-  "--icase-pathspecs",
-]);
-const PKG_SAFE_NOARG_FLAGS = new Set(["-s", "--silent", "-q", "--quiet"]);
 const DATABASE_PATTERNS = HIGH_RISK_RULES.database.map(phrase => {
   const body = phrase.trim().split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
   return new RegExp(`(?<![A-Za-z0-9_.-])${body}(?![A-Za-z0-9_.-])`, "i");
@@ -244,6 +114,10 @@ const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 function resolveCommandAlias(program: string): string {
   return COMMAND_ALIAS_MAP.get(program) ?? program;
+}
+
+function isHighRiskProgram(program: string): boolean {
+  return DELETE_COMMANDS.has(program) || DISK_SYSTEM_COMMANDS.has(program) || program.startsWith("mkfs.");
 }
 
 export type ApprovalTexts = Record<"approvalAllow" | "approvalDeny" | "approvalAllowed" | "approvalDenied" |
@@ -375,12 +249,12 @@ function shortDirName(cwd: string | null | undefined): string | null {
 
 // ---------- Pure shell tokenizer & high-risk command detector ----------
 
-function splitPipelines(command: string): { pipelines: string[][]; hasSubstitution: boolean } {
+function splitPipelines(command: string): { pipelines: string[][]; hasSubexpression: boolean } {
   const pipelines: string[][] = [];
   let currentPipeline: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
-  let hasSubstitution = false;
+  let hasSubexpression = false;
 
   const pushSegment = () => {
     const trimmed = current.trim();
@@ -396,6 +270,7 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubstituti
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     const next = command[i + 1];
+    if (ch === "(" || ch === "{" || ch === "`") hasSubexpression = true;
     if (quote === "'") {
       if (ch === "'") quote = null;
       current += ch;
@@ -407,24 +282,12 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubstituti
         i++;
         continue;
       }
-      if (ch === "$" && next === "(") hasSubstitution = true;
-      if (ch === "`") hasSubstitution = true;
       if (ch === '"') quote = null;
       current += ch;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === "$" && next === "(") {
-      hasSubstitution = true;
-      current += ch;
-      continue;
-    }
-    if (ch === "`") {
-      hasSubstitution = true;
       current += ch;
       continue;
     }
@@ -453,11 +316,10 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubstituti
     current += ch;
   }
   pushPipeline();
-  return { pipelines, hasSubstitution };
+  return { pipelines, hasSubexpression };
 }
 
 const UNQUOTED_WIN_EXEC_RE = /^([A-Za-z]:[\\/][^;\r\n|><`&"']+?\.(?:exe|cmd|bat|ps1|com))(?=\s|$)/i;
-const UNQUOTED_WIN_PATH_PREFIX_RE = /^[A-Za-z]:[\\/]/;
 
 function tokenizeSegment(segment: string): string[] {
   const leading = segment.trimStart();
@@ -510,7 +372,7 @@ function tokenizeSegment(segment: string): string[] {
 
 function normalizeProgramName(token: string | undefined): string | null {
   if (!token) return null;
-  const cleaned = token.replace(/^[({!]+/, "").replace(/[)};]+$/, "").trim();
+  const cleaned = token.replace(/^[@$&({!'"]+/, "").replace(/[)};,'"]+$/, "").trim();
   if (!cleaned || cleaned.startsWith("-")) return null;
   const base = cleaned.split(/[\\/]/).pop() ?? "";
   if (!base) return null;
@@ -662,11 +524,13 @@ function extractInlineSubcommands(program: string, args: string[]): string[] {
   return subs;
 }
 
-function extractSubstitutions(command: string): string[] {
+function extractSubexpressions(command: string): string[] {
   const found: string[] = [];
   let i = 0;
   while (i < command.length) {
-    if (command[i] === "$" && command[i + 1] === "(") {
+    const ch = command[i];
+    const next = command[i + 1];
+    if ((ch === "$" || ch === "@") && next === "(") {
       let depth = 1;
       let j = i + 2;
       while (j < command.length && depth > 0) {
@@ -678,7 +542,20 @@ function extractSubstitutions(command: string): string[] {
       i = j;
       continue;
     }
-    if (command[i] === "`") {
+    if (ch === "(" || ch === "{") {
+      const close = ch === "(" ? ")" : "}";
+      let depth = 1;
+      let j = i + 1;
+      while (j < command.length && depth > 0) {
+        if (command[j] === ch) depth++;
+        else if (command[j] === close) depth--;
+        j++;
+      }
+      if (depth === 0) found.push(command.slice(i + 1, j - 1));
+      i = j;
+      continue;
+    }
+    if (ch === "`") {
       const end = command.indexOf("`", i + 1);
       if (end > i) {
         found.push(command.slice(i + 1, end));
@@ -692,129 +569,56 @@ function extractSubstitutions(command: string): string[] {
 }
 
 function isHighRiskCommand(command: string, depth = 0): boolean {
-  if (!command.trim() || depth > 4) return false;
+  const trimmedCommand = command.trim();
+  if (!trimmedCommand || depth > 4) return false;
   if (DATABASE_PATTERNS.some(pattern => pattern.test(command))) return true;
 
-  const { pipelines, hasSubstitution } = splitPipelines(command);
+  const { pipelines, hasSubexpression } = splitPipelines(command);
   for (const pipeline of pipelines) {
     let sawRemoteFetch = false;
     for (const segment of pipeline) {
       const tokens = tokenizeSegment(segment);
+      let segmentSawRemoteFetch = false;
       const unwrapped = unwrapCommand(tokens);
-      if (!unwrapped) continue;
-      const { program, args } = unwrapped;
-      if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(program)) return true;
-      if (REMOTE_FETCH_COMMANDS.has(program)) sawRemoteFetch = true;
-      if (DELETE_COMMANDS.has(program)) return true;
-      if (DISK_SYSTEM_COMMANDS.has(program) || program.startsWith("mkfs.")) return true;
-      if (program === "git" && isHighRiskGit(args)) return true;
-      for (const sub of extractInlineSubcommands(program, args)) {
-        if (isHighRiskCommand(sub, depth + 1)) return true;
-      }
-    }
-  }
-
-  if (hasSubstitution) {
-    for (const inner of extractSubstitutions(command)) {
-      if (isHighRiskCommand(inner, depth + 1)) return true;
-    }
-  }
-  return false;
-}
-
-function isSimpleCommand(command: string): boolean {
-  for (const token of HIGH_RISK_RULES.nonSimpleTokens) {
-    if (command.includes(token)) return false;
-  }
-  const trimmed = command.trim();
-  if (!trimmed) return false;
-  if (/^[({\[!&]/.test(trimmed)) return false;
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    const next = trimmed[i + 1];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\" && next === '"') { i++; continue; }
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === "&") return false;
-  }
-  return quote === null;
-}
-
-function hasAutoAllowEvalFlag(args: readonly string[]): boolean {
-  for (const arg of args) {
-    const lower = arg.toLowerCase();
-    for (const flag of HIGH_RISK_RULES.autoAllowEvalFlags) {
-      if (lower === flag || lower.startsWith(flag + "=")) return true;
-    }
-  }
-  return false;
-}
-
-function isBlockedGitGlobalFlag(arg: string): boolean {
-  const lower = arg.toLowerCase();
-  for (const flag of HIGH_RISK_RULES.gitBlockedGlobalFlags) {
-    if (/^-[A-Za-z]$/.test(flag)) {
-      if (arg === flag || arg.startsWith(flag)) return true;
-    } else {
-      const flagLower = flag.toLowerCase();
-      if (lower === flagLower || lower.startsWith(flagLower + "=")) return true;
-    }
-  }
-  return false;
-}
-
-function extractShellAutoAllow(command: string): { program: string; key: string } | null {
-  if (!isSimpleCommand(command)) return null;
-  const trimmed = command.trim();
-  const tokens = tokenizeSegment(trimmed);
-  if (tokens.length === 0) return null;
-  if (ENV_ASSIGN_RE.test(tokens[0])) return null;
-  // Unquoted Windows path without an executable extension followed by spaces is ambiguous (e.g. C:\Program Files\...).
-  if (UNQUOTED_WIN_PATH_PREFIX_RE.test(trimmed) && !EXEC_EXT_RE.test(tokens[0]) && tokens.length > 1) return null;
-  const rawProgram = normalizeProgramName(tokens[0]);
-  if (!rawProgram) return null;
-  const program = resolveCommandAlias(rawProgram);
-  if (!AUTO_ALLOW_WHITELIST.has(program)) return null;
-  if (DELETE_COMMANDS.has(program) || DISK_SYSTEM_COMMANDS.has(program) || program.startsWith("mkfs.")) return null;
-
-  const args = tokens.slice(1);
-  if (hasAutoAllowEvalFlag(args)) return null;
-
-  if (SUBCOMMAND_PROGRAMS.has(program)) {
-    let i = 0;
-    while (i < args.length) {
-      const arg = args[i];
-      if (arg === "--") return null;
-      if (arg.startsWith("-")) {
-        if (program === "git") {
-          if (isBlockedGitGlobalFlag(arg) || !GIT_SAFE_NOARG_GLOBAL_FLAGS.has(arg.toLowerCase())) return null;
-        } else if (!PKG_SAFE_NOARG_FLAGS.has(arg.toLowerCase())) {
-          return null;
+      if (unwrapped) {
+        const { program, args } = unwrapped;
+        if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(program)) return true;
+        if (REMOTE_FETCH_COMMANDS.has(program)) segmentSawRemoteFetch = true;
+        if (isHighRiskProgram(program)) return true;
+        if (program === "git" && isHighRiskGit(args)) return true;
+        for (const sub of extractInlineSubcommands(program, args)) {
+          if (isHighRiskCommand(sub, depth + 1)) return true;
         }
-        i++;
-        continue;
       }
-      break;
+      for (let idx = 0; idx < tokens.length; idx++) {
+        const token = tokens[idx];
+        const eqIdx = token.indexOf("=");
+        if (eqIdx > 0 && eqIdx < token.length - 1) {
+          const rhs = token.slice(eqIdx + 1).trim();
+          if (rhs && rhs !== trimmedCommand && isHighRiskCommand(rhs, depth + 1)) return true;
+        }
+        if (/\s/.test(token) && token.trim() !== trimmedCommand && isHighRiskCommand(token, depth + 1)) {
+          return true;
+        }
+        const rawWord = normalizeProgramName(token);
+        if (!rawWord) continue;
+        const word = resolveCommandAlias(rawWord);
+        if (isHighRiskProgram(word)) return true;
+        if (word === "git" && isHighRiskGit(tokens.slice(idx + 1))) return true;
+        if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(word)) return true;
+        if (REMOTE_FETCH_COMMANDS.has(word)) segmentSawRemoteFetch = true;
+      }
+      if (segmentSawRemoteFetch) sawRemoteFetch = true;
     }
-    const sub = args[i]?.toLowerCase();
-    if (!sub || !/^[a-z0-9][a-z0-9-]*$/.test(sub)) return null;
-    if (program === "git") {
-      if (!GIT_BUILTIN_SUBCOMMANDS.has(sub)) return null;
-    } else if (BLOCKED_SUBCOMMANDS.get(program)?.has(sub)) {
-      return null;
-    }
-    return { program, key: `shell:${program}:${sub}` };
   }
 
-  return { program, key: `shell:${program}` };
+  if (hasSubexpression) {
+    for (const inner of extractSubexpressions(command)) {
+      const innerTrimmed = inner.trim();
+      if (innerTrimmed && innerTrimmed !== trimmedCommand && isHighRiskCommand(inner, depth + 1)) return true;
+    }
+  }
+  return false;
 }
 
 function structuredTargetPath(request: PermissionRequest): string | null {
@@ -867,7 +671,8 @@ export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | 
   if (detailType === "shell") {
     const command = structuredShellCommand(request);
     if (command === null) return null;
-    return extractShellAutoAllow(command)?.key ?? null;
+    const trimmed = command.trim();
+    return trimmed ? "shell:" + trimmed : null;
   }
   if (detailType !== null && OUTSIDE_CWD_ACTIONS.has(detailType)) {
     const targetPath = structuredTargetPath(request);
@@ -890,7 +695,9 @@ export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | 
 export function approvalAutoAllowTarget(request: PermissionRequest): string {
   if (request.detailType === "shell") {
     const command = structuredShellCommand(request);
-    return ((command !== null ? extractShellAutoAllow(command)?.program : null) ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
+    const firstToken = command !== null ? tokenizeSegment(command.trim())[0] : undefined;
+    const program = normalizeProgramName(firstToken);
+    return (program ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
   }
   if (request.detailType === "read" || (request.detailType !== null && request.detailType !== undefined && OUTSIDE_CWD_ACTIONS.has(request.detailType))) {
     return (structuredTargetPath(request) ?? request.toolName ?? request.name ?? request.detailType).slice(0, 80);

