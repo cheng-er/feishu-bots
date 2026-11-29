@@ -195,7 +195,7 @@ async function singleFixture(
   async function until(cond: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!cond() && performance.now() < end) {
-      clock.advance(500);
+      clock.advance(0);
       await tick();
     }
     assert.ok(cond(), "condition did not become true");
@@ -287,7 +287,7 @@ async function roleGroupFixture(
   async function until(cond: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!cond() && performance.now() < end) {
-      clock.advance(500);
+      clock.advance(0);
       await delay(10);
     }
     assert.ok(cond(), "condition did not become true");
@@ -296,7 +296,7 @@ async function roleGroupFixture(
     const end = performance.now() + timeoutMs;
     let last: { jobs: Job[] } = { jobs: [] };
     while (performance.now() < end) {
-      clock.advance(500);
+      clock.advance(0);
       try {
         last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
         if (pred(last)) return last;
@@ -338,8 +338,9 @@ test("P025-R-G01 group @bot question sends status card (including streaming enti
     text: "@_bot 你好",
     mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
   }));
-  await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+  await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")) && f.paseo.waits >= 1 && f.clock.pending >= 1);
   f.paseo.finish = "idle";
+  f.clock.advance(2000);
   await f.done();
 
   const statusReplies = f.replies.filter(r => r.uuid?.startsWith("st:"));
@@ -371,8 +372,8 @@ test("P025-R-G02 approval card and multi-page reply cards for same group questio
     mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
   }));
 
-  // Wait until approval card is posted into the thread.
-  await f.until(() => f.replies.some(r => r.uuid?.startsWith("ap:")));
+  // Wait until approval card is posted into the thread and wait poll is scheduled.
+  await f.until(() => f.replies.some(r => r.uuid?.startsWith("ap:")) && f.paseo.waits >= 1 && f.clock.pending >= 1);
   const approvalCall = f.replies.find(r => r.uuid?.startsWith("ap:"))!;
   assert.equal(approvalCall.messageId, "om_q_g02");
   assert.equal(approvalCall.replyInThread, true);
@@ -380,6 +381,7 @@ test("P025-R-G02 approval card and multi-page reply cards for same group questio
   // Now resolve the permission and complete the turn with the 2-page reply.
   f.paseo.pendingPermissionsByAgent.delete("agent-1");
   f.paseo.finish = "idle";
+  f.clock.advance(2000);
   await f.done();
 
   const replyCardCalls = f.replies.filter(r => r.uuid === "om_q_g02:0" || r.uuid === "om_q_g02:1");
@@ -421,8 +423,9 @@ test("P025-R-G04 follow-up @bot question inside a thread replies to the new mess
     threadId: "omt_existing_99",
     rootId: "om_root_q1",
   }));
-  await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+  await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")) && f.paseo.waits >= 1 && f.clock.pending >= 1);
   f.paseo.finish = "idle";
+  f.clock.advance(2000);
   await f.done();
 
   const replyCall = f.replies.find(r => r.uuid === "om_in_thread_q2:0");
@@ -488,6 +491,8 @@ test("P025-R-G06 rate limit on reply API retries in-thread without falling back 
     text: "@_bot 限频测试",
     mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
   }));
+  await f.until(() => f.replies.length === 1 && f.clock.pending > 0);
+  f.clock.advance(1000);
   await f.done();
 
   assert.equal(f.creates.length, 0, "rate limit must NOT fall back to message.create");
@@ -551,8 +556,9 @@ test("P025-R-G08 both single-app bound group and multi-bot role group reply in t
       text: "@_bot 单应用测试",
       mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
     }));
-    await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+    await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")) && f.paseo.waits >= 1 && f.clock.pending >= 1);
     f.paseo.finish = "idle";
+    f.clock.advance(2000);
     await f.done();
     assert.ok(f.replies.some(r => r.uuid?.startsWith("st:") && r.messageId === "om_g08_single" && r.replyInThread === true));
     assert.ok(f.replies.some(r => r.uuid === "om_g08_single:0" && r.messageId === "om_g08_single" && r.replyInThread === true));
@@ -572,8 +578,9 @@ test("P025-R-G08 both single-app bound group and multi-bot role group reply in t
       mentions: [{ key: "@_bot", id: { open_id: "bot-role" }, mentioned_type: "bot" }],
       appId: f.appId,
     }));
-    await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+    await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")) && f.clock.pending >= 1);
     f.paseo.finish = "idle";
+    f.clock.advance(1000);
     await f.untilSaved(s => s.jobs[0]?.reply?.state === "sent");
     assert.ok(f.replies.some(r => r.uuid?.startsWith("st:") && r.messageId === "om_g08_role" && r.replyInThread === true));
     assert.ok(f.replies.some(r => r.uuid === "om_g08_role:0" && r.messageId === "om_g08_role" && r.replyInThread === true));
@@ -669,8 +676,9 @@ test("P025-R-RV02 recalled group question falls back once across status card and
     text: "@_bot reply",
     mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
   }));
-  await f.until(() => f.creates.some(c => c.uuid === "st:om_recalled_all_pages"));
+  await f.until(() => f.creates.some(c => c.uuid === "st:om_recalled_all_pages") && f.paseo.waits >= 1 && f.clock.pending >= 1);
   f.paseo.finish = "idle";
+  f.clock.advance(2000);
   await f.done();
 
   const saved = JSON.parse(await readFile(f.file, "utf8"));

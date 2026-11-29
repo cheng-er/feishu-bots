@@ -171,7 +171,7 @@ test("P025-R-RV01 role group late-page panel rejection delivers complete tail wi
       const saved = JSON.parse(await readFile(join(root, "apps", appId, "state.json"), "utf8"));
       if (saved.jobs[0]?.reply?.state === "sent") break;
     } catch {}
-    clock.advance(500);
+    clock.advance(0);
     await delay(10);
   }
 
