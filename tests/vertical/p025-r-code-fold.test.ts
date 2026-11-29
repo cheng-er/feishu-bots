@@ -197,7 +197,7 @@ test("P025-R-I07 Feishu business error on folded card resends plain style, disab
   assert.equal(JSON.stringify(f.replies()[1].card).includes("collapsible_panel"), false);
   assert.deepEqual(f.replies()[1].card, {
     schema: "2.0",
-    config: { update_multi: true },
+    config: { update_multi: true, summary: { content: "step_1 = 1 step_2 = 2 step_3 = 3 step_4 = 4 step_5 = 5 step…" } },
     body: { elements: [{ tag: "markdown", content: code }] },
   });
   let saved = JSON.parse(await readFile(f.file, "utf8"));

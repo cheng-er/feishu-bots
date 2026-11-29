@@ -62,7 +62,7 @@ test("D5-1-owner-text-to-agent-to-group-card", async t => {
   assert.deepEqual(f.paseo.calls,[{id:"agent",text:en.inbound + "\nhello",messageId:"in",activeTurnBehavior:"steer"}]);
   assert.equal(f.replies().length,1);
   assert.equal(f.replies()[0].chatId,"chat");
-  assert.deepEqual(f.replies()[0].card, {schema:"2.0",config:{update_multi:true},
+  assert.deepEqual(f.replies()[0].card, {schema:"2.0",config:{update_multi:true,summary:{content:"Hello, group!"}},
     body:{elements:[{tag:"markdown",content:"Hello, group!"}]}});
 });
 test("D5-2-concurrent-redelivery", async t => {

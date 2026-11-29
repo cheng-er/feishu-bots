@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { readBotDirsConfig } from "../../shared/provision.ts";
+import { createWizardSnapshot, readBotDirsConfig } from "../../shared/provision.ts";
 import type { BotCatalog } from "../../shared/bots.ts";
 import { createServer } from "node:net";
 import { UserFacingError } from "../core/errors.ts";
@@ -17,10 +17,16 @@ import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
 import { provisionAgent } from "../paseo/provision-agent.ts";
-import { setupResultCard, setupWelcomeCard, setupWelcomeFailureCard } from "./setup-cards.ts";
+import { formatWelcomeMode, setupResultCard, setupWelcomeCard, setupWelcomeFailureCard, type SetupWelcomeDetails } from "./setup-cards.ts";
 import { ManagementService, roleGeneration, type ManagementContext, type ManagementRuntime } from "./management.ts";
 import type { ManagementSettingsPort } from "./management-handler.ts";
 import { findProviderInCatalog } from "../commands/settings.ts";
+import { directoryLabel, modelLabel } from "./management-cards.ts";
+import { managementEn } from "../../shared/i18n/en.ts";
+import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
+import type { Locale } from "../../shared/settings.ts";
+import { messages } from "../i18n.ts";
+import { welcomeFollowUpTexts } from "../channel/feishu/follow-up.ts";
 import { systemClock, wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { ImportAppService, type ImportDraft, type ImportAgentTarget, type ImportHandoffRuntime, type ImportVerifier } from "./import-app.ts";
@@ -499,11 +505,15 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       const target = catalog.get().apps[appId]?.target;
       const current = () => enabledNow(appId) && service.connectionPolicy(appId) === "active";
       if (target && current()) {
-        const receipt = await app.connection.sendProvisionWelcome(target.ownerOpenId, setupWelcomeCard(legacy.locale(), catalog.get().apps[appId]?.name),
+        const welcomeLocale = legacy.locale();
+        const details = await resolveWelcomeDetails({ locale: welcomeLocale, cwd: target.cwd, agentId: target.agentId });
+        if (!current()) return;
+        const receipt = await app.connection.sendProvisionWelcome(target.ownerOpenId, setupWelcomeCard(welcomeLocale, catalog.get().apps[appId]?.name, details),
           cardUuid("import:" + app.record.managementRevision, 0), current);
-        if (receipt?.kind === "dispatched" && receipt.result.kind === "sent" && current())
+        if (receipt?.kind === "dispatched" && receipt.result.kind === "sent" && current()) {
+          app.connection.pushWelcomeFollowUp?.(receipt.result.messageId, welcomeFollowUpTexts(messages(welcomeLocale)), current);
           await service.recordWelcome(appId, receipt.result.messageId);
-        else
+        } else
           logDiagnostic("INTERNAL", { operation: "bots.importWelcomeUnconfirmed" });
       }
     }
@@ -570,6 +580,53 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
   function mayStartExistingRole(appId: string) {
     return enabledNow(appId) && allowsRoleStart(appId) && !hasPendingOwner(appId) && (!startupResult?.managementAvailable ||
       !Object.values(operations.get().operations).some(op => op.appId === appId && activationPhases.has(op.phase)));
+  }
+
+  async function resolveWelcomeDetails(input: {
+    locale: Locale;
+    provider?: string;
+    model?: string;
+    cwd?: string;
+    modeId?: string;
+    agentId?: string;
+    operationId?: string;
+  }): Promise<SetupWelcomeDetails> {
+    try {
+      const formSnapshot = input.operationId
+        ? Object.values(operations.get().wizardForms ?? {}).find(form => form.operationId === input.operationId)?.snapshot
+        : undefined;
+      const dirs = formSnapshot?.directories ?? await readBotDirsConfig({
+        readText: name => readFile(join(deps.root, name), "utf8"),
+      }).catch(() => ({ version: 1 as const, directories: [] }));
+      let providers = formSnapshot?.providers ?? [];
+      if (!providers.length) {
+        const rawCatalog = await botSettingsPort.readCatalog().catch(() => null);
+        if (rawCatalog) {
+          try { providers = createWizardSnapshot(rawCatalog, dirs).providers; } catch { providers = []; }
+        }
+      }
+      let modelId = input.model?.trim() || undefined;
+      let modeId = input.modeId?.trim() || undefined;
+      if ((!modelId || !modeId) && input.agentId) {
+        const live = await botSettingsPort.readConfig(input.agentId).catch(() => null);
+        if (!modelId && live?.model?.trim()) modelId = live.model.trim();
+        if (!modeId && live?.modeId?.trim()) modeId = live.modeId.trim();
+      }
+      const display = { providers, directories: dirs };
+      const model = modelId ? modelLabel(modelId, display) : undefined;
+      const dirStrings = input.locale === "en" ? managementEn : managementZhCN;
+      const directory = input.cwd?.trim() ? directoryLabel(input.cwd.trim(), dirStrings, display) : undefined;
+      let mode: string | undefined;
+      if (modeId) {
+        const providerEntry = (input.provider ? providers.find(p => p.id === input.provider) : undefined) ??
+          providers.find(p => p.modes.some(m => m.id === modeId));
+        const modeEntry = providerEntry?.modes.find(m => m.id === modeId);
+        mode = formatWelcomeMode(modeId, modeEntry?.label ?? modeId, input.locale);
+      }
+      return { model, directory, mode };
+    } catch {
+      return {};
+    }
   }
 
   async function activateProvision(initial: BotSetupOperation, app: RoleEntry, sourceCurrent: () => boolean) {
@@ -712,7 +769,18 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           }
           if (op.welcomeNextAt && Date.parse(op.welcomeNextAt) > now()) return;
           let welcomeChatId: string | undefined;
-          const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(op.welcomeLocale ?? legacy.locale(), op.name), op.welcomeUuid,
+          const welcomeLocale = op.welcomeLocale ?? legacy.locale();
+          const welcomeDetails = await resolveWelcomeDetails({
+            locale: welcomeLocale,
+            provider: op.provider,
+            model: op.model,
+            cwd: op.cwd,
+            modeId: op.modeId,
+            agentId,
+            operationId: op.id,
+          });
+          if (!ready() || !welcomeWindowOpen(op, now())) return;
+          const result = await app.connection.sendProvisionWelcome(ownerOpenId, setupWelcomeCard(welcomeLocale, op.name, welcomeDetails), op.welcomeUuid,
             () => ready() && welcomeWindowOpen(op, now()), chatId => { welcomeChatId = chatId; });
           if (result?.kind !== "dispatched" || !mayRun()) return;
           const receipt = result.result;
@@ -724,6 +792,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
               delete row.welcomeNextAt;
             }, mayRun);
           } else if (receipt.kind === "sent") {
+            app.connection.pushWelcomeFollowUp?.(receipt.messageId, welcomeFollowUpTexts(messages(welcomeLocale)), mayRun);
             await change(row => {
               row.welcomeMessageId = receipt.messageId;
               if (welcomeChatId) row.welcomeChatId = welcomeChatId;

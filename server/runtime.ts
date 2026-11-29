@@ -18,7 +18,7 @@ import { recordDispatchFailure, type DispatchStage } from "./paseo/dispatch-erro
 import { clearPendingStop, loadPendingStops, savePendingStop, type PendingStop } from "./store/pending-stops.ts";
 import { readAppSecret, writeAppSecret, deleteAppSecret, secretHint, type Credentials } from "./store/secret-store.ts";
 import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingStatusRevocation } from "./store/status-revocation.ts";
-import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
+import { canSendReplyFile, createFeishuDeps, FeishuChannel, sendReplyWithLongFileSupport, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
 import { connectLocalDaemon, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
@@ -42,7 +42,7 @@ import type { Outcome } from "./core/pairing.ts";
 import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
-import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts"; import { createThreadDestinationMap, createThreadedNoticeChannel, createThreadedStatusChannel } from "./channel/feishu/thread-reply.ts";
+import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, pushWelcomeFollowUps, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts"; import { createThreadDestinationMap, createThreadedNoticeChannel, createThreadedStatusChannel } from "./channel/feishu/thread-reply.ts";
 import { createApprovalLane, verifyApprovalPath, type PendingCheckResult } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
@@ -943,17 +943,22 @@ export function createRuntime(deps: Dependencies) {
         await terminalizeLegacyJob(job.id);
         return 0;
       }
-      const foldEnabled = isReplyCodeFoldingEnabled();
-      let cards = core.replyCards(job.reply.text, job.reply.outcome, { texts: texts(), foldCode: foldEnabled });
       const i = job.reply.cardsSent;
       const latched = () => {
         const current = store.get().jobs.find(j => j.id === job.id);
         return !current || isTerminal(current) || stopLatches.has(current.id);
       };
       if (latched()) return 0;
-      const replySendOpts = () => ({ beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job), guard: "reply" as const, replyTo: threadDestinations.get(job.id) });
-      let result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts());
-      if (generation === token && live && !signal.aborted && !latched() && jobBindingCurrent(job) && shouldFallbackCodeFold(foldEnabled, cards[i], result)) { cards = tripReplyCodeFoldFallback(job.reply.text, job.reply.outcome, texts()); result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts()); }
+      const beforePost = () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job);
+      const canSendFile = () => canSendReplyFile(deps.mediaCapabilities, store.get().bindings.find(row => row.chatId === job.chatId && row.agentId === job.agentId), channelAppId);
+      const persist = async (next: Job) => {
+        if (generation !== token || !live || !jobBindingCurrent(job)) return;
+        const cur = store.get().jobs.find(j => j.id === job.id);
+        if (cur && !isTerminal(cur)) await update(next);
+      };
+      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
+        channel: channel!, job, texts: texts(), now: () => clock.now(), timeZone: deps.timeZone, signal, beforePost, replyTo: () => threadDestinations.get(job.id), canSendFile, persist,
+      });
       if (generation !== token || !live) return 0;
       if (!jobBindingCurrent(job)) {
         await terminalizeLegacyJob(job.id);
@@ -971,8 +976,8 @@ export function createRuntime(deps: Dependencies) {
       }
       const current = store.get().jobs.find(j => j.id === job.id);
       if (!current || isTerminal(current)) return 0;
-      const settled = core.applyCardResult(job, i, cards.length, result, clock.now());
-      await update(settled);
+      const settled = preSettled ?? core.applyCardResult(job, i, totalCards, result, clock.now());
+      if (!preSettled) await update(settled);
       if (settled.reply?.state === "sent" && stopCleanups.has(job.id)) void releaseStopIntent(job.id, token);
       replyFollowUps.onReplySettled({ previousState: job.reply.state, settled, latest: store.get().jobs.find(j => j.id === job.id), result, channel, appId: channelAppId, contents: () => replyFollowUpTexts(texts()), signal, canPush: latest => generation === token && live && !isTerminal(latest) && !stopLatches.has(job.id) && isReplyFollowUpBindingCurrent(latest, channelAppId, store.get().bindings), stillCurrent: latest => generation === token && live && !signal.aborted && isReplyFollowUpBindingCurrent(latest, channelAppId, store.get().bindings) }); return 0;
     }
@@ -2948,23 +2953,28 @@ function createRoleQueue(
     if (job.reply) {
       const delay = Date.parse(job.reply.nextAt) - Date.parse(time);
       if (delay > 0) return delay;
-      const foldEnabled = isReplyCodeFoldingEnabled();
-      let cards = core.replyCards(job.reply.text, job.reply.outcome, { texts: texts(), foldCode: foldEnabled });
       const index = job.reply.cardsSent;
-      const replyTo = threadDestinations.get(job.id);
-      let result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-        guard: "reply", beforePost: () => working(job), ...(replyTo ? { replyTo } : {}),
+      const canSendFile = () => {
+        const data = store.get();
+        const binding = isRoleGroupChat(data, job.chatId)
+          ? data.bindings.find(row => row.chatId === job.chatId && row.agentId === target.agentId && row.ownerOpenId === target.ownerOpenId)
+          : { chatId: job.chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt };
+        return canSendReplyFile(mediaCapabilities, binding, appId);
+      };
+      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
+        channel: source,
+        job,
+        texts: texts(),
+        now,
+        signal,
+        beforePost: () => working(job),
+        replyTo: () => threadDestinations.get(job.id),
+        canSendFile,
+        persist: async next => { if (ownsRunnableJob(job)) await update(next); },
       });
-      if (working(job) && shouldFallbackCodeFold(foldEnabled, cards[index], result)) {
-        cards = tripReplyCodeFoldFallback(job.reply.text, job.reply.outcome, texts());
-        const fallbackReplyTo = threadDestinations.get(job.id);
-        result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-          guard: "reply", beforePost: () => working(job), ...(fallbackReplyTo ? { replyTo: fallbackReplyTo } : {}),
-        });
-      }
-      const settled = core.applyCardResult(job, index, cards.length, result, now());
+      const settled = preSettled ?? core.applyCardResult(job, index, totalCards, result, now());
       // Quiescing waits for the worker so a posted reply can record its receipt.
-      if (ownsRunnableJob(job)) await update(settled);
+      if (!preSettled && ownsRunnableJob(job)) await update(settled);
       replyFollowUps.onReplySettled({
         previousState: job.reply.state,
         settled,
@@ -4512,6 +4522,15 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         channel === source && generation === token && !signalStopped() && state === "ready" &&
         !!queue && !quiescing && role.target?.ownerOpenId === ownerOpenId && current(),
         chatId => { ownerPrivateChatId = chatId; onChatId?.(chatId); });
+    },
+    pushWelcomeFollowUp(messageId: string, contents: readonly string[], current: () => boolean) {
+      const source = channel;
+      const token = generation;
+      if (!source || !token) return;
+      pushWelcomeFollowUps({
+        channel: source, appId, messageId, contents, signal: token.signal,
+        stillCurrent: () => channel === source && generation === token && !signalStopped() && state === "ready" && !!queue && !quiescing && current(),
+      });
     },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),

@@ -142,10 +142,32 @@ export function setupWithdrawnCard({ locale, reason, name }: { locale: Locale; r
   ]);
 }
 
-export function setupWelcomeCard(locale: Locale, name?: string) {
+export type SetupWelcomeDetails = {
+  model?: string;
+  directory?: string;
+  mode?: string;
+};
+
+const shortModeLabel = (full: string) => full.split(" · ")[0] || full;
+
+export function formatWelcomeMode(modeId: string, fallback: string, locale: Locale): string {
+  return shortModeLabel(translateMode(modeId, fallback, messages(locale)));
+}
+
+export function setupWelcomeCard(locale: Locale, name?: string, details?: SetupWelcomeDetails) {
   const m = messages(locale);
   const who = named(name);
-  return card(header("welcome", who ? fillTemplate(m.m3WelcomeTitle, { name: who }) : m.m3WelcomeTitleNoName), [text(m.m3Welcome)]);
+  const intro = who ? fillTemplate(m.m3WelcomeIntro, { name: who }) : m.m3WelcomeIntroNoName;
+  const model = named(details?.model);
+  const directory = named(details?.directory);
+  const mode = named(details?.mode);
+  const metaParts = [
+    model ? fillTemplate(m.m3WelcomeMetaModel, { value: model }) : undefined,
+    directory ? fillTemplate(m.m3WelcomeMetaDir, { value: directory }) : undefined,
+    mode ? fillTemplate(m.m3WelcomeMetaMode, { value: mode }) : undefined,
+  ].filter((part): part is string => !!part);
+  const lines = metaParts.length ? [intro, metaParts.join(" · "), m.m3Welcome] : [intro, m.m3Welcome];
+  return card(header("welcome", who ? fillTemplate(m.m3WelcomeTitle, { name: who }) : m.m3WelcomeTitleNoName), [text(lines.join("\n"))]);
 }
 
 export function setupWelcomeFailureCard(locale: Locale, code: string, name?: string, appId?: string) {

@@ -19,11 +19,11 @@ import { FakePaseo } from "../fakes/fake-paseo.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
 
 function replyCard(content: string) {
-  return { schema: "2.0", config: { update_multi: true }, body: { elements: [{ tag: "markdown", content }] } };
+  return { schema: "2.0", config: { update_multi: true, summary: { content } }, body: { elements: [{ tag: "markdown", content }] } };
 }
 // P022 小接线 F：出错类回复（如需要到 Paseo 处理）是带橙色提醒图标的提示卡。
 function warnCard(content: string) {
-  return { schema: "2.0", config: { update_multi: true }, body: { elements: [
+  return { schema: "2.0", config: { update_multi: true, summary: { content } }, body: { elements: [
     { tag: "markdown", content, icon: { tag: "standard_icon", token: "warning_filled", color: "orange" } }] } };
 }
 const approvalHeader = (title: string, template: string, token: string, color: string) =>

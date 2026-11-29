@@ -22,7 +22,9 @@ const BUSY_ERROR_CODES = ["NATIVE_RUN_SEND_UNRESOLVED", "OPTIONS_RESTART_CANCELL
 
 export function isSettingsCommand(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed === SETTINGS_COMMAND || trimmed.toLowerCase() === "settings";
+  const lower = trimmed.toLowerCase();
+  return trimmed === SETTINGS_COMMAND || trimmed === messages("zh-CN").m3WelcomeFollowUpSettings ||
+    lower === "settings" || lower === messages("en").m3WelcomeFollowUpSettings.toLowerCase();
 }
 
 export function isBusySettingsError(error: unknown): boolean {

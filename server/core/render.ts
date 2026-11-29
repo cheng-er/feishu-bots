@@ -1,4 +1,4 @@
-import { noticeCard } from "../../shared/card-kit.ts";
+import { fillTemplate, noticeCard } from "../../shared/card-kit.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
 
 export { noticeCard };
@@ -12,15 +12,25 @@ function cardWithElements(elements: object[]) {
   return { schema: "2.0", config: { update_multi: true }, body: { elements } };
 }
 
+export const REPLY_DECORATION_HEADROOM_BYTES = 512;
+
 export type ReplyRenderTexts = {
   replyCodeFoldLang: string;
   replyCodeFoldPlain: string;
+  replyPageLabel?: string;
 };
 
 export type ReplyRenderOptions = {
   maxBytes?: number;
   foldCode?: boolean;
   texts?: ReplyRenderTexts;
+};
+
+export type DecorateReplyOptions = {
+  maxBytes?: number;
+  texts?: ReplyRenderTexts;
+  firstCardFooter?: string;
+  paginate?: boolean;
 };
 
 const CODE_FOLD_MIN_LINES = 25;
@@ -91,6 +101,210 @@ function bytes(text: string): number {
 
 function cardByteLength(elements: object[]): number {
   return encoder.encode(JSON.stringify(cardWithElements(elements))).length;
+}
+
+const SUMMARY_MAX_CHARS = 60;
+
+function isTableSeparatorLine(line: string): boolean {
+  return /^ {0,3}\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$/.test(line) ||
+    /^ {0,3}\|[ \t]*:?-{3,}:?[ \t]*\|[ \t]*$/.test(line);
+}
+
+function isPipeTableLine(line: string): boolean {
+  return /^ {0,3}\|.*\|[ \t]*$/.test(line);
+}
+
+/** Strips Markdown links/images (`[label](url)` / `![alt](url)`), supporting balanced parentheses inside URLs. */
+function stripMarkdownLinks(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const isImage = text[i] === "!" && text[i + 1] === "[";
+    if (!isImage && text[i] !== "[") {
+      out += text[i++];
+      continue;
+    }
+    const labelStart = isImage ? i + 2 : i + 1;
+    let j = labelStart;
+    let bracketDepth = 1;
+    while (j < text.length && bracketDepth > 0) {
+      if (text[j] === "\\" && j + 1 < text.length) {
+        j += 2;
+        continue;
+      }
+      if (text[j] === "[") bracketDepth++;
+      else if (text[j] === "]") bracketDepth--;
+      j++;
+    }
+    if (bracketDepth !== 0 || text[j] !== "(") {
+      out += text[i++];
+      continue;
+    }
+    const label = text.slice(labelStart, j - 1);
+    let k = j + 1;
+    let parenDepth = 1;
+    while (k < text.length && parenDepth > 0) {
+      if (text[k] === "\\" && k + 1 < text.length) {
+        k += 2;
+        continue;
+      }
+      if (text[k] === "(") parenDepth++;
+      else if (text[k] === ")") parenDepth--;
+      k++;
+    }
+    if (parenDepth !== 0) {
+      out += text[i++];
+      continue;
+    }
+    out += stripMarkdownLinks(label);
+    i = k;
+  }
+  return out;
+}
+
+function pickSentinel(source: string): [string, string] {
+  for (let code = 0xE000; code <= 0xE0F0; code += 2) {
+    const open = String.fromCharCode(code);
+    const close = String.fromCharCode(code + 1);
+    if (!source.includes(open) && !source.includes(close)) return [open, close];
+  }
+  return ["\uE000", "\uE001"];
+}
+
+/**
+ * Protects inline code spans using exact-length contiguous backtick-string matching (CommonMark §6.1),
+ * preserving inner backticks and internal whitespace verbatim.
+ */
+function protectInlineCode(
+  text: string,
+  openMark: string,
+  closeMark: string,
+): { work: string; tokens: string[] } {
+  const tokens: string[] = [];
+  let work = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let backslashes = 0;
+      for (let b = i - 1; b >= 0 && text[b] === "\\"; b--) backslashes++;
+      if (backslashes % 2 === 1) {
+        work += text[i++];
+        continue;
+      }
+      let openEnd = i;
+      while (openEnd < text.length && text[openEnd] === "`") openEnd++;
+      const delimLen = openEnd - i;
+
+      let j = openEnd;
+      let closeStart = -1;
+      while (j < text.length) {
+        if (text[j] === "`") {
+          let runEnd = j;
+          while (runEnd < text.length && text[runEnd] === "`") runEnd++;
+          if (runEnd - j === delimLen) {
+            closeStart = j;
+            break;
+          }
+          j = runEnd;
+        } else {
+          j++;
+        }
+      }
+
+      if (closeStart !== -1) {
+        let inner = text.slice(openEnd, closeStart);
+        if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && /[^ ]/.test(inner)) {
+          inner = inner.slice(1, -1);
+        }
+        const idx = tokens.length;
+        tokens.push(inner);
+        work += `${openMark}${idx}${closeMark}`;
+        i = closeStart + delimLen;
+        continue;
+      }
+
+      work += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+    work += text[i++];
+  }
+  return { work, tokens };
+}
+
+/** Extracts plain text from the opening non-table paragraph for Feishu card config.summary (max 60 graphemes). */
+export function extractReplySummary(text: string): string {
+  const paragraphs = text.split(/\r?\n[ \t]*\r?\n+/);
+  for (const rawParagraph of paragraphs) {
+    const rawLines = rawParagraph.split(/\r?\n/);
+    const skip = new Set<number>();
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      if (isTableSeparatorLine(rawLines[idx])) {
+        skip.add(idx);
+        if (idx > 0 && rawLines[idx - 1].includes("|")) skip.add(idx - 1);
+        for (let next = idx + 1; next < rawLines.length && rawLines[next].includes("|"); next++) {
+          skip.add(next);
+        }
+      }
+    }
+    const lines = rawLines.filter((line, idx) => {
+      if (skip.has(idx)) return false;
+      const trimmed = line.trim();
+      if (!trimmed) return false;
+      if (isPipeTableLine(line) || isTableSeparatorLine(line)) return false;
+      if (/^ {0,3}(?:`{3,}|~{3,})/.test(line)) return false;
+      if (/^ {0,3}(?:[-*_][ \t]*){3,}$/.test(line)) return false;
+      return true;
+    }).map(line =>
+      line
+        .replace(/^ {0,3}(?:>[ \t]*)+/, "")
+        .replace(/^ {0,3}#{1,6}[ \t]+/, "")
+        .replace(/^ {0,3}(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, ""),
+    );
+    if (!lines.length) continue;
+
+    const joined = lines.join(" ");
+    const [openMark, closeMark] = pickSentinel(joined);
+    // Protect inline code spans verbatim before stripping Markdown markers or collapsing whitespace.
+    const protectedSpan = protectInlineCode(joined, openMark, closeMark);
+    let work = protectedSpan.work;
+    const codeTokens = protectedSpan.tokens;
+
+    work = stripMarkdownLinks(work);
+    work = work.replace(/(\*\*\*|___)([\s\S]*?)\1/g, "$2");
+    work = work.replace(/(\*\*|__)([\s\S]*?)\1/g, "$2");
+    work = work.replace(/~~([\s\S]*?)~~/g, "$1");
+    work = work.replace(/\*([^*\n]+)\*/g, "$1");
+    work = work.replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1$2");
+    work = work.replace(/<\/?(?:font|text_tag|at|br)\b[^>]*>/gi, "");
+    work = work.replace(/\\([\\`*_{}[\]()#+\-.!~|>])/g, "$1");
+
+    // Collapse runs of whitespace only outside inline code spans, then restore code literals via function replacer.
+    work = work.replace(/\s+/g, " ").trim();
+    for (let idx = 0; idx < codeTokens.length; idx++) {
+      const literal = codeTokens[idx];
+      work = work.replaceAll(`${openMark}${idx}${closeMark}`, () => literal);
+    }
+
+    if (!work.trim()) continue;
+    const units = [...graphemes.segment(work)].map(s => s.segment);
+    if (units.length <= SUMMARY_MAX_CHARS) return work;
+    return units.slice(0, SUMMARY_MAX_CHARS - 1).join("") + "\u2026";
+  }
+  return "";
+}
+
+export function formatReplyFileName(isoNow: string, template: string, timeZone?: string): string {
+  const date = new Date(isoNow);
+  const hhmm = Number.isNaN(date.getTime())
+    ? "0000"
+    : new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(date).replace(":", "");
+  return fillTemplate(template, { time: hhmm });
 }
 
 function formatCodeLanguage(rawInfo: string): string | null {
@@ -356,4 +570,120 @@ export function replyCards(
   // 提示卡比回复卡多一个图标：按提示卡自己的开销算，放得下才换；放不下就照常发回复卡（张数仍是 1）。
   const fitsNotice = bytes(text) <= (opts?.maxBytes ?? 18000) - noticeOverhead;
   return outcome === "error" && cards.length === 1 && fitsNotice ? [noticeCard(text, "warn")] : cards;
+}
+
+type MutableCard = {
+  schema?: string;
+  config?: Record<string, unknown>;
+  body?: { elements?: Array<Record<string, unknown>> };
+};
+
+function cardSourceText(replyCard: object): string {
+  const body = (replyCard as MutableCard).body;
+  if (!Array.isArray(body?.elements)) return "";
+  const parts: string[] = [];
+  for (const el of body.elements) {
+    if (el?.tag === "markdown" && typeof el.content === "string") {
+      parts.push(el.content);
+    } else if (el?.tag === "collapsible_panel" && Array.isArray(el.elements)) {
+      for (const inner of el.elements as Array<{ content?: unknown }>) {
+        if (typeof inner?.content === "string") parts.push(inner.content);
+      }
+    }
+  }
+  return parts.join("\n\n");
+}
+
+function jsonByteLength(value: object): number {
+  return encoder.encode(JSON.stringify(value)).length;
+}
+
+export function decorateReplyCard(
+  baseCard: object,
+  opts: {
+    pageIndex: number;
+    totalPages: number;
+    maxBytes?: number;
+    texts?: ReplyRenderTexts;
+    footer?: string;
+    paginate?: boolean;
+  },
+): object {
+  const maxBytes = opts.maxBytes ?? 18000;
+  const limit = maxBytes + REPLY_DECORATION_HEADROOM_BYTES;
+  const texts = opts.texts ?? zhCN;
+  const wantLabel = (opts.paginate ?? true) && opts.totalPages >= 2;
+  const labelText = wantLabel
+    ? `<font color='grey'>${fillTemplate(texts.replyPageLabel ?? zhCN.replyPageLabel, { index: opts.pageIndex + 1, total: opts.totalPages })}</font>`
+    : "";
+  const fullSummary = extractReplySummary(cardSourceText(baseCard));
+  const footer = opts.footer;
+
+  const assemble = (includeLabel: boolean, summary: string, includeFooter: boolean): object => {
+    const cloned = structuredClone(baseCard) as MutableCard;
+    const elements = Array.isArray(cloned.body?.elements) ? cloned.body!.elements : [];
+    if (includeLabel && labelText) {
+      const first = elements[0];
+      if (first?.tag === "markdown" && typeof first.content === "string") {
+        first.content = `${labelText}\n${first.content}`;
+      } else {
+        elements.unshift({ tag: "markdown", content: labelText });
+      }
+    }
+    if (includeFooter && footer) {
+      const last = elements[elements.length - 1];
+      if (last?.tag === "markdown" && typeof last.content === "string") {
+        last.content = `${last.content}\n\n${footer}`;
+      } else {
+        elements.push({ tag: "markdown", content: footer });
+      }
+    }
+    if (summary) {
+      cloned.config = { ...(cloned.config ?? {}), summary: { content: summary } };
+    }
+    return cloned;
+  };
+
+  const withAll = assemble(wantLabel, fullSummary, Boolean(footer));
+  if (jsonByteLength(withAll) <= limit) return withAll;
+
+  if (fullSummary) {
+    const units = [...graphemes.segment(fullSummary)].map(s => s.segment);
+    let lo = 1;
+    let hi = units.length - 1;
+    let best: object | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = assemble(wantLabel, units.slice(0, mid).join("") + "\u2026", Boolean(footer));
+      if (jsonByteLength(candidate) <= limit) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
+  }
+
+  const noSummary = assemble(wantLabel, "", Boolean(footer));
+  if (jsonByteLength(noSummary) <= limit) return noSummary;
+
+  const noLabel = assemble(false, "", Boolean(footer));
+  if (jsonByteLength(noLabel) <= limit) return noLabel;
+
+  return structuredClone(baseCard);
+}
+
+export function decorateReplyCards(cards: readonly object[], opts?: DecorateReplyOptions): object[] {
+  const totalPages = cards.length;
+  return cards.map((baseCard, pageIndex) =>
+    decorateReplyCard(baseCard, {
+      pageIndex,
+      totalPages,
+      maxBytes: opts?.maxBytes,
+      texts: opts?.texts,
+      footer: pageIndex === 0 ? opts?.firstCardFooter : undefined,
+      paginate: opts?.paginate,
+    }),
+  );
 }

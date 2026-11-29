@@ -39,6 +39,35 @@ export function replyFollowUpTexts(t: ReturnType<typeof messages>): [string, str
   return [t.replyFollowUpContinue, t.replyFollowUpSummarize, t.replyFollowUpDetail];
 }
 
+export function welcomeFollowUpTexts(t: ReturnType<typeof messages>): [string, string, string] {
+  return [t.m3WelcomeFollowUpBrowse, t.m3WelcomeFollowUpHelp, t.m3WelcomeFollowUpSettings];
+}
+
+export function pushWelcomeFollowUps(input: {
+  channel: FeishuChannel | undefined;
+  appId: string | undefined;
+  messageId: string;
+  contents: readonly string[];
+  signal: AbortSignal;
+  stillCurrent: () => boolean;
+}): void {
+  if (!input.channel || !input.appId || !input.messageId || !input.contents.length || input.signal.aborted) {
+    return;
+  }
+  const channel = input.channel;
+  const appId = input.appId;
+  const { messageId, contents, signal, stillCurrent } = input;
+  void (async () => {
+    try {
+      if (signal.aborted || !stillCurrent()) return;
+      await channel.pushFollowUp(messageId, contents, signal);
+    } catch (error) {
+      if (signal.aborted || !stillCurrent()) return;
+      logFollowUpFailureOnce(appId, error);
+    }
+  })();
+}
+
 export function isReplyFollowUpBindingCurrent(
   job: Job,
   channelAppId: string | undefined,
