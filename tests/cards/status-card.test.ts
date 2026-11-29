@@ -299,10 +299,12 @@ test("F3-B05 create failures (rejected, 429, error, hung) do not affect dispatch
     await f.until(() => f.replySent().length === 1 && f.runtime.status().pendingJobs === 0);
 
     const statusReqs = f.lark.requests.filter(
-      r => r.method === "POST" && r.path === "/open-apis/im/v1/messages" && r.data.uuid === statusCardUuid("m1"),
+      r => r.method === "POST"
+        && (r.path === "/open-apis/im/v1/messages" || r.path === "/open-apis/im/v1/messages/m1/reply")
+        && r.data.uuid === statusCardUuid("m1"),
     );
     if (opts.statusCards) {
-      assert.ok(statusReqs.length >= 1, `expected status create HTTP hit for ${opts.mode}`);
+      assert.ok(statusReqs.length >= 1, `expected status create/reply HTTP hit for ${opts.mode}`);
     } else {
       assert.equal(statusReqs.length, 0);
       assert.equal(f.statusSent().length, 0);
@@ -990,18 +992,24 @@ test("F3-B17 diagnostic throttling 5 minutes per operation without card content"
       return { body: { code: 0, data: { message_id: "r" } } };
     };
 
+    const statusReplyReqs = () => f.lark.requests.filter(
+      r => r.method === "POST" && /^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(r.path) && isStatusUuid(r.data.uuid),
+    );
+    const statusCreateReqs = () => f.lark.requests.filter(
+      r => r.method === "POST" && r.path === "/open-apis/im/v1/messages" && isStatusUuid(r.data.uuid),
+    );
     for (let i = 0; i < 5; i++) {
       await f.emit(`m-${i}`, "chat", `BODY_SHOULD_NOT_LEAK_${i}`);
     }
-    await f.until(() => f.statusSent().length === 4 && f.clock.pending > 0);
+    await f.until(() => statusCreateReqs().length === 4 && statusReplyReqs().length === 4 && f.clock.pending > 0);
     f.clock.advance(1000);
-    await f.until(() => f.statusSent().length === 9);
+    await f.until(() => statusCreateReqs().length === 9 && statusReplyReqs().length === 5);
     f.clock.advance(1000);
-    await f.until(() => f.statusSent().length === 10);
+    await f.until(() => statusCreateReqs().length === 10 && statusReplyReqs().length === 5);
     f.clock.advance(2000);
-    await f.until(() => f.statusSent().length === 14);
+    await f.until(() => statusCreateReqs().length === 14 && statusReplyReqs().length === 5);
     f.clock.advance(1000);
-    await f.until(() => f.statusSent().length === 15);
+    await f.until(() => statusCreateReqs().length === 15 && statusReplyReqs().length === 5);
     await f.untilSaved(jobs => jobs.every(j => j.card?.closed === true));
 
     const createCalls = () => warn.mock.calls.filter(c => c.arguments[2]?.operation === "statusCard.create");
@@ -1019,8 +1027,11 @@ test("F3-B17 diagnostic throttling 5 minutes per operation without card content"
     await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-after5m")));
     assert.equal(createCalls().length, 2);
 
-    assert.equal(warn.mock.calls.length, 2);
-    for (const call of createCalls()) {
+    const unexpectedWarns = warn.mock.calls.filter(
+      c => c.arguments[2]?.operation !== "statusCard.create" && c.arguments[2]?.operation !== "reply.threadFallback",
+    );
+    assert.equal(unexpectedWarns.length, 0);
+    for (const call of warn.mock.calls) {
       assert.deepEqual(Object.keys(call.arguments[2]), ["operation"]);
       assert.ok(!JSON.stringify(call.arguments).includes("BODY_SHOULD_NOT_LEAK"));
     }

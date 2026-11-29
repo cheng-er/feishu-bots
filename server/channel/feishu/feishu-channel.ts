@@ -14,12 +14,14 @@ import type {
   MediaUploadResult,
   MembershipEvent,
   NormalizedMessage,
+  ReplyThreadTarget,
   SendResult,
 } from "../../core/types.ts";
 import type { ErrorCode } from "../../../shared/errors.ts";
 import { G_CARD_PIN_PAGE_LIMIT } from "../../../shared/g-cards.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
+import { recordThreadFallback } from "./thread-reply.ts";
 import type { GCardPinList } from "../../extensions/port.ts";
 import { cardActionHandler } from "./card-action.ts";
 import { readF8Origin, validateF8Credentials, validateF8SocketUrl } from "./f8-origin.ts";
@@ -101,6 +103,20 @@ interface ClientLike {
         path: { message_id: string };
         data: { content: string; [F7_REQUEST_GUARD]?: () => boolean };
       }): Promise<unknown>;
+      reply?(options: {
+        path: { message_id: string };
+        data: {
+          msg_type: "interactive" | "text" | "image" | "file";
+          content: string;
+          reply_in_thread?: boolean;
+          uuid?: string;
+          [F7_REQUEST_GUARD]?: () => boolean;
+        };
+      }): Promise<unknown>;
+      pushFollowUp?(options: {
+        path: { message_id: string };
+        data: { follow_ups: { content: string }[] };
+      }): Promise<unknown>;
     };
     messageResource: {
       get(options: {
@@ -148,7 +164,7 @@ interface ClientLike {
     };
   } };
 }
-export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card" | "stopReceipt";
+export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card" | "stopReceipt" | "followUp";
 export interface FeishuDeps {
   createClient(cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose): ClientLike;
   createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
@@ -631,6 +647,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   #groupClient?: ClientLike;
   #f7Client?: ClientLike;
   #mediaClient?: ClientLike;
+  #followUpClient?: ClientLike;
   #session?: ConnectSession;
   #stopping?: Promise<void>;
   readonly #awaitClose: boolean;
@@ -658,6 +675,14 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
     this.#groupClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "groupCreate");
     return this.#groupClient;
+  }
+
+  #followUp(signal?: AbortSignal): ClientLike {
+    if (signal) {
+      return this.#deps.createClient(this.#cred, AbortSignal.any([this.#requests.signal, signal]), "followUp");
+    }
+    this.#followUpClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "followUp");
+    return this.#followUpClient;
   }
 
   botName() { return this.#name; }
@@ -860,6 +885,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     this.#groupClient = undefined;
     this.#f7Client = undefined;
     this.#mediaClient = undefined;
+    this.#followUpClient = undefined;
     this.#openId = null;
     if (!session) return;
     clearTimeout(session.timer);
@@ -876,7 +902,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   }
 
   async sendCard(chatId: string, card: object, uuid: string,
-    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply" }): Promise<SendResult> {
+    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply"; replyTo?: ReplyThreadTarget }): Promise<SendResult> {
     const replyGuard = options?.guard === "reply";
     const missingGuard = replyGuard ? replyStopGuardMissing : stopReceiptUncertain;
     if (replyGuard && (!options.beforePost || this.#deps.supportsStopGuard === false)) return missingGuard();
@@ -886,7 +912,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     if (options?.beforePost && !stopGuardedClients.has(client)) return missingGuard();
     const now = this.#deps.now ?? Date.now;
     try {
-      return await this.#postCard(client, chatId, card, uuid, options?.beforePost);
+      return await this.#postCard(client, chatId, card, uuid, options?.beforePost, options?.replyTo);
     } catch (error) {
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
       if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
@@ -925,13 +951,48 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   }
 
   async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,
-    beforePost?: () => boolean): Promise<SendResult> {
+    beforePost?: () => boolean, replyTo?: ReplyThreadTarget): Promise<SendResult> {
+    return this.#postInteractive(client, chatId, JSON.stringify(card), uuid, beforePost, replyTo);
+  }
+
+  async #postInteractive(client: ClientLike, chatId: string, content: string, uuid: string,
+    beforePost?: () => boolean, replyTo?: ReplyThreadTarget): Promise<SendResult> {
+    const now = this.#deps.now ?? Date.now;
+    const replyApi = replyTo ? client.im.v1.message.reply : undefined;
+    if (replyTo && typeof replyApi === "function") {
+      let replyResult: SendResult;
+      try {
+        const raw = await replyApi({
+          path: { message_id: replyTo.replyToMessageId },
+          data: {
+            msg_type: "interactive",
+            content,
+            reply_in_thread: replyTo.replyInThread,
+            uuid,
+            ...(beforePost ? { [F7_REQUEST_GUARD]: beforePost } : {}),
+          },
+        });
+        replyResult = classify(raw, false, now);
+      } catch (error) {
+        if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
+        if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) throw error;
+        replyResult = classify(error, true, now);
+      }
+      if (replyResult.kind === "rejected" && replyResult.code.startsWith("FEISHU_")) {
+        if (recordThreadFallback(replyTo)) {
+          logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+        }
+        if (beforePost && !beforePost()) return { kind: "rejected", code: "STOPPED" };
+      } else {
+        return replyResult;
+      }
+    }
     const data = {
-      receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
+      receive_id: chatId, msg_type: "interactive" as const, content, uuid,
       ...(beforePost ? { [F7_REQUEST_GUARD]: beforePost } : {}),
     };
     const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
-    return classify(result, false, this.#deps.now ?? Date.now);
+    return classify(result, false, now);
   }
 
   /** Sends one plain text message through the silent client with the same chat, uuid and result classification as sendCard. */  async sendText(chatId: string, text: string, uuid: string): Promise<SendResult> {
@@ -951,9 +1012,10 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     card: object,
     uuid: string,
     beforePost: () => boolean,
+    replyTo?: ReplyThreadTarget,
   ): Promise<GuardedWrite<SendResult>> {
     return this.#guardedWrite("follow.card", beforePost,
-      client => this.#postCard(client, chatId, card, uuid, beforePost), classifyFailure);
+      client => this.#postCard(client, chatId, card, uuid, beforePost, replyTo), classifyFailure);
   }
 
   async #guardedWrite<T>(
@@ -1051,6 +1113,41 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       data: { content: JSON.stringify(card), ...(beforeWrite ? { [F7_REQUEST_GUARD]: beforeWrite } : {}) },
     });
     return classify(result, false, this.#deps.now ?? Date.now, messageId);
+  }
+
+  async pushFollowUp(messageId: string, followUps: readonly string[], signal?: AbortSignal): Promise<void> {
+    const effectiveSignal = signal ? AbortSignal.any([this.#requests.signal, signal]) : this.#requests.signal;
+    if (effectiveSignal.aborted) throw new UserFacingError("STOPPED");
+    if (!messageId || !followUps.length) return;
+    const api = this.#followUp(signal).im.v1.message.pushFollowUp;
+    if (typeof api !== "function") return;
+    const now = this.#deps.now ?? Date.now;
+    let raw: unknown;
+    try {
+      raw = await api({
+        path: { message_id: messageId },
+        data: { follow_ups: followUps.map(content => ({ content })) },
+      });
+    } catch (error) {
+      if (effectiveSignal.aborted) throw new UserFacingError("STOPPED");
+      if (error instanceof UserFacingError) throw error;
+      const limited = rateLimitResult(error, now);
+      if (limited?.kind === "rate_limited") throw new UserFacingError("FEISHU_RATE_LIMIT");
+      const { code } = responseBody(error).body;
+      if (typeof code === "number" && code !== 0) {
+        throw new UserFacingError(GROUP_AUTH_CODES.has(code) ? "FEISHU_AUTH" : "FEISHU_REJECTED", `FEISHU_${code}`);
+      }
+      throw new UserFacingError("FEISHU_UNAVAILABLE");
+    }
+    if (effectiveSignal.aborted) throw new UserFacingError("STOPPED");
+    const limited = rateLimitResult(raw, now);
+    if (limited?.kind === "rate_limited") throw new UserFacingError("FEISHU_RATE_LIMIT");
+    const { code } = responseBody(raw).body;
+    if (code === 0) return;
+    if (typeof code === "number" && code !== 0) {
+      throw new UserFacingError(GROUP_AUTH_CODES.has(code) ? "FEISHU_AUTH" : "FEISHU_REJECTED", `FEISHU_${code}`);
+    }
+    throw new UserFacingError("FEISHU_UNAVAILABLE");
   }
 
   /** Lists every pin in the chat in order; an incomplete or malformed page list fails closed. */
@@ -1283,17 +1380,11 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
   }
 
-  async sendCardEntity(chatId: string, cardId: string, uuid: string): Promise<SendResult> {
-    const data = {
-      receive_id: chatId,
-      msg_type: "interactive" as const,
-      content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
-      uuid,
-    };
+  async sendCardEntity(chatId: string, cardId: string, uuid: string, replyTo?: ReplyThreadTarget): Promise<SendResult> {
+    const content = JSON.stringify({ type: "card", data: { card_id: cardId } });
     const now = this.#deps.now ?? Date.now;
     try {
-      const result = await this.#status().im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
-      return classify(result, false, now);
+      return await this.#postInteractive(this.#status(), chatId, content, uuid, undefined, replyTo);
     } catch (error) {
       return classifyFailure(error, now);
     }
