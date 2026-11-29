@@ -24,7 +24,7 @@ import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agen
 import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
 import * as core from "./core/index.ts";
-import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, SendResult } from "./core/types.ts";
+import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, ReplyThreadTarget, SendResult } from "./core/types.ts";
 import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type OwnerUnionRecord, type PluginState } from "../shared/state.ts";
 import {
   executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
@@ -40,7 +40,7 @@ import type { Outcome } from "./core/pairing.ts";
 import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
-import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts";
+import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts"; import { createThreadDestinationMap, createThreadedNoticeChannel, createThreadedStatusChannel } from "./channel/feishu/thread-reply.ts";
 import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
@@ -168,7 +168,7 @@ export function createRuntime(deps: Dependencies) {
   function clearAgentCode(onlyPaseo = false) {
     if (code === "PASEO_UNAVAILABLE" || (!onlyPaseo && code === "AGENT_UNAVAILABLE")) code = null;
   }
-  const retries = new Map<string, number>(), dispatchAttempts = new Map<string, number>(), sendingBackoffAttempts = new Map<string, number>(), reserveRetryAt = new Map<string, number>(), replyFollowUps = createReplyFollowUpTracker();
+  const retries = new Map<string, number>(), dispatchAttempts = new Map<string, number>(), sendingBackoffAttempts = new Map<string, number>(), reserveRetryAt = new Map<string, number>(), replyFollowUps = createReplyFollowUpTracker(), threadDestinations = createThreadDestinationMap();
   function clearJobDispatchAttempts(jobId: string) { dispatchAttempts.delete(jobId); sendingBackoffAttempts.delete(jobId); reserveRetryAt.delete(jobId); }
   const mediaAttempts = new Map<string, number>();
   const mediaFirstSend = new Set<string>();
@@ -399,19 +399,19 @@ export function createRuntime(deps: Dependencies) {
   }
 
   async function sendGuardedCard(chatId: string, card: object, uuid: string,
-    allowed: () => boolean): Promise<SendResult | "cancelled"> {
+    allowed: () => boolean, replyTo?: ReplyThreadTarget): Promise<SendResult | "cancelled"> {
     const source = channel;
     if (!source) return "cancelled";
     if (!followScoped(chatId)) {
       if (!allowed()) return "cancelled";
-      return await source.sendCard(chatId, card, uuid);
+      return await source.sendCard(chatId, card, uuid, replyTo ? { replyTo } : undefined);
     }
-    const wire = await source.sendGuardedCard(chatId, card, uuid, allowed);
+    const wire = await source.sendGuardedCard(chatId, card, uuid, allowed, replyTo);
     return wire.kind === "cancelled_before_post" ? "cancelled" : wire.result;
   }
 
   async function terminalizeLegacyJob(jobId: string, receipt?: "accepted" | "uncertain"): Promise<void> {
-    clearJobDispatchAttempts(jobId); replyFollowUps.forget(jobId);
+    clearJobDispatchAttempts(jobId); replyFollowUps.forget(jobId); threadDestinations.forget(jobId);
     await store.update(draft => {
       const row = draft.jobs.find(entry => entry.id === jobId);
       if (!row || row.reply?.state === "sent") return;
@@ -948,7 +948,7 @@ export function createRuntime(deps: Dependencies) {
         return !current || isTerminal(current) || stopLatches.has(current.id);
       };
       if (latched()) return 0;
-      const replySendOpts = { beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job), guard: "reply" as const };
+      const replySendOpts = { beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job), guard: "reply" as const, replyTo: threadDestinations.get(job.id) };
       let result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts);
       if (generation === token && live && !signal.aborted && !latched() && jobBindingCurrent(job) && shouldFallbackCodeFold(foldEnabled, cards[i], result)) { cards = tripReplyCodeFoldFallback(cards, i, job.reply.text, job.reply.outcome, texts()); result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts); }
       if (generation !== token || !live) return 0;
@@ -1302,10 +1302,10 @@ export function createRuntime(deps: Dependencies) {
     let statusLimited = false;
     let queuedMedia = false, mediaDenied = false;
     let stopRequest: StopRequest | null = null;
-    let evictedStop: string | undefined; let createdPrivateJobId: string | undefined; let evictedJobId: string | undefined;
+    let evictedStop: string | undefined; let createdPrivateJobId: string | undefined; let createdGroupJobId: string | undefined; let evictedJobId: string | undefined;
     let pendingUnion: OwnerUnionRecord | undefined;
     const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
-    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined; mediaDenied = false; createdPrivateJobId = undefined; evictedJobId = undefined;
+    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined; mediaDenied = false; createdPrivateJobId = undefined; createdGroupJobId = undefined; evictedJobId = undefined;
       if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
@@ -1418,8 +1418,8 @@ export function createRuntime(deps: Dependencies) {
       job.boundAt = binding?.boundAt ?? null;
       job.appId = appId;
       job.ownerOpenId = binding?.ownerOpenId;
-      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job); if (m.chatType === "p2p") createdPrivateJobId = job.id;
-    }); if (evictedJobId) replyFollowUps.forget(evictedJobId); if (createdPrivateJobId && accepting && generation === token) replyFollowUps.rememberPrivate(createdPrivateJobId); await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
+      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job); if (m.chatType === "p2p") createdPrivateJobId = job.id; else if (m.chatType === "group") createdGroupJobId = job.id;
+    }); if (evictedJobId) { replyFollowUps.forget(evictedJobId); threadDestinations.forget(evictedJobId); } if (accepting && generation === token) { if (createdPrivateJobId) replyFollowUps.rememberPrivate(createdPrivateJobId); if (createdGroupJobId) threadDestinations.remember(createdGroupJobId, m); } await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
     if (stopRequest !== null) {
@@ -1841,7 +1841,7 @@ export function createRuntime(deps: Dependencies) {
       extensions = cardExtensions;
       groups = chatNames(source, clock);
       accepting = true;
-      notices = createNotices(source, clock, () => live && token === generation, texts);
+      notices = createNotices(createThreadedNoticeChannel(source, () => store.get(), threadDestinations), clock, () => live && token === generation, texts);
       const operations = operationsForLegacy(store);
       let sessionSetup: typeof setupService;
       if (operations && deps.managementAvailable?.()) {
@@ -1960,7 +1960,7 @@ export function createRuntime(deps: Dependencies) {
         previewReader = reader;
         statusLane = createStatusLane({
           store,
-          channel: source,
+          channel: createThreadedStatusChannel(source, () => store.get(), threadDestinations),
           clock,
           texts,
           progressOf: id => settledProgress(progressMap.get(id) ?? null, id),
@@ -1994,7 +1994,7 @@ export function createRuntime(deps: Dependencies) {
                 const row = id === null ? undefined : store.get().approvals.find(entry => entry.id === id);
                 return live && generation === token && row?.state === "sending" && approvalBindingCurrent(row);
               };
-              const result = await sendGuardedCard(chatId, card, uuid, allowed);
+              const approval = id === null ? undefined : store.get().approvals.find(entry => entry.id === id); const result = await sendGuardedCard(chatId, card, uuid, allowed, approval ? threadDestinations.get(approval.jobId) : undefined);
               return result === "cancelled" ? { kind: "rejected", code: "STOPPED" } : result;
             },
             patchCard: (messageId, card) => source.patchCard(messageId, card),
@@ -2107,7 +2107,7 @@ export function createRuntime(deps: Dependencies) {
     const pendingExtensions = extensions?.stop();
     extensions = undefined;
     noteSender = undefined;
-    progressMap.clear(); replyFollowUps.reset();
+    progressMap.clear(); replyFollowUps.reset(); threadDestinations.reset();
     progressInflight.clear();
     follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
@@ -2454,11 +2454,12 @@ function createRoleQueue(
   const sendingBackoffAttempts = new Map<string, number>();
   const reserveRetryAt = new Map<string, number>();
   const replyFollowUps = createReplyFollowUpTracker();
+  const threadDestinations = createThreadDestinationMap();
   const clearJobDispatchAttempts = (jobId: string) => { dispatchAttempts.delete(jobId); sendingBackoffAttempts.delete(jobId); reserveRetryAt.delete(jobId); };
   let dispatchBackingOffJobId: string | undefined;
   let lastStepDispatchBackoff = false;
   const texts = () => messages(locale());
-  const notices = createNotices(source, clock, () => !signal.aborted, texts);
+  const notices = createNotices(createThreadedNoticeChannel(source, () => store.get(), threadDestinations), clock, () => !signal.aborted, texts);
   const mediaFiles = new MediaFileStore({ root: sidecarRoot });
   let uncommittedMedia: { jobId: string; path: string } | undefined;
   async function settleSavedMedia() {
@@ -2524,7 +2525,8 @@ function createRoleQueue(
           return !!current && current.state === "sending" && approvalCurrent(current);
         };
         if (!valid()) return Promise.resolve({ kind: "rejected", code: "STOPPED" });
-        return source.sendCard(chatId, card, uuid, { beforePost: valid });
+        const replyTo = approval ? threadDestinations.get(approval.jobId) : undefined;
+        return source.sendCard(chatId, card, uuid, { beforePost: valid, ...(replyTo ? { replyTo } : {}) });
       },
       patchCard: async (messageId, card) => {
         const approval = store.get().approvals.find(row => row.messageId === messageId);
@@ -2564,7 +2566,8 @@ function createRoleQueue(
         const valid = () => !!job && allowed(job) && store.get().jobs.some(row => row.id === job.id &&
           row.appId === job.appId && row.requestKey === job.requestKey && row.boundAt === job.boundAt && row.ownerOpenId === job.ownerOpenId);
         if (!valid()) return Promise.resolve({ kind: "rejected", code: "STOPPED" });
-        return source.sendCard(chatId, card, uuid, { ...options, beforePost: valid });
+        const replyTo = job ? threadDestinations.get(job.id) : undefined;
+        return source.sendCard(chatId, card, uuid, { ...options, beforePost: valid, ...(replyTo ? { replyTo } : {}) });
       },
       patchCard: async (messageId, card) => {
         const job = store.get().jobs.find(row => row.card?.messageId === messageId);
@@ -2739,13 +2742,14 @@ function createRoleQueue(
       const foldEnabled = isReplyCodeFoldingEnabled();
       let cards = core.replyCards(job.reply.text, job.reply.outcome, { texts: texts(), foldCode: foldEnabled });
       const index = job.reply.cardsSent;
+      const replyTo = threadDestinations.get(job.id);
       let result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-        guard: "reply", beforePost: () => working(job),
+        guard: "reply", beforePost: () => working(job), ...(replyTo ? { replyTo } : {}),
       });
       if (working(job) && shouldFallbackCodeFold(foldEnabled, cards[index], result)) {
         cards = tripReplyCodeFoldFallback(cards, index, job.reply.text, job.reply.outcome, texts());
         result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-          guard: "reply", beforePost: () => working(job),
+          guard: "reply", beforePost: () => working(job), ...(replyTo ? { replyTo } : {}),
         });
       }
       const settled = core.applyCardResult(job, index, cards.length, result, now());
@@ -3072,10 +3076,12 @@ function createRoleQueue(
     }
     let deniedInTx = false;
     let createdPrivateJobId: string | undefined;
+    let createdGroupJobId: string | undefined;
     let evictedJobId: string | undefined;
     await admit(draft => {
       deniedInTx = false;
       createdPrivateJobId = undefined;
+      createdGroupJobId = undefined;
       evictedJobId = undefined;
       if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
@@ -3111,9 +3117,16 @@ function createRoleQueue(
         ...(message.media && binding ? { media: newInboundMedia(message.media, appId, binding) } : {}),
       });
       if (message.chatType === "p2p") createdPrivateJobId = message.messageId;
+      else if (message.chatType === "group") createdGroupJobId = message.messageId;
     });
-    if (evictedJobId) replyFollowUps.forget(evictedJobId);
-    if (createdPrivateJobId && !signal.aborted) replyFollowUps.rememberPrivate(createdPrivateJobId);
+    if (evictedJobId) {
+      replyFollowUps.forget(evictedJobId);
+      threadDestinations.forget(evictedJobId);
+    }
+    if (!signal.aborted) {
+      if (createdPrivateJobId) replyFollowUps.rememberPrivate(createdPrivateJobId);
+      if (createdGroupJobId) threadDestinations.remember(createdGroupJobId, message);
+    }
     if (deniedInTx) {
       notifyDeniedMedia(message);
       return;
@@ -3353,6 +3366,7 @@ function createRoleQueue(
     },
     drain: async () => {
       replyFollowUps.reset();
+      threadDestinations.reset();
       unsubscribeMedia();
       if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
       await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);

@@ -53,6 +53,8 @@ const receive = z.object({
     message_type: z.enum(["text", "post", "image", "file"]),
     content: z.string(),
     mentions: z.array(z.unknown()).nullish(),
+    thread_id: z.string().min(1).optional().catch(undefined),
+    root_id: z.string().min(1).optional().catch(undefined),
   }),
 });
 
@@ -155,5 +157,7 @@ export function normalizeEvent(raw: unknown, botOpenId: string | null): Normaliz
     senderType: sender.sender_type === "user" || sender.sender_type === "app" ? sender.sender_type : "unknown",
     text, mentions: (message.mentions ?? []).flatMap(normalizeMention), createdAt: message.create_time,
     ...(media ? { media } : {}),
+    ...(message.thread_id ? { threadId: message.thread_id } : {}),
+    ...(message.root_id ? { rootId: message.root_id } : {}),
   };
 }

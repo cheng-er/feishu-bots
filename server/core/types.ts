@@ -20,6 +20,17 @@ export type NormalizedMessage = {
   createdAt: string;
   // G1: one attachment per message. fileKey is only valid for this message.
   media?: MediaAttachment | null;
+  // P025-R3: optional thread coordinates from Feishu receive event.
+  threadId?: string;
+  rootId?: string;
+};
+
+export type ReplyThreadTarget = {
+  chatId: string;
+  replyToMessageId: string;
+  replyInThread: true;
+  threadId?: string;
+  rootId?: string;
 };
 
 // G1: the one resource key extracted from an image or file message.

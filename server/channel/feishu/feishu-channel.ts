@@ -14,6 +14,7 @@ import type {
   MediaUploadResult,
   MembershipEvent,
   NormalizedMessage,
+  ReplyThreadTarget,
   SendResult,
 } from "../../core/types.ts";
 import type { ErrorCode } from "../../../shared/errors.ts";
@@ -100,6 +101,16 @@ interface ClientLike {
       patch(options: {
         path: { message_id: string };
         data: { content: string; [F7_REQUEST_GUARD]?: () => boolean };
+      }): Promise<unknown>;
+      reply?(options: {
+        path: { message_id: string };
+        data: {
+          msg_type: "interactive" | "text" | "image" | "file";
+          content: string;
+          reply_in_thread?: boolean;
+          uuid?: string;
+          [F7_REQUEST_GUARD]?: () => boolean;
+        };
       }): Promise<unknown>;
       pushFollowUp?(options: {
         path: { message_id: string };
@@ -890,7 +901,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   }
 
   async sendCard(chatId: string, card: object, uuid: string,
-    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply" }): Promise<SendResult> {
+    options?: { silent?: boolean; beforePost?: () => boolean; guard?: "stop" | "reply"; replyTo?: ReplyThreadTarget }): Promise<SendResult> {
     const replyGuard = options?.guard === "reply";
     const missingGuard = replyGuard ? replyStopGuardMissing : stopReceiptUncertain;
     if (replyGuard && (!options.beforePost || this.#deps.supportsStopGuard === false)) return missingGuard();
@@ -900,7 +911,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     if (options?.beforePost && !stopGuardedClients.has(client)) return missingGuard();
     const now = this.#deps.now ?? Date.now;
     try {
-      return await this.#postCard(client, chatId, card, uuid, options?.beforePost);
+      return await this.#postCard(client, chatId, card, uuid, options?.beforePost, options?.replyTo);
     } catch (error) {
       if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
       if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) return missingGuard();
@@ -939,13 +950,46 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   }
 
   async #postCard(client: ClientLike, chatId: string, card: object, uuid: string,
-    beforePost?: () => boolean): Promise<SendResult> {
+    beforePost?: () => boolean, replyTo?: ReplyThreadTarget): Promise<SendResult> {
+    return this.#postInteractive(client, chatId, JSON.stringify(card), uuid, beforePost, replyTo);
+  }
+
+  async #postInteractive(client: ClientLike, chatId: string, content: string, uuid: string,
+    beforePost?: () => boolean, replyTo?: ReplyThreadTarget): Promise<SendResult> {
+    const now = this.#deps.now ?? Date.now;
+    const replyApi = replyTo ? client.im.v1.message.reply : undefined;
+    if (replyTo && typeof replyApi === "function") {
+      let replyResult: SendResult;
+      try {
+        const raw = await replyApi({
+          path: { message_id: replyTo.replyToMessageId },
+          data: {
+            msg_type: "interactive",
+            content,
+            reply_in_thread: replyTo.replyInThread,
+            uuid,
+            ...(beforePost ? { [F7_REQUEST_GUARD]: beforePost } : {}),
+          },
+        });
+        replyResult = classify(raw, false, now);
+      } catch (error) {
+        if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "rejected", code: "STOPPED" };
+        if (isRecord(error) && STOP_REQUEST_GUARD_MISSING in error) throw error;
+        replyResult = classify(error, true, now);
+      }
+      if (replyResult.kind === "rejected" && replyResult.code.startsWith("FEISHU_")) {
+        logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+        if (beforePost && !beforePost()) return { kind: "rejected", code: "STOPPED" };
+      } else {
+        return replyResult;
+      }
+    }
     const data = {
-      receive_id: chatId, msg_type: "interactive" as const, content: JSON.stringify(card), uuid,
+      receive_id: chatId, msg_type: "interactive" as const, content, uuid,
       ...(beforePost ? { [F7_REQUEST_GUARD]: beforePost } : {}),
     };
     const result = await client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
-    return classify(result, false, this.#deps.now ?? Date.now);
+    return classify(result, false, now);
   }
 
   /** Sends one plain text message through the silent client with the same chat, uuid and result classification as sendCard. */  async sendText(chatId: string, text: string, uuid: string): Promise<SendResult> {
@@ -965,9 +1009,10 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     card: object,
     uuid: string,
     beforePost: () => boolean,
+    replyTo?: ReplyThreadTarget,
   ): Promise<GuardedWrite<SendResult>> {
     return this.#guardedWrite("follow.card", beforePost,
-      client => this.#postCard(client, chatId, card, uuid, beforePost), classifyFailure);
+      client => this.#postCard(client, chatId, card, uuid, beforePost, replyTo), classifyFailure);
   }
 
   async #guardedWrite<T>(
@@ -1332,17 +1377,11 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
   }
 
-  async sendCardEntity(chatId: string, cardId: string, uuid: string): Promise<SendResult> {
-    const data = {
-      receive_id: chatId,
-      msg_type: "interactive" as const,
-      content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
-      uuid,
-    };
+  async sendCardEntity(chatId: string, cardId: string, uuid: string, replyTo?: ReplyThreadTarget): Promise<SendResult> {
+    const content = JSON.stringify({ type: "card", data: { card_id: cardId } });
     const now = this.#deps.now ?? Date.now;
     try {
-      const result = await this.#status().im.v1.message.create({ params: { receive_id_type: "chat_id" }, data });
-      return classify(result, false, now);
+      return await this.#postInteractive(this.#status(), chatId, content, uuid, undefined, replyTo);
     } catch (error) {
       return classifyFailure(error, now);
     }
