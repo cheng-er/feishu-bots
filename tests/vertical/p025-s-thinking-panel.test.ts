@@ -854,8 +854,12 @@ test("P025-S-T13 stale async progress resolving after stop or supersede does not
 
     // Supersede m_old with m_new while m_old progress read is hanging.
     await f.sendText("m_new", "@_bot new job");
-    await f.until(async () => Boolean((await f.savedJob("m_new"))?.card?.messageId) &&
-      Boolean((await f.savedJob("m_old"))?.supersededBy), "new job superseded old job", 200);
+    await f.until(async () => {
+      const next = await f.savedJob("m_new");
+      return Boolean(next?.card?.messageId) && next?.dispatch === "sent" &&
+        f.paseo.calls.some(c => c.messageId === "m_new") &&
+        Boolean((await f.savedJob("m_old"))?.supersededBy);
+    }, "new job superseded old job and dispatched", 200);
 
     // Release stale m_old progress now!
     gate.resolve();

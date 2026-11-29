@@ -485,8 +485,9 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     }));
     await until(async () => {
       const s = JSON.parse(await readFile(join(root, "state.json"), "utf8")) as PluginState;
-      return Boolean(s.jobs.find(j => j.id === jobId)?.card?.messageId);
-    }, "initial non-streaming status card created", 100);
+      const job = s.jobs.find(j => j.id === jobId);
+      return Boolean(job?.card?.messageId) && job?.dispatch === "sent" && paseo.waits >= 1;
+    }, "initial non-streaming status card created and turn dispatched", 100);
 
     // Hold same-App in-flight budget slot.
     const now = Date.parse(clock.now());
@@ -651,8 +652,10 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     });
     (msg.header as Record<string, unknown>).app_id = ROLE_APP_ID;
     await roleLark.invoke(msg);
-    await until(() => Boolean(roleStorage.state.get().jobs.find(r => r.id === "m_role_budget")?.card?.messageId),
-      "role initial status card created", 100);
+    await until(() => {
+      const job = roleStorage.state.get().jobs.find(r => r.id === "m_role_budget");
+      return Boolean(job?.card?.messageId) && job?.dispatch === "sent" && port.sends.length === 1;
+    }, "role initial status card created and turn dispatched", 100);
 
     const now = Date.parse(clock.now());
     assert.equal(origRoleAdmit(ROLE_APP_ID, CHAT, now, { globalMs: 0, chatMs: 0 }).kind, "ok");
