@@ -164,7 +164,7 @@ export function createRuntime(deps: Dependencies) {
   const workers = new Map<string, Promise<void>>();
   const replyPolls = new Map<string, AbortController>();
   const turnObservers = new Map<string, TurnObserver>();
-  const queuedAfterIntentFailure = new Set<string>();
+  const queuedAfterIntentFailure = new Set<string>(), liveStopCards = new Map<string, string>(), cardStopInFlight = new Set<string>(); let cardStopSeq = 0;
   function clearAgentCode(onlyPaseo = false) {
     if (code === "PASEO_UNAVAILABLE" || (!onlyPaseo && code === "AGENT_UNAVAILABLE")) code = null;
   }
@@ -506,13 +506,13 @@ export function createRuntime(deps: Dependencies) {
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
     try {
       if (!live || generation !== token) {
-        return { toast: { type: "error", content: texts().approvalStale } };
+        return { toast: isStopCardAction(action) ? { type: "info", content: texts().cardStopEnded } : { type: "error", content: texts().approvalStale } };
       }
       const extension = extensions ? await extensions.action(action, channelAppId ?? null) : null;
       if (extension !== null) return extension;
-      if (!approvalLane) {
-        return { toast: { type: "error", content: texts().approvalStale } };
-      }
+      const stopResponse = handleStopCardAction(action, token);
+      if (stopResponse !== null) return stopResponse;
+      if (!approvalLane) return { toast: { type: "error", content: texts().approvalStale } };
       const verdict = core.judgeAction(store.get(), action);
       switch (verdict.kind) {
         case "ignore": return {};
@@ -1455,7 +1455,7 @@ export function createRuntime(deps: Dependencies) {
     if (outcome) announce(outcome, hint, message, token);
     if (evictedStop !== undefined) await releaseStopIntent(evictedStop, token);
   }
-  function runStop(message: NormalizedMessage, request: StopRequest, token: number) {
+  function runStop(message: NormalizedMessage, request: StopRequest, token: number, targetJobId?: string): Promise<void> {
     const connection = port;
     const stopSnapshot = connection?.stopSnapshot;
     const turnOf = connection?.turnOf;
@@ -1472,7 +1472,7 @@ export function createRuntime(deps: Dependencies) {
     };
     if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
       whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
-      return;
+      return Promise.resolve();
     }
     let cancelInvoked = false;
     const agent: StopAgent = {
@@ -1519,8 +1519,8 @@ export function createRuntime(deps: Dependencies) {
       intent = entry;
       return null;
     }
-    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job));
-    void executeStop({ binding, jobs, agent, clock, signal, stillCurrent,
+    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job) && (!targetJobId || job.id === targetJobId));
+    return executeStop({ binding, jobs, agent, clock, signal, stillCurrent,
       prepareCancel: prepareIntent,
       checkCancel: checkTarget,
       onStopped: async job => {
@@ -1903,7 +1903,7 @@ export function createRuntime(deps: Dependencies) {
           m => receive(m, token, source, cred.appId),
           event => membership(event, token, cred.appId),
           connectionChanged,
-          deps.approvals === true || activeSetup ? (action: CardAction) => {
+          deps.approvals === true || deps.statusCards !== false || activeSetup ? (action: CardAction) => {
             const value = action.value;
             if (activeSetup && (activeSetup.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
                 (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt"))) return activeSetup.action(action);
@@ -1969,7 +1969,7 @@ export function createRuntime(deps: Dependencies) {
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
           isStopped,
-          isStopInFlight: id => stopLatches.get(id) === "inFlight",
+          isStopInFlight: id => stopLatches.get(id) === "inFlight" || cardStopInFlight.has(id), onCardCreated: (id, mid) => { liveStopCards.set(id, mid); }, onCardClosed: id => { liveStopCards.delete(id); },
           onCreateFailed: job => {
             const current = resumableJobs().find(row => row.id === job.id);
             if (current?.media && current.reply === null && current.turnEnded === undefined &&
@@ -2126,7 +2126,7 @@ export function createRuntime(deps: Dependencies) {
     generation++;
     stopPersistAttempts.clear();
     stopLatches.clear();
-    stopPreparing.clear();
+    stopPreparing.clear(); liveStopCards.clear(); cardStopInFlight.clear();
     session.abort();
     if (storage || releaseApp) {
       await setupStopping;
@@ -2161,6 +2161,84 @@ export function createRuntime(deps: Dependencies) {
     startup = undefined;
     state = failure ? "error" : "stopped";
     code = failure ?? null;
+  }
+  function isStopCardAction(action: CardAction): boolean {
+    const value = action.value;
+    return typeof value === "object" && value !== null && (value as Record<string, unknown>).action === "stop_job";
+  }
+  function handleStopCardAction(action: CardAction, token: number): CardActionResponse | null {
+    const verdict = core.judgeStopCardAction(store.get(), action);
+    if (verdict.kind === "ignore") return null;
+    if (verdict.kind === "forbidden") return { toast: { type: "error", content: texts().approvalForbidden } };
+    if (verdict.kind === "ended") return { toast: { type: "info", content: texts().cardStopEnded } };
+    const { job, binding } = verdict;
+    if (!jobBindingCurrent(job) || liveStopCards.get(job.id) !== action.messageId ||
+        stopLatches.get(job.id) === "terminal") {
+      return { toast: { type: "info", content: texts().cardStopEnded } };
+    }
+    if (cardStopInFlight.has(job.id) || stopPreparing.has(job.id) || stopLatches.has(job.id)) {
+      return { toast: { type: "info", content: texts().cardStopping } };
+    }
+    cardStopInFlight.add(job.id);
+    const noticeId = "card-stop:" + (++cardStopSeq);
+    const synthetic: NormalizedMessage = {
+      messageId: noticeId,
+      chatId: binding.chatId,
+      chatType: "group",
+      senderOpenId: action.operatorOpenId,
+      senderType: "user",
+      text: "",
+      mentions: [],
+      createdAt: clock.now(),
+    };
+    const request: StopRequest = {
+      ownerOpenId: binding.ownerOpenId,
+      agentId: binding.agentId,
+      boundAt: binding.boundAt,
+    };
+    void runCardStop(synthetic, request, job.id, token).finally(() => {
+      if (generation === token) {
+        cardStopInFlight.delete(job.id);
+        statusLane?.kick(job.id);
+      }
+    });
+    return { toast: { type: "info", content: texts().cardStopping } };
+  }
+  async function runCardStop(message: NormalizedMessage, request: StopRequest, jobId: string, token: number) {
+    try {
+      const target = store.get().jobs.find(row => row.id === jobId);
+      if (target?.dispatch === "pending") {
+        let stoppedPending = false;
+        let pendingBinding: Binding | undefined;
+        await store.update(draft => {
+          if (!live || !accepting || generation !== token) return;
+          const current = draft.jobs.find(row => row.id === jobId);
+          if (!current || isTerminal(current) || current.dispatch !== "pending" || !jobBindingCurrent(current)) return;
+          const binding = draft.bindings.find(row => row.chatId === current.chatId);
+          if (!matchesStopBinding(binding, { chatId: message.chatId, ...request })) return;
+          current.stoppedAt = clock.now();
+          stoppedPending = true;
+          pendingBinding = binding;
+        });
+        if (stoppedPending) {
+          if (generation === token) {
+            clearJobDispatchAttempts(jobId);
+            statusLane?.kick(jobId);
+            if (pendingBinding) {
+              const bound = pendingBinding;
+              const still = () => live && accepting && generation === token &&
+                matchesStopBinding(store.get().bindings.find(r => r.chatId === bound.chatId), bound);
+              whenLive(token, active => active.notify(message.chatId, texts().stopDone, "stop:" + message.messageId, still, "ok"));
+              wakeAgent(bound.agentId);
+            }
+          }
+          return;
+        }
+      }
+      await runStop(message, request, token, jobId);
+    } catch {
+      if (live && generation === token) logDiagnostic("INTERNAL", { operation: "stop" });
+    }
   }
   async function migrateRootUnion(current: () => boolean) {
     if (!current()) return;
@@ -2453,6 +2531,9 @@ function createRoleQueue(
   const dispatchAttempts = new Map<string, number>();
   const sendingBackoffAttempts = new Map<string, number>();
   const reserveRetryAt = new Map<string, number>();
+  const liveStopCards = new Map<string, string>();
+  const cardStopInFlight = new Set<string>();
+  let cardStopSeq = 0;
   const clearJobDispatchAttempts = (jobId: string) => { dispatchAttempts.delete(jobId); sendingBackoffAttempts.delete(jobId); reserveRetryAt.delete(jobId); };
   let dispatchBackingOffJobId: string | undefined;
   let lastStepDispatchBackoff = false;
@@ -2584,7 +2665,9 @@ function createRoleQueue(
     },
     isActive: () => !signal.aborted,
     isStopped: job => !!job.stoppedAt,
-    isStopInFlight: id => stopIntents.has(id),
+    isStopInFlight: id => stopIntents.has(id) || cardStopInFlight.has(id),
+    onCardCreated: (id, mid) => { liveStopCards.set(id, mid); },
+    onCardClosed: id => { liveStopCards.delete(id); },
     onCreateFailed: job => {
       const current = store.get().jobs.find(row => row.id === job.id);
       if (!current?.media || current.reply !== null || current.turnEnded !== undefined || !mediaCurrent(current)) return;
@@ -3110,68 +3193,100 @@ function createRoleQueue(
     if (!accepted) return;
     const generation = bindingGeneration(acceptedState, message.chatId);
     if (generation === null) return;
-    const binding: Binding = { chatId: message.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
+    void launchRoleStop(message.chatId, generation, "stop:" + message.messageId);
+  }
+
+  function launchRoleStop(chatId: string, generation: string, noticeKey: string, targetJobId?: string): Promise<void> {
+    const binding: Binding = { chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
     const stillCurrent = () => {
       if (signal.aborted) return false;
       const data = store.get();
-      return authorized(data) && bindingGeneration(data, message.chatId) === generation;
+      return authorized(data) && bindingGeneration(data, chatId) === generation;
     };
-    if (!stillCurrent()) return;
-    const jobs = store.get().jobs.filter(job => job.chatId === message.chatId && allowed(job));
-    if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent ||
-        hasStopInGeneration(message.chatId, generation)) {
-      notices.notify(message.chatId, jobs.length ? texts().stopChanged : texts().stopIdle, "stop:" + message.messageId, stillCurrent);
-      return;
-    }
-    const requestKey = (id: string) => jobs.find(job => job.id === id)?.requestKey ?? id;
-    const beforePublish = () => { if (!stillCurrent()) throw new UserFacingError("STOPPED"); };
-    let intent: PendingStop | undefined;
-    const port: StopAgent = {
-      stopSnapshot: (id, active) => agent.stopSnapshot!(id, active),
-      turnOf: (id, after, key, active) => agent.turnOf!(id, after, requestKey(key), active),
-      ...(agent.turnOrigin ? { turnOrigin: (id: string, after: { epoch: string; seq: number }, key: string, active?: AbortSignal) => agent.turnOrigin!(id, after, requestKey(key), active) } : {}),
-      cancelAgent: (id, active) => {
-        if (intent) unissuedStops.delete(intent.jobId);
-        return agent.cancelAgent!(id, active);
-      },
-    };
-    const work = executeStop({ binding, jobs, agent: port, clock, signal, stillCurrent,
-      prepareCancel: async (job, turnId) => {
-        if (!stillCurrent() || hasStopInGeneration(job.chatId, generation) || !allowed(job)) return "stopChanged";
-        intent = { jobId: job.id, binding, turnId, generation };
-        stopIntents.set(job.id, intent);
-        unissuedStops.add(job.id);
-        try { await savePendingStop(sidecarRoot, intent, beforePublish); return null; }
-        catch {
-          unissuedStops.delete(job.id);
-          stopIntents.delete(job.id); intent = undefined; kick(); return "stopRecordFailed";
+    if (!stillCurrent()) return Promise.resolve();
+    const run = async () => {
+      if (targetJobId) {
+        const pendingTarget = store.get().jobs.find(row => row.id === targetJobId);
+        if (pendingTarget?.dispatch === "pending") {
+          let stoppedPending = false;
+          const changedApprovals: string[] = [];
+          await store.update(draft => {
+            if (!stillCurrent()) return;
+            const current = draft.jobs.find(row => row.id === targetJobId);
+            if (!current || current.dispatch !== "pending" || !allowed(current) || current.stoppedAt || current.supersededBy) return;
+            current.stoppedAt = now();
+            retireJobApprovals(draft, current, changedApprovals);
+            stoppedPending = true;
+          });
+          if (stoppedPending) {
+            clearJobDispatchAttempts(targetJobId);
+            for (const id of changedApprovals) approvalLane.kick(id);
+            kickStatus(targetJobId);
+            kick(true);
+            if (stillCurrent()) notices.notify(chatId, texts().stopDone, noticeKey, stillCurrent, "ok");
+            return;
+          }
         }
-      },
-      checkCancel: job => allowed(job) && store.get().jobs.find(row => row.id === job.id)?.reply?.state !== "sent" ? null : "stopChanged",
-      onStopped: async job => {
-        if (!intent) {
-          if (hasStopInGeneration(job.chatId, generation)) return "stopChanged";
-          intent = { jobId: job.id, binding, generation };
-          stopIntents.set(job.id, intent);
-          try { await savePendingStop(sidecarRoot, intent, beforePublish); }
-          catch { stopIntents.delete(job.id); kick(); return "stopRecordFailed"; }
+      }
+      const jobs = store.get().jobs.filter(job => job.chatId === chatId && allowed(job) && (!targetJobId || job.id === targetJobId));
+      if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent ||
+          hasStopInGeneration(chatId, generation)) {
+        notices.notify(chatId, jobs.length ? texts().stopChanged : texts().stopIdle, noticeKey, stillCurrent);
+        return;
+      }
+      const requestKey = (id: string) => jobs.find(job => job.id === id)?.requestKey ?? id;
+      const beforePublish = () => { if (!stillCurrent()) throw new UserFacingError("STOPPED"); };
+      let intent: PendingStop | undefined;
+      const port: StopAgent = {
+        stopSnapshot: (id, active) => agent.stopSnapshot!(id, active),
+        turnOf: (id, after, key, active) => agent.turnOf!(id, after, requestKey(key), active),
+        ...(agent.turnOrigin ? { turnOrigin: (id: string, after: { epoch: string; seq: number }, key: string, active?: AbortSignal) => agent.turnOrigin!(id, after, requestKey(key), active) } : {}),
+        cancelAgent: (id, active) => {
+          if (intent) unissuedStops.delete(intent.jobId);
+          return agent.cancelAgent!(id, active);
+        },
+      };
+      try {
+        const result = await executeStop({ binding, jobs, agent: port, clock, signal, stillCurrent,
+          prepareCancel: async (job, turnId) => {
+            if (!stillCurrent() || hasStopInGeneration(job.chatId, generation) || !allowed(job)) return "stopChanged";
+            intent = { jobId: job.id, binding, turnId, generation };
+            stopIntents.set(job.id, intent);
+            unissuedStops.add(job.id);
+            try { await savePendingStop(sidecarRoot, intent, beforePublish); return null; }
+            catch {
+              unissuedStops.delete(job.id);
+              stopIntents.delete(job.id); intent = undefined; kick(); return "stopRecordFailed";
+            }
+          },
+          checkCancel: job => allowed(job) && store.get().jobs.find(row => row.id === job.id)?.reply?.state !== "sent" ? null : "stopChanged",
+          onStopped: async job => {
+            if (!intent) {
+              if (hasStopInGeneration(job.chatId, generation)) return "stopChanged";
+              intent = { jobId: job.id, binding, generation };
+              stopIntents.set(job.id, intent);
+              try { await savePendingStop(sidecarRoot, intent, beforePublish); }
+              catch { stopIntents.delete(job.id); kick(); return "stopRecordFailed"; }
+            }
+            unissuedStops.delete(job.id); // The host already confirmed this turn ended.
+            if (!await settleRoleStop(intent)) return "stopChanged";
+          },
+        });
+        if (intent && stopIntents.has(intent.jobId)) {
+          if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
+          else recoverRoleStop(intent);
         }
-        unissuedStops.delete(job.id); // The host already confirmed this turn ended.
-        if (!await settleRoleStop(intent)) return "stopChanged";
-      },
-    }).then(async result => {
-      if (intent && stopIntents.has(intent.jobId)) {
+        if (stillCurrent()) notices.notify(chatId, texts()[result], noticeKey, stillCurrent, stopTone(result));
+      } catch {
+        if (!intent) return;
         if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
         else recoverRoleStop(intent);
       }
-      if (stillCurrent()) notices.notify(message.chatId, texts()[result], "stop:" + message.messageId, stillCurrent, stopTone(result));
-    }).catch(async () => {
-      if (!intent) return;
-      if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
-      else recoverRoleStop(intent);
-    });
+    };
+    const work = run();
     stopWork.add(work);
     void work.finally(() => stopWork.delete(work));
+    return work;
   }
 
   async function releaseRoleStop(entry: PendingStop) {
@@ -3285,6 +3400,30 @@ function createRoleQueue(
   async function cardAction(action: CardAction): Promise<CardActionResponse> {
     const data = store.get();
     const binding = { chatId: action.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
+    const stopVerdict = core.judgeStopCardAction({ ...data, bindings: [binding] }, action);
+    if (stopVerdict.kind !== "ignore") {
+      if (stopVerdict.kind === "forbidden") return { toast: { type: "error", content: texts().approvalForbidden } };
+      if (stopVerdict.kind === "ended") return { toast: { type: "info", content: texts().cardStopEnded } };
+      const job = stopVerdict.job;
+      const generation = bindingGeneration(data, job.chatId);
+      if (generation === null || !allowed(job) || liveStopCards.get(job.id) !== action.messageId) {
+        return { toast: { type: "info", content: texts().cardStopEnded } };
+      }
+      if (cardStopInFlight.has(job.id) || stopIntents.has(job.id) || hasStopInGeneration(job.chatId, generation)) {
+        return { toast: { type: "info", content: texts().cardStopping } };
+      }
+      cardStopInFlight.add(job.id);
+      const noticeKey = "stop:card:" + (++cardStopSeq);
+      const work = launchRoleStop(job.chatId, generation, noticeKey, job.id).catch(() => {
+        if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" });
+      }).finally(() => {
+        cardStopInFlight.delete(job.id);
+        kickStatus(job.id);
+      });
+      stopWork.add(work);
+      void work.finally(() => stopWork.delete(work));
+      return { toast: { type: "info", content: texts().cardStopping } };
+    }
     const verdict = core.judgeAction({ ...data, bindings: [binding] }, action);
     if (verdict.kind === "ignore") return {};
     if (verdict.kind === "forbidden") return { toast: { type: "error", content: texts().approvalForbidden } };
@@ -3324,6 +3463,8 @@ function createRoleQueue(
     drain: async () => {
       unsubscribeMedia();
       if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
+      liveStopCards.clear();
+      cardStopInFlight.clear();
       await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
       await worker;
       await settleSavedMedia();

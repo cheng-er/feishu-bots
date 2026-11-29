@@ -283,12 +283,15 @@ test("F4b5-06 retains the accepted preview when the turn is interrupted", async 
   assert.equal((await f.saved(id))?.card?.shown?.kind, "stopped");
   const terminal = f.lark.cardkitCalls.slice(offset);
   const last = terminal.at(-1)!;
-  assert.equal(last.op, "content");
-  assert.equal(last.elementId, "st");
-  assert.match(JSON.stringify(last.body), /Interrupted/);
-  assert.ok(terminal.every(call => call.op !== "update"));
+  assert.equal(last.op, "update");
+  const finalCard = JSON.parse(last.body.card.data);
+  assert.match(JSON.stringify(finalCard), /\*\*Interrupted\*\*/);
+  assert.ok(!JSON.stringify(finalCard).includes('"tag":"button"'),
+    "interrupted final card must remove the Stop button");
+  assert.equal(bodyElement(last)?.content, "partial",
+    "interruption must retain the accepted preview body");
   assert.ok(terminal.every(call => call.op !== "content" || call.elementId !== "body"),
-    "interruption must not overwrite the accepted preview body");
+    "interruption must not stream-overwrite the accepted preview body");
   assert.deepEqual(f.replySent(id).map(sent => sent.card), [replyCard("This task was interrupted before a reply.")]);
 });
 

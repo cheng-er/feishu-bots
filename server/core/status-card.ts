@@ -1,5 +1,5 @@
-import type { CardView, Job, StatusCard } from "../../shared/state.ts";
-import type { AgentProgress, SendResult } from "./types.ts";
+import type { Binding, CardView, Job, PluginState, StatusCard } from "../../shared/state.ts";
+import type { AgentProgress, CardAction, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
 
 const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "cancelled", "failed"]);
@@ -40,7 +40,7 @@ export function desiredView(job: Job, ctx: { ahead: boolean; progress: AgentProg
 
 export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWorking" | "cardThinking" |
   "cardTool" | "cardWriting" | "cardWaiting" | "cardWaitingDetail" | "cardDone" | "cardStopped" |
-  "cardCancelled" | "cardFailed", string>;
+  "cardCancelled" | "cardFailed" | "cardStop", string>;
 
 // G2c: a successfully delivered normal reply must collapse the streamed preview once.
 export function shouldCollapsePreview(job: Job): boolean {
@@ -105,9 +105,20 @@ function activeLine(kind: CardView["kind"], texts: StatusCardTexts): string {
   return "<text_tag color='" + color + "'>" + label + "</text_tag>" + (detail ? " <font color='grey'>" + detail + "</font>" : "");
 }
 
+function stopButton(jobId: string, label: string): object {
+  return {
+    tag: "button",
+    text: { tag: "plain_text", content: label },
+    type: "default",
+    behaviors: [{ type: "callback", value: { action: "stop_job", jobId } }],
+    size: "small",
+    icon: { tag: "standard_icon", token: "pause_filled" },
+  };
+}
+
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
   spinnerKey?: string | null; entity?: boolean; body?: string | null;
-  keepBody?: boolean }): object {
+  keepBody?: boolean; jobId?: string | null }): object {
   const config = { update_multi: true, width_mode: "compact" };
   const entity = opts.entity === true;
   if (!isFinal(view.kind)) {
@@ -115,12 +126,21 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
       content: activeLine(view.kind, opts.texts) };
     if (entity) tag.element_id = "st";
     const spinnerKey = opts.spinnerKey ?? "";
-    const body: { elements: object[] } = spinnerKey !== "" && view.kind !== "queued"
-      ? { elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "4px", columns: [
-        { tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] },
-        { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [tag] },
-      ] }] }
-      : { elements: [tag] };
+    const hasSpinner = spinnerKey !== "" && view.kind !== "queued";
+    const jobId = typeof opts.jobId === "string" && opts.jobId.length > 0 ? opts.jobId : null;
+    const top: object = hasSpinner || jobId !== null
+      ? {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: jobId !== null ? "8px" : "4px",
+        columns: [
+          ...(hasSpinner ? [{ tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] }] : []),
+          { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [tag] },
+          ...(jobId !== null ? [{ tag: "column", width: "auto", vertical_align: "center", elements: [stopButton(jobId, opts.texts.cardStop)] }] : []),
+        ],
+      }
+      : tag;
+    const body: { elements: object[] } = { elements: [top] };
     if (entity && typeof opts.body === "string" && opts.body.trim() !== "") body.elements.push(bodyMarkdown(opts.body));
     return { schema: "2.0", config, body };
   }
@@ -237,4 +257,38 @@ export function applyCardStep(card: StatusCard | null, step: "create" | "patch" 
     }
   }
   return { ...base, attempts: nextAttempts, nextAt, closed };
+}
+
+export type StopCardActionVerdict =
+  | { kind: "ignore" }
+  | { kind: "ended" }
+  | { kind: "forbidden" }
+  | { kind: "accept"; job: Job; binding: Binding };
+
+export function judgeStopCardAction(state: PluginState, action: CardAction): StopCardActionVerdict {
+  const value = action.value;
+  if (typeof value !== "object" || value === null) return { kind: "ignore" };
+  const fields = value as Record<string, unknown>;
+  if (fields.action !== "stop_job") return { kind: "ignore" };
+  const jobId = fields.jobId;
+  if (typeof jobId !== "string" || jobId.length === 0) return { kind: "ended" };
+  const job = state.jobs.find(item => item.id === jobId);
+  if (job === undefined) return { kind: "ended" };
+  if (job.chatId !== action.chatId || job.card === null || job.card.messageId === null ||
+      job.card.messageId !== action.messageId) return { kind: "ended" };
+  const binding = state.bindings.find(item => item.chatId === job.chatId);
+  if (binding === undefined) {
+    return job.ownerOpenId !== undefined && job.ownerOpenId !== action.operatorOpenId
+      ? { kind: "forbidden" }
+      : { kind: "ended" };
+  }
+  if (binding.ownerOpenId !== action.operatorOpenId) return { kind: "forbidden" };
+  if (binding.agentId !== job.agentId) return { kind: "ended" };
+  if (job.stoppedAt !== undefined || job.supersededBy !== undefined || job.turnEnded !== undefined ||
+      job.dispatch === "failed" || job.card.closed ||
+      (job.card.shown !== null && isFinal(job.card.shown.kind)) ||
+      (job.reply !== null && job.reply.state !== "pending")) {
+    return { kind: "ended" };
+  }
+  return { kind: "accept", job, binding };
 }

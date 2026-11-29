@@ -7,8 +7,8 @@ export { backoff } from "./backoff.ts";
 export { CARD_GAP_MS, CARD_CREATE_WINDOW_MS, CARD_MAX_FAILURES, CARD_COOLDOWN_MS,
   CARD_RATE_LIMIT_MIN_MS, desiredView, cardTime, badgeFor, renderStatusCard, renderStatusLine,
   streamSettings, statusCardUuid, newStatusCard, nextCardStep, applyCardStep,
-  shouldCollapsePreview, keepsPreview, finalStatusText } from "./status-card.ts";
-export type { StatusCardTexts, CardStep } from "./status-card.ts";
+  shouldCollapsePreview, keepsPreview, finalStatusText, judgeStopCardAction } from "./status-card.ts";
+export type { StatusCardTexts, CardStep, StopCardActionVerdict } from "./status-card.ts";
 export { PREVIEW_MAX_BYTES, PREVIEW_TAIL_BYTES, CUMULATIVE_MIN_CHARS, newPreview, addTurnItems,
   previewBody } from "./preview.ts";
 export type { PreviewAcc } from "./preview.ts";

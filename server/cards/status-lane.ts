@@ -32,7 +32,7 @@ export interface StatusLaneDeps {
   previewOf?: (jobId: string) => string | null;
   isStopped?: (job: Job) => boolean;
   isStopInFlight?: (jobId: string) => boolean;
-  onCreateFailed?: (job: Job) => void;
+  onCreateFailed?: (job: Job) => void; onCardCreated?: (jobId: string, messageId: string) => void; onCardClosed?: (jobId: string) => void;
 }
 
 interface JobContext {
@@ -208,7 +208,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
          (step === "abandon" && !FINAL_KINDS.has(ctx.view.kind)))) {
       deps.onCreateFailed?.(ctx.job);
     }
+    if (step === "create" && result?.kind === "sent" && !nextCard.closed && nextCard.messageId !== null) {
+      deps.onCardCreated?.(jobId, nextCard.messageId);
+    }
     if (nextCard.closed) {
+      deps.onCardClosed?.(jobId);
       if (nextCard.cardId !== null) {
         pendingEntityViews.delete(nextCard.cardId);
         streams.delete(nextCard.cardId);
@@ -278,7 +282,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (entity && (streamOffUntil === null || Date.parse(check.ctx.now) >= streamOffUntil)) {
       const { job, view } = check.ctx;
       const payload = core.renderStatusCard(view, {
-        texts: deps.texts(), timeZone: deps.timeZone, spinnerKey: view.kind === "queued" ? null : spinnerKey, entity: true,
+        texts: deps.texts(), timeZone: deps.timeZone, spinnerKey: view.kind === "queued" ? null : spinnerKey, entity: true, jobId,
       });
       recordCall();
       const created = await entity.createCardEntity(payload);
@@ -318,6 +322,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       texts: deps.texts(),
       timeZone: deps.timeZone,
       spinnerKey: latest.view.kind === "queued" ? null : spinnerKey,
+      jobId,
     });
     recordCall();
     const result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
@@ -427,7 +432,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!latest || latest.job.card?.cardId !== card.cardId || !core.shouldCollapsePreview(latest.job) ||
         latest.view.kind !== "done") return;
     const collapseView = { ...latest.view, endedAt: latest.job.previewCollapseAt ?? latest.view.endedAt };
-    const options = { texts: deps.texts(), timeZone: deps.timeZone };
+    const options = { texts: deps.texts(), timeZone: deps.timeZone, jobId };
     const mem = streamMemory(card.cardId);
     const op = core.statusOpFor(mem, latest.view, options.texts, false);
     if (op.kind === "none" || op.kind === "wait") return;
@@ -530,7 +535,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
     // Stay synchronous from the final active/context/step check into the channel call.
     const latest = check.ctx;
     if (entity && latest.job.card?.cardId != null && FINAL_KINDS.has(latest.view.kind) &&
-        (core.shouldCollapsePreview(latest.job) || core.keepsPreview(latest.job, latest.view) ||
+        (core.shouldCollapsePreview(latest.job) ||
+          (core.keepsPreview(latest.job, latest.view) && !streams.has(latest.job.card.cardId)) ||
           latest.job.previewCollapseState === "abandoned")) {
       kick(jobId);
       return;
@@ -541,6 +547,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       timeZone: deps.timeZone,
       spinnerKey: finalBadge || latest.view.kind === "queued" ? null : spinnerKey,
       keepBody: core.keepsPreview(latest.job, latest.view),
+      jobId,
     };
     const card = latest.job.card!;
     if (entity && card.cardId !== null) {
@@ -598,7 +605,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     const result = await performStreamOp({ ...latest, view: current.shown }, current.cardId, mem, checkedOp,
-      { texts: deps.texts(), timeZone: deps.timeZone, spinnerKey });
+      { texts: deps.texts(), timeZone: deps.timeZone, spinnerKey, jobId });
     if (!result || !active()) return;
     if (result.kind === "ok") {
       kick(jobId);
@@ -631,7 +638,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     if (entity && ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined &&
-        FINAL_KINDS.has(ctx.view.kind) && core.keepsPreview(ctx.job, ctx.view)) {
+        FINAL_KINDS.has(ctx.view.kind) && core.keepsPreview(ctx.job, ctx.view) &&
+        !streams.has(ctx.job.card.cardId)) {
       await partialFinalStatus(jobId, ctx);
       return;
     }

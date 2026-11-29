@@ -331,8 +331,10 @@ test("F4b4-11 retains the accepted body only for an interrupted reply", async t 
     if (outcome === "interrupted") {
       const finalCalls = f.calls().slice(offset);
       assert.equal(finalCalls.length, 1);
-      assert.equal(finalCalls[0].method, "streamCardContent");
-      assert.deepEqual(finalCalls[0].args.slice(0, 3), ["card_1", "st", "**Interrupted**"]);
+      assert.equal(finalCalls[0].method, "updateCardEntity");
+      assert.match(JSON.stringify(finalCalls[0].args[1]), /\*\*Interrupted\*\*/);
+      assert.ok(!JSON.stringify(finalCalls[0].args[1]).includes('"tag":"button"'));
+      assert.deepEqual(elements(finalCalls[0].args[1], "body"), [bodyElement("partial")]);
     } else {
       assert.equal(f.methods().at(-1), "updateCardEntity");
       const put = f.calls().at(-1)!;
