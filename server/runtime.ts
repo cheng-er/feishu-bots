@@ -75,7 +75,8 @@ import { createMediaAgentTool } from "./media/agent-tool.ts";
 import type { Locale } from "../shared/settings.ts";
 import { captureOwnerUnionCandidate, migrateLegacyOwnerUnion, OwnerUnionStore, persistOwnerUnion } from "./store/owner-union.ts";
 import { migrateLegacyRootPinConfig, PinConfigStore } from "./store/pin-config.ts";
-import type { MediaSessionSnapshot } from "./media/outbound.ts"; import { canReceiveGroupMedia, createPendingGroupMedia, withGroupMediaNote, type GroupMediaBatch } from "./media/group.ts";
+import type { MediaSessionSnapshot } from "./media/outbound.ts";
+import { canReceiveGroupMedia, createPendingGroupMedia, withGroupMediaNote, type GroupMediaBatch } from "./media/group.ts";
 import { acquireInbound, bindingStillMatches, mediaExpired, newInboundMedia, uploadGroupInbound, uploadInbound, type InboundRejectionReason } from "./media/inbound.ts";
 type Port = AgentPort & {
   modelName?(agentId: string): Promise<string>;
@@ -2595,17 +2596,27 @@ function createRoleQueue(
   const groupMediaJobs = new Map<string, GroupMediaBatch>();
   const groupAdmission = new WriteChain();
   signal.addEventListener("abort", () => groupMediaJobs.clear(), { once: true });
-  const groupMediaScope = (data: PluginState, chatId: string): string | null => {
+  const groupMediaAccess = (data: PluginState, chatId: string): { scope: string | null; explicitlyDenied: boolean } | null => {
     if (signal.aborted || !authorized(data) || !isRoleGroupChat(data, chatId)) return null;
     const generation = bindingGeneration(data, chatId);
     if (generation === null) return null;
     const bound = data.bindings.find(row => row.chatId === chatId);
     if (bound && (bound.agentId !== target.agentId || bound.ownerOpenId !== target.ownerOpenId)) return null;
     const candidate = bound ?? { chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: generation };
-    if (!canReceiveGroupMedia(mediaCapabilities, candidate, appId)) return null;
-    return JSON.stringify([appId, chatId, target.agentId, target.ownerOpenId, data.verifiedFeishuIdentity?.verifiedAt,
-      generation, bound?.boundAt ?? null]);
+    if (!canReceiveGroupMedia(mediaCapabilities, candidate, appId)) {
+      const config = mediaCapabilities.snapshot();
+      const explicitlyDenied = config.status === "loaded" && config.declaration.appId === appId &&
+        config.declaration.bindings.some(entry => entry.chatId === chatId &&
+          entry.agentId === candidate.agentId && entry.boundAt === candidate.boundAt);
+      return { scope: null, explicitlyDenied };
+    }
+    return {
+      scope: JSON.stringify([appId, chatId, target.agentId, target.ownerOpenId, data.verifiedFeishuIdentity?.verifiedAt,
+        generation, bound?.boundAt ?? null]),
+      explicitlyDenied: false,
+    };
   };
+  const groupMediaScope = (data: PluginState, chatId: string) => groupMediaAccess(data, chatId)?.scope ?? null;
   const groupMediaMatches = (job: Job, batch = groupMediaJobs.get(job.id)) =>
     !batch || groupMediaScope(store.get(), job.chatId) === batch.scope;
   const mediaCurrent = (job: Job) => {
@@ -3255,13 +3266,17 @@ function createRoleQueue(
     const group = message.chatType === "group";
     const botOpenId = source.botOpenId();
     const inline = group ? (message.media ? [message.media] : message.postImages ?? []) : [];
-    const initialGroupScope = group ? groupMediaScope(store.get(), message.chatId) : null;
+    const initialGroupAccess = group ? groupMediaAccess(store.get(), message.chatId) : null;
+    const initialGroupScope = initialGroupAccess?.scope ?? null;
     const threadScope = (scope: string) => JSON.stringify([scope, message.threadId ?? message.rootId ?? null]);
     const mentioned = botOpenId !== null && message.mentions.some(mention => mention.openId === botOpenId);
     if (inline.length) {
       if (message.senderType !== "user" || message.senderOpenId !== target.ownerOpenId) return;
       if (!mentioned) {
-        if (initialGroupScope === null) return;
+        if (initialGroupScope === null) {
+          if (message.media && initialGroupAccess?.explicitlyDenied) notifyDeniedMedia(message);
+          return;
+        }
         await waitForAdmission();
         if (groupMediaScope(store.get(), message.chatId) === initialGroupScope) {
           pendingGroupMedia.remember(message.messageId, message.createdAt, threadScope(initialGroupScope), inline);

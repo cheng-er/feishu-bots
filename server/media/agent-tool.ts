@@ -65,7 +65,7 @@ export function createMediaAgentTool(
       "Before sending, the plugin verifies the agent's linked group and binding generation, the owner-granted send_file permission for that binding, and that the relative path resolves to an ordinary file inside the agent's working directory, and rechecks before dispatch that the binding and owner have not changed; if any check fails, the call is rejected. " +
       "Requests forwarded from the linked group to this agent come only from the owner via inbound routing. " +
       "When the owner asks in this linked group to send a file from the working directory, calling this tool is normal and expected. " +
-      "Relative path only. Report unconfirmed delivery to the user and wait for their decision before resending.",
+      "Relative path only; reuse the request ID only when retrying the same send request.",
     input: GSendFileInputSchema,
     async execute(input, context) {
       let texts = messages();

@@ -15,6 +15,7 @@ import { BotOperationsStore } from "../../server/store/bot-operations.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
+import { en } from "../../shared/i18n/en.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark, wireEvent } from "../fakes/fake-lark.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
@@ -433,8 +434,7 @@ test("REPRO-1a and REPRO-1b denied legacy and explicitly denied role images thro
           sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
           message: {
             message_id: `om_role_${i}`, chat_id: "oc_role_grp", chat_type: "group", message_type: "image",
-            content: JSON.stringify({ image_key: imageKey }),
-            mentions: [{ key: "@_bot", name: "Bot", id: { open_id: "bot" } }], create_time: String(Date.parse(clock.now())),
+            content: JSON.stringify({ image_key: imageKey }), create_time: String(Date.parse(clock.now())),
           },
         });
         await roleLark.emit({ ...raw, header: { ...raw.header, app_id: roleAppId, event_id: `ev_r_${i}` } });
@@ -442,18 +442,19 @@ test("REPRO-1a and REPRO-1b denied legacy and explicitly denied role images thro
       await waitUntil(() => roleLark.sent.filter(s => s.chatId === "oc_role_grp").length >= 1, 1500, "first role notice");
       await delay(50);
       assert.equal(roleLark.sent.filter(s => s.chatId === "oc_role_grp").length, 1, "REPRO-1b: role burst must throttle to 1 notice");
+      assert.ok(JSON.stringify(roleLark.sent.find(s => s.chatId === "oc_role_grp")?.card).includes(en.mediaDisabled));
 
       clock.advance(61_000);
       const raw11 = wireEvent({
         sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
         message: {
-          message_id: "om_role_11", chat_id: "oc_role_grp", chat_type: "group", message_type: "image",
-          content: JSON.stringify({ image_key: imageKey }),
-          mentions: [{ key: "@_bot", name: "Bot", id: { open_id: "bot" } }], create_time: String(Date.parse(clock.now())),
+          message_id: "om_role_11", chat_id: "oc_role_grp", chat_type: "group", message_type: "file",
+          content: JSON.stringify({ file_key: "file_role_11", file_name: "notes.txt" }), create_time: String(Date.parse(clock.now())),
         },
       });
       await roleLark.emit({ ...raw11, header: { ...raw11.header, app_id: roleAppId, event_id: "ev_r_11" } });
       await waitUntil(() => roleLark.sent.filter(s => s.chatId === "oc_role_grp").length === 2, 1500, "role after cooldown notice");
+      assert.ok(JSON.stringify(roleLark.sent.filter(s => s.chatId === "oc_role_grp")[1].card).includes(en.mediaDisabled));
     } finally {
       await coordinator.dispose();
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
