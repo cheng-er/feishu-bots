@@ -1,4 +1,5 @@
 import type { Binding } from "../../shared/state.ts";
+import { roleAcknowledgements } from "../../shared/i18n/zh-CN.ts";
 import type { NormalizedMessage } from "./types.ts";
 import { isBlank } from "./text.ts";
 import { stripMentions } from "./mentions.ts";
@@ -21,4 +22,10 @@ export function roleText(message: NormalizedMessage, ownerOpenId: string, botOpe
       (!botOpenId || !message.mentions.some(mention => mention.openId === botOpenId))) return null;
   const text = botOpenId ? stripMentions(message.text, message.mentions, botOpenId) : message.text.trim();
   return isBlank(text) ? null : text;
+}
+
+const acknowledgements = new Set(roleAcknowledgements);
+
+export function isRoleAcknowledgement(text: string): boolean {
+  return acknowledgements.has(text.replace(/^[\p{P}\s]+|[\p{P}\s]+$/gu, ""));
 }

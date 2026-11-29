@@ -1,5 +1,9 @@
 import type { en } from "./en.ts";
 
+// Fixed command vocabulary, independent of the host interface language.
+export const roleAcknowledgements = ["谢谢", "谢了", "谢谢你", "多谢", "感谢", "收到", "好的", "好", "ok", "OK", "👍", "辛苦了"];
+export const cardActionProcessing = "正在处理，请稍候…";
+
 export const zhCN = { title: "飞书机器人", status: "未连接",
   toolInjectionLabel: "agent 工具", toolInjectionUnknown: "未知", toolInjectionDisabled: "agent 工具不可用：请在 Paseo 设置里打开 MCP 注入",
   toolInjectionRestartHint: "新授权的工具在 agent 下次重开后生效",
@@ -59,6 +63,7 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   chatTaken: "这个群已经接入了别的机器人，请先在 Paseo 里解除。",
   bindingLimit: "接入的群已达上限（500 个），请先在 Paseo 里解除不用的群。",
   unboundHint: "这个群还没接入机器人。请在电脑上的 Paseo 里生成配对码，发到这里。",
+  unboundPrivateHint: "这个私聊还没接到电脑上的会话。要新建一个机器人，点下方菜单「新建机器人」；要接电脑上已有的会话，在 Paseo 里生成配对码发到这里。",
   connection: "连接",
   connectionState: "连接状态",
   running: "运行中",
@@ -251,9 +256,11 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   mediaQueued: "已收到附件，稍后处理。",
   mediaDisabled: "我暂时收不了图片和文件，请先用文字描述。",
   mediaRejected: "这个附件处理不了，请检查格式和大小。",
-  mediaUncertain: "附件发送结果未确认，请回原群核对后再决定是否重发。",
+  mediaUncertain: "文件已生成，但暂时确认不了附件是否送到，请先看一下聊天记录，再决定要不要重发。",
   mediaInboundUncertain: "附件可能没送到，如果一会儿没有回复，请重新发送。",
   mediaSent: "附件已发送",
+  mediaSendFailed: "文件已生成，但附件没发出去：{{reason}}",
+  mediaReadReceived: "读你发来的文件：{{fileName}}",
   mediaTooLarge: "附件太大了：图片最大 10 MB，文件最大 30 MB。",
   mediaInvalidType: "暂不支持这种附件。",
   mediaSaveFailed: "附件保存失败，请重新发送。",
@@ -317,7 +324,10 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   botSettingsFailedTitle: "设置没能更新", botSettingsFailedStep: "更新{{step}}失败，请稍后再试。", botSettingsFailedConfig: "更新设置失败，请稍后再试。",
   botSettingsBusy: "它正在忙，稍后再试。", botSettingsBusyToast: "它正在忙，稍后再试",
   botSettingsActual: "现在实际生效", botSettingsStepModel: "模型", botSettingsStepThinking: "思考强度", botSettingsStepMode: "操作权限",
-  botSettingsUnavailable: "暂时无法打开设置，请稍后再试。", botSettingsOpened: "请在下方卡片里修改设置",
+  botSettingsUnavailable: "这个机器人在电脑上的会话已关闭，暂时打不开设置。",
+  botSettingsModelsUnavailable: "暂时读不到可选的模型，请确认电脑上的 Paseo 正在运行，再发一次「设置」。",
+  botSettingsReadFailed: "暂时打不开设置，请确认电脑上的 Paseo 正在运行，再发一次「设置」。",
+  botSettingsOpened: "请在下方卡片里修改设置",
   // P022 新增
   m3WelcomeTitle: "你好，我是「{{name}}」",
   m3WelcomeIssueTitle: "机器人已建好",

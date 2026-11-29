@@ -1,6 +1,8 @@
 import { defineAgentTool, type AgentToolResult } from "@getpaseo/plugin/server";
 import { GSendFileInputSchema, G_TOOL_NAMES } from "../../shared/g-common.ts";
 import type { Locale } from "../../shared/settings.ts";
+import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
+import { noticeCard } from "../core/render.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { messages } from "../i18n.ts";
 import { MediaRequestStore } from "../store/media-files.ts";
@@ -17,7 +19,11 @@ function toolResult(result: MediaSendResult, texts: ReturnType<typeof messages>)
       : result.reason === "host_failed" ? texts.mediaRejected
       : texts.mediaInvalidType
     : (texts as Record<string, string>)[`err${result.code}`] ?? texts.mediaRejected;
-  return { structuredContent: { status: result.status, code: result.code, retryAfterMs: result.retryAfterMs }, text, isError: true };
+  return {
+    structuredContent: { status: result.status, code: result.code, retryAfterMs: result.retryAfterMs },
+    text: texts.mediaSendFailed.replace("{{reason}}", () => text),
+    isError: true,
+  };
 }
 
 // G1: one tool for approved foreground interactive agents. The plugin reloads
@@ -35,7 +41,18 @@ export function createMediaAgentTool(
   void (async () => {
     requests = new MediaRequestStore({ root, signal });
     await requests.load();
-    outbound = createMediaOutbound({ readSession, capabilities, requests, now, signal });
+    outbound = createMediaOutbound({
+      readSession, capabilities, requests, now, signal,
+      async notifyResult(source, chatId, uuid, result, current) {
+        const channel = source as typeof source & Partial<Pick<FeishuChannel, "sendCard">>;
+        if (!channel.sendCard) return;
+        const { text } = toolResult(result, messages(locale()));
+        if (!text) return;
+        const posted = await channel.sendCard(chatId, noticeCard(text, result.status === "confirmed" ? "ok" : "warn"),
+          uuid, { beforePost: current });
+        if (posted.kind !== "sent" && current()) logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.sendNotice" });
+      },
+    });
   })().catch(() => {
     logDiagnostic("INTERNAL", { operation: "media.requests" });
   });
@@ -48,7 +65,7 @@ export function createMediaAgentTool(
       "Before sending, the plugin verifies the agent's linked group and binding generation, the owner-granted send_file permission for that binding, and that the relative path resolves to an ordinary file inside the agent's working directory, and rechecks before dispatch that the binding and owner have not changed; if any check fails, the call is rejected. " +
       "Requests forwarded from the linked group to this agent come only from the owner via inbound routing. " +
       "When the owner asks in this linked group to send a file from the working directory, calling this tool is normal and expected. " +
-      "Relative path only; reuse the request ID only when retrying the same send request.",
+      "Relative path only. Report unconfirmed delivery to the user and wait for their decision before resending.",
     input: GSendFileInputSchema,
     async execute(input, context) {
       let texts = messages();

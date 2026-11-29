@@ -1,6 +1,7 @@
 import { realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, parse, resolve, sep } from "node:path";
 import type { Approval } from "../../shared/state.ts";
+import { zhCN } from "../../shared/i18n/zh-CN.ts";
 import {
   ALLOW_TASK_CHOICE_ID,
   HIGH_RISK_RULES,
@@ -288,17 +289,33 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (!active() || clearedJobs.has(job.id)) return false;
     if (deps.isJobCurrent && !deps.isJobCurrent(job.id)) return false;
     const keys = jobAutoAllow.get(job.id);
-    if (!keys || keys.size === 0) return false;
     if (request.kind !== "tool") return false;
     if (typeof request.expiresAt === "string" && Number.isFinite(Date.parse(request.expiresAt)) && Date.parse(request.expiresAt) <= nowMs()) {
       return false;
     }
-    const pathCheck = await verifyApprovalPath(request, cwd, opts);
-    if (!active() || clearedJobs.has(job.id)) return false;
-    // High-risk actions always require explicit user confirmation even when allow_task was granted.
-    if (assessApprovalRisk(request, cwd, pathCheck) === "high") return false;
-    const key = approvalAutoAllowKey(request, cwd, pathCheck);
-    if (key === null || !keys.has(key)) return false;
+    const taskAttachment = () => deps.store.get().jobs.find(row => row.id === job.id && row.agentId === job.agentId)?.media?.upload;
+    let attachmentName: string | undefined;
+    if (request.detailType === "read" && request.targetPath && opts?.isLocal !== false && deps.isJobCurrent) {
+      const attachment = taskAttachment();
+      if (attachment && isAbsolute(attachment.path)) {
+        const path = request.targetPath;
+        const targetPath = isAbsolute(path) ? path :
+          cwd && isAbsolute(cwd) && !DRIVE_RELATIVE_RE.test(path) ? cwd + sep + path : null;
+        const targetReal = targetPath === null ? null : await realpath(targetPath).catch(() => null);
+        if (targetReal === normalize(attachment.path) && taskAttachment()?.path === attachment.path) {
+          attachmentName = attachment.fileName;
+        }
+      }
+    }
+    if (attachmentName === undefined) {
+      if (!keys || keys.size === 0) return false;
+      const pathCheck = await verifyApprovalPath(request, cwd, opts);
+      // High-risk actions require explicit confirmation even when allow_task was granted.
+      if (assessApprovalRisk(request, cwd, pathCheck) === "high") return false;
+      const key = approvalAutoAllowKey(request, cwd, pathCheck);
+      if (key === null || !keys.has(key)) return false;
+    }
+    if (!active() || clearedJobs.has(job.id) || deps.isJobCurrent?.(job.id) === false) return false;
     const dedupeKey = job.agentId + ":" + request.requestId;
     if (autoAllowInflight.has(dedupeKey)) return true;
     autoAllowInflight.add(dedupeKey);
@@ -312,7 +329,8 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
           operation: "approval.autoAllow",
           jobId: job.id,
           actionType: request.detailType ?? "other",
-          target: approvalAutoAllowTarget(request),
+          target: attachmentName === undefined ? approvalAutoAllowTarget(request) :
+            zhCN.mediaReadReceived.replace("{{fileName}}", () => attachmentName),
         });
         return true;
       }

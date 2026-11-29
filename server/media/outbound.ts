@@ -52,6 +52,7 @@ export interface MediaOutboundDeps {
   requests: MediaRequestStore;
   now(): string;
   signal?: AbortSignal;
+  notifyResult?(source: MediaChannelPort, chatId: string, uuid: string, result: MediaSendResult, current: () => boolean): Promise<void>;
 }
 
 type RejectionCode = Extract<GOperationResult, { status: "rejected" }>["code"];
@@ -197,13 +198,27 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
       if (admission.state.status === "uploaded") key = admission.state.key;
     }
 
+    const uuid = "media:" + sha256(gRequestKey(scope)).slice(0, 40);
+    const current = () => !deps.signal?.aborted && invalidate(call, ready, binding, approval) === null;
+    const finish = async (result: MediaSendResult) => {
+      const settled = await settle(scope, fingerprint, result);
+      if (deps.notifyResult) {
+        try {
+          if (current()) await deps.notifyResult(ready.source, binding.chatId, uuid + ":ack", settled, current);
+        } catch {
+          logDiagnostic("INTERNAL", { operation: "media.sendNotice" });
+        }
+      }
+      return settled;
+    };
+
     let externalUpload = key !== null;
     try {
       if (key === null) {
         const failure = invalidate(call, ready, binding, approval);
-        if (failure) return settle(scope, fingerprint, rejected(failure));
+        if (failure) return finish(rejected(failure));
         if (!validateRelativePath(input.relativePath).ok) {
-          return settle(scope, fingerprint, rejected("G_INVALID_DATA", null, "unsafe_path"));
+          return finish(rejected("G_INVALID_DATA", null, "unsafe_path"));
         }
         const read = await readOutboundFile(cwd, input.relativePath, MEDIA_IMAGE_MAX_BYTES, MEDIA_FILE_MAX_BYTES);
         if (read.kind === "rejected") {
@@ -211,10 +226,10 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
             : read.reason === "empty" ? "empty"
             : read.reason === "invalid_type" ? "invalid_type"
             : "unsafe_path";
-          return settle(scope, fingerprint, rejected("G_INVALID_DATA", null, reason));
+          return finish(rejected("G_INVALID_DATA", null, reason));
         }
         const afterReadFailure = invalidate(call, ready, binding, approval);
-        if (afterReadFailure) return settle(scope, fingerprint, rejected(afterReadFailure));
+        if (afterReadFailure) return finish(rejected(afterReadFailure));
         const fileName = safeUploadName(read.fileName, fileExtension(read.fileName) || (read.mediaKind === "image" ? "png" : "bin"));
         const mimeType = mimeTypeForName(read.fileName);
         let upload;
@@ -224,14 +239,14 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
           upload = { kind: "unknown" as const };
         }
         if (deps.signal?.aborted) return rejected("STOPPED");
-        if (call.signal?.aborted) return settle(scope, fingerprint, rejected("STOPPED"));
+        if (call.signal?.aborted) return finish(rejected("STOPPED"));
         if (upload.kind === "rejected") {
-          return settle(scope, fingerprint, rejected("FEISHU_REJECTED", null, "host_failed"));
+          return finish(rejected("FEISHU_REJECTED", null, "host_failed"));
         }
         if (upload.kind === "rate_limited") {
-          return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(upload.retryAfterMs)));
+          return finish(rejected("FEISHU_RATE_LIMIT", sanitizeRetry(upload.retryAfterMs)));
         }
-        if (upload.kind === "unknown") return settle(scope, fingerprint, uncertain());
+        if (upload.kind === "unknown") return finish(uncertain());
         key = upload.key;
         externalUpload = true;
         let marked;
@@ -244,7 +259,6 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
         if (terminal) return terminal;
       }
 
-      const uuid = "media:" + sha256(gRequestKey(scope)).slice(0, 40);
       let sending;
       try {
         sending = await deps.requests.markSending(scope, fingerprint, key, uuid);
@@ -261,7 +275,7 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
       const guard = () => invalidate(call, ready, binding, approval) === null;
       if (!guard()) {
         const failure = invalidate(call, ready, binding, approval);
-        return settle(scope, fingerprint, rejected(failure ?? "STOPPED"));
+        return finish(rejected(failure ?? "STOPPED"));
       }
 
       let sent;
@@ -277,7 +291,7 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
         }
         if (wire.kind === "cancelled_before_post") {
           wireAttempted = false;
-          return settle(scope, fingerprint, rejected("STOPPED"));
+          return finish(rejected("STOPPED"));
         }
         if (wire.kind === "not_dispatched") {
           wireAttempted = false;
@@ -296,27 +310,27 @@ export function createMediaOutbound(deps: MediaOutboundDeps): MediaOutbound {
       }
       if (!wireAttempted) {
         if (sent.kind === "rate_limited") {
-          return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
+          return finish(rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
         }
-        if (sent.kind === "rejected") return settle(scope, fingerprint, rejected("FEISHU_REJECTED"));
-        return settle(scope, fingerprint, rejected("FEISHU_UNAVAILABLE"));
+        if (sent.kind === "rejected") return finish(rejected("FEISHU_REJECTED"));
+        return finish(rejected("FEISHU_UNAVAILABLE"));
       }
       if (call.signal?.aborted) {
         // The POST may already be in flight; report uncertainty instead of a
         // definite rejection so the caller checks the group first.
-        return settle(scope, fingerprint, uncertain());
+        return finish(uncertain());
       }
       if (sent.kind === "sent" && typeof sent.messageId === "string" && sent.messageId.length > 0) {
-        return settle(scope, fingerprint, confirmed());
+        return finish(confirmed());
       }
-      if (sent.kind === "rejected") return settle(scope, fingerprint, rejected("FEISHU_REJECTED"));
+      if (sent.kind === "rejected") return finish(rejected("FEISHU_REJECTED"));
       if (sent.kind === "rate_limited") {
-        return settle(scope, fingerprint, rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
+        return finish(rejected("FEISHU_RATE_LIMIT", sanitizeRetry(sent.retryAfterMs)));
       }
-      return settle(scope, fingerprint, uncertain());
+      return finish(uncertain());
     } catch {
       logDiagnostic("INTERNAL", { operation: "media.outbound" });
-      return settle(scope, fingerprint, externalUpload ? uncertain() : rejected("INTERNAL"));
+      return finish(externalUpload ? uncertain() : rejected("INTERNAL"));
     }
   }
 

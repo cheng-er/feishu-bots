@@ -10,7 +10,7 @@ import { ACTIVE_APPROVAL_STATES, operationsForLegacy } from "./store/bot-catalog
 import { readBotDirsConfig } from "../shared/provision.ts";
 import { assembleStorage } from "./store/paths.ts";
 import type { RegisterApp } from "./channel/feishu/register-app.ts";
-import { roleText } from "./core/route.ts";
+import { isRoleAcknowledgement, roleText } from "./core/route.ts";
 import type { BotCatalog } from "../shared/bots.ts";
 import { readJsonStrict } from "./store/files.ts";
 import { StateStore } from "./store/state-store.ts";
@@ -1586,7 +1586,7 @@ export function createRuntime(deps: Dependencies) {
           active.notify(outcome.previous.chatId, texts().pairMoved, key + ":moved");
         }
       } else if (outcome.kind === "pass") {
-        if (hint) active.hint(chatId, "hint:" + messageId);
+        if (hint) active.hint(chatId, "hint:" + messageId, message.chatType);
       } else {
         switch (outcome.reason) {
           case "CHAT_TAKEN": active.notify(chatId, texts().chatTaken, key, undefined, "warn"); break;
@@ -3180,6 +3180,18 @@ function createRoleQueue(
     }
   }
 
+  const roleGroupStatus = createGroupStatus<{ chatId: string; agentId: string; current: (data: PluginState) => boolean }>({
+    now: () => Date.parse(now()), clock, texts,
+    active: () => !signal.aborted && !paused,
+    connection: () => "connected",
+    state: () => {
+      const data = store.get();
+      return { ...data, jobs: data.jobs.filter(ownsJob), approvals: data.approvals.filter(approvalBelongs) };
+    },
+    refresh: agentId => agent.snapshot(agentId, signal),
+    verify: scope => scope.current(store.get()),
+  });
+
   async function receive(message: NormalizedMessage) {
     if (!canDispatch()) return;
     if (message.media) {
@@ -3209,7 +3221,39 @@ function createRoleQueue(
     const text = message.media
       ? "media"
       : roleText(message, target.ownerOpenId, source.botOpenId());
-    if (text === null || isGroupStatusCommand(text)) return;
+    if (text === null) return;
+    if (isGroupStatusCommand(text)) {
+      if (message.chatType !== "group") return;
+      const initial = store.get();
+      const boundAt = bindingGeneration(initial, message.chatId);
+      if (boundAt === null || !authorized(initial)) return;
+      const verifiedAt = initial.verifiedFeishuIdentity?.verifiedAt;
+      const current = (data: PluginState) => !signal.aborted && !paused && authorized(data) &&
+        data.verifiedFeishuIdentity?.verifiedAt === verifiedAt && bindingGeneration(data, message.chatId) === boundAt;
+      let accepted = false;
+      await admit(draft => {
+        if (!current(draft) || hasGroupStatusReply(draft.groupStatusReplies ?? [], appId, message.messageId, now()) ||
+            !roleGroupStatus.allow(message.chatId)) return;
+        draft.groupStatusReplies = rememberGroupStatusReply(draft.groupStatusReplies ?? [], { appId, messageId: message.messageId }, now());
+        accepted = true;
+      });
+      if (!accepted || !current(store.get())) return;
+      const replyTo = {
+        chatId: message.chatId, replyToMessageId: message.messageId, replyInThread: true as const,
+        threadId: message.threadId, rootId: message.rootId,
+      };
+      void roleGroupStatus.run({
+        scope: { chatId: message.chatId, agentId: target.agentId, current },
+        messageId: message.messageId,
+        send: (summary, key) => source.sendCard(message.chatId, core.renderReply(summary)[0], core.cardUuid(key, 0), {
+          beforePost: () => current(store.get()), replyTo,
+        }),
+      });
+      return;
+    }
+    if (message.chatType === "group" && isRoleAcknowledgement(text) &&
+        !store.get().approvals.some(approval => approval.chatId === message.chatId && approval.kind === "question" &&
+          ACTIVE_APPROVAL_STATES.has(approval.state) && approvalCurrent(approval))) return;
     if (isStopCommand(text)) {
       await stop(message);
       return;
@@ -3990,24 +4034,47 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
               accepted = true;
             }, checkActive);
             if (!accepted || !roleActive() || !channel) return;
+            const settings = deps.botSettings;
+            const target = role.target;
+            const settingsGeneration = settings.roleGeneration(appId);
+            const beforePost = () => {
+              if (!roleActive() || !channel || !settings.validateTarget(appId, target.agentId) ||
+                  settings.roleGeneration(appId) !== settingsGeneration) return false;
+              const data = storage.state.get();
+              const identity = data.verifiedFeishuIdentity;
+              return identity?.appId === appId && identity.openId === target.ownerOpenId &&
+                identity.verifiedAt === id.verifiedAt && !isRoleGroupChat(data, message.chatId);
+            };
+            const notify = async (key: "botSettingsUnavailable" | "botSettingsModelsUnavailable" | "botSettingsReadFailed") => {
+              if (!beforePost()) return;
+              await channel?.sendCard(message.chatId, core.noticeCard(messages(roleLocale())[key], "warn"),
+                core.cardUuid("settings:" + message.messageId, 0), { beforePost });
+            };
             try {
               const [currentConfig, rawCatalog] = await Promise.all([
-                deps.botSettings.port.readConfig(role.target.agentId),
-                deps.botSettings.port.readCatalog(),
+                settings.port.readConfig(target.agentId),
+                settings.port.readCatalog(),
               ]);
-              if (!roleActive() || !channel || !currentConfig || currentConfig.archived) return;
+              if (!beforePost() || !channel) return;
+              if (!currentConfig || currentConfig.archived) {
+                await notify("botSettingsUnavailable");
+                return;
+              }
               const provider = findProviderInCatalog(rawCatalog, currentConfig.provider);
-              if (!provider || !provider.models.length) return;
+              if (!provider || !provider.models.length) {
+                await notify("botSettingsModelsUnavailable");
+                return;
+              }
               const inspected = {
                 appId,
                 agentId: role.target.agentId,
                 name: deps.botSettings.roleName(appId),
-                generation: deps.botSettings.roleGeneration(appId),
+                generation: settingsGeneration,
                 provider,
                 current: currentConfig,
               };
-              const sent = await channel.sendCard(message.chatId, roleSettings.buildCard(inspected), "settings:" + message.messageId);
-              if (sent.kind === "sent" && roleActive()) {
+              const sent = await channel.sendCard(message.chatId, roleSettings.buildCard(inspected), "settings:" + message.messageId, { beforePost });
+              if (sent.kind === "sent" && beforePost()) {
                 roleSettings.remember(sent.messageId, {
                   appId,
                   agentId: inspected.agentId,
@@ -4021,6 +4088,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
               }
             } catch {
               logDiagnostic("INTERNAL", { operation: "bot.dmSettings" });
+              await notify("botSettingsReadFailed");
             }
             return;
           }

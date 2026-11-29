@@ -1,4 +1,5 @@
 import type { CardAction, CardActionResponse } from "../../core/types.ts";
+import { cardActionProcessing } from "../../../shared/i18n/zh-CN.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import { systemClock, type TimerClock } from "../../paseo/deadline.ts";
 
@@ -84,6 +85,8 @@ export function cardActionHandler(
 ): (raw: unknown) => Promise<object> {
   const clock = opts?.clock ?? systemClock;
   const budgetMs = opts?.budgetMs ?? CARD_ACTION_BUDGET_MS;
+  const inFlight = new Map<string, Promise<object>>();
+  const finishedAfterBudget = new Map<string, Promise<object>>();
   return (raw: unknown): Promise<object> => {
     let action: CardAction | null;
     try {
@@ -93,59 +96,76 @@ export function cardActionHandler(
       return Promise.resolve({});
     }
     if (!action) return Promise.resolve({});
-    return new Promise<object>(resolve => {
-      let settled = false;
-      let hasTimer = false;
-      let timer: unknown;
-      const clearTimer = () => {
-        if (!hasTimer) return;
-        hasTimer = false;
-        try {
-          clock.clearTimeout(timer);
-        } catch {
-          // Ignore clock cleanup failures.
-        }
-      };
-      const finish = (value: object) => {
-        if (settled) return;
-        settled = true;
-        clearTimer();
-        resolve(value);
-      };
+    const deliveryId = cardDeliveryId(action);
+    const key = deliveryId === null ? null : JSON.stringify([deliveryId, action.operatorOpenId, action.chatId, action.messageId]);
+    const existing = key === null ? undefined : inFlight.get(key) ?? finishedAfterBudget.get(key);
+    if (existing) return existing;
+    const ack = Promise.withResolvers<object>();
+    if (key !== null) inFlight.set(key, ack.promise);
+    let timedOut = false;
+    const complete = () => {
+      if (key === null) return;
+      inFlight.delete(key);
+      if (!timedOut) return;
+      finishedAfterBudget.set(key, ack.promise);
+      if (finishedAfterBudget.size > 500) finishedAfterBudget.delete(finishedAfterBudget.keys().next().value!);
+    };
+    let settled = false;
+    let hasTimer = false;
+    let timer: unknown;
+    const clearTimer = () => {
+      if (!hasTimer) return;
+      hasTimer = false;
       try {
-        timer = clock.setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          hasTimer = false;
-          resolve({});
-        }, budgetMs);
-        hasTimer = !settled;
+        clock.clearTimeout(timer);
       } catch {
-        // Treat setTimeout failure as no timer and still await onAction.
+        // Ignore clock cleanup failures.
       }
-      let pending: Promise<CardActionResponse>;
-      try {
-        pending = Promise.resolve(onAction(action));
-      } catch {
+    };
+    const finish = (value: object) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      ack.resolve(value);
+    };
+    try {
+      timer = clock.setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        settled = true;
+        hasTimer = false;
+        ack.resolve({ toast: { type: "info", content: cardActionProcessing } });
+      }, budgetMs);
+      hasTimer = !settled;
+    } catch {
+      // Treat setTimeout failure as no timer and still await onAction.
+    }
+    let pending: Promise<CardActionResponse>;
+    try {
+      pending = Promise.resolve(onAction(action));
+    } catch {
+      logInternal();
+      finish({});
+      complete();
+      return ack.promise;
+    }
+    pending.then(
+      value => {
+        try {
+          if (!settled) finish(sanitizeResponse(value));
+        } catch {
+          if (!settled) logInternal();
+          finish({});
+        } finally {
+          complete();
+        }
+      },
+      () => {
+        complete();
         logInternal();
         finish({});
-        return;
-      }
-      pending.then(
-        value => {
-          if (settled) return;
-          try {
-            finish(sanitizeResponse(value));
-          } catch {
-            if (!settled) logInternal();
-            finish({});
-          }
-        },
-        () => {
-          logInternal();
-          finish({});
-        },
-      );
-    });
+      },
+    );
+    return ack.promise;
   };
 }

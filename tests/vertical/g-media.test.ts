@@ -358,7 +358,7 @@ test("G1-04h the approved agent sends one cwd file to its group and restart repl
   await writeFile(join(f.home, "other.txt"), "other");
   assert.deepEqual(await f.invoke(definition, { requestId, relativePath: "other.txt" }), {
     structuredContent: { status: "rejected", code: "G_REQUEST_CONFLICT", retryAfterMs: null },
-    text: "This request ID was used with different input. Check the original request.",
+    text: "The file was created, but the attachment wasn’t sent: This request ID was used with different input. Check the original request.",
     isError: true,
   });
 
@@ -587,10 +587,10 @@ test("G1-R3-04 a restored submit with a reconciliation exception settles unconfi
   });
 });
 
-test("G1-R3-05 an unconfirmed outbound tool result directs the user to the original group", async t => {
+test("G1-R3-05 an unconfirmed outbound tool result asks the user to check the chat", async t => {
   for (const [locale, text] of [
-    ["en", "Attachment delivery is unconfirmed. Check the original group before sending again."],
-    ["zh-CN", "附件发送结果未确认，请回原群核对后再决定是否重发。"],
+    ["en", "The file was created, but I can’t confirm whether the attachment arrived. Check this chat before deciding whether to send it again."],
+    ["zh-CN", "文件已生成，但暂时确认不了附件是否送到，请先看一下聊天记录，再决定要不要重发。"],
   ] as const) {
     await t.test(locale, async t => {
       const f = await setup(t, { locale });
