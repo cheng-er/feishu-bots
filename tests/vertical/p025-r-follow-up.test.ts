@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
 import { createRoleRuntime, createRuntime } from "../../server/runtime.ts";
 import { FeishuChannel, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { resetReplyFollowUpStateForTest } from "../../server/channel/feishu/follow-up.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
@@ -91,6 +92,7 @@ async function singleAppFixture(
     seedJobs?: Job[];
   } = {},
 ) {
+  resetReplyFollowUpStateForTest();
   const appId = options.appId ?? "cli_0000000000000001";
   const chatId = options.chatId ?? "chat-same-format";
   const home = await mkdtemp(join(tmpdir(), "p025r-single-"));
@@ -125,12 +127,14 @@ async function singleAppFixture(
   });
   let runtime = make();
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await rm(home, { recursive: true, force: true });
   });
   await runtime.start();
 
-  async function until(condition: () => boolean, timeoutMs = 3000) {
+  const file = join(root, "state.json");
+  async function until(condition: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!condition() && performance.now() < end) {
       clock.advance(0);
@@ -138,12 +142,30 @@ async function singleAppFixture(
     }
     assert.ok(condition(), "condition did not become true");
   }
+  async function untilSaved(
+    pred: (state: { jobs: Job[] }) => boolean,
+    opts: { timeoutMs?: number; advanceMs?: number } = {},
+  ): Promise<{ jobs: Job[] }> {
+    const end = performance.now() + (opts.timeoutMs ?? 15_000);
+    let last: { jobs: Job[] } = { jobs: [] };
+    while (performance.now() < end) {
+      if (opts.advanceMs) clock.advance(opts.advanceMs);
+      try {
+        last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+        if (pred(last)) return last;
+      } catch {}
+      await delay(10);
+    }
+    last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+    assert.ok(pred(last), "saved state condition did not become true");
+    return last;
+  }
 
   return {
     appId,
     chatId,
     root,
-    file: join(root, "state.json"),
+    file,
     clock,
     lark,
     paseo,
@@ -152,6 +174,7 @@ async function singleAppFixture(
     get channel() { return latestChannel; },
     replies: () => lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("stop:") && !c.uuid.startsWith("fs-")),
     until,
+    untilSaved,
     async emit(raw: ReturnType<typeof wireEvent>) {
       assert.deepEqual(await lark.emit(raw), { acked: true });
     },
@@ -176,6 +199,7 @@ async function roleFixture(
     seedJobs?: Job[];
   } = {},
 ) {
+  resetReplyFollowUpStateForTest();
   const appId = options.appId ?? "cli_00000000000000a0";
   const now = "2026-01-01T00:00:00.000Z";
   const root = await mkdtemp(join(tmpdir(), "p025r-role-"));
@@ -221,13 +245,15 @@ async function roleFixture(
   });
   let runtime = make();
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await activeStorage.close();
     await rm(root, { recursive: true, force: true });
   });
   await runtime.start();
 
-  async function until(condition: () => boolean, timeoutMs = 3000) {
+  const file = join(root, "apps", appId, "state.json");
+  async function until(condition: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!condition() && performance.now() < end) {
       clock.advance(0);
@@ -235,12 +261,27 @@ async function roleFixture(
     }
     assert.ok(condition(), "condition did not become true");
   }
+  async function untilSaved(pred: (state: { jobs: Job[] }) => boolean, timeoutMs = 15_000): Promise<{ jobs: Job[] }> {
+    const end = performance.now() + timeoutMs;
+    let last: { jobs: Job[] } = { jobs: [] };
+    while (performance.now() < end) {
+      clock.advance(0);
+      try {
+        last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+        if (pred(last)) return last;
+      } catch {}
+      await delay(10);
+    }
+    last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+    assert.ok(pred(last), "saved state condition did not become true");
+    return last;
+  }
 
   return {
     appId,
     now,
     root,
-    file: join(root, "apps", appId, "state.json"),
+    file,
     clock,
     lark,
     paseo,
@@ -248,6 +289,7 @@ async function roleFixture(
     get runtime() { return runtime; },
     replies: () => lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("stop:")),
     until,
+    untilSaved,
     async emit(raw: ReturnType<typeof wireEvent>) {
       assert.deepEqual(await lark.emit(raw), { acked: true });
     },
@@ -424,8 +466,10 @@ test("R-06 Feishu business error on push is swallowed, reply stays sent, diagnos
   f.paseo.response = "第一次回答";
   await f.emit(msgEvent({ id: "m-r06-1", chatId: f.chatId, chatType: "p2p", text: "第一问" }));
   await f.done();
-  await f.until(() => f.followUps.length === 1);
-  await delay(20);
+  await f.until(() =>
+    f.followUps.length === 1 &&
+    warnings.some(w => w[0] === "[feishu-bots]" && (w[2] as Record<string, unknown>)?.operation === "reply.followUp"),
+  );
 
   let saved = JSON.parse(await readFile(f.file, "utf8"));
   assert.equal(saved.jobs[0].reply?.state, "sent");
@@ -439,6 +483,7 @@ test("R-06 Feishu business error on push is swallowed, reply stays sent, diagnos
   await f.emit(msgEvent({ id: "m-r06-2", chatId: f.chatId, chatType: "p2p", text: "第二问" }));
   await f.done();
   await f.until(() => f.followUps.length === 2);
+  await tick();
   await delay(20);
 
   saved = JSON.parse(await readFile(f.file, "utf8"));
@@ -472,8 +517,10 @@ test("R-07 non-Error throws (undefined and string) during follow-up push are swa
   f.paseo.response = "回答1";
   await f.emit(msgEvent({ id: "m-r07-1", chatId: f.chatId, chatType: "p2p", text: "问题1" }));
   await f.done();
-  await f.until(() => attempt === 1);
-  await delay(20);
+  await f.until(() =>
+    attempt === 1 &&
+    warnings.some(w => w[0] === "[feishu-bots]" && (w[2] as Record<string, unknown>)?.operation === "reply.followUp"),
+  );
 
   let saved = JSON.parse(await readFile(f.file, "utf8"));
   assert.equal(saved.jobs[0].reply?.state, "sent");
@@ -484,6 +531,7 @@ test("R-07 non-Error throws (undefined and string) during follow-up push are swa
   await f.emit(msgEvent({ id: "m-r07-2", chatId: f.chatId, chatType: "p2p", text: "问题2" }));
   await f.done();
   await f.until(() => attempt === 2);
+  await tick();
   await delay(20);
 
   saved = JSON.parse(await readFile(f.file, "utf8"));
@@ -565,9 +613,9 @@ test("R-08 plugin restart replaying or resuming pending reply pushes 0 follow-up
       locale: "zh-CN",
       seedJobs: [rolePending],
     });
-    await f.until(() => f.replies().length === 1);
-    await delay(30);
-    const saved = JSON.parse(await readFile(f.file, "utf8"));
+    const saved = await f.untilSaved(s => s.jobs[0]?.reply?.state === "sent");
+    await tick();
+    assert.equal(f.replies().length, 1);
     assert.equal(saved.jobs[0].reply?.state, "sent");
     assert.equal(f.followUps.length, 0);
   }
@@ -613,15 +661,11 @@ test("R-10 both reply paths (single-app binding and multi-bot role) wire private
     await f.done();
     await f.until(() => f.followUps.length === 1);
     // Status card must reach done/closed even while pushFollowUp is still hanging.
-    const deadline = performance.now() + 3000;
-    let statusClosed = false;
-    while (!statusClosed && performance.now() < deadline) {
-      f.clock.advance(1000);
-      await tick();
-      const saved = JSON.parse(await readFile(f.file, "utf8"));
-      statusClosed = saved.jobs[0]?.card?.closed === true && saved.jobs[0]?.card?.shown?.kind === "done";
-    }
-    assert.equal(statusClosed, true, "status card must close without waiting for in-flight follow-up push");
+    const savedCard = await f.untilSaved(
+      s => s.jobs[0]?.card?.closed === true && s.jobs[0]?.card?.shown?.kind === "done",
+      { advanceMs: 1000 },
+    );
+    assert.equal(savedCard.jobs[0]?.card?.closed, true, "status card must close without waiting for in-flight follow-up push");
 
     // While first push is still hanging, send a second message — it must complete without waiting!
     f.paseo.response = "第二条回复";
@@ -663,8 +707,9 @@ test("R-10 both reply paths (single-app binding and multi-bot role) wire private
       mentions: [{ key: "@_bot", id: { open_id: "bot-role" }, mentioned_type: "bot" }],
       appId: f.appId,
     }));
-    await f.until(() => f.replies().length === 4);
-    await delay(30);
+    await f.untilSaved(s => s.jobs.some(j => j.id === "m-r10-role-grp" && j.reply?.state === "sent"));
+    await tick();
+    assert.equal(f.replies().length, 4);
     assert.equal(f.followUps.length, 1);
   }
 });

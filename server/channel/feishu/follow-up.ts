@@ -10,6 +10,11 @@ import type { FeishuChannel } from "./feishu-channel.ts";
 const loggedFailures = new Set<string>();
 let codeFoldingDisabled = false;
 
+export function resetReplyFollowUpStateForTest(): void {
+  loggedFailures.clear();
+  codeFoldingDisabled = false;
+}
+
 export function isReplyCodeFoldingEnabled(): boolean {
   return !codeFoldingDisabled;
 }
