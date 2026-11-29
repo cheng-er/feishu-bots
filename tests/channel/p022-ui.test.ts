@@ -199,7 +199,7 @@ test("P022-D1 列表：友好模型名、目录短名、彩色状态标签、小
     { action: "enable", appId: "cli_2", generation: "g2" },
     { action: "page", token: "tok" }]);
   assert.deepEqual(nodes(card).filter(n => n.tag === "overflow").map(n => ({ value: n.value, options: n.options.map((o: Node) => o.value) })), [
-    { value: { action: "more", appId: "cli_1", generation: "g1" }, options: ["disable", "delete"] },
+    { value: { action: "more", appId: "cli_1", generation: "g1" }, options: ["settings", "disable", "delete"] },
     { value: { action: "more", appId: "cli_2", generation: "g2" }, options: ["delete"] }]);
   assert.ok(nodes(card).filter(n => n.tag === "button").every(n => n.size === "small"));
 });

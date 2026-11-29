@@ -137,15 +137,21 @@ test("M-03 欢迎消息失败卡带合法应用 ID 时按钮在正文与错误�
 
 // ---------- M-04 ~ M-06: management list card rows ----------
 
-test("M-04 列表在线行与 3-list.json 一致；非法 appId 在线行与 error 行不放去聊天", () => {
+test("M-04 列表在线行与 3-list.json 结构一致（含 E 段「设置」选项）；非法 appId 在线行与 error 行不放去聊天", () => {
   const card = managementListCard(sampleRows, {
     locale: "zh-CN",
     nextToken: "pg_sample_token_0002",
     display: sampleSnapshot,
   }) as Node;
-  assert.deepEqual(card, readAfter("3-list.json"));
+  const expected = readAfter("3-list.json") as Node;
+  // Phase 2 (E01) prepends "settings" to online rows' overflow menu.
+  expected.body.elements[3].columns[1].elements[0].options.unshift({
+    text: { tag: "plain_text", content: "设置" },
+    value: "settings",
+  });
+  assert.deepEqual(card, expected);
 
-  // Boundary 1: online row with invalid/missing appId omits 「去聊天」 and keeps 「…」 (disable, delete).
+  // Boundary 1: online row with invalid/missing appId omits 「去聊天」 and keeps 「…」 (settings, disable, delete).
   const badOnline = managementListCard(
     [{ appId: "not_cli_bad", name: "异常ID", status: "online", model: "m", cwd: "/a", generation: "g1" }],
     { locale: "zh-CN" },
@@ -153,7 +159,7 @@ test("M-04 列表在线行与 3-list.json 一致；非法 appId 在线行与 err
   const badActionRow = badOnline.body.elements[3];
   assert.equal(badActionRow.columns.length, 1);
   assert.equal(badActionRow.columns[0].elements[0].tag, "overflow");
-  assert.deepEqual(badActionRow.columns[0].elements[0].options.map((o: Node) => o.value), ["disable", "delete"]);
+  assert.deepEqual(badActionRow.columns[0].elements[0].options.map((o: Node) => o.value), ["settings", "disable", "delete"]);
 
   // Boundary 2: error row omits 「去聊天」 and keeps 「…」 (disable, delete).
   const errCard = managementListCard(
@@ -480,7 +486,7 @@ test("M-12 英文界面：就绪卡、欢迎失败卡与列表卡按钮及选项
   ) as Node;
   const overflows = nodes(list).filter(n => n.tag === "overflow");
   assert.equal(overflows.length, 3);
-  assert.deepEqual(overflows[0].options.map((o: Node) => [o.text.content, o.value]), [["Disable", "disable"], ["Remove", "delete"]]);
+  assert.deepEqual(overflows[0].options.map((o: Node) => [o.text.content, o.value]), [["Settings", "settings"], ["Disable", "disable"], ["Remove", "delete"]]);
   assert.deepEqual(overflows[1].options.map((o: Node) => [o.text.content, o.value]), [["Remove", "delete"]]);
   assert.deepEqual(overflows[2].options.map((o: Node) => [o.text.content, o.value]), [["Remove", "delete"]]);
   const buttons = nodes(list).filter(n => n.tag === "button").map(b => b.text.content);

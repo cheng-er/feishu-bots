@@ -31,7 +31,7 @@ import { dirname } from "node:path";
 import { within } from "../paseo/deadline.ts";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
 import { isPendingRegistration, ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
-import { createManagementHandler } from "./management-handler.ts";
+import { createManagementHandler, type ManagementSettingsPort } from "./management-handler.ts";
 import type { ManagementService } from "./management.ts";
 
 export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, signal: AbortSignal): RegisterApp {
@@ -858,6 +858,7 @@ export function createManagerMenu(ports: Ports) {
 }
 type SetupServicePorts = Omit<Ports, "start" | "cancel" | "abandon" | "confirmationUrl"> & {
   management?: ManagementService;
+  managementSettings?: ManagementSettingsPort;
   registerApp: RegisterApp;
   secrets: RegistrationPorts["secrets"];
   withIdentityLock?: RegistrationPorts["withIdentityLock"];
@@ -897,7 +898,7 @@ export async function createSetupService(ports: SetupServicePorts) {
     abandon: input => track(registration.abandon(input)),
     confirmationUrl: id => registration.confirmationUrl(id),
   });
-  const management = ports.management ? createManagementHandler({ ...ports, service: ports.management, display: () => manager.displaySnapshot() }) : undefined;
+  const management = ports.management ? createManagementHandler({ ...ports, service: ports.management, display: () => manager.displaySnapshot(), settings: ports.managementSettings }) : undefined;
   for (const op of Object.values(ports.store.get().operations)) {
     ports.signal?.throwIfAborted();
     if (op.managerAppId === ports.appId && op.phase === "starting") {
@@ -938,7 +939,11 @@ export async function createSetupService(ports: SetupServicePorts) {
   timer.unref();
   return {
     menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(event.eventKey === "list_bots" && management ? management.menu(event) : manager.menu(event)),
-    action: (action: CardAction) => stopped ? Promise.resolve({}) : track(management?.owns(action.messageId) ? management.action(action) : manager.action(action)),
+    action: (action: CardAction) => stopped ? Promise.resolve({}) : track(
+      management && (management.owns(action.messageId) || (object(action.value) && action.value.action === "bot_settings"))
+        ? management.action(action)
+        : manager.action(action),
+    ),
     registrationPending: (id: string) => registration.pending(id),
     ownsManagementCard: (messageId: string) => management?.owns(messageId) === true,
     async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size) await Promise.allSettled([...tasks]); },

@@ -18,14 +18,16 @@ import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
 import { provisionAgent } from "../paseo/provision-agent.ts";
 import { setupResultCard, setupWelcomeCard, setupWelcomeFailureCard } from "./setup-cards.ts";
-import { ManagementService, type ManagementContext, type ManagementRuntime } from "./management.ts";
+import { ManagementService, roleGeneration, type ManagementContext, type ManagementRuntime } from "./management.ts";
+import type { ManagementSettingsPort } from "./management-handler.ts";
+import { findProviderInCatalog } from "../commands/settings.ts";
 import { systemClock, wait } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { ImportAppService, type ImportDraft, type ImportAgentTarget, type ImportHandoffRuntime, type ImportVerifier } from "./import-app.ts";
 import { createFeishuDeps, validateAppId } from "../channel/feishu/feishu-channel.ts";
 import { loadLark } from "../channel/feishu/runtime-loader.ts";
 import { probe } from "../channel/feishu/probe.ts";
-import { connectLocalDaemon } from "../paseo/daemon.ts";
+import { connectLocalDaemon, createDaemonBotSettingsPort, type BotSettingsDaemonPort } from "../paseo/daemon.ts";
 import { createAgentPort } from "../paseo/agents.ts";
 import type { NormalizedMessage } from "../core/types.ts";
 import { remember, cardUuid } from "../core/index.ts";
@@ -35,6 +37,7 @@ type Storage = ReturnType<typeof assembleStorage>;
 type CoordinatorDeps = Parameters<typeof createRuntime>[0] & Omit<RoleRuntimeDependencies, "claimApplication"> & {
   provisionAgentHost?: typeof connectProvisionAgent;
   importExternal?: Pick<ImportHandoffRuntime, "confirmExternalStopped" | "collectForwardUnconfirmed" | "restoreExternal">;
+  botSettingsPort?: BotSettingsDaemonPort;
 };
 type Role = BotCatalog["apps"][string];
 type RoleEntry = { record: Role; connection: ReturnType<typeof createRoleRuntime>; actions: WriteChain; storage: Storage; pendingDisables: number };
@@ -237,8 +240,38 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     if (!startupResult?.managementAvailable || !importService) throw new Error("Application identities unavailable");
     if (catalogUses(appId) || registrationUses(appId) || importService.has(appId)) throw new Error("Duplicate application ID");
   };
+  const botSettingsPort = deps.botSettingsPort ?? createDaemonBotSettingsPort(deps.home, { signal: lifetime.signal });
+  const managementSettings: ManagementSettingsPort = {
+    readConfig: agentId => botSettingsPort.readConfig(agentId),
+    supportsAgentConfigApply: () => botSettingsPort.supportsAgentConfigApply(),
+    applyAgentConfig: (agentId, config) => botSettingsPort.applyAgentConfig(agentId, config),
+    setAgentModel: (agentId, modelId) => botSettingsPort.setAgentModel(agentId, modelId),
+    setAgentThinkingOption: (agentId, thinkingId) => botSettingsPort.setAgentThinkingOption(agentId, thinkingId),
+    setAgentMode: (agentId, modeId) => botSettingsPort.setAgentMode(agentId, modeId),
+    ...(botSettingsPort.withConnection ? { withConnection: botSettingsPort.withConnection.bind(botSettingsPort) } : {}),
+    inspect: async (appId, generation) => {
+      const role = catalog.get().apps[appId];
+      if (!role || !role.enabled || !role.target || roleGeneration(role) !== generation) return null;
+      const conn = status(appId);
+      if (conn?.connection !== "ready" || ("repair" in conn && conn.repair)) return null;
+      const [current, rawCatalog] = await Promise.all([
+        botSettingsPort.readConfig(role.target.agentId),
+        botSettingsPort.readCatalog(),
+      ]);
+      if (!current || current.archived) return null;
+      const provider = findProviderInCatalog(rawCatalog, current.provider);
+      if (!provider || !provider.models.length) return null;
+      return { appId, agentId: role.target.agentId, name: role.name, generation, provider, current };
+    },
+    validateTarget: session => {
+      const role = catalog.get().apps[session.appId];
+      if (!role || !role.enabled || !role.target || role.target.agentId !== session.agentId || roleGeneration(role) !== session.generation) return false;
+      const conn = status(session.appId);
+      return conn?.connection === "ready" && !("repair" in conn && conn.repair);
+    },
+  };
   const legacy = buildLegacy({ ...deps, roleOwned, cardLimiter, prepareStorage: async () => (await prepare()).legacy, ownerUnion, claimApplication,
-    managementService: () => managementService, withIdentityLock, onProvisionRegistrationSettled: () => triggerRefreshProvisioning(),
+    managementService: () => managementService, managementSettings, withIdentityLock, onProvisionRegistrationSettled: () => triggerRefreshProvisioning(),
     assertLegacyApp: async appId => {
       if (appId.toLowerCase() !== (await legacyAppId())?.toLowerCase()) assertAvailable(appId);
     },
@@ -268,6 +301,18 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       },
     } : {};
     return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale(),
+      botSettings: {
+        port: botSettingsPort,
+        validateTarget: (id, agentId) => {
+          const entry = catalog.get().apps[id];
+          return !!entry && entry.enabled && entry.target?.agentId === agentId && !startupResult?.repair[id];
+        },
+        roleName: id => catalog.get().apps[id]?.name ?? role.name,
+        roleGeneration: id => {
+          const entry = catalog.get().apps[id];
+          return entry ? roleGeneration(entry) : "";
+        },
+      },
       onRoleReady: id => {
         if (disposed || !waitingForRoleReady.delete(id)) return;
         if (!startupResult?.managementAvailable) { releaseWelcomeHold(id); return; }

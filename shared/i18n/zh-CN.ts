@@ -272,6 +272,19 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   groupStatusSampledAt: "查询时间：{{value}}",
   // M4 管理
   botStatusTitle: "机器人状态", botStatusEmpty: "暂无机器人", botOnline: "在线", botDisabled: "停用", botError: "错误", botRepair: "待核对", botDisable: "停用", botRefresh: "刷新", botDisableQuestion: "停用 {{name}}？", botDisableImpact: "机器人连接将停止。", botDisableTasks: "还有 {{count}} 个任务在进行，停用会先停止这些任务。",
+  // P025-E 随时换模型
+  botSettingsTitle: "设置", botSettingsCurrent: "现在用的", botSettingsModelDesc: "只能在同一家的模型里换",
+  botSettingsHint: "对话记录会保留，从下一条消息起按新设置回答", botSettingsSave: "保存",
+  botSettingsUpdatedTitle: "设置已更新", botSettingsUpdatedHint: "对话记录已保留，下一条消息起生效",
+  botSettingsLabelModel: "模型", botSettingsLabelThinking: "思考", botSettingsLabelMode: "权限",
+  botSettingsThinkingChanged: "新模型不支持原思考强度，思考强度已改成 {{thinking}}",
+  botSettingsThinkingCleared: "新模型不支持思考强度，已关闭", botSettingsNone: "未设置",
+  botSettingsCancelled: "已取消，没有做任何改动",
+  botSettingsExpiredTitle: "设置卡已过期", botSettingsExpiredBody: "这张设置卡已过期，请重新打开设置。", botSettingsExpiredToast: "这张设置卡已过期，请重新打开设置",
+  botSettingsFailedTitle: "设置没能更新", botSettingsFailedStep: "更新{{step}}失败，请稍后再试。", botSettingsFailedConfig: "更新设置失败，请稍后再试。",
+  botSettingsBusy: "它正在忙，稍后再试。", botSettingsBusyToast: "它正在忙，稍后再试",
+  botSettingsActual: "现在实际生效", botSettingsStepModel: "模型", botSettingsStepThinking: "思考强度", botSettingsStepMode: "操作权限",
+  botSettingsUnavailable: "暂时无法打开设置，请稍后再试。", botSettingsOpened: "请在下方卡片里修改设置",
   // P022 新增
   m3WelcomeTitle: "你好，我是「{{name}}」",
   m3WelcomeIssueTitle: "机器人已建好",
@@ -300,6 +313,7 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
 
 // G2: the exact stop command is not localized.
 export const stopCommand = "停止";
+export const settingsCommand = "设置";
 
 // M4 管理
-export const managementZhCN = { title: "我的机器人", empty: "还没有机器人。点下方菜单「新建机器人」创建第一个。", online: "在线", disabled: "已停用", error: "出错", repair: "需要处理", chat: "去聊天", disable: "停用", enable: "启用", delete: "移除", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "请确认", disableImpact: "停用后它不再回复消息，之后可以随时启用。", deleteImpact: "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。", tasksImpact: "它还有 {{count}} 个任务在进行，会先被停止。", loading: "正在加载…", unavailable: "操作没有成功，请重新打开「我的机器人」再试", done: "已完成", doneRefresh: "已完成，重新打开列表可看到最新状态", enabled: "已启用", enabledRefresh: "已启用，重新打开列表可看到最新状态", confirmNewCard: "请在下方新卡片里确认", modelLabel: "模型", dirLabel: "目录", autoDir: "{{name}}（自动新建）", disableTitle: "停用「{{name}}」？", deleteTitle: "移除「{{name}}」？", confirmDisable: "停用", confirmDelete: "移除", doneDisable: "已停用「{{name}}」", doneDelete: "已移除「{{name}}」", doneCancel: "已取消，没有做任何改动", pathLabel: "工作目录：{{path}}", doneDisableBody: "可以在「我的机器人」里随时启用。", doneDeleteBody: "工作目录和飞书里的应用都已保留。", unnamed: "未命名" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
+export const managementZhCN = { title: "我的机器人", empty: "还没有机器人。点下方菜单「新建机器人」创建第一个。", online: "在线", disabled: "已停用", error: "出错", repair: "需要处理", chat: "去聊天", settings: "设置", disable: "停用", enable: "启用", delete: "移除", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "请确认", disableImpact: "停用后它不再回复消息，之后可以随时启用。", deleteImpact: "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。", tasksImpact: "它还有 {{count}} 个任务在进行，会先被停止。", loading: "正在加载…", unavailable: "操作没有成功，请重新打开「我的机器人」再试", done: "已完成", doneRefresh: "已完成，重新打开列表可看到最新状态", enabled: "已启用", enabledRefresh: "已启用，重新打开列表可看到最新状态", confirmNewCard: "请在下方新卡片里确认", modelLabel: "模型", dirLabel: "目录", autoDir: "{{name}}（自动新建）", disableTitle: "停用「{{name}}」？", deleteTitle: "移除「{{name}}」？", confirmDisable: "停用", confirmDelete: "移除", doneDisable: "已停用「{{name}}」", doneDelete: "已移除「{{name}}」", doneCancel: "已取消，没有做任何改动", pathLabel: "工作目录：{{path}}", doneDisableBody: "可以在「我的机器人」里随时启用。", doneDeleteBody: "工作目录和飞书里的应用都已保留。", unnamed: "未命名" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;

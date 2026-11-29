@@ -27,7 +27,7 @@ function formatRecommended(base: string, recommended: boolean, locale: Locale, m
   return locale === "zh-CN" ? `${base}（${m.m3Recommended}）` : `${base} (${m.m3Recommended})`;
 }
 
-function translateThinking(optionId: string, fallback: string, m: Messages): string {
+export function translateThinking(optionId: string, fallback: string, m: Messages): string {
   switch (optionId.toLowerCase()) {
     case "low": return m.m3ThinkingLow;
     case "medium":
@@ -43,7 +43,7 @@ function translateThinking(optionId: string, fallback: string, m: Messages): str
   }
 }
 
-function translateMode(modeId: string, fallback: string, m: Messages): string {
+export function translateMode(modeId: string, fallback: string, m: Messages): string {
   switch (modeId) {
     case "full-access":
     case "bypassPermissions":
@@ -68,7 +68,7 @@ function translateMode(modeId: string, fallback: string, m: Messages): string {
 }
 
 /** 表单字段标题：粗体标题 + 灰色说明。 */
-function fieldHeader(title: string, description: string): object {
+export function fieldHeader(title: string, description: string): object {
   return markdown(`**${title}**\n<font color='grey'>${description}</font>`);
 }
 
