@@ -987,18 +987,21 @@ test("F3-B17 diagnostic throttling 5 minutes per operation without card content"
     const statusReplyReqs = () => f.lark.requests.filter(
       r => r.method === "POST" && /^\/open-apis\/im\/v1\/messages\/[^/]+\/reply$/.test(r.path) && isStatusUuid(r.data.uuid),
     );
+    const statusCreateReqs = () => f.lark.requests.filter(
+      r => r.method === "POST" && r.path === "/open-apis/im/v1/messages" && isStatusUuid(r.data.uuid),
+    );
     for (let i = 0; i < 5; i++) {
       await f.emit(`m-${i}`, "chat", `BODY_SHOULD_NOT_LEAK_${i}`);
     }
-    await f.until(() => statusReplyReqs().length === 4 && f.statusSent().length === 8 && f.clock.pending > 0);
+    await f.until(() => statusCreateReqs().length === 4 && statusReplyReqs().length === 4 && f.clock.pending > 0);
     f.clock.advance(1000);
-    await f.until(() => statusReplyReqs().length === 9 && f.statusSent().length === 18);
+    await f.until(() => statusCreateReqs().length === 9 && statusReplyReqs().length === 5);
     f.clock.advance(1000);
-    await f.until(() => statusReplyReqs().length === 10 && f.statusSent().length === 20);
+    await f.until(() => statusCreateReqs().length === 10 && statusReplyReqs().length === 5);
     f.clock.advance(2000);
-    await f.until(() => statusReplyReqs().length === 14 && f.statusSent().length === 28);
+    await f.until(() => statusCreateReqs().length === 14 && statusReplyReqs().length === 5);
     f.clock.advance(1000);
-    await f.until(() => statusReplyReqs().length === 15 && f.statusSent().length === 30);
+    await f.until(() => statusCreateReqs().length === 15 && statusReplyReqs().length === 5);
     await f.untilSaved(jobs => jobs.every(j => j.card?.closed === true));
 
     const createCalls = () => warn.mock.calls.filter(c => c.arguments[2]?.operation === "statusCard.create");

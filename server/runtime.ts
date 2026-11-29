@@ -948,9 +948,9 @@ export function createRuntime(deps: Dependencies) {
         return !current || isTerminal(current) || stopLatches.has(current.id);
       };
       if (latched()) return 0;
-      const replySendOpts = { beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job), guard: "reply" as const, replyTo: threadDestinations.get(job.id) };
-      let result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts);
-      if (generation === token && live && !signal.aborted && !latched() && jobBindingCurrent(job) && shouldFallbackCodeFold(foldEnabled, cards[i], result)) { cards = tripReplyCodeFoldFallback(cards, i, job.reply.text, job.reply.outcome, texts()); result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts); }
+      const replySendOpts = () => ({ beforePost: () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job), guard: "reply" as const, replyTo: threadDestinations.get(job.id) });
+      let result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts());
+      if (generation === token && live && !signal.aborted && !latched() && jobBindingCurrent(job) && shouldFallbackCodeFold(foldEnabled, cards[i], result)) { cards = tripReplyCodeFoldFallback(job.reply.text, job.reply.outcome, texts()); result = await channel!.sendCard(job.chatId, cards[i], core.cardUuid(job.id, i), replySendOpts()); }
       if (generation !== token || !live) return 0;
       if (!jobBindingCurrent(job)) {
         await terminalizeLegacyJob(job.id);
@@ -2747,9 +2747,10 @@ function createRoleQueue(
         guard: "reply", beforePost: () => working(job), ...(replyTo ? { replyTo } : {}),
       });
       if (working(job) && shouldFallbackCodeFold(foldEnabled, cards[index], result)) {
-        cards = tripReplyCodeFoldFallback(cards, index, job.reply.text, job.reply.outcome, texts());
+        cards = tripReplyCodeFoldFallback(job.reply.text, job.reply.outcome, texts());
+        const fallbackReplyTo = threadDestinations.get(job.id);
         result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
-          guard: "reply", beforePost: () => working(job), ...(replyTo ? { replyTo } : {}),
+          guard: "reply", beforePost: () => working(job), ...(fallbackReplyTo ? { replyTo: fallbackReplyTo } : {}),
         });
       }
       const settled = core.applyCardResult(job, index, cards.length, result, now());

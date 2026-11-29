@@ -6,8 +6,20 @@ import type { FeishuChannel } from "./feishu-channel.ts";
 
 export type ThreadDestinationMap = ReturnType<typeof createThreadDestinationMap>;
 
+const fallbackHandlers = new WeakMap<ReplyThreadTarget, () => boolean>();
+
+/**
+ * Records a non-rate-limit reply business error for a thread target.
+ * Returns true if the caller should log the single per-job fallback diagnostic.
+ */
+export function recordThreadFallback(target: ReplyThreadTarget): boolean {
+  const handler = fallbackHandlers.get(target);
+  return handler ? handler() : true;
+}
+
 export function createThreadDestinationMap() {
   const targets = new Map<string, ReplyThreadTarget>();
+  const fallbackLogged = new Set<string>();
 
   return {
     remember(
@@ -15,22 +27,32 @@ export function createThreadDestinationMap() {
       message: Pick<NormalizedMessage, "chatId" | "chatType" | "messageId" | "threadId" | "rootId">,
     ) {
       if (message.chatType !== "group") return;
-      targets.set(jobId, Object.freeze({
+      fallbackLogged.delete(jobId);
+      const target: ReplyThreadTarget = Object.freeze({
         chatId: message.chatId,
         replyToMessageId: message.messageId,
         replyInThread: true as const,
         ...(message.threadId ? { threadId: message.threadId } : {}),
         ...(message.rootId ? { rootId: message.rootId } : {}),
-      }));
+      });
+      fallbackHandlers.set(target, () => {
+        targets.delete(jobId);
+        if (fallbackLogged.has(jobId)) return false;
+        fallbackLogged.add(jobId);
+        return true;
+      });
+      targets.set(jobId, target);
     },
     get(jobId: string): ReplyThreadTarget | undefined {
       return targets.get(jobId);
     },
     forget(jobId: string) {
       targets.delete(jobId);
+      fallbackLogged.delete(jobId);
     },
     reset() {
       targets.clear();
+      fallbackLogged.clear();
     },
   };
 }

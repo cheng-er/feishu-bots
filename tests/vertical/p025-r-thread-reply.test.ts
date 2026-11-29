@@ -566,3 +566,97 @@ test("P025-R-G10 group threaded reply still triggers 0 Stage 1 follow-up pushes"
   assert.equal(f.replies[0].replyInThread, true);
   assert.equal(f.followUps.length, 0);
 });
+
+test("P025-R-RV01 restarted legacy partial reply resumes without duplicating accepted code", async t => {
+  const { renderReply } = await import("../../server/core/render.ts");
+  const now = "2026-01-01T00:00:00.000Z";
+  const appId = "cli_0000000000000494";
+  const chatId = "oc_group_1";
+  const marker = "ALREADY_DELIVERED_CODE";
+  const fence = "`".repeat(3);
+  const code = [fence + "python", marker, ...Array.from({ length: 29 }, (_, i) => `step_${i} = ${i}`), fence].join("\n");
+  const text = "A".repeat(17200) + "\n\n" + code + "\n\n" + "Z".repeat(17500) + "TAIL";
+  const old = renderReply(text, { foldCode: false });
+  assert.equal(old.length, 2);
+  assert.ok(JSON.stringify(old[0]).includes(marker));
+
+  const seed: Job = {
+    id: "om_partial_old",
+    chatId,
+    agentId: "agent-1",
+    text: "question",
+    createdAt: now,
+    dispatch: "sent",
+    after: { epoch: "e1", seq: 0 },
+    reply: {
+      text,
+      state: "pending",
+      attempts: 0,
+      cardsSent: 1,
+      nextAt: now,
+      code: null,
+      messageId: "om_already_sent",
+      outcome: "reply",
+    },
+    card: null,
+    boundAt: now,
+    appId,
+    ownerOpenId: "owner",
+  };
+  const f = await singleFixture(t, { appId, chatId, statusCards: false, seedJobs: [seed] });
+  await f.done();
+
+  const cards = f.creates.filter(c => c.uuid?.startsWith(seed.id + ":"));
+  assert.equal(f.replies.length, 0);
+  assert.equal(cards.length, 1, "resumed reply must only deliver the unsent legacy tail");
+  assert.equal(cards[0].uuid, "om_partial_old:1");
+  assert.ok(!JSON.stringify(cards[0].content).includes(marker), "must not duplicate already-delivered code");
+  assert.ok(JSON.stringify(cards[0].content).includes("TAIL"), "must deliver unsent tail");
+});
+
+test("P025-R-RV02 recalled group question falls back once across status card and multi-page replies with 1 diagnostic", async t => {
+  const warnings: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+
+  const f = await singleFixture(t, {
+    appId: "cli_0000000000000492",
+    statusCards: true,
+    onReply: call =>
+      call.messageId === "om_recalled_all_pages"
+        ? { code: 230011, msg: "message withdrawn" }
+        : undefined,
+  });
+  f.paseo.response = "z".repeat(22_000);
+
+  await f.emit(inboundEvent({
+    id: "om_recalled_all_pages",
+    chatId: f.chatId,
+    chatType: "group",
+    text: "@_bot reply",
+    mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
+  }));
+  await f.done();
+
+  const saved = JSON.parse(await readFile(f.file, "utf8"));
+  const logs = warnings.filter(w => (w[2] as Record<string, unknown>)?.operation === "reply.threadFallback");
+  assert.equal(saved.jobs[0].reply?.state, "sent");
+  assert.equal(f.replies.filter(r => r.messageId === "om_recalled_all_pages").length, 1, "must stop hitting /reply after first business error on same job");
+  assert.deepEqual(
+    f.creates.filter(c => c.uuid === "st:om_recalled_all_pages" || c.uuid?.startsWith("om_recalled_all_pages:")).map(c => c.uuid).sort(),
+    ["om_recalled_all_pages:0", "om_recalled_all_pages:1", "st:om_recalled_all_pages"],
+  );
+  assert.equal(logs.length, 1, "must log reply.threadFallback only once for the same recalled job");
+
+  // A subsequent new question in the same group must STILL use /reply (fallback decision is per-job only).
+  f.paseo.response = "正常新问题回进话题";
+  await f.emit(inboundEvent({
+    id: "om_fresh_group_q",
+    chatId: f.chatId,
+    chatType: "group",
+    text: "@_bot next",
+    mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
+  }));
+  await f.done();
+  assert.ok(f.replies.some(r => r.messageId === "om_fresh_group_q" && r.uuid === "om_fresh_group_q:0" && r.replyInThread === true));
+  assert.equal(f.creates.filter(c => c.uuid?.startsWith("om_fresh_group_q:")).length, 0);
+});

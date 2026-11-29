@@ -96,20 +96,36 @@ function cardByteLength(elements: object[]): number {
 function formatCodeLanguage(rawInfo: string): string | null {
   const token = rawInfo.trim().split(/\s+/)[0] ?? "";
   if (!token) return null;
-  const known = LANGUAGE_LABELS[token.toLowerCase()];
-  if (known) return known;
-  const clean = token.replace(/[<>&'"]/g, "").slice(0, 24);
-  if (!clean) return null;
-  return /^[a-z]/.test(clean) && clean === clean.toLowerCase()
-    ? clean[0].toUpperCase() + clean.slice(1)
-    : clean;
+  const lower = token.toLowerCase();
+  if (Object.hasOwn(LANGUAGE_LABELS, lower)) return LANGUAGE_LABELS[lower];
+  const clean = token.replace(/[^A-Za-z0-9+#-]/g, "").slice(0, 20);
+  return clean || null;
 }
 
 function codePanelTitle(lang: string | null, lines: number, texts: ReplyRenderTexts): string {
   const template = lang ? texts.replyCodeFoldLang : texts.replyCodeFoldPlain;
-  return template
-    .replace("{{lang}}", lang ?? "")
-    .replace("{{lines}}", String(lines));
+  const lineText = String(lines);
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < template.length) {
+    const langIdx = lang !== null ? template.indexOf("{{lang}}", cursor) : -1;
+    const linesIdx = template.indexOf("{{lines}}", cursor);
+    const nextLang = langIdx !== -1 && (linesIdx === -1 || langIdx < linesIdx);
+    const nextIdx = nextLang ? langIdx : linesIdx;
+    if (nextIdx === -1) {
+      parts.push(template.slice(cursor));
+      break;
+    }
+    parts.push(template.slice(cursor, nextIdx));
+    if (nextLang) {
+      parts.push(lang!);
+      cursor = nextIdx + "{{lang}}".length;
+    } else {
+      parts.push(lineText);
+      cursor = nextIdx + "{{lines}}".length;
+    }
+  }
+  return parts.join("");
 }
 
 function codePanel(codeBlock: string, lang: string | null, lines: number, texts: ReplyRenderTexts) {
@@ -147,7 +163,11 @@ type Segment =
   | { kind: "text"; content: string }
   | { kind: "code"; raw: string; lang: string | null; lines: number };
 
-function splitCodeSegments(text: string): { segments: Segment[]; hasFoldable: boolean } {
+function splitCodeSegments(
+  text: string,
+  syntheticOpen = false,
+  syntheticClose = false,
+): { segments: Segment[]; hasFoldable: boolean } {
   const segments: Segment[] = [];
   let hasFoldable = false;
   let plainStart = 0;
@@ -168,7 +188,10 @@ function splitCodeSegments(text: string): { segments: Segment[]; hasFoldable: bo
     }
     const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(body);
     if (closing && closing[1][0] === open.char && closing[1].length >= open.length) {
-      if (open.bodyLines > CODE_FOLD_MIN_LINES) {
+      const splitAcrossPages =
+        (syntheticOpen && open.start === 0) ||
+        (syntheticClose && offset === text.length);
+      if (!splitAcrossPages && open.bodyLines > CODE_FOLD_MIN_LINES) {
         if (open.start > plainStart) {
           segments.push({ kind: "text", content: text.slice(plainStart, open.start) });
         }
@@ -238,13 +261,19 @@ function cutPoints(text: string, budget: number): Cut[] {
   return cuts;
 }
 
-function renderPlainReply(text: string, maxBytes: number): object[] {
+type PlainPage = {
+  content: string;
+  syntheticOpen: boolean;
+  syntheticClose: boolean;
+};
+
+function splitPlainPages(text: string, maxBytes: number): PlainPage[] {
   const budget = maxBytes - overhead;
-  if (bytes(text) <= budget) return [card(text)];
+  if (bytes(text) <= budget) return [{ content: text, syntheticOpen: false, syntheticClose: false }];
   if (!(budget > 0)) throw new RangeError("Card budget is too small");
 
   const cuts = cutPoints(text, budget);
-  const cards = [];
+  const pages: PlainPage[] = [];
   let start = 0;
   while (start < cuts.length - 1) {
     const first = cuts[start];
@@ -268,88 +297,50 @@ function renderPlainReply(text: string, maxBytes: number): object[] {
     }
     if (end === start) throw new RangeError("Card budget cannot fit the next character and its fences");
     const last = cuts[end];
+    const syntheticOpen = first.fence !== null;
+    const syntheticClose = end < cuts.length - 1 && last.fence !== null;
     let content = (first.fence?.opener ?? "") + text.slice(first.offset, last.offset);
-    if (end < cuts.length - 1 && last.fence) {
+    if (syntheticClose && last.fence) {
       content += (content.endsWith("\n") ? "" : "\n") + last.fence.marker;
     }
-    cards.push(card(content));
+    pages.push({ content, syntheticOpen, syntheticClose });
     start = end;
   }
-  return cards;
+  return pages;
+}
+
+function renderFoldedPage(page: PlainPage, maxBytes: number, texts: ReplyRenderTexts): object {
+  const { segments, hasFoldable } = splitCodeSegments(page.content, page.syntheticOpen, page.syntheticClose);
+  if (!hasFoldable) return card(page.content);
+  const elements: object[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.kind === "code") {
+      elements.push(codePanel(seg.raw, seg.lang, seg.lines, texts));
+      continue;
+    }
+    let content = seg.content;
+    if (i > 0 && segments[i - 1].kind === "code") content = content.replace(/^(?:\r?\n)+/, "");
+    if (i + 1 < segments.length && segments[i + 1].kind === "code") content = content.replace(/(?:\r?\n)+$/, "");
+    if (content) elements.push({ tag: "markdown", content });
+  }
+  if (elements.length === 0 || cardByteLength(elements) > maxBytes) {
+    return card(page.content);
+  }
+  return cardWithElements(elements);
 }
 
 export function renderReply(text: string, opts?: ReplyRenderOptions): object[] {
   const maxBytes = opts?.maxBytes ?? 18000;
-  if (opts?.foldCode === false) return renderPlainReply(text, maxBytes);
-  const { segments, hasFoldable } = splitCodeSegments(text);
-  if (!hasFoldable) return renderPlainReply(text, maxBytes);
-
+  const pages = splitPlainPages(text, maxBytes);
+  if (opts?.foldCode === false) return pages.map(page => card(page.content));
   const texts = opts?.texts ?? zhCN;
-  const cards: object[] = [];
-  let current: object[] = [];
-  const flush = () => {
-    if (current.length > 0) {
-      cards.push(cardWithElements(current));
-      current = [];
-    }
-  };
-
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (seg.kind === "code") {
-      const panel = codePanel(seg.raw, seg.lang, seg.lines, texts);
-      if (cardByteLength([...current, panel]) <= maxBytes) {
-        current.push(panel);
-      } else if (current.length > 0 && cardByteLength([panel]) <= maxBytes) {
-        flush();
-        current.push(panel);
-      } else {
-        // Single code block exceeds card budget -> fall back to plain fenced split (SEND-01).
-        flush();
-        cards.push(...renderPlainReply(seg.raw, maxBytes));
-      }
-      continue;
-    }
-
-    let content = seg.content;
-    if (i > 0 && segments[i - 1].kind === "code") content = content.replace(/^(?:\r?\n)+/, "");
-    if (i + 1 < segments.length && segments[i + 1].kind === "code") content = content.replace(/(?:\r?\n)+$/, "");
-    if (!content) continue;
-
-    const el = { tag: "markdown", content };
-    if (cardByteLength([...current, el]) <= maxBytes) {
-      current.push(el);
-    } else if (current.length > 0 && cardByteLength([el]) <= maxBytes) {
-      flush();
-      current.push(el);
-    } else {
-      flush();
-      cards.push(...renderPlainReply(content, maxBytes));
-    }
-  }
-  flush();
-  return cards.length > 0 ? cards : [card("")];
+  return pages.map(page => renderFoldedPage(page, maxBytes, texts));
 }
 
 export function cardHasCollapsiblePanel(replyCard: object): boolean {
   const body = (replyCard as { body?: { elements?: Array<{ tag?: unknown }> } }).body;
   return Array.isArray(body?.elements) && body.elements.some(el => el?.tag === "collapsible_panel");
-}
-
-export function flattenCardPanels(replyCard: object): object {
-  const body = (replyCard as { body?: { elements?: Array<Record<string, unknown>> } }).body;
-  if (!Array.isArray(body?.elements)) return replyCard;
-  const parts: string[] = [];
-  for (const el of body.elements) {
-    if (el?.tag === "markdown" && typeof el.content === "string") {
-      parts.push(el.content);
-    } else if (el?.tag === "collapsible_panel" && Array.isArray(el.elements)) {
-      for (const inner of el.elements as Array<Record<string, unknown>>) {
-        if (inner?.tag === "markdown" && typeof inner.content === "string") parts.push(inner.content);
-      }
-    }
-  }
-  return card(parts.join("\n\n"));
 }
 
 /**

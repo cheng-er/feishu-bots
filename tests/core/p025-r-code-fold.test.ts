@@ -186,3 +186,72 @@ test("P025-R-I10 English locale formats code fold titles as '<Lang> code · N li
     "<font color='blue'>Code · 40 lines</font>",
   );
 });
+
+test("P025-R-RV01 folded pagination matches legacy d8a0d05 page count and boundaries", () => {
+  const cases = [
+    // Exact review probe RV-I07 input
+    "A".repeat(17400) + "\n\n" + makeCodeBlock(30, "python") + "\n\n" + "Z".repeat(17500) + "UNSENT_TAIL_MARKER",
+    // Exact review probe RV-G07 input
+    "A".repeat(17200) + "\n\n" + makeCodeBlock(30, "python") + "\n\n" + "Z".repeat(17500) + "TAIL",
+    // 3-page input where page 1 folds cleanly inside budget
+    ["A".repeat(17850), makeCodeBlock(30, "python"), "B".repeat(16000) + "MID", "Z".repeat(2500) + "TAIL"].join("\n\n"),
+    // Oversized code block split across pages
+    "```ts\n" + Array.from({ length: 300 }, (_, i) => `const value_${i} = "${"x".repeat(80)}";`).join("\n") + "\n```",
+  ];
+  for (const text of cases) {
+    const plain = renderReply(text, { foldCode: false, texts: zhCN }) as CardLike[];
+    const folded = renderReply(text, { foldCode: true, texts: zhCN }) as CardLike[];
+    assert.equal(folded.length, plain.length, "folded page count must strictly equal legacy plain page count");
+    for (let i = 0; i < folded.length; i++) {
+      assert.ok(Buffer.byteLength(JSON.stringify(folded[i])) <= 18000, `page ${i} must stay within 18000 bytes`);
+      const plainText = String(plain[i].body.elements[0].content);
+      const foldedParts = folded[i].body.elements.map(el =>
+        el.tag === "collapsible_panel"
+          ? String((el.elements as Array<{ content: string }>)[0].content)
+          : String(el.content),
+      );
+      // Every non-blank line from legacy page i must appear on folded page i (identical text boundary).
+      const plainLines = plainText.split(/\r?\n/).filter(l => l.trim().length > 0);
+      const foldedLines = foldedParts.join("\n").split(/\r?\n/).filter(l => l.trim().length > 0);
+      assert.deepEqual(foldedLines, plainLines, `page ${i} must keep exact legacy text boundary`);
+    }
+  }
+  // Specifically verify the 3-page input folds page 1 while keeping page 0 and page 2 plain.
+  const threePage = renderReply(cases[2], { foldCode: true, texts: zhCN }) as CardLike[];
+  assert.equal(threePage.length, 3);
+  assert.equal(threePage[0].body.elements.some(e => e.tag === "collapsible_panel"), false);
+  assert.equal(threePage[1].body.elements.some(e => e.tag === "collapsible_panel"), true);
+  assert.equal(threePage[2].body.elements.some(e => e.tag === "collapsible_panel"), false);
+});
+
+test("P025-R-RV03 language titles use own-property lookup, sanitize unknown tokens, and insert literally", () => {
+  const titleOf = (langInfo: string, texts = zhCN) => {
+    const cards = renderReply(makeCodeBlock(26, langInfo), { texts }) as CardLike[];
+    const panel = cards[0].body.elements.find(e => e.tag === "collapsible_panel")!;
+    return (panel.header as { title: { content: string } }).title.content;
+  };
+
+  // Prototype keys must NOT read Object.prototype (no [object Object], no {{lang}}, no function body).
+  assert.equal(titleOf("__proto__"), "<font color='blue'>proto 代码 · 26 行</font>");
+  assert.equal(titleOf("constructor"), "<font color='blue'>constructor 代码 · 26 行</font>");
+  assert.equal(titleOf("toString"), "<font color='blue'>toString 代码 · 26 行</font>");
+  assert.equal(titleOf("hasOwnProperty"), "<font color='blue'>hasOwnProperty 代码 · 26 行</font>");
+
+  // Unknown tokens keep only [A-Za-z0-9+#-], max 20 chars, preserving raw casing.
+  assert.equal(titleOf("objective-c"), "<font color='blue'>objective-c 代码 · 26 行</font>");
+  assert.equal(titleOf("f#"), "<font color='blue'>f# 代码 · 26 行</font>");
+  assert.equal(titleOf("foo+2"), "<font color='blue'>foo+2 代码 · 26 行</font>");
+  assert.equal(titleOf("a".repeat(30)), `<font color='blue'>${"a".repeat(20)} 代码 · 26 行</font>`);
+
+  // Tokens empty after sanitization fall back to plain title (no language).
+  assert.equal(titleOf("___"), "<font color='blue'>代码 · 26 行</font>");
+  assert.equal(titleOf("<<<>>>"), "<font color='blue'>代码 · 26 行</font>");
+  assert.equal(titleOf("$$$"), "<font color='blue'>代码 · 26 行</font>");
+  assert.equal(titleOf("___", en), "<font color='blue'>Code · 26 lines</font>");
+
+  // Literal insertion: special regex replacement patterns or {{lines}} cannot hijack output.
+  assert.equal(titleOf("a$&b"), "<font color='blue'>ab 代码 · 26 行</font>");
+  assert.equal(titleOf("x{{lines}}y"), "<font color='blue'>xlinesy 代码 · 26 行</font>");
+  assert.equal(titleOf("python"), "<font color='blue'>Python 代码 · 26 行</font>");
+  assert.equal(titleOf("c++"), "<font color='blue'>C++ 代码 · 26 行</font>");
+});

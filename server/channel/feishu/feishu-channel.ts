@@ -21,6 +21,7 @@ import type { ErrorCode } from "../../../shared/errors.ts";
 import { G_CARD_PIN_PAGE_LIMIT } from "../../../shared/g-cards.ts";
 import { UserFacingError } from "../../core/errors.ts";
 import { logDiagnostic } from "../../diag/log.ts";
+import { recordThreadFallback } from "./thread-reply.ts";
 import type { GCardPinList } from "../../extensions/port.ts";
 import { cardActionHandler } from "./card-action.ts";
 import { readF8Origin, validateF8Credentials, validateF8SocketUrl } from "./f8-origin.ts";
@@ -978,7 +979,9 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
         replyResult = classify(error, true, now);
       }
       if (replyResult.kind === "rejected" && replyResult.code.startsWith("FEISHU_")) {
-        logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+        if (recordThreadFallback(replyTo)) {
+          logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+        }
         if (beforePost && !beforePost()) return { kind: "rejected", code: "STOPPED" };
       } else {
         return replyResult;

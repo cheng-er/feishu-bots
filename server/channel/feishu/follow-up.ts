@@ -1,7 +1,7 @@
 import type { ErrorCode } from "../../../shared/errors.ts";
 import type { Binding, Job, Reply } from "../../../shared/state.ts";
 import { UserFacingError } from "../../core/errors.ts";
-import { cardHasCollapsiblePanel, flattenCardPanels, replyCards, type ReplyRenderTexts } from "../../core/render.ts";
+import { cardHasCollapsiblePanel, replyCards, type ReplyRenderTexts } from "../../core/render.ts";
 import type { SendResult } from "../../core/types.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import type { messages } from "../../i18n.ts";
@@ -19,8 +19,6 @@ export function shouldFallbackCodeFold(foldEnabled: boolean, card: object, resul
 }
 
 export function tripReplyCodeFoldFallback(
-  cards: object[],
-  index: number,
   text: string,
   outcome: Reply["outcome"] | undefined,
   texts: ReplyRenderTexts,
@@ -29,9 +27,7 @@ export function tripReplyCodeFoldFallback(
     codeFoldingDisabled = true;
     logDiagnostic("FEISHU_REJECTED", { operation: "reply.codeFoldFallback" });
   }
-  if (index === 0) return replyCards(text, outcome, { texts, foldCode: false });
-  const flat = flattenCardPanels(cards[index]);
-  return cards.map((entry, idx) => idx === index ? flat : entry);
+  return replyCards(text, outcome, { texts, foldCode: false });
 }
 
 export function replyFollowUpTexts(t: ReturnType<typeof messages>): [string, string, string] {
