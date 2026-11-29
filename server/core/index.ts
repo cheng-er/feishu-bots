@@ -8,7 +8,7 @@ export { CARD_GAP_MS, CARD_CREATE_WINDOW_MS, CARD_MAX_FAILURES, CARD_COOLDOWN_MS
   CARD_RATE_LIMIT_MIN_MS, STEP_LINE_MAX_CHARS, STEPS_MAX_VISIBLE, STATUS_CARD_MAX_BYTES,
   desiredView, cardTime, badgeFor, formatProgressStep, renderStatusCard, renderStatusLine,
   streamSettings, statusCardUuid, newStatusCard, nextCardStep, applyCardStep,
-  shouldCollapsePreview, keepsPreview, finalStatusText, judgeStopCardAction } from "./status-card.ts";
+  shouldCollapsePreview, keepsPreview, finalStatusText, jobMatchesBinding, judgeStopCardAction } from "./status-card.ts";
 export type { StatusCardTexts, CardStep, StopCardActionVerdict } from "./status-card.ts";
 export { PREVIEW_MAX_BYTES, PREVIEW_TAIL_BYTES, CUMULATIVE_MIN_CHARS, newPreview, addTurnItems,
   previewBody } from "./preview.ts";

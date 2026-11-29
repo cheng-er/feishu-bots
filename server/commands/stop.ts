@@ -1,5 +1,6 @@
 import type { Binding, Job, StopRequestRecord } from "../../shared/state.ts";
 import { stopCommand } from "../../shared/i18n/zh-CN.ts";
+import { jobMatchesBinding } from "../core/status-card.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import type { StopTurnOrigin } from "../paseo/agents.ts";
 
@@ -92,19 +93,30 @@ export function isStopEventExpired(createdAt: string, now: string): boolean {
 
 // A turn can be attributed only to jobs this binding generation recorded and actually started.
 // A stopped job is terminal even if the host still reports its turn as busy.
-export function stopCandidates(binding: Binding, jobs: readonly Job[]): Job[] {
+export function stopCandidates(binding: Binding, jobs: readonly Job[], generation?: string): Job[] {
   const boundAt = Date.parse(binding.boundAt);
   if (!Number.isFinite(boundAt)) return [];
   return jobs.filter(job => {
     if (job.stoppedAt !== undefined) return false;
-    if (job.chatId !== binding.chatId || job.agentId !== binding.agentId) return false;
     if (job.dispatch !== "sending" && job.dispatch !== "sent") return false;
     // A queued final reply is still stoppable; sent or failed replies are settled.
     if (job.reply !== null && job.reply.state !== "pending") return false;
     if (job.after === null) return false;
-    const createdAt = Date.parse(job.createdAt);
-    return Number.isFinite(createdAt) && createdAt >= boundAt;
+    return jobMatchesBinding(job, binding, generation);
   }).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+}
+
+export function pendingStopCandidate(binding: Binding, jobs: readonly Job[], generation?: string): Job | null {
+  const boundAt = Date.parse(binding.boundAt);
+  if (!Number.isFinite(boundAt)) return null;
+  for (const job of jobs) {
+    if (job.stoppedAt !== undefined || job.supersededBy !== undefined || job.turnEnded !== undefined) continue;
+    if (job.dispatch !== "pending") continue;
+    if (job.reply !== null && job.reply.state !== "pending") continue;
+    if (!jobMatchesBinding(job, binding, generation)) continue;
+    return job;
+  }
+  return null;
 }
 
 export function decideStop(
@@ -112,8 +124,9 @@ export function decideStop(
   jobs: readonly Job[],
   snapshot: StopSnapshot | null,
   turnIds: ReadonlyMap<string, string | null>,
+  generation?: string,
 ): StopDecision {
-  const candidates = stopCandidates(binding, jobs);
+  const candidates = stopCandidates(binding, jobs, generation);
   if (!snapshot || snapshot.archived) return { kind: "result", result: "stopChanged" };
   if (!snapshot.busy) {
     // Only a job whose turn the host can still attribute counts as started and exited.
@@ -160,18 +173,34 @@ function timerDeadline(ms: number, clock: TimerClock, signal?: AbortSignal) {
 
 export async function executeStop(input: {
   binding: Binding;
+  generation?: string;
   jobs: readonly Job[];
   agent: StopAgent;
   clock: TimerClock & { now(): string };
   signal?: AbortSignal;
   stillCurrent: () => boolean;
   timeouts?: Partial<typeof DEFAULT_TIMEOUTS>;
+  stopPending?: (job: Job) => Promise<StopResult | null | void> | StopResult | null | void;
   prepareCancel?: (job: Job, turnId: string) => Promise<StopResult | null>;
   checkCancel?: (job: Job) => StopResult | null;
   onStopped?: (job: Job) => Promise<StopResult | void> | void;
 }): Promise<StopResult> {
   const timeouts = { ...DEFAULT_TIMEOUTS, ...input.timeouts };
   const { binding, agent, signal, stillCurrent } = input;
+  if (!stillCurrent()) return "stopChanged";
+
+  if (input.stopPending) {
+    const pending = pendingStopCandidate(binding, input.jobs, input.generation);
+    if (pending) {
+      try {
+        const outcome = await input.stopPending(pending);
+        if (outcome !== null) return outcome ?? "stopDone";
+      } catch {
+        return stillCurrent() ? "stopRecordFailed" : "stopChanged";
+      }
+      if (!stillCurrent()) return "stopChanged";
+    }
+  }
 
   let snapshot: StopSnapshot | null;
   try {
@@ -185,7 +214,7 @@ export async function executeStop(input: {
   let unknownOrigin = false;
   if (snapshot && !snapshot.archived) {
     const turnOrigin = agent.turnOrigin;
-    for (const job of stopCandidates(binding, input.jobs)) {
+    for (const job of stopCandidates(binding, input.jobs, input.generation)) {
       try {
         if (turnOrigin) {
           const origin = await turnOrigin(binding.agentId, job.after!, job.id, signal);
@@ -205,7 +234,7 @@ export async function executeStop(input: {
     }
   }
 
-  const decision = decideStop(binding, input.jobs, snapshot, turnIds);
+  const decision = decideStop(binding, input.jobs, snapshot, turnIds, input.generation);
   if (decision.kind === "result" && decision.result !== "stopDone") {
     if (decision.result === "stopChanged" && unknownOrigin) return "stopUnverified";
     return decision.result;
@@ -215,7 +244,7 @@ export async function executeStop(input: {
   // path names the job directly; an idle "done" uses the newest attributed turn.
   const stoppedJob = (): Job | null => {
     if (decision.kind === "cancel") return decision.job;
-    return stopCandidates(binding, input.jobs).find(job => turnIds.get(job.id) != null) ?? null;
+    return stopCandidates(binding, input.jobs, input.generation).find(job => turnIds.get(job.id) != null) ?? null;
   };
   const confirmStopped = async (): Promise<StopResult> => {
     const job = stoppedJob();

@@ -643,7 +643,7 @@ export function createRuntime(deps: Dependencies) {
         const target = draft.jobs.find(row => row.id === job.id);
         const fresh = draft.bindings.find(row => row.chatId === binding.chatId);
         if (!target || target.supersededBy || target.chatId !== binding.chatId || target.agentId !== binding.agentId ||
-            !matchesStopBinding(fresh, binding) || !jobBindingCurrent(target)) {
+            !matchesStopBinding(fresh, binding) || !jobBindingCurrent(target) || !core.jobMatchesBinding(target, binding)) {
           outcome = "gone";
           return;
         }
@@ -1470,20 +1470,20 @@ export function createRuntime(deps: Dependencies) {
       const fresh = store.get().bindings.find(row => row.chatId === binding.chatId);
       return matchesStopBinding(fresh, binding);
     };
-    if (!connection || !stopSnapshot || !turnOf || !cancelAgent) {
+    const hasPending = targetJobId !== undefined && store.get().jobs.some(j => j.id === targetJobId && j.dispatch === "pending"); if (!hasPending && (!connection || !stopSnapshot || !turnOf || !cancelAgent)) {
       whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
       return Promise.resolve();
     }
     let cancelInvoked = false;
     const agent: StopAgent = {
-      stopSnapshot: (id, active) => stopSnapshot.call(connection, id, active),
-      turnOf: (id, after, requestId, active) => turnOf.call(connection, id, after, requestId, active),
-      ...(turnOrigin ? {
+      stopSnapshot: (id, active) => (connection && stopSnapshot ? stopSnapshot.call(connection, id, active) : Promise.resolve(null)),
+      turnOf: (id, after, requestId, active) => (connection && turnOf ? turnOf.call(connection, id, after, requestId, active) : Promise.resolve(null)),
+      ...(connection && turnOrigin ? {
         turnOrigin: (id, after, requestId, active) => turnOrigin.call(connection, id, after, requestId, active),
       } : {}),
       cancelAgent: (id, active) => {
         cancelInvoked = true;
-        return cancelAgent.call(connection, id, active);
+        return connection && cancelAgent ? cancelAgent.call(connection, id, active) : Promise.reject(new UserFacingError("STOPPED"));
       },
     };
     let stopOutcome: StopPersistOutcome = "marked";
@@ -1491,7 +1491,7 @@ export function createRuntime(deps: Dependencies) {
     function checkTarget(job: Job): StopResult | null {
       const current = store.get().jobs.find(row => row.id === job.id);
       if (!current || isTerminal(current) || current.legacyResult !== undefined ||
-          current.reply?.state === "failed" || !jobBindingCurrent(current)) return "stopChanged";
+          current.reply?.state === "failed" || !jobBindingCurrent(current) || !core.jobMatchesBinding(current, binding)) return "stopChanged";
       if (current.reply?.state !== "sent") return null;
       stopOutcome = "alreadyReplied";
       return "stopDone";
@@ -1519,8 +1519,8 @@ export function createRuntime(deps: Dependencies) {
       intent = entry;
       return null;
     }
-    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job) && (!targetJobId || job.id === targetJobId));
-    return executeStop({ binding, jobs, agent, clock, signal, stillCurrent,
+    const jobs = store.get().jobs.filter(job => job.chatId === binding.chatId && !isTerminal(job) && jobBindingCurrent(job) && core.jobMatchesBinding(job, binding) && (!targetJobId || job.id === targetJobId));
+    return executeStop({ binding, jobs, agent, clock, signal, stillCurrent, ...(targetJobId ? { stopPending: job => stopSinglePending(job, binding, token) } : {}),
       prepareCancel: prepareIntent,
       checkCancel: checkTarget,
       onStopped: async job => {
@@ -2196,7 +2196,9 @@ export function createRuntime(deps: Dependencies) {
       agentId: binding.agentId,
       boundAt: binding.boundAt,
     };
-    void runCardStop(synthetic, request, job.id, token).finally(() => {
+    void runStop(synthetic, request, token, job.id).catch(() => {
+      if (live && generation === token) logDiagnostic("INTERNAL", { operation: "stop" });
+    }).finally(() => {
       if (generation === token) {
         cardStopInFlight.delete(job.id);
         statusLane?.kick(job.id);
@@ -2204,41 +2206,35 @@ export function createRuntime(deps: Dependencies) {
     });
     return { toast: { type: "info", content: texts().cardStopping } };
   }
-  async function runCardStop(message: NormalizedMessage, request: StopRequest, jobId: string, token: number) {
+  async function stopSinglePending(job: Job, binding: Binding, token: number): Promise<StopResult | null> {
+    let stoppedPending = false;
+    let racedToDispatched = false;
     try {
-      const target = store.get().jobs.find(row => row.id === jobId);
-      if (target?.dispatch === "pending") {
-        let stoppedPending = false;
-        let pendingBinding: Binding | undefined;
-        await store.update(draft => {
-          if (!live || !accepting || generation !== token) return;
-          const current = draft.jobs.find(row => row.id === jobId);
-          if (!current || isTerminal(current) || current.dispatch !== "pending" || !jobBindingCurrent(current)) return;
-          const binding = draft.bindings.find(row => row.chatId === current.chatId);
-          if (!matchesStopBinding(binding, { chatId: message.chatId, ...request })) return;
-          current.stoppedAt = clock.now();
-          stoppedPending = true;
-          pendingBinding = binding;
-        });
-        if (stoppedPending) {
-          if (generation === token) {
-            clearJobDispatchAttempts(jobId);
-            statusLane?.kick(jobId);
-            if (pendingBinding) {
-              const bound = pendingBinding;
-              const still = () => live && accepting && generation === token &&
-                matchesStopBinding(store.get().bindings.find(r => r.chatId === bound.chatId), bound);
-              whenLive(token, active => active.notify(message.chatId, texts().stopDone, "stop:" + message.messageId, still, "ok"));
-              wakeAgent(bound.agentId);
-            }
-          }
+      await store.update(draft => {
+        if (!live || !accepting || generation !== token) return;
+        const fresh = draft.bindings.find(row => row.chatId === binding.chatId);
+        if (!matchesStopBinding(fresh, binding)) return;
+        const current = draft.jobs.find(row => row.id === job.id);
+        if (!current || isTerminal(current) || !jobBindingCurrent(current) || !core.jobMatchesBinding(current, fresh!)) return;
+        if (current.dispatch !== "pending") {
+          racedToDispatched = true;
           return;
         }
-      }
-      await runStop(message, request, token, jobId);
+        current.stoppedAt = clock.now();
+        stoppedPending = true;
+      });
     } catch {
-      if (live && generation === token) logDiagnostic("INTERNAL", { operation: "stop" });
+      if (live && generation === token) logDiagnostic("INTERNAL", { operation: "stop.journal" });
+      return live && accepting && generation === token ? "stopRecordFailed" : "stopChanged";
     }
+    if (racedToDispatched) return null;
+    if (!stoppedPending) return "stopChanged";
+    if (generation === token) {
+      clearJobDispatchAttempts(job.id);
+      statusLane?.kick(job.id);
+      wakeAgent(binding.agentId);
+    }
+    return "stopDone";
   }
   async function migrateRootUnion(current: () => boolean) {
     if (!current()) return;
@@ -3226,40 +3222,22 @@ function createRoleQueue(
     void launchRoleStop(message.chatId, generation, "stop:" + message.messageId);
   }
 
-  function launchRoleStop(chatId: string, generation: string, noticeKey: string, targetJobId?: string): Promise<void> {
+  function launchRoleStop(chatId: string, generation: string, noticeKey: string, targetJobId?: string, onDone?: () => void): Promise<void> {
     const binding: Binding = { chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
     const stillCurrent = () => {
       if (signal.aborted) return false;
       const data = store.get();
       return authorized(data) && bindingGeneration(data, chatId) === generation;
     };
-    if (!stillCurrent()) return Promise.resolve();
+    if (!stillCurrent()) {
+      onDone?.();
+      return Promise.resolve();
+    }
     const run = async () => {
-      if (targetJobId) {
-        const pendingTarget = store.get().jobs.find(row => row.id === targetJobId);
-        if (pendingTarget?.dispatch === "pending") {
-          let stoppedPending = false;
-          const changedApprovals: string[] = [];
-          await store.update(draft => {
-            if (!stillCurrent()) return;
-            const current = draft.jobs.find(row => row.id === targetJobId);
-            if (!current || current.dispatch !== "pending" || !allowed(current) || current.stoppedAt || current.supersededBy) return;
-            current.stoppedAt = now();
-            retireJobApprovals(draft, current, changedApprovals);
-            stoppedPending = true;
-          });
-          if (stoppedPending) {
-            clearJobDispatchAttempts(targetJobId);
-            for (const id of changedApprovals) approvalLane.kick(id);
-            kickStatus(targetJobId);
-            kick(true);
-            if (stillCurrent()) notices.notify(chatId, texts().stopDone, noticeKey, stillCurrent, "ok");
-            return;
-          }
-        }
-      }
-      const jobs = store.get().jobs.filter(job => job.chatId === chatId && allowed(job) && (!targetJobId || job.id === targetJobId));
-      if (!jobs.length || !agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent ||
+      const jobs = store.get().jobs.filter(job => job.chatId === chatId && allowed(job) &&
+        core.jobMatchesBinding(job, binding, generation) && (!targetJobId || job.id === targetJobId));
+      const hasPending = targetJobId !== undefined && jobs.some(job => job.dispatch === "pending");
+      if (!jobs.length || (!hasPending && (!agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent)) ||
           hasStopInGeneration(chatId, generation)) {
         notices.notify(chatId, jobs.length ? texts().stopChanged : texts().stopIdle, noticeKey, stillCurrent);
         return;
@@ -3268,16 +3246,48 @@ function createRoleQueue(
       const beforePublish = () => { if (!stillCurrent()) throw new UserFacingError("STOPPED"); };
       let intent: PendingStop | undefined;
       const port: StopAgent = {
-        stopSnapshot: (id, active) => agent.stopSnapshot!(id, active),
-        turnOf: (id, after, key, active) => agent.turnOf!(id, after, requestKey(key), active),
+        stopSnapshot: (id, active) => (agent.stopSnapshot ? agent.stopSnapshot(id, active) : Promise.resolve(null)),
+        turnOf: (id, after, key, active) => (agent.turnOf ? agent.turnOf(id, after, requestKey(key), active) : Promise.resolve(null)),
         ...(agent.turnOrigin ? { turnOrigin: (id: string, after: { epoch: string; seq: number }, key: string, active?: AbortSignal) => agent.turnOrigin!(id, after, requestKey(key), active) } : {}),
         cancelAgent: (id, active) => {
           if (intent) unissuedStops.delete(intent.jobId);
-          return agent.cancelAgent!(id, active);
+          return agent.cancelAgent ? agent.cancelAgent(id, active) : Promise.reject(new UserFacingError("STOPPED"));
         },
       };
       try {
-        const result = await executeStop({ binding, jobs, agent: port, clock, signal, stillCurrent,
+        const result = await executeStop({ binding, generation, jobs, agent: port, clock, signal, stillCurrent,
+          ...(targetJobId ? {
+            stopPending: async job => {
+              let stoppedPending = false;
+              let racedToDispatched = false;
+              const changedApprovals: string[] = [];
+              try {
+                await store.update(draft => {
+                  if (!stillCurrent()) return;
+                  const current = draft.jobs.find(row => row.id === job.id);
+                  if (!current || !allowed(current) || !core.jobMatchesBinding(current, binding, generation) ||
+                      current.stoppedAt || current.supersededBy) return;
+                  if (current.dispatch !== "pending") {
+                    racedToDispatched = true;
+                    return;
+                  }
+                  current.stoppedAt = now();
+                  retireJobApprovals(draft, current, changedApprovals);
+                  stoppedPending = true;
+                });
+              } catch {
+                if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" });
+                return stillCurrent() ? "stopRecordFailed" : "stopChanged";
+              }
+              if (racedToDispatched) return null;
+              if (!stoppedPending) return "stopChanged";
+              clearJobDispatchAttempts(job.id);
+              for (const id of changedApprovals) approvalLane.kick(id);
+              kickStatus(job.id);
+              kick(true);
+              return "stopDone";
+            },
+          } : {}),
           prepareCancel: async (job, turnId) => {
             if (!stillCurrent() || hasStopInGeneration(job.chatId, generation) || !allowed(job)) return "stopChanged";
             intent = { jobId: job.id, binding, turnId, generation };
@@ -3308,14 +3318,20 @@ function createRoleQueue(
         }
         if (stillCurrent()) notices.notify(chatId, texts()[result], noticeKey, stillCurrent, stopTone(result));
       } catch {
+        if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" });
         if (!intent) return;
         if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
         else recoverRoleStop(intent);
       }
     };
-    const work = run();
+    let work!: Promise<void>;
+    work = run()
+      .catch(() => { if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" }); })
+      .finally(() => {
+        onDone?.();
+        stopWork.delete(work);
+      });
     stopWork.add(work);
-    void work.finally(() => stopWork.delete(work));
     return work;
   }
 
@@ -3371,7 +3387,8 @@ function createRoleQueue(
   }
 
   function recoverRoleStop(entry: PendingStop) {
-    const work = (async () => {
+    let work!: Promise<void>;
+    work = (async () => {
       while (!signal.aborted && stopIntents.has(entry.jobId)) {
         const job = store.get().jobs.find(row => row.id === entry.jobId);
         if (!job || job.stoppedAt || job.reply?.state === "sent") {
@@ -3404,9 +3421,12 @@ function createRoleQueue(
         } catch { if (signal.aborted) return; }
         await wait(2000, signal).catch(() => {});
       }
-    })();
+    })().catch(() => {
+      if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" });
+    }).finally(() => {
+      stopWork.delete(work);
+    });
     stopWork.add(work);
-    void work.finally(() => stopWork.delete(work));
   }
 
   async function membership(event: MembershipEvent) {
@@ -3430,12 +3450,13 @@ function createRoleQueue(
   async function cardAction(action: CardAction): Promise<CardActionResponse> {
     const data = store.get();
     const binding = { chatId: action.chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
-    const stopVerdict = core.judgeStopCardAction({ ...data, bindings: [binding] }, action);
+    const generation = bindingGeneration(data, action.chatId);
+    const stopBindings = generation !== null ? [{ ...binding, boundAt: generation }] : [];
+    const stopVerdict = core.judgeStopCardAction({ ...data, bindings: stopBindings }, action);
     if (stopVerdict.kind !== "ignore") {
       if (stopVerdict.kind === "forbidden") return { toast: { type: "error", content: texts().approvalForbidden } };
       if (stopVerdict.kind === "ended") return { toast: { type: "info", content: texts().cardStopEnded } };
       const job = stopVerdict.job;
-      const generation = bindingGeneration(data, job.chatId);
       if (generation === null || !allowed(job) || liveStopCards.get(job.id) !== action.messageId) {
         return { toast: { type: "info", content: texts().cardStopEnded } };
       }
@@ -3444,14 +3465,10 @@ function createRoleQueue(
       }
       cardStopInFlight.add(job.id);
       const noticeKey = "stop:card:" + (++cardStopSeq);
-      const work = launchRoleStop(job.chatId, generation, noticeKey, job.id).catch(() => {
-        if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" });
-      }).finally(() => {
+      void launchRoleStop(job.chatId, generation, noticeKey, job.id, () => {
         cardStopInFlight.delete(job.id);
         kickStatus(job.id);
       });
-      stopWork.add(work);
-      void work.finally(() => stopWork.delete(work));
       return { toast: { type: "info", content: texts().cardStopping } };
     }
     const verdict = core.judgeAction({ ...data, bindings: [binding] }, action);

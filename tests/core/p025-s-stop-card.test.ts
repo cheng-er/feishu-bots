@@ -66,8 +66,9 @@ test("P025-S-A01-02 renderStatusCard with and without jobId preserves backward c
   };
   assert.equal(withSpinner.body.elements[0].tag, "column_set");
   assert.equal(withSpinner.body.elements[0].horizontal_spacing, "8px");
-  assert.deepEqual(withSpinner.body.elements[0].columns.map(c => c.width), ["28px", "weighted", "auto"]);
-  assert.deepEqual(withSpinner.body.elements[0].columns.map(c => c.elements[0].tag), ["img", "markdown", "button"]);
+  assert.deepEqual(withSpinner.body.elements[0].columns.map(c => c.width), ["weighted", "auto"]);
+  assert.deepEqual(withSpinner.body.elements[0].columns[0].elements.map(e => e.tag), ["img", "markdown"]);
+  assert.deepEqual(withSpinner.body.elements[0].columns[1].elements.map(e => e.tag), ["button"]);
 
   // Queued never renders spinner even if spinnerKey is passed, but still renders the Stop button.
   const queued = renderStatusCard({ kind: "queued", endedAt: null }, { texts: zhCN, spinnerKey: "img_s", jobId: "j2" }) as {

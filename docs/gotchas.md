@@ -55,3 +55,5 @@
   - **审核与生效时长不能把 T 推广到现网**：T 在仅所有者（及 5 人以内可用范围）条件下页面提示「本次发布免审核」，提交发布到显示「已发布」耗时约 7.6～8.2 秒；网页版端菜单生效页面标注「5 分钟内」，实测回退消失约 52 秒、上线出现约 119 秒。现网必须以创建版本和版本详情页实际显示的审核状态为准，需审核时等审核通过至「已发布」后再验证。
 
 - 派发阶段（`dispatch === "pending"`）调用 `agent.snapshot` / `agent.tail` 抛出非连接类错误时，连续失败次数（`DISPATCH_MAX_ATTEMPTS = 8`）与 `sending` 阶段退避计数均保存在内存中，插件重启后从 0 重新计数（`docs` / `server/paseo/dispatch-errors.ts`）；而重启前已走 `failDispatch`（`dispatch === "failed"`）并完成失败回复发送（`reply.state === "sent"`）的任务不会再被 `resumable` 选中，也不会重发失败提示。
+
+- 流式状态卡（`streaming: true`，当前仅测试路径使用，现网 `index.server.ts` 为 `streaming: false`）重启后进入 `keepsPreview` 终态（停止 / 中断 / 未送达失败）时，因不把已展示预览正文落盘，状态车道须区分「内存里有记录」与「内存里确认有已展示正文」：只有本会话创建或内存已确认正文的卡才关流式并整卡 `updateCardEntity` 撤掉停止按钮、保留正文与刷新时间行；重启后无记录或只有空记录（`hasBody === false`）时保留正文优先，只通过 `streamCardContent` 更新 `st` 元素的终态文字与时间（`HH:MM`），旧卡上的停止按钮可以保留（点按时因不在本进程 `liveStopCards` 内返回「这次回答已经结束」，零副作用）。验证见 `P025-S-R3` 与 `tests/cards/g2bc-collapse.test.ts` 的 `R5`/`R3b`/`V5`。

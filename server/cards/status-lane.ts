@@ -51,6 +51,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const laneAbort = new AbortController();
   const pendingEntityViews = new Map<string, CardView>();
   const streams = new Map<string, StreamMemory>();
+  const sessionCards = new Set<string>();
   const collapseFailures = new Map<string, CollapseFailure>();
   const jobSteps = new Map<string, readonly ProgressStep[]>();
   const shownStepCounts = new Map<string, number>();
@@ -246,6 +247,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       if (nextCard.cardId !== null) {
         pendingEntityViews.delete(nextCard.cardId);
         streams.delete(nextCard.cardId);
+        sessionCards.delete(nextCard.cardId);
       }
       return;
     }
@@ -274,7 +276,10 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!active()) return;
     if (result.kind === "sent") {
       pendingEntityViews.delete(cardId);
-      if (createdView) streams.set(cardId, newStreamMemory(true));
+      if (createdView) {
+        streams.set(cardId, newStreamMemory(true));
+        sessionCards.add(cardId);
+      }
     }
     // A restored entity can still display its original view, which we no longer know.
     await finishCardStep(jobId, { ...check.ctx, view: createdView ?? check.ctx.view }, "create", result,
@@ -392,6 +397,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return restored;
   }
 
+  function hasConfirmedStreamState(cardId: string): boolean {
+    const mem = streams.get(cardId);
+    if (!mem) return false;
+    if (mem.hasBody && typeof mem.body === "string" && mem.body.trim() !== "") return true;
+    return sessionCards.has(cardId);
+  }
+
   async function performStreamOp(
     ctx: JobContext, cardId: string, mem: StreamMemory, op: StreamRequest,
     options: Parameters<typeof core.renderStatusCard>[1],
@@ -433,7 +445,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const seq = cardSequence(latest.job.createdAt, latest.now, mem.seq, mem.bump);
     if (seq === null) return;
     recordCall();
-    const result = await entity!.streamCardContent(card.cardId, "st", core.finalStatusText(latest.view, deps.texts()), seq);
+    const result = await entity!.streamCardContent(card.cardId, "st", core.finalStatusText(latest.view, deps.texts(), deps.timeZone), seq);
     if (!active()) return;
     streams.set(card.cardId, { ...mem, seq: Math.max(mem.seq, seq) });
     if (result.kind === "ok") {
@@ -591,7 +603,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const latest = check.ctx;
     if (entity && latest.job.card?.cardId != null && FINAL_KINDS.has(latest.view.kind) &&
         (core.shouldCollapsePreview(latest.job) ||
-          (core.keepsPreview(latest.job, latest.view) && !streams.has(latest.job.card.cardId)) ||
+          (core.keepsPreview(latest.job, latest.view) && !hasConfirmedStreamState(latest.job.card.cardId)) ||
           latest.job.previewCollapseState === "abandoned")) {
       kick(jobId);
       return;
@@ -715,7 +727,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (entity && ctx.job.card?.cardId !== null && ctx.job.card?.cardId !== undefined &&
         FINAL_KINDS.has(ctx.view.kind) && core.keepsPreview(ctx.job, ctx.view) &&
-        !streams.has(ctx.job.card.cardId)) {
+        !hasConfirmedStreamState(ctx.job.card.cardId)) {
       await partialFinalStatus(jobId, ctx);
       return;
     }
@@ -779,6 +791,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     lastDiag.clear();
     pendingEntityViews.clear();
     streams.clear();
+    sessionCards.clear();
     collapseFailures.clear();
     jobSteps.clear();
     shownStepCounts.clear();

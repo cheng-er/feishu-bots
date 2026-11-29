@@ -144,12 +144,13 @@ export function keepsPreview(job: Job, view: CardView): boolean {
   return view.kind === "failed" && job.reply?.state !== "sent";
 }
 
-export function finalStatusText(view: CardView, texts: StatusCardTexts): string {
+export function finalStatusText(view: CardView, texts: StatusCardTexts, timeZone?: string): string {
   const label = view.kind === "done" ? texts.cardDone
     : view.kind === "stopped" ? texts.cardStopped
     : view.kind === "cancelled" ? texts.cardCancelled
     : texts.cardFailed;
-  return "**" + label + "**";
+  const time = view.endedAt !== null ? " <font color='grey'>" + cardTime(view.endedAt, timeZone) + "</font>" : "";
+  return "**" + label + "**" + time;
 }
 
 export function cardTime(iso: string, timeZone?: string): string {
@@ -216,15 +217,30 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
     const spinnerKey = opts.spinnerKey ?? "";
     const hasSpinner = spinnerKey !== "" && view.kind !== "queued";
     const jobId = typeof opts.jobId === "string" && opts.jobId.length > 0 ? opts.jobId : null;
-    const top: object = hasSpinner || jobId !== null
+    const top: object = jobId !== null
       ? {
         tag: "column_set",
         flex_mode: "none",
-        horizontal_spacing: jobId !== null ? "8px" : "4px",
+        horizontal_spacing: "8px",
         columns: [
-          ...(hasSpinner ? [{ tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] }] : []),
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            vertical_align: "center",
+            elements: hasSpinner ? [img(spinnerKey, opts.texts.cardWorking), tag] : [tag],
+          },
+          { tag: "column", width: "auto", vertical_align: "center", elements: [stopButton(jobId, opts.texts.cardStop)] },
+        ],
+      }
+      : hasSpinner
+      ? {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "4px",
+        columns: [
+          { tag: "column", width: "28px", vertical_align: "center", elements: [img(spinnerKey, opts.texts.cardWorking)] },
           { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [tag] },
-          ...(jobId !== null ? [{ tag: "column", width: "auto", vertical_align: "center", elements: [stopButton(jobId, opts.texts.cardStop)] }] : []),
         ],
       }
       : tag;
@@ -366,6 +382,18 @@ export type StopCardActionVerdict =
   | { kind: "forbidden" }
   | { kind: "accept"; job: Job; binding: Binding };
 
+export function jobMatchesBinding(job: Job, binding: Binding, generation?: string | null): boolean {
+  if (job.chatId !== binding.chatId || job.agentId !== binding.agentId) return false;
+  if (job.ownerOpenId !== undefined && job.ownerOpenId !== binding.ownerOpenId) return false;
+  const expectedBoundAt = generation !== undefined ? generation : binding.boundAt;
+  if (job.boundAt !== undefined) {
+    return expectedBoundAt !== null && job.boundAt !== null && job.boundAt === expectedBoundAt;
+  }
+  const boundTime = Date.parse(binding.boundAt);
+  const createdTime = Date.parse(job.createdAt);
+  return Number.isFinite(boundTime) && Number.isFinite(createdTime) && createdTime >= boundTime;
+}
+
 export function judgeStopCardAction(state: PluginState, action: CardAction): StopCardActionVerdict {
   const value = action.value;
   if (typeof value !== "object" || value === null) return { kind: "ignore" };
@@ -383,8 +411,8 @@ export function judgeStopCardAction(state: PluginState, action: CardAction): Sto
       ? { kind: "forbidden" }
       : { kind: "ended" };
   }
+  if (!jobMatchesBinding(job, binding)) return { kind: "ended" };
   if (binding.ownerOpenId !== action.operatorOpenId) return { kind: "forbidden" };
-  if (binding.agentId !== job.agentId) return { kind: "ended" };
   if (job.stoppedAt !== undefined || job.supersededBy !== undefined || job.turnEnded !== undefined ||
       job.dispatch === "failed" || job.card.closed ||
       (job.card.shown !== null && isFinal(job.card.shown.kind)) ||
