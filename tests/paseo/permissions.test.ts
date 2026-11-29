@@ -15,7 +15,7 @@ test("F5c-01 normalizes only the tool permission fields", async () => {
   }];
   assert.deepEqual(await fake.permissions("a"), [{
     requestId: "r1", kind: "tool", name: "Bash", title: "Run", description: "d",
-    detail: "ls", planText: null, actions: [], questions: [],
+    detail: "ls", detailType: "shell", command: "ls", toolName: "Bash", planText: null, actions: [], questions: [],
   }]);
 });
 
@@ -32,7 +32,7 @@ test("F5c-02 extracts the plan text and valid actions", async () => {
   }];
   assert.deepEqual(await fake.permissions("a"), [{
     requestId: "r1", kind: "plan", name: "", title: null, description: null, detail: null,
-    planText: "P", actions: [
+    detailType: null, toolName: null, planText: "P", actions: [
       { id: "reject", label: "Reject", behavior: "deny" },
       { id: "implement", label: "Implement", behavior: "allow" },
     ], questions: [],
@@ -70,7 +70,7 @@ test("F5c-04 folds unknown kinds and skips malformed requests", async () => {
   ]);
   assert.deepEqual(requests[0], {
     requestId: "r1", kind: "other", name: "", title: null, description: null,
-    detail: null, planText: null, actions: [], questions: [],
+    detail: null, detailType: null, toolName: null, planText: null, actions: [], questions: [],
   });
 
   fake.pendingPermissions = "x";

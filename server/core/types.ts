@@ -159,6 +159,8 @@ export type CardkitResult =
 export type EntityResult = { kind: "created"; cardId: string } | Exclude<CardkitResult, { kind: "ok" }>;
 
 // F5: one pending Paseo permission request, normalized. Paseo "mode" is folded into "other".
+export type PermissionDetailType = "shell" | "read" | "edit" | "write" | "search" | "fetch";
+
 export type PermissionRequest = {
   requestId: string;
   kind: "tool" | "plan" | "question" | "other";
@@ -166,6 +168,12 @@ export type PermissionRequest = {
   title: string | null;
   description: string | null;
   detail: string | null;
+  detailType?: PermissionDetailType | null;
+  targetPath?: string | null;
+  command?: string | null;
+  toolName?: string | null;
+  cwd?: string | null;
+  expiresAt?: string | null;
   planText: string | null;
   actions: { id: string; label: string; behavior: "allow" | "deny" }[];
   questions: { header: string | null; question: string; options: string[]; multiSelect: boolean }[];

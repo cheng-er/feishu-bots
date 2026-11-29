@@ -144,14 +144,14 @@ test("F5a-07 titles and bodies follow the request kind", () => {
 
   const plan = newApproval(jobOf(), requestOf({ kind: "plan", title: null, name: "", planText: "p".repeat(2000) }), en, NOW,
     () => RANDOM1);
-  assert.equal(plan.title, "Review the plan");
+  assert.equal(plan.title, "Follow this plan?");
   assert.equal(plan.body, "p".repeat(1499) + "…");
   assert.equal(plan.body.length, 1500);
 
   const single = newApproval(jobOf(), requestOf({ kind: "question", title: null,
     questions: [questionOf({ question: "Which?", options: ["A", "B"] })] }), en, NOW, () => RANDOM1);
   assert.equal(single.title, "Which?");
-  assert.equal(single.body, "- A\n- B");
+  assert.equal(single.body, "");
 
   const two = newApproval(jobOf(), requestOf({ kind: "question", title: null, questions: [
     questionOf({ question: "Pick one", options: ["A"] }),
@@ -164,13 +164,13 @@ test("F5a-07 titles and bodies follow the request kind", () => {
 test("F5a-08 open card renders title, body and buttons", () => {
   const approval = approvalOf({ title: "Approve this", body: "rm -rf tmp", choices: allowDeny() });
   assert.deepEqual(renderApprovalCard(approval, en), headed(OPEN_TOOL, [
-    bodyMd("**Approve this**"),
+    bodyMd("**Approve this** <text_tag color='orange'>Medium risk</text_tag>"),
     bodyText("rm -rf tmp"),
     pairRow(approval, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]]),
   ]));
   const retry = approvalOf({ title: "Approve this", body: "rm -rf tmp", choices: allowDeny(), note: "retry" });
   assert.deepEqual(renderApprovalCard(retry, en), headed(OPEN_TOOL, [
-    bodyMd("**Approve this**"),
+    bodyMd("**Approve this** <text_tag color='orange'>Medium risk</text_tag>"),
     bodyText("rm -rf tmp"),
     pairRow(retry, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]]),
     { tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
@@ -180,15 +180,19 @@ test("F5a-08 open card renders title, body and buttons", () => {
     choiceOf({ id: "opt:2", label: "C", reply: {} })], kind: "question" });
   assert.deepEqual(renderApprovalCard(three, en), headed(head("A question for you", "orange", "approval_outlined", "orange"), [
     bodyMd("**T**"),
-    buttonSet(three, [["A", "default", "opt:0"], ["B", "default", "opt:1"], ["C", "default", "opt:2"]]),
+    greyNote("Tap an option to answer"),
+    { ...button("A", "default", "opt:0", three), width: "fill" },
+    { ...button("B", "default", "opt:1", three), width: "fill" },
+    { ...button("C", "default", "opt:2", three), width: "fill" },
   ]));
 });
 
 test("F5a-09 cards render every settled state", () => {
+  const titleWithRisk = bodyMd("**T** <text_tag color='orange'>Medium risk</text_tag>");
   const answering = approvalOf({ title: "T", body: "", choices: allowDeny(), state: "answering", chosen: "allow" });
   const answeringCard = renderApprovalCard(answering, en);
   assert.deepEqual(answeringCard, headed(head("Submitting…", "blue", "loading_outlined", "blue"), [
-    bodyMd("**T**"),
+    titleWithRisk,
     pairRow(answering, [["Allow", "primary_filled", "allow"], ["Deny", "danger", "deny"]], true),
   ]));
   for (const column of answeringCard.body.elements[1].columns) {
@@ -196,20 +200,20 @@ test("F5a-09 cards render every settled state", () => {
     assert.equal("behaviors" in column.elements[0], false);
   }
   const denied = renderApprovalCard(approvalOf({ state: "answered", chosen: "deny" }), en);
-  assert.deepEqual(denied, headed(head("Denied", "grey", "reject_filled", "grey"), [bodyMd("**T**")]));
+  assert.deepEqual(denied, headed(head("Denied", "grey", "reject_filled", "grey"), [titleWithRisk]));
   const allowed = renderApprovalCard(approvalOf({ state: "answered", chosen: "allow" }), en);
-  assert.deepEqual(allowed, headed(head("Allowed", "green", "succeed_filled", "green"), [bodyMd("**T**")]));
+  assert.deepEqual(allowed, headed(head("Allowed", "green", "succeed_filled", "green"), [titleWithRisk]));
   const picked = renderApprovalCard(approvalOf({ state: "answered", chosen: "opt:1",
     choices: [choiceOf({ id: "opt:0", label: "Red", reply: {} }), choiceOf({ id: "opt:1", label: "Blue", reply: {} })] }), en);
-  assert.deepEqual(picked, headed(head("Chose: Blue", "green", "succeed_filled", "green"), [bodyMd("**T**")]));
+  assert.deepEqual(picked, headed(head("Chose: Blue", "green", "succeed_filled", "green"), [titleWithRisk]));
   const blank = renderApprovalCard(approvalOf({ state: "answered", chosen: null }), en);
-  assert.deepEqual(blank, headed(head("Chose: ", "green", "succeed_filled", "green"), [bodyMd("**T**")]));
+  assert.deepEqual(blank, headed(head("Chose: ", "green", "succeed_filled", "green"), [titleWithRisk]));
   assert.deepEqual(renderApprovalCard(approvalOf({ state: "elsewhere" }), en),
-    headed(head("Handled elsewhere", "grey", "info_filled", "grey"), [bodyMd("**T**")]));
+    headed(head("Handled elsewhere", "grey", "info_filled", "grey"), [titleWithRisk]));
   assert.deepEqual(renderApprovalCard(approvalOf({ state: "dropped" }), en),
-    headed(head("Needs your approval", "grey", "info_filled", "grey"), [bodyMd("**T**"), greyNote("Handle this in Paseo on your computer")]));
+    headed(head("Needs your approval", "grey", "info_filled", "grey"), [titleWithRisk, greyNote("Handle this in Paseo on your computer")]));
   const open = approvalOf({ choices: [] });
-  assert.deepEqual(renderApprovalCard(open, en), headed(OPEN_TOOL, [bodyMd("**T**"), greyNote("Handle this in Paseo on your computer")]));
+  assert.deepEqual(renderApprovalCard(open, en), headed(OPEN_TOOL, [titleWithRisk, greyNote("Handle this in Paseo on your computer")]));
 });
 
 test("F5a-10 judgeAction follows the checks in order", () => {

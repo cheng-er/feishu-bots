@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
-import type { AgentProgress, PermissionReply, PermissionRequest, ProgressStep, RespondResult, ToolStepAction, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
+import type { AgentProgress, PermissionDetailType, PermissionReply, PermissionRequest, ProgressStep, RespondResult, ToolStepAction, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
 import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
@@ -24,6 +24,7 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+const DETAIL_TYPES = new Set<PermissionDetailType>(["shell", "read", "edit", "write", "search", "fetch"]);
 function detailText(value: unknown): unknown {
   const detail = record(value);
   switch (detail?.type) {
@@ -54,7 +55,13 @@ function normalizePermission(value: unknown): PermissionRequest | null {
   const requestId = nonEmptyString(request.id);
   if (requestId === null) return null;
   const { kind, name, title, description, detail, metadata, actions, input: rawInput } = request;
+  const detailRec = record(detail), rawType = detailRec?.type;
+  const detailType: PermissionDetailType | null = typeof rawType === "string" && DETAIL_TYPES.has(rawType as PermissionDetailType) ? rawType as PermissionDetailType : null;
+  const detailCwd = detailType === "shell" ? nonEmptyString(detailRec?.cwd) : null;
   const input = Array.isArray(rawInput) ? undefined : record(rawInput);
+  const targetPath = detailType === "read" || detailType === "edit" || detailType === "write" ? nonEmptyString(detailRec?.filePath) : undefined;
+  const command = detailType === "shell" ? nonEmptyString(detailRec?.command) : undefined;
+  const expiresAt = nonEmptyString(request.expiresAt) ?? nonEmptyString(record(metadata)?.expiresAt);
   const normalizedActions: PermissionRequest["actions"] = [];
   if (Array.isArray(actions)) {
     for (const value of actions) {
@@ -78,21 +85,14 @@ function normalizePermission(value: unknown): PermissionRequest | null {
           if (typeof label === "string") options.push(label);
         }
       }
-      questions.push({
-        header: nonEmptyString(item.header), question: item.question, options, multiSelect: item.multiSelect === true,
-      });
+      questions.push({ header: nonEmptyString(item.header), question: item.question, options, multiSelect: item.multiSelect === true });
     }
   }
   return {
-    requestId,
-    kind: kind === "tool" || kind === "plan" || kind === "question" ? kind : "other",
-    name: typeof name === "string" ? name : "",
-    title: nonEmptyString(title),
-    description: nonEmptyString(description),
-    detail: permissionDetail(detail, input),
-    planText: nonEmptyString(record(metadata)?.planText),
-    actions: normalizedActions,
-    questions,
+    requestId, kind: kind === "tool" || kind === "plan" || kind === "question" ? kind : "other",
+    name: typeof name === "string" ? name : "", title: nonEmptyString(title), description: nonEmptyString(description),
+    detail: permissionDetail(detail, input), detailType, ...(targetPath !== undefined ? { targetPath } : {}), ...(command !== undefined ? { command } : {}),
+    toolName: nonEmptyString(name) ?? nonEmptyString(detailRec?.toolName), ...(detailCwd !== null ? { cwd: detailCwd } : {}), ...(expiresAt !== null ? { expiresAt } : {}), planText: nonEmptyString(record(metadata)?.planText), actions: normalizedActions, questions,
   };
 }
 
@@ -110,7 +110,7 @@ export function isConnectionError(error: unknown): boolean {
 export interface AgentPort {
   receiptsSupported(): Promise<boolean>;
   snapshot(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; busy: boolean } | null>;
-  agentInfo(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; cwd: string | null } | null>;
+  agentInfo(agentId: string, signal?: AbortSignal): Promise<{ archived: boolean; cwd: string | null; isLocal?: boolean } | null>;
   tail(agentId: string, signal?: AbortSignal): Promise<Cursor>;
   submitted(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<"found" | "absent" | "unknown">;
   send(

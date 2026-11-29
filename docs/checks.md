@@ -63,3 +63,10 @@ node scripts/check.mjs --root . --rule IMPORT
 产品代码不使用 process.getBuiltinModule、process.binding、module.require 或 createRequire；仅 server/channel/feishu/runtime-loader.ts 可用 createRequire。
 
 客户端类型使用精确版本的 React Native 开发依赖；运行时组件由宿主提供，不打入插件。
+
+## 受影响测试的必跑名单
+
+按导入图挑受影响测试时，下面这些测试不靠导入发现改动，凡是改了 `server/`、`shared/` 或 `docs/范本.md`，一律加跑：
+
+- `tests/docs/references.test.ts`：核对 `docs/范本.md` 引用的「文件:行号」仍指向原来的代码。行号漂了就按原行前后文改到新行号，不准删引用。
+
