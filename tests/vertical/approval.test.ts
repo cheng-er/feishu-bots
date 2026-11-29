@@ -207,7 +207,7 @@ test("F5d2-02 sends approval card, submits allow response, updates card, and sen
     header: approvalHeader("Needs your approval", "orange", "approval_outlined", "orange"),
     body: {
       elements: [
-        { tag: "markdown", content: "**Run ls**" },
+        { tag: "markdown", content: "**Run ls** <text_tag color='orange'>Medium risk</text_tag>" },
         { tag: "div", text: { tag: "plain_text", content: "List files" } },
         {
           tag: "column_set",
@@ -319,7 +319,7 @@ test("F5d2-05 returns current settled card on repeat click without calling respo
         header: approvalHeader(en.approvalAllowed, "green", "succeed_filled", "green"),
         body: {
           elements: [
-            { tag: "markdown", content: "**Run ls**" },
+            { tag: "markdown", content: "**Run ls** <text_tag color='orange'>Medium risk</text_tag>" },
             { tag: "div", text: { tag: "plain_text", content: "List files" } },
           ],
         },

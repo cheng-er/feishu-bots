@@ -1,6 +1,13 @@
 import type { Approval } from "../../shared/state.ts";
+import {
+  ALLOW_TASK_CHOICE_ID,
+  approvalAutoAllowKey,
+  approvalAutoAllowTarget,
+  assessApprovalRisk,
+  type ApprovalViewMeta,
+} from "../core/approval.ts";
 import type { ErrorCode } from "../core/errors.ts";
-import type { CardActionResponse, PermissionReply, RespondResult, SendResult } from "../core/types.ts";
+import type { CardActionResponse, PermissionReply, PermissionRequest, RespondResult, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
@@ -12,15 +19,16 @@ export interface ApprovalChannel {
 
 export interface ApprovalPort {
   respondPermission(agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
+  respondAutoAllow?(jobId: string, agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
 }
 
 export interface RateGate {
   wait(signal: AbortSignal): Promise<void>;
 }
 
-// F5a functions, injected so this lane does not import server/core/approval.ts directly.
+// F5a functions, injected so this lane stays decoupled from i18n selection.
 export interface ApprovalLogic {
-  render(approval: Approval): object; // = renderApprovalCard(approval, texts)
+  render(approval: Approval, meta?: ApprovalViewMeta): object; // = renderApprovalCard(approval, texts, meta)
   markSent(approval: Approval, result: SendResult, now: string): Approval;
   markAnswering(approval: Approval, choiceId: string): Approval;
   applyRespond(approval: Approval, result: RespondResult, now: string): Approval;
@@ -36,6 +44,7 @@ export interface ApprovalLaneDeps {
   logic: ApprovalLogic;
   gate: RateGate;
   isActive(): boolean;
+  isJobCurrent?(jobId: string): boolean;
   onDropped?(approval: Approval): void;
 }
 
@@ -45,14 +54,22 @@ const DIAG_COOLDOWN_MS = 300_000;
 const PATCH_RETRY_BASE_MS = 1000;
 const BUSY_RETRY_MS = 2000;
 const BUSY_MAX_RETRIES = 5;
+const REQUEST_META_MAX = 400;
+const CLEARED_JOBS_MAX = 500;
 
-/** Serial lane that sends and patches approval cards and forwards responses to Paseo. */
+/** Serial lane that sends and patches approval cards, forwards responses to Paseo, and tracks in-memory per-task auto-allow. */
 export function createApprovalLane(deps: ApprovalLaneDeps): {
   kick(approvalId: string): void;
   accept(approvalId: string, choiceId: string): Promise<CardActionResponse>;
   reconcile(agentId: string, pendingIds: string[]): Promise<void>;
   resume(): void;
   stop(): Promise<void>;
+  rememberMeta(approvalId: string, meta: ApprovalViewMeta): void;
+  metaOf(approvalId: string): ApprovalViewMeta | undefined;
+  tryAutoAllow(job: { id: string; agentId: string }, request: PermissionRequest, cwd: string | null): Promise<boolean>;
+  filterAutoAllow(job: { id: string; agentId: string }, requests: readonly PermissionRequest[], cwd: string | null): Promise<{ remaining: PermissionRequest[]; autoAllowedIds: string[] }>;
+  clearJob(jobId: string): void;
+  clearAllAutoAllow(): void;
 } {
   const queue = new Set<string>();
   const waitTimers = new Map<string, unknown>();
@@ -63,6 +80,10 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   const lastDiag = new Map<string, number>();
   const busyRetries = new Map<string, number>();
   const busyExhausted = new Set<string>();
+  const requestMeta = new Map<string, ApprovalViewMeta>();
+  const jobAutoAllow = new Map<string, Set<string>>();
+  const clearedJobs = new Set<string>();
+  const autoAllowInflight = new Set<string>();
   const laneAbort = new AbortController();
   let stopped = false;
   let kickTimer: unknown | undefined;
@@ -79,6 +100,116 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
 
   function findApproval(id: string): Approval | undefined {
     return deps.store.get().approvals.find(item => item.id === id);
+  }
+
+  function renderItem(approval: Approval): object {
+    return deps.logic.render(approval, requestMeta.get(approval.id));
+  }
+
+  function rememberMeta(approvalId: string, meta: ApprovalViewMeta): void {
+    if (requestMeta.size >= REQUEST_META_MAX) {
+      const oldest = requestMeta.keys().next().value;
+      if (oldest !== undefined) requestMeta.delete(oldest);
+    }
+    requestMeta.set(approvalId, meta);
+  }
+
+  function metaOf(approvalId: string): ApprovalViewMeta | undefined {
+    return requestMeta.get(approvalId);
+  }
+
+  function markJobCleared(jobId: string): void {
+    if (clearedJobs.size >= CLEARED_JOBS_MAX) {
+      const oldest = clearedJobs.values().next().value;
+      if (oldest !== undefined) clearedJobs.delete(oldest);
+    }
+    clearedJobs.add(jobId);
+  }
+
+  function clearJob(jobId: string): void {
+    jobAutoAllow.delete(jobId);
+    markJobCleared(jobId);
+  }
+
+  function clearAllAutoAllow(): void {
+    for (const jobId of jobAutoAllow.keys()) markJobCleared(jobId);
+    jobAutoAllow.clear();
+  }
+
+  function recordAutoAllow(approval: Approval): void {
+    if (!active() || clearedJobs.has(approval.jobId)) return;
+    if (deps.isJobCurrent && !deps.isJobCurrent(approval.jobId)) return;
+    const meta = requestMeta.get(approval.id);
+    if (!meta || meta.risk === "high" || meta.autoAllowKey === null) return;
+    let keys = jobAutoAllow.get(approval.jobId);
+    if (!keys) {
+      keys = new Set<string>();
+      jobAutoAllow.set(approval.jobId, keys);
+    }
+    keys.add(meta.autoAllowKey);
+  }
+
+  async function tryAutoAllow(
+    job: { id: string; agentId: string },
+    request: PermissionRequest,
+    cwd: string | null,
+  ): Promise<boolean> {
+    if (!active() || clearedJobs.has(job.id)) return false;
+    if (deps.isJobCurrent && !deps.isJobCurrent(job.id)) return false;
+    const keys = jobAutoAllow.get(job.id);
+    if (!keys || keys.size === 0) return false;
+    if (request.kind !== "tool") return false;
+    // High-risk actions always require explicit user confirmation even when allow_task was granted.
+    if (assessApprovalRisk(request, cwd) === "high") return false;
+    const key = approvalAutoAllowKey(request, cwd);
+    if (key === null || !keys.has(key)) return false;
+    const dedupeKey = job.agentId + ":" + request.requestId;
+    if (autoAllowInflight.has(dedupeKey)) return true;
+    autoAllowInflight.add(dedupeKey);
+    try {
+      const reply: PermissionReply = { behavior: "allow" };
+      const result = deps.port.respondAutoAllow
+        ? await deps.port.respondAutoAllow(job.id, job.agentId, request.requestId, reply, laneAbort.signal)
+        : await deps.port.respondPermission(job.agentId, request.requestId, reply, laneAbort.signal);
+      if (result.kind === "resolved") {
+        logDiagnostic("INTERNAL", {
+          operation: "approval.autoAllow",
+          jobId: job.id,
+          actionType: request.detailType ?? "other",
+          target: approvalAutoAllowTarget(request),
+        });
+        return true;
+      }
+      return result.kind === "gone";
+    } catch {
+      return false;
+    } finally {
+      autoAllowInflight.delete(dedupeKey);
+    }
+  }
+
+  async function filterAutoAllow(
+    job: { id: string; agentId: string },
+    requests: readonly PermissionRequest[],
+    cwd: string | null,
+  ): Promise<{ remaining: PermissionRequest[]; autoAllowedIds: string[] }> {
+    const remaining: PermissionRequest[] = [];
+    const autoAllowedIds: string[] = [];
+    for (const request of requests) {
+      if (!active()) {
+        remaining.push(request);
+        continue;
+      }
+      const existing = deps.store.get().approvals.some(
+        row => row.agentId === job.agentId && row.requestId === request.requestId,
+      );
+      if (!existing && await tryAutoAllow(job, request, cwd)) {
+        autoAllowedIds.push(request.requestId);
+      } else {
+        remaining.push(request);
+      }
+    }
+    return { remaining, autoAllowedIds };
   }
 
   function reportDiag(code: ErrorCode, operation: string) {
@@ -170,7 +301,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       scheduleKickAt(id, latest.nextAt, recheckNow);
       return;
     }
-    const card = deps.logic.render(latest);
+    const card = renderItem(latest);
     const result = await deps.channel.sendCard(latest.chatId, card, "ap:" + latest.id);
     if (!active()) return;
 
@@ -184,7 +315,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (!written || !active()) return;
 
     if (written.state === "open") {
-      shown.set(id, JSON.stringify(deps.logic.render(written)));
+      shown.set(id, JSON.stringify(renderItem(written)));
       patchFailures.delete(id);
     } else if (written.state === "sending") {
       if (result.kind !== "sent") reportFailure(result, "approvalCard.create");
@@ -198,7 +329,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   }
 
   async function processPatch(id: string, initial: Approval): Promise<void> {
-    const initialWant = JSON.stringify(deps.logic.render(initial));
+    const initialWant = JSON.stringify(renderItem(initial));
     if (shown.get(id) === initialWant) return;
 
     await deps.gate.wait(laneAbort.signal);
@@ -207,7 +338,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (!active()) return;
     const latest = findApproval(id);
     if (!latest || latest.state === "sending" || latest.messageId === null) return;
-    const card = deps.logic.render(latest);
+    const card = renderItem(latest);
     const want = JSON.stringify(card);
     if (shown.get(id) === want) return;
     const result = await deps.channel.patchCard(latest.messageId, card);
@@ -330,6 +461,9 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
         return;
       }
 
+      if (result.kind === "resolved" && written.state === "answered" && written.chosen === ALLOW_TASK_CHOICE_ID) {
+        recordAutoAllow(written);
+      }
       kick(id);
       if (written.state === "answering") {
         if (result.kind === "busy") {
@@ -390,7 +524,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       if (!updated || !active()) {
         return { toast: { type: "error", content: deps.logic.staleText() } };
       }
-      const card = deps.logic.render(updated);
+      const card = renderItem(updated);
       shown.set(approvalId, JSON.stringify(card));
       patchFailures.delete(approvalId);
       if (transitionedToAnswering) {
@@ -462,6 +596,10 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     queue.clear();
     busyRetries.clear();
     busyExhausted.clear();
+    jobAutoAllow.clear();
+    clearedJobs.clear();
+    requestMeta.clear();
+    autoAllowInflight.clear();
     laneAbort.abort();
     const inflight: Promise<unknown>[] = [...responding.values()];
     if (running) inflight.push(running);
@@ -469,5 +607,17 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     return stopping;
   }
 
-  return { kick, accept, reconcile, resume, stop };
+  return {
+    kick,
+    accept,
+    reconcile,
+    resume,
+    stop,
+    rememberMeta,
+    metaOf,
+    tryAutoAllow,
+    filterAutoAllow,
+    clearJob,
+    clearAllAutoAllow,
+  };
 }

@@ -105,8 +105,18 @@ for (const [kind, request] of Object.entries(requests)) {
     for (const state of ["open", "answered", "elsewhere", "dropped"] as const) {
       const card = renderApprovalCard({ ...approval, state, chosen: state === "answered" ? "allow" : null } as any, zhCN) as any;
       const elements = card.body.elements;
-      assert.deepEqual(elements[0], { tag: "markdown", content: "**" + escapeMarkdown(approval.title) + "**" });
-      assert.deepEqual(elements[1], { tag: "div", text: { tag: "plain_text", content: approval.body } });
+      const expectedTitle = kind === "tool"
+        ? "**" + escapeMarkdown(approval.title) + "**　<text_tag color='orange'>中风险</text_tag>"
+        : "**" + escapeMarkdown(approval.title) + "**";
+      assert.deepEqual(elements[0], { tag: "markdown", content: expectedTitle });
+      if (kind === "question") {
+        assert.equal(approval.body, "");
+        if (state === "open") {
+          assert.deepEqual(elements[1], { tag: "div", text: { tag: "plain_text", content: zhCN.approvalQuestionHint, text_size: "notation", text_color: "grey" } });
+        }
+      } else {
+        assert.deepEqual(elements[1], { tag: "div", text: { tag: "plain_text", content: approval.body } });
+      }
       for (const content of markdownOf(card)) assert.doesNotMatch(content, LIVE, `${kind}/${state}: ${content}`);
     }
   });
@@ -115,7 +125,7 @@ for (const [kind, request] of Object.entries(requests)) {
 test("P022-R1-M2b 审批卡标题是空白时显示类别标题，不出现「****」", () => {
   const approval = { ...newApproval(job, requests.tool as any, zhCN, "2026-11-28T04:34:00.000Z", rnd), state: "open" as const, title: "   " };
   const card = renderApprovalCard(approval as any, zhCN) as any;
-  assert.equal(card.body.elements[0].content, "**" + zhCN.approvalTitleTool + "**");
+  assert.equal(card.body.elements[0].content, "**" + zhCN.approvalTitleTool + "**　<text_tag color='orange'>中风险</text_tag>");
 });
 
 // ---------- Major-3：列表对畸形 display 兜底 ----------

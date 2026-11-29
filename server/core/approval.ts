@@ -1,45 +1,603 @@
 import type { Approval, ApprovalChoice, Job, PluginState } from "../../shared/state.ts";
-import type { AgentProgress, CardAction, PermissionRequest, RespondResult, SendResult } from "./types.ts";
+import type { AgentProgress, CardAction, PermissionDetailType, PermissionRequest, RespondResult, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
-import { buttonRow, escapeMarkdown, header, note, text } from "../../shared/card-kit.ts";
+import { buttonRow, escapeMarkdown, fillTemplate, header, note, text } from "../../shared/card-kit.ts";
 
 export const APPROVAL_MAX_FAILURES = 3;
 export const APPROVAL_RATE_LIMIT_MIN_MS = 5000;
 export const APPROVAL_TITLE_MAX = 200;
 export const APPROVAL_BODY_MAX = 1500;
+export const ALLOW_TASK_CHOICE_ID = "allow_task";
 
 const RATE_LIMIT_MAX_MS = 3_600_000;
 const CHOICE_LABEL_MAX = 100;
 const ACTION_ID_MAX = 60;
 const CHOICE_LIMIT = 4;
 const HEX32 = /^[0-9a-f]{32}$/;
+const AUTO_DIR_SUFFIX = /-[0-9a-f]{32}$/;
+
+export type RiskLevel = "low" | "medium" | "high";
+
+export type ApprovalViewMeta = {
+  detailType: PermissionDetailType | null;
+  detail: string | null;
+  toolName: string | null;
+  risk: RiskLevel;
+  cwd: string | null;
+  autoAllowKey: string | null;
+};
+
+/** High-risk command wordlist and rules (case-insensitive, word/command-boundary matched). */
+export const HIGH_RISK_RULES = {
+  delete: ["rm", "rmdir", "del", "erase", "rd", "remove-item", "shred", "unlink"] as const,
+  git: [
+    "git push --force",
+    "git push -f",
+    "git push --force-with-lease",
+    "git reset --hard",
+    "git clean",
+    "git checkout --",
+    "git branch -D",
+  ] as const,
+  diskSystem: ["format", "mkfs", "dd", "diskpart", "shutdown", "reboot", "stop-computer", "restart-computer"] as const,
+  database: ["DROP TABLE", "DROP DATABASE", "TRUNCATE"] as const,
+  pipeRemoteScript: ["curl ... | sh", "wget ... | sh", "iwr ... | iex"] as const,
+  outsideCwdActions: ["edit", "write"] as const,
+} as const;
+
+const DELETE_COMMANDS = new Set<string>(HIGH_RISK_RULES.delete);
+const DISK_SYSTEM_COMMANDS = new Set<string>(HIGH_RISK_RULES.diskSystem);
+const REMOTE_FETCH_COMMANDS = new Set(["curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"]);
+const SHELL_EXEC_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "pwsh", "powershell", "iex", "invoke-expression"]);
+const SQL_DROP_RE = /(?<![A-Za-z0-9_.-])DROP\s+(?:TABLE|DATABASE)(?![A-Za-z0-9_.-])/i;
+const SQL_TRUNCATE_RE = /(?<![A-Za-z0-9_.-])TRUNCATE(?![A-Za-z0-9_.-])/i;
+const EXEC_EXT_RE = /\.(?:exe|cmd|bat|ps1|com)$/i;
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 export type ApprovalTexts = Record<"approvalAllow" | "approvalDeny" | "approvalAllowed" | "approvalDenied" |
   "approvalChosen" | "approvalAnswering" | "approvalElsewhere" | "approvalAnswerInPaseo" | "approvalRetry" |
   "approvalForbidden" | "approvalStale" | "approvalTitleTool" | "approvalTitlePlan" |
-  "approvalTitleQuestion", string>;
+  "approvalTitleQuestion" | "approvalAllowTask" | "approvalAllowTaskHint" | "approvalAllowedTask" |
+  "approvalRiskLow" | "approvalRiskMedium" | "approvalRiskHigh" | "approvalRiskSep" |
+  "approvalActionShell" | "approvalActionEdit" | "approvalActionWrite" | "approvalActionRead" |
+  "approvalActionSearch" | "approvalActionFetch" | "approvalInDirRun" | "approvalInDirAction" |
+  "approvalQuestionHint" | "approvalPlanPrompt", string>;
 
 export type ActionVerdict =
   | { kind: "ignore" } | { kind: "stale" } | { kind: "forbidden" }
   | { kind: "settled"; approval: Approval }
   | { kind: "accept"; approval: Approval; choice: ApprovalChoice };
 
-function clip(text: string, max: number): string {
-  if (text.length <= max) return text;
-  let cut = text.slice(0, max - 1);
+function clip(value: string, max: number): string {
+  if (value.length <= max) return value;
+  let cut = value.slice(0, max - 1);
   const last = cut.length > 0 ? cut.charCodeAt(cut.length - 1) : 0;
   if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
   return cut + "…";
 }
 
-function toolChoices(texts: ApprovalTexts): ApprovalChoice[] {
-  return [
+function codeFence(content: string): string {
+  let maxRun = 0;
+  const runs = content.match(/`+/g);
+  if (runs) {
+    for (const run of runs) if (run.length > maxRun) maxRun = run.length;
+  }
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  return fence + "\n" + content + "\n" + fence;
+}
+
+// ---------- Pure path normalization & containment (no node:path in server/core) ----------
+
+type ParsedPath = { root: string; segments: string[]; caseInsensitive: boolean; escaped: boolean };
+
+function parsePath(raw: string): { root: string; relative: boolean; parts: string[]; caseInsensitive: boolean } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.replaceAll("\\", "/");
+  const winDrive = /^([A-Za-z]):(?:\/(.*))?$/.exec(slash);
+  if (winDrive) {
+    const rest = winDrive[2] ?? "";
+    // Drive-relative paths like "C:foo" without a leading slash are treated as ambiguous/untrusted.
+    if (slash.length > 2 && slash[2] !== "/") return null;
+    return { root: winDrive[1].toLowerCase() + ":", relative: false, parts: rest.split("/"), caseInsensitive: true };
+  }
+  if (slash.startsWith("//")) {
+    const unc = /^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/.exec(slash);
+    if (!unc) return null;
+    return {
+      root: "//" + unc[1].toLowerCase() + "/" + unc[2].toLowerCase(),
+      relative: false,
+      parts: (unc[3] ?? "").split("/"),
+      caseInsensitive: true,
+    };
+  }
+  if (slash.startsWith("/")) {
+    return { root: "/", relative: false, parts: slash.slice(1).split("/"), caseInsensitive: false };
+  }
+  return { root: "", relative: true, parts: slash.split("/"), caseInsensitive: false };
+}
+
+function collapseParts(initial: string[], parts: string[], caseInsensitive: boolean): { segments: string[]; escaped: boolean } {
+  const segments = [...initial];
+  let escaped = false;
+  for (const rawPart of parts) {
+    if (!rawPart || rawPart === ".") continue;
+    if (rawPart === "..") {
+      if (segments.length === 0) escaped = true;
+      else segments.pop();
+    } else {
+      segments.push(caseInsensitive ? rawPart.toLowerCase() : rawPart);
+    }
+  }
+  return { segments, escaped };
+}
+
+function normalizeAbsolutePath(raw: string): ParsedPath | null {
+  const parsed = parsePath(raw);
+  if (!parsed || parsed.relative) return null;
+  const { segments, escaped } = collapseParts([], parsed.parts, parsed.caseInsensitive);
+  return { root: parsed.root, segments, caseInsensitive: parsed.caseInsensitive, escaped };
+}
+
+function resolveAgainstCwd(targetRaw: string, cwdRaw: string): { target: ParsedPath; base: ParsedPath } | null {
+  const base = normalizeAbsolutePath(cwdRaw);
+  if (!base || base.escaped) return null;
+  const parsed = parsePath(targetRaw);
+  if (!parsed) return null;
+  if (parsed.relative) {
+    const { segments, escaped } = collapseParts(base.segments, parsed.parts, base.caseInsensitive);
+    return { target: { root: base.root, segments, caseInsensitive: base.caseInsensitive, escaped }, base };
+  }
+  const { segments, escaped } = collapseParts([], parsed.parts, parsed.caseInsensitive);
+  return { target: { root: parsed.root, segments, caseInsensitive: parsed.caseInsensitive, escaped }, base };
+}
+
+/** Returns true if targetPath resolves inside cwd, false if outside/invalid, null if either path is missing. */
+export function isPathWithinCwd(targetPath: string | null | undefined, cwd: string | null | undefined): boolean | null {
+  if (!targetPath?.trim() || !cwd?.trim()) return null;
+  const resolved = resolveAgainstCwd(targetPath, cwd);
+  if (!resolved) return false;
+  const { target, base } = resolved;
+  if (target.escaped || target.root !== base.root) return false;
+  if (target.segments.length < base.segments.length) return false;
+  for (let i = 0; i < base.segments.length; i++) {
+    if (target.segments[i] !== base.segments[i]) return false;
+  }
+  return true;
+}
+
+function normalizedCwdKey(cwd: string | null | undefined): string | null {
+  if (!cwd?.trim()) return null;
+  const norm = normalizeAbsolutePath(cwd);
+  if (!norm || norm.escaped) return null;
+  return norm.root + "/" + norm.segments.join("/");
+}
+
+function shortDirName(cwd: string | null | undefined): string | null {
+  if (!cwd?.trim()) return null;
+  const base = cwd.trim().split(/[\\/]/).filter(Boolean).pop() ?? "";
+  if (!base) return null;
+  const stripped = base.replace(AUTO_DIR_SUFFIX, "");
+  return stripped || base;
+}
+
+// ---------- Pure shell tokenizer & high-risk command detector ----------
+
+function splitPipelines(command: string): { pipelines: string[][]; hasSubstitution: boolean } {
+  const pipelines: string[][] = [];
+  let currentPipeline: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let hasSubstitution = false;
+
+  const pushSegment = () => {
+    const trimmed = current.trim();
+    if (trimmed) currentPipeline.push(trimmed);
+    current = "";
+  };
+  const pushPipeline = () => {
+    pushSegment();
+    if (currentPipeline.length > 0) pipelines.push(currentPipeline);
+    currentPipeline = [];
+  };
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next === '"') {
+        current += ch + next;
+        i++;
+        continue;
+      }
+      if (ch === "$" && next === "(") hasSubstitution = true;
+      if (ch === "`") hasSubstitution = true;
+      if (ch === '"') quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "$" && next === "(") {
+      hasSubstitution = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "`") {
+      hasSubstitution = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      pushPipeline();
+      continue;
+    }
+    if (ch === "&" && next === "&") {
+      pushPipeline();
+      i++;
+      continue;
+    }
+    if (ch === "|" && next === "|") {
+      pushPipeline();
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      pushSegment();
+      continue;
+    }
+    if (ch === "&") {
+      pushPipeline();
+      continue;
+    }
+    current += ch;
+  }
+  pushPipeline();
+  return { pipelines, hasSubstitution };
+}
+
+function tokenizeSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    const next = segment[i + 1];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next === '"') {
+        current += '"';
+        i++;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+function normalizeProgramName(token: string | undefined): string | null {
+  if (!token) return null;
+  const cleaned = token.replace(/^[({!]+/, "").replace(/[)};]+$/, "").trim();
+  if (!cleaned || cleaned.startsWith("-")) return null;
+  const base = cleaned.split(/[\\/]/).pop() ?? "";
+  if (!base) return null;
+  const noExt = base.replace(EXEC_EXT_RE, "").toLowerCase();
+  return /[a-z0-9]/.test(noExt) ? noExt : null;
+}
+
+const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-U"]);
+const XARGS_ARG_FLAGS = new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"]);
+const GIT_GLOBAL_ARG_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
+
+function unwrapCommand(tokens: string[]): { program: string; args: string[] } | null {
+  let i = 0;
+  while (i < tokens.length) {
+    const raw = tokens[i];
+    if (raw === "(" || raw === "{" || raw === "!" || ENV_ASSIGN_RE.test(raw)) {
+      i++;
+      continue;
+    }
+    const prog = normalizeProgramName(raw);
+    if (!prog) return null;
+    if (prog === "sudo" || prog === "env" || prog === "command" || prog === "builtin" || prog === "nohup" || prog === "nice" || prog === "time" || prog === "exec" || prog === "xargs") {
+      i++;
+      while (i < tokens.length) {
+        const arg = tokens[i];
+        if (arg === "--") { i++; break; }
+        if (prog === "env" && ENV_ASSIGN_RE.test(arg)) { i++; continue; }
+        if (arg.startsWith("-")) {
+          i++;
+          if ((prog === "sudo" && SUDO_ARG_FLAGS.has(arg)) || (prog === "xargs" && XARGS_ARG_FLAGS.has(arg)) || (prog === "nice" && arg === "-n")) {
+            i++;
+          }
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    return { program: prog, args: tokens.slice(i + 1) };
+  }
+  return null;
+}
+
+function isHighRiskGit(args: string[]): boolean {
+  let i = 0;
+  while (i < args.length) {
+    const arg = args[i];
+    if (arg === "--") return false;
+    if (arg.startsWith("-")) {
+      i++;
+      if (GIT_GLOBAL_ARG_FLAGS.has(arg)) i++;
+      continue;
+    }
+    break;
+  }
+  const sub = args[i]?.toLowerCase();
+  if (!sub) return false;
+  const subArgs = args.slice(i + 1);
+  if (sub === "clean") return true;
+  if (sub === "checkout") return subArgs.includes("--");
+  if (sub === "reset") {
+    for (const arg of subArgs) {
+      if (arg === "--") break;
+      if (arg.toLowerCase() === "--hard") return true;
+    }
+    return false;
+  }
+  if (sub === "push") {
+    for (const arg of subArgs) {
+      if (arg === "--") break;
+      const lower = arg.toLowerCase();
+      if (lower === "--force" || lower === "-f" || lower === "--force-with-lease" || lower.startsWith("--force-with-lease=")) return true;
+      if (/^-[a-zA-Z]+$/.test(arg) && arg.toLowerCase().includes("f")) return true;
+    }
+    return false;
+  }
+  if (sub === "branch") {
+    let hasDelete = false;
+    let hasForce = false;
+    for (const arg of subArgs) {
+      if (arg === "--") break;
+      if (arg === "-D") return true;
+      if (arg === "-d" || arg.toLowerCase() === "--delete") hasDelete = true;
+      if (arg === "-f" || arg.toLowerCase() === "--force") hasForce = true;
+    }
+    return hasDelete && hasForce;
+  }
+  return false;
+}
+
+function extractInlineSubcommands(program: string, args: string[]): string[] {
+  const subs: string[] = [];
+  if (program === "cmd") {
+    for (let i = 0; i < args.length; i++) {
+      const lower = args[i].toLowerCase();
+      if ((lower === "/c" || lower === "/k") && i + 1 < args.length) {
+        subs.push(args.slice(i + 1).join(" "));
+        break;
+      }
+    }
+  } else if (program === "sh" || program === "bash" || program === "zsh" || program === "dash" || program === "ash" || program === "ksh") {
+    for (let i = 0; i < args.length; i++) {
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i]) && i + 1 < args.length) {
+        subs.push(args[i + 1]);
+        break;
+      }
+    }
+  } else if (program === "powershell" || program === "pwsh") {
+    for (let i = 0; i < args.length; i++) {
+      const lower = args[i].toLowerCase();
+      if ((lower === "-c" || lower === "-command") && i + 1 < args.length) {
+        subs.push(args.slice(i + 1).join(" "));
+        break;
+      }
+    }
+  } else if (program === "find") {
+    for (let i = 0; i < args.length; i++) {
+      const lower = args[i].toLowerCase();
+      if (lower === "-exec" || lower === "-execdir" || lower === "-ok") {
+        const inner: string[] = [];
+        for (let j = i + 1; j < args.length; j++) {
+          if (args[j] === ";" || args[j] === "\\;" || args[j] === "+") break;
+          inner.push(args[j]);
+        }
+        if (inner.length > 0) subs.push(inner.join(" "));
+      }
+    }
+  }
+  return subs;
+}
+
+function extractSubstitutions(command: string): string[] {
+  const found: string[] = [];
+  let i = 0;
+  while (i < command.length) {
+    if (command[i] === "$" && command[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < command.length && depth > 0) {
+        if (command[j] === "(") depth++;
+        else if (command[j] === ")") depth--;
+        j++;
+      }
+      if (depth === 0) found.push(command.slice(i + 2, j - 1));
+      i = j;
+      continue;
+    }
+    if (command[i] === "`") {
+      const end = command.indexOf("`", i + 1);
+      if (end > i) {
+        found.push(command.slice(i + 1, end));
+        i = end + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return found;
+}
+
+function isHighRiskCommand(command: string, depth = 0): boolean {
+  if (!command.trim() || depth > 4) return false;
+  if (SQL_DROP_RE.test(command) || SQL_TRUNCATE_RE.test(command)) return true;
+
+  const { pipelines, hasSubstitution } = splitPipelines(command);
+  for (const pipeline of pipelines) {
+    let sawRemoteFetch = false;
+    for (const segment of pipeline) {
+      const tokens = tokenizeSegment(segment);
+      const unwrapped = unwrapCommand(tokens);
+      if (!unwrapped) continue;
+      const { program, args } = unwrapped;
+      if (sawRemoteFetch && SHELL_EXEC_COMMANDS.has(program)) return true;
+      if (REMOTE_FETCH_COMMANDS.has(program)) sawRemoteFetch = true;
+      if (DELETE_COMMANDS.has(program)) return true;
+      if (DISK_SYSTEM_COMMANDS.has(program) || program.startsWith("mkfs.")) return true;
+      if (program === "git" && isHighRiskGit(args)) return true;
+      for (const sub of extractInlineSubcommands(program, args)) {
+        if (isHighRiskCommand(sub, depth + 1)) return true;
+      }
+    }
+  }
+
+  if (hasSubstitution) {
+    for (const inner of extractSubstitutions(command)) {
+      if (isHighRiskCommand(inner, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function extractShellProgram(command: string): string | null {
+  if (!command.trim()) return null;
+  const { pipelines, hasSubstitution } = splitPipelines(command);
+  if (hasSubstitution || pipelines.length === 0) return null;
+  let chosen: string | null = null;
+  for (const pipeline of pipelines) {
+    for (const segment of pipeline) {
+      const tokens = tokenizeSegment(segment);
+      // Skip leading env assignments; do not auto-allow wrapped/meta shells like bash -c / cmd /c / sudo.
+      let idx = 0;
+      while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) idx++;
+      const program = normalizeProgramName(tokens[idx]);
+      if (!program) return null;
+      if (chosen === null) chosen = program;
+      else if (chosen !== program) return null;
+    }
+  }
+  return chosen;
+}
+
+// ---------- Exported pure risk & auto-allow classifiers ----------
+
+export function assessApprovalRisk(request: PermissionRequest, cwd?: string | null): RiskLevel {
+  const detailType = request.detailType ?? null;
+  if (detailType === "read" || detailType === "search") return "low";
+  if (detailType === "shell") {
+    return isHighRiskCommand(request.detail ?? request.description ?? "") ? "high" : "medium";
+  }
+  if (detailType === "edit" || detailType === "write") {
+    const within = isPathWithinCwd(request.detail, cwd);
+    if (within === false) return "high";
+    if (within === null && request.detail && /(?:^|[\\/])\.\.(?:$|[\\/])/.test(request.detail)) return "high";
+    return "medium";
+  }
+  if (detailType === "fetch") return "medium";
+  return "medium";
+}
+
+export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | null): string | null {
+  if (request.kind !== "tool") return null;
+  if (assessApprovalRisk(request, cwd) === "high") return null;
+  switch (request.detailType) {
+    case "shell": {
+      const program = extractShellProgram(request.detail ?? "");
+      return program !== null ? "shell:" + program : null;
+    }
+    case "edit":
+    case "write": {
+      const cwdKey = normalizedCwdKey(cwd);
+      if (cwdKey === null || isPathWithinCwd(request.detail, cwd) !== true) return null;
+      return request.detailType + ":" + cwdKey;
+    }
+    case "read": return "read";
+    case "search": return "search";
+    case "fetch": return "fetch";
+    default: return null;
+  }
+}
+
+export function approvalAutoAllowTarget(request: PermissionRequest): string {
+  if (request.detailType === "shell") {
+    return (extractShellProgram(request.detail ?? "") ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
+  }
+  return (request.detail ?? request.toolName ?? request.name ?? request.detailType ?? "").slice(0, 80);
+}
+
+export function approvalViewMeta(request: PermissionRequest, cwd?: string | null): ApprovalViewMeta {
+  const botCwd = cwd ?? null;
+  const detailType = request.detailType ?? null;
+  const risk = assessApprovalRisk(request, botCwd);
+  const autoAllowKey = approvalAutoAllowKey(request, botCwd);
+  const displayCwd = detailType === "shell" ? (request.cwd ?? botCwd) : botCwd;
+  return {
+    detailType,
+    detail: request.detail ?? null,
+    toolName: request.toolName ?? (request.name || null),
+    risk,
+    cwd: displayCwd,
+    autoAllowKey,
+  };
+}
+
+// ---------- Choices, titles, bodies, and card rendering ----------
+
+function toolChoices(texts: ApprovalTexts, allowTask = false): ApprovalChoice[] {
+  const choices: ApprovalChoice[] = [
     { id: "allow", label: texts.approvalAllow, reply: { behavior: "allow" } },
     { id: "deny", label: texts.approvalDeny, reply: { behavior: "deny", message: "Denied in Feishu" } },
   ];
+  if (allowTask) {
+    choices.push({ id: ALLOW_TASK_CHOICE_ID, label: texts.approvalAllowTask, reply: { behavior: "allow" } });
+  }
+  return choices;
 }
 
-export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts): ApprovalChoice[] {
+export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts, opts?: { cwd?: string | null }): ApprovalChoice[] {
   if (request.kind === "plan") {
     const actions = request.actions.filter(action => action.id.length <= ACTION_ID_MAX).slice(0, CHOICE_LIMIT);
     if (actions.length === 0) return toolChoices(texts);
@@ -61,6 +619,10 @@ export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts
       reply: { behavior: "allow", updatedInput: { answers: { [key]: option } } },
     }));
   }
+  if (request.kind === "tool") {
+    const allowTask = approvalAutoAllowKey(request, opts?.cwd) !== null;
+    return toolChoices(texts, allowTask);
+  }
   return toolChoices(texts);
 }
 
@@ -70,7 +632,26 @@ function defaultTitle(kind: Approval["kind"], texts: ApprovalTexts): string {
   return texts.approvalTitleTool;
 }
 
+function actionTitle(detailType: PermissionDetailType | null | undefined, texts: ApprovalTexts): string | null {
+  switch (detailType) {
+    case "shell": return texts.approvalActionShell;
+    case "edit": return texts.approvalActionEdit;
+    case "write": return texts.approvalActionWrite;
+    case "read": return texts.approvalActionRead;
+    case "search": return texts.approvalActionSearch;
+    case "fetch": return texts.approvalActionFetch;
+    default: return null;
+  }
+}
+
 function pickTitle(request: PermissionRequest, texts: ApprovalTexts): { title: string; fromQuestion: boolean } {
+  if (request.kind === "plan") {
+    return { title: clip(texts.approvalPlanPrompt, APPROVAL_TITLE_MAX), fromQuestion: false };
+  }
+  if (request.kind === "tool") {
+    const friendly = actionTitle(request.detailType, texts);
+    if (friendly !== null) return { title: clip(friendly, APPROVAL_TITLE_MAX), fromQuestion: false };
+  }
   const firstQuestion = request.kind === "question" && request.questions.length > 0 ? request.questions[0].question : "";
   const candidates: { text: string; fromQuestion: boolean }[] = [
     { text: request.title ?? "", fromQuestion: false },
@@ -84,8 +665,9 @@ function pickTitle(request: PermissionRequest, texts: ApprovalTexts): { title: s
   return { title: "", fromQuestion: false };
 }
 
-function questionBody(request: PermissionRequest, titleFromQuestion: boolean): string {
+function questionBody(request: PermissionRequest, titleFromQuestion: boolean, hasChoiceButtons: boolean): string {
   if (request.questions.length === 0) return "";
+  if (hasChoiceButtons) return "";
   const blocks: string[] = [];
   request.questions.forEach((question, index) => {
     const lines: string[] = [];
@@ -98,18 +680,20 @@ function questionBody(request: PermissionRequest, titleFromQuestion: boolean): s
   return blocks.join("\n\n");
 }
 
-function requestBody(request: PermissionRequest, titleFromQuestion: boolean): string {
+function requestBody(request: PermissionRequest, titleFromQuestion: boolean, hasChoiceButtons: boolean): string {
   if (request.kind === "plan") return clip(request.planText ?? request.description ?? "", APPROVAL_BODY_MAX);
-  if (request.kind === "question") return clip(questionBody(request, titleFromQuestion), APPROVAL_BODY_MAX);
+  if (request.kind === "question") return clip(questionBody(request, titleFromQuestion, hasChoiceButtons), APPROVAL_BODY_MAX);
+  if (request.detailType && request.detail !== null) return clip(request.detail, APPROVAL_BODY_MAX);
   return clip(request.description ?? request.detail ?? "", APPROVAL_BODY_MAX);
 }
 
 export function newApproval(job: Job, request: PermissionRequest, texts: ApprovalTexts, now: string,
-  random: () => string): Approval {
+  random: () => string, opts?: { cwd?: string | null }): Approval {
   const first = random();
   const second = random();
   if (!HEX32.test(first) || !HEX32.test(second)) throw new Error("INVALID_RANDOM");
   const picked = pickTitle(request, texts);
+  const choices = approvalChoices(request, texts, opts);
   return {
     id: "ap_" + first.slice(0, 24),
     jobId: job.id,
@@ -118,8 +702,8 @@ export function newApproval(job: Job, request: PermissionRequest, texts: Approva
     requestId: request.requestId,
     kind: request.kind,
     title: picked.title,
-    body: requestBody(request, picked.fromQuestion),
-    choices: approvalChoices(request, texts),
+    body: requestBody(request, picked.fromQuestion, request.kind === "question" && choices.length > 0),
+    choices,
     nonce: second,
     state: "sending",
     chosen: null,
@@ -132,6 +716,7 @@ export function newApproval(job: Job, request: PermissionRequest, texts: Approva
 }
 
 function buttonType(choice: ApprovalChoice): string {
+  if (choice.id === ALLOW_TASK_CHOICE_ID) return "default";
   const behavior = typeof choice.reply.behavior === "string" ? choice.reply.behavior : "";
   if (behavior === "deny") return "danger";
   if (choice.id === "allow" || (choice.id.startsWith("act:") && behavior === "allow")) return "primary_filled";
@@ -139,15 +724,14 @@ function buttonType(choice: ApprovalChoice): string {
 }
 
 function button(approval: Approval, choice: ApprovalChoice, disabled: boolean): object {
-  const text = { tag: "plain_text", content: choice.label };
-  if (disabled) return { tag: "button", text, type: buttonType(choice), disabled: true };
-  return { tag: "button", text, type: buttonType(choice),
+  const label = { tag: "plain_text", content: choice.label };
+  if (disabled) return { tag: "button", text: label, type: buttonType(choice), disabled: true };
+  return { tag: "button", text: label, type: buttonType(choice),
     behaviors: [{ type: "callback", value: { fb: 1, a: approval.id, n: approval.nonce, c: choice.id } }] };
 }
 
-// 两个选项时等宽横排；更多选项时自动换行排布。
-function buttonGroup(approval: Approval, disabled: boolean): object {
-  const buttons = approval.choices.map(choice => button(approval, choice, disabled));
+function buttonGroup(approval: Approval, choices: ApprovalChoice[], disabled: boolean): object {
+  const buttons = choices.map(choice => button(approval, choice, disabled));
   if (buttons.length === 2) return buttonRow(...buttons);
   return { tag: "column_set", flex_mode: "flow", horizontal_spacing: "8px",
     columns: buttons.map(item => ({ tag: "column", width: "auto", elements: [item] })) };
@@ -159,12 +743,20 @@ function kindTitle(approval: Approval, texts: ApprovalTexts): string {
     : texts.approvalTitleTool;
 }
 
+function riskBadge(risk: RiskLevel, texts: ApprovalTexts): string {
+  const [color, label] = risk === "low" ? ["green", texts.approvalRiskLow]
+    : risk === "high" ? ["red", texts.approvalRiskHigh]
+    : ["orange", texts.approvalRiskMedium];
+  return `${texts.approvalRiskSep}<text_tag color='${color}'>${label}</text_tag>`;
+}
+
 // 标题栏写处理状态：待处理橙色写要你做什么，提交中蓝色，已允许或已选绿色，已拒绝、别处处理、已失效灰色。
 function approvalHeader(approval: Approval, texts: ApprovalTexts): object {
   if (approval.state === "sending" || approval.state === "open") return header("approval", kindTitle(approval, texts));
   if (approval.state === "answering") return header("progress", texts.approvalAnswering, { icon: "loading_outlined" });
   if (approval.state === "answered") {
     if (approval.chosen === "deny") return header("ended", texts.approvalDenied, { icon: "reject_filled" });
+    if (approval.chosen === ALLOW_TASK_CHOICE_ID) return header("success", texts.approvalAllowedTask);
     if (approval.chosen === "allow") return header("success", texts.approvalAllowed);
     const choice = approval.choices.find(item => item.id === approval.chosen);
     return header("success", texts.approvalChosen + (choice !== undefined ? choice.label : approval.chosen ?? ""));
@@ -173,22 +765,73 @@ function approvalHeader(approval: Approval, texts: ApprovalTexts): object {
   return header("ended", kindTitle(approval, texts));
 }
 
-export function renderApprovalCard(approval: Approval, texts: ApprovalTexts): object {
-  // 标题和正文都来自 agent：标题转义后加粗（空白时用类别标题），正文用 plain_text，不解析任何标记。
-  const elements: object[] = [{ tag: "markdown", content: "**" + escapeMarkdown(approval.title, kindTitle(approval, texts)) + "**" }];
-  if (approval.body !== "") elements.push(text(approval.body));
+export function renderApprovalCard(approval: Approval, texts: ApprovalTexts, meta?: ApprovalViewMeta | null): object {
+  const elements: object[] = [];
+  if (approval.kind === "plan") {
+    const planTitle = approval.title.trim() === "" || approval.title === "ExitPlanMode" ? texts.approvalPlanPrompt : approval.title;
+    elements.push({ tag: "markdown", content: "**" + escapeMarkdown(planTitle, texts.approvalPlanPrompt) + "**" });
+    if (approval.body !== "") elements.push(text(approval.body));
+  } else if (approval.kind === "question") {
+    elements.push({ tag: "markdown", content: "**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**" });
+    if (approval.body !== "") elements.push(text(approval.body));
+  } else {
+    const risk: RiskLevel = meta?.risk ?? "medium";
+    elements.push({
+      tag: "markdown",
+      content: "**" + escapeMarkdown(approval.title, kindTitle(approval, texts)) + "**" + riskBadge(risk, texts),
+    });
+    if (meta?.detailType === "shell" && meta.detail) {
+      elements.push({ tag: "markdown", content: codeFence(clip(meta.detail, APPROVAL_BODY_MAX)) });
+      const dir = shortDirName(meta.cwd);
+      if (dir !== null) elements.push(note(fillTemplate(texts.approvalInDirRun, { dir })));
+    } else if (meta?.detailType && meta.detail) {
+      elements.push(text(clip(meta.detail, APPROVAL_BODY_MAX)));
+      const dir = meta.detailType !== "fetch" ? shortDirName(meta.cwd) : null;
+      if (dir !== null) elements.push(note(fillTemplate(texts.approvalInDirAction, { dir })));
+    } else if (approval.body !== "") {
+      elements.push(text(approval.body));
+    }
+  }
+
+  const allowTaskChoice = approval.kind === "tool" && (meta?.risk ?? "medium") !== "high"
+    ? approval.choices.find(choice => choice.id === ALLOW_TASK_CHOICE_ID)
+    : undefined;
+  const primaryChoices = approval.choices.filter(choice => choice.id !== ALLOW_TASK_CHOICE_ID);
+
   if (approval.state === "sending" || approval.state === "open") {
     if (approval.choices.length === 0) {
       elements.push(note(texts.approvalAnswerInPaseo));
+    } else if (approval.kind === "question") {
+      elements.push(note(texts.approvalQuestionHint));
+      for (const choice of primaryChoices) {
+        elements.push({ ...button(approval, choice, false), width: "fill" });
+      }
+      if (approval.note === "retry") {
+        elements.push({ tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
+          content: texts.approvalRetry });
+      }
     } else {
-      elements.push(buttonGroup(approval, false));
+      if (primaryChoices.length > 0) elements.push(buttonGroup(approval, primaryChoices, false));
+      if (allowTaskChoice !== undefined) {
+        elements.push({ ...button(approval, allowTaskChoice, false), width: "fill" });
+        elements.push(note(texts.approvalAllowTaskHint));
+      }
       if (approval.note === "retry") {
         elements.push({ tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
           content: texts.approvalRetry });
       }
     }
   } else if (approval.state === "answering") {
-    if (approval.choices.length > 0) elements.push(buttonGroup(approval, true));
+    if (approval.kind === "question") {
+      for (const choice of primaryChoices) {
+        elements.push({ ...button(approval, choice, true), width: "fill" });
+      }
+    } else if (primaryChoices.length > 0) {
+      elements.push(buttonGroup(approval, primaryChoices, true));
+      if (allowTaskChoice !== undefined) {
+        elements.push({ ...button(approval, allowTaskChoice, true), width: "fill" });
+      }
+    }
   } else if (approval.state === "failed" || approval.state === "dropped") {
     elements.push(note(texts.approvalAnswerInPaseo));
   }

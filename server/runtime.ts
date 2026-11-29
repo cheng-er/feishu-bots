@@ -411,7 +411,7 @@ export function createRuntime(deps: Dependencies) {
   }
 
   async function terminalizeLegacyJob(jobId: string, receipt?: "accepted" | "uncertain"): Promise<void> {
-    clearJobDispatchAttempts(jobId);
+    clearJobDispatchAttempts(jobId); approvalLane?.clearJob(jobId);
     await store.update(draft => {
       const row = draft.jobs.find(entry => entry.id === jobId);
       if (!row || row.reply?.state === "sent") return;
@@ -448,7 +448,7 @@ export function createRuntime(deps: Dependencies) {
   }
 
   function finishSuperseded(jobId: string) {
-    retries.delete(jobId); clearJobDispatchAttempts(jobId);
+    retries.delete(jobId); clearJobDispatchAttempts(jobId); approvalLane?.clearJob(jobId);
     replyFailures.delete(jobId);
     progressMap.delete(jobId);
     previewReader?.unwatch(jobId);
@@ -518,7 +518,7 @@ export function createRuntime(deps: Dependencies) {
         case "ignore": return {};
         case "stale": return { toast: { type: "error", content: texts().approvalStale } };
         case "forbidden": return { toast: { type: "error", content: texts().approvalForbidden } };
-        case "settled": return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
+        case "settled": return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts(), approvalLane.metaOf(verdict.approval.id)) } };
         case "accept": {
           if (!approvalBindingCurrent(verdict.approval)) {
             return { toast: { type: "error", content: texts().approvalStale } };
@@ -666,7 +666,7 @@ export function createRuntime(deps: Dependencies) {
   }
 
   function finishStopped(job: Job) {
-    clearJobDispatchAttempts(job.id);
+    clearJobDispatchAttempts(job.id); approvalLane?.clearJob(job.id);
     progressMap.delete(job.id);
     previewReader?.unwatch(job.id);
     unwatchTurn(job.id);
@@ -892,7 +892,7 @@ export function createRuntime(deps: Dependencies) {
       });
       if (generation === token) {
         if (next.reply !== null) {
-          progressMap.delete(job.id);
+          progressMap.delete(job.id); approvalLane?.clearJob(job.id);
           previewReader?.unwatch(job.id);
           if (next.dispatch !== "sent" || next.reply.state !== "pending") unwatchTurn(job.id);
         }
@@ -1214,16 +1214,14 @@ export function createRuntime(deps: Dependencies) {
         if (!live || generation !== token) return 0;
         return retry(false);
       }
+      const botCwd = await agent.agentInfo?.(job.agentId, signal).then(info => info?.cwd ?? null, () => null) ?? null;
+      const { remaining } = await lane.filterAutoAllow(job, requests, botCwd);
       if (!live || generation !== token) return 0;
-      if (!jobBindingCurrent(job)) {
-        await terminalizeLegacyJob(job.id);
-        return 0;
-      }
-      const pendingIds = requests.map(r => r.requestId);
-      const pendingSet = new Set(pendingIds);
+      if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id); return 0; }
+      const pendingIds = remaining.map(r => r.requestId), pendingSet = new Set(pendingIds);
       const created: string[] = [];
-      let fallback = false;
-      let activeJob = false;
+      const metas: Array<[string, core.ApprovalViewMeta]> = [];
+      let fallback = false, activeJob = false;
       await store.update(draft => {
         if (!live || generation !== token || !jobBindingCurrent(job)) return;
         const current = draft.jobs.find(j => j.id === job.id);
@@ -1234,7 +1232,7 @@ export function createRuntime(deps: Dependencies) {
           fallback = true;
           return;
         }
-        for (const request of requests) {
+        for (const request of remaining) {
           if (draft.approvals.some(a => a.agentId === current.agentId && a.requestId === request.requestId)) continue;
           if (draft.approvals.length >= 200) {
             const evict = oldestTerminalApprovalIndex(draft.approvals, current.agentId, pendingSet);
@@ -1244,16 +1242,18 @@ export function createRuntime(deps: Dependencies) {
             }
             draft.approvals.splice(evict, 1);
           }
-          const approval = core.newApproval(current, request, texts(), clock.now(), random);
+          const approval = core.newApproval(current, request, texts(), clock.now(), random, { cwd: botCwd });
           approval.boundAt = current.boundAt ?? null;
           approval.appId = channelAppId;
           approval.ownerOpenId = current.ownerOpenId ??
             draft.bindings.find(entry => entry.chatId === current.chatId && entry.agentId === current.agentId)?.ownerOpenId;
           draft.approvals.push(approval);
           created.push(approval.id);
+          metas.push([approval.id, core.approvalViewMeta(request, botCwd)]);
         }
       });
       if (!activeJob || !live || generation !== token) return 0;
+      for (const [id, meta] of metas) lane.rememberMeta(id, meta);
       await lane.reconcile(job.agentId, pendingIds);
       if (!live || generation !== token) return 0;
       for (const id of created) lane.kick(id);
@@ -1322,7 +1322,7 @@ export function createRuntime(deps: Dependencies) {
       Object.assign(draft, result.state);
       outcome = result.outcome;
       if (outcome.kind === "paired") {
-        const paired = outcome;
+        approvalLane?.clearAllAutoAllow(); const paired = outcome;
         if (paired.previous && followScoped(paired.previous.chatId, draft)) {
           rememberFollowBinding(draft, paired.previous);
         }
@@ -1624,7 +1624,7 @@ export function createRuntime(deps: Dependencies) {
     const result = core.removeBinding(draft, chatId);
     Object.assign(draft, result.state);
     if (result.removed && followScoped(chatId, draft)) rememberFollowBinding(draft, result.removed);
-    return result.removed !== null;
+    if (result.removed !== null) approvalLane?.clearAllAutoAllow(); return result.removed !== null;
   }
 
   function requireLoaded() {
@@ -2000,26 +2000,26 @@ export function createRuntime(deps: Dependencies) {
             patchCard: (messageId, card) => source.patchCard(messageId, card),
           },
           port: {
-            respondPermission: async (agentId, requestId, reply, signal) => {
-              const approval = store.get().approvals.find(entry =>
-                entry.agentId === agentId && entry.requestId === requestId);
-              if (!approval || !approvalBindingCurrent(approval)) return { kind: "gone" };
-              return connection.respondPermission(agentId, requestId, reply, signal);
+            respondPermission: async (agentId, requestId, reply, signal) => { const approval = store.get().approvals.find(entry => entry.agentId === agentId && entry.requestId === requestId); return approval && approvalBindingCurrent(approval) ? connection.respondPermission(agentId, requestId, reply, signal) : { kind: "gone" }; },
+            respondAutoAllow: async (jobId, agentId, requestId, reply, signal) => {
+              const row = store.get().jobs.find(entry => entry.id === jobId);
+              const b = row ? store.get().bindings.find(e => e.chatId === row.chatId) : undefined;
+              const ok = row && row.reply === null && !isTerminal(row) && !stopLatches.has(row.id) && b?.agentId === row.agentId && (row.boundAt == null || b.boundAt === row.boundAt) && jobBindingCurrent(row);
+              return ok ? connection.respondPermission(agentId, requestId, reply, signal) : { kind: "gone" };
             },
           },
           clock,
           logic: {
-            render: approval => core.renderApprovalCard(approval, texts()),
+            render: (approval, meta) => core.renderApprovalCard(approval, texts(), meta),
             markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED"
               ? { ...approval, state: "dropped", nextAt: now }
               : core.markApprovalSent(approval, result, now),
-            markAnswering: core.markAnswering,
-            applyRespond: core.applyRespond,
-            reconcile: core.reconcileApprovals,
+            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals,
             staleText: () => texts().approvalStale,
           },
           gate: { wait: signal => rawGate.wait(signal).catch(() => {}) },
           isActive: () => live && generation === token,
+          isJobCurrent: jobId => { const row = store.get().jobs.find(e => e.id === jobId); const b = row ? store.get().bindings.find(e => e.chatId === row.chatId) : undefined; return !!row && row.reply === null && !isTerminal(row) && !stopLatches.has(row.id) && b?.agentId === row.agentId && (row.boundAt == null || b.boundAt === row.boundAt) && jobBindingCurrent(row); },
           onDropped: approval => schedule(approval.agentId),
         });
         approvalLane.resume();
@@ -2535,15 +2535,27 @@ function createRoleQueue(
         return result.kind === "dispatched" ? result.result : { kind: "rejected", code: "STOPPED" };
       },
     },
-    port: { respondPermission: (agentId, requestId, reply, activeSignal) => {
-      const approval = store.get().approvals.find(row => row.agentId === agentId && row.requestId === requestId);
-      return approval && approval.state === "answering" && approvalCurrent(approval) ? agent.respondPermission(agentId, requestId, reply, activeSignal)
-        : Promise.resolve({ kind: "gone" });
-    } },
+    port: {
+      respondPermission: (agentId, requestId, reply, activeSignal) => {
+        const approval = store.get().approvals.find(row => row.agentId === agentId && row.requestId === requestId);
+        return approval && approval.state === "answering" && approvalCurrent(approval) ? agent.respondPermission(agentId, requestId, reply, activeSignal)
+          : Promise.resolve({ kind: "gone" });
+      },
+      respondAutoAllow: (jobId, agentId, requestId, reply, activeSignal) => {
+        const job = store.get().jobs.find(row => row.id === jobId);
+        return job && working(job) && job.reply === null && job.turnEnded === undefined
+          ? agent.respondPermission(agentId, requestId, reply, activeSignal)
+          : Promise.resolve({ kind: "gone" });
+      },
+    },
     logic: {
-      render: approval => core.renderApprovalCard(approval, texts()),
+      render: (approval, meta) => core.renderApprovalCard(approval, texts(), meta),
       markSent: core.markApprovalSent, markAnswering: core.markAnswering, applyRespond: core.applyRespond,
       reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale,
+    },
+    isJobCurrent: jobId => {
+      const job = store.get().jobs.find(row => row.id === jobId);
+      return !!job && working(job) && job.reply === null && job.turnEnded === undefined;
     },
     onDropped: approval => {
       void (async () => {
@@ -2605,6 +2617,7 @@ function createRoleQueue(
     return runnable.find(job => job.interruptOf) ?? runnable[0];
   };
   function retireJobApprovals(draft: PluginState, job: Job, changed: string[]) {
+    approvalLane.clearJob(job.id);
     draft.approvals = draft.approvals.map(approval => {
       if (approval.jobId !== job.id) return approval;
       const next = core.reconcileApprovals([approval], job.agentId, [])[0];
@@ -2635,6 +2648,9 @@ function createRoleQueue(
       } else draft.jobs[index] = next;
     }
     });
+    if (job.reply !== null || job.stoppedAt !== undefined || job.supersededBy !== undefined || job.dispatch === "failed") {
+      approvalLane.clearJob(job.id);
+    }
     for (const id of changed) approvalLane.kick(id);
   };
 
@@ -2854,36 +2870,42 @@ function createRoleQueue(
       const read = agent.permissionsRead ? await agent.permissionsRead(job.agentId, workSignal) : null;
       const requests = read ? read.requests : await agent.permissions(job.agentId, workSignal);
       if (!allowed(job)) return 0;
+      const botCwd = target.cwd || null;
+      const { remaining } = await approvalLane.filterAutoAllow(job, requests, botCwd);
+      if (!allowed(job)) return 0;
       if (read && progress.get(job.id)?.waiting) {
         const listed: AgentProgress = { turnFound: true, phase: "thinking", waiting: true,
-          pendingIds: [...requests.map(request => request.requestId), ...Array<string>(read.unreadable).fill("")] };
+          pendingIds: [...remaining.map(request => request.requestId), ...Array<string>(read.unreadable).fill("")] };
         progress.set(job.id, listed);
         // Nothing left, or only requests already answered here: refresh the card now.
         if (!core.openWaiting(listed, store.get().approvals, job.agentId)!.waiting) kickStatus(job.id);
       }
       const created: string[] = [];
+      const metas: Array<[string, core.ApprovalViewMeta]> = [];
       let fallback = false;
-      const pendingIds = new Set(requests.map(request => request.requestId));
+      const pendingIds = new Set(remaining.map(request => request.requestId));
       await store.update(draft => {
         if (!allowed(job)) return;
         if (draft.approvals.some(row => row.jobId === job.id && row.state === "dropped" && pendingIds.has(row.requestId))) {
           fallback = true;
           return;
         }
-        for (const request of requests) {
+        for (const request of remaining) {
           if (draft.approvals.some(row => row.agentId === job.agentId && row.requestId === request.requestId)) continue;
           if (draft.approvals.length >= 200) {
             const evict = oldestTerminalApprovalIndex(draft.approvals, job.agentId, pendingIds);
             if (evict < 0) { fallback = true; break; }
             draft.approvals.splice(evict, 1);
           }
-          const approval = core.newApproval(job, request, texts(), now(), () => randomUUID().replaceAll("-", ""));
+          const approval = core.newApproval(job, request, texts(), now(), () => randomUUID().replaceAll("-", ""), { cwd: botCwd });
           approval.appId = appId; approval.boundAt = job.boundAt; approval.ownerOpenId = job.ownerOpenId;
           draft.approvals.push(approval); created.push(approval.id);
+          metas.push([approval.id, core.approvalViewMeta(request, botCwd)]);
         }
       });
+      for (const [id, meta] of metas) approvalLane.rememberMeta(id, meta);
       if (fallback) { clearJobDispatchAttempts(job.id); onDispatchCode?.(null); await update(core.queueReply(job, texts().attention, now(), "error")); return 0; }
-      await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
+      await approvalLane.reconcile(job.agentId, remaining.map(request => request.requestId));
       for (const id of created) approvalLane.kick(id);
       return 1000;
     }
@@ -3277,7 +3299,10 @@ function createRoleQueue(
       if (session) Object.assign(session, next);
       else sessions.push(next);
       const binding = draft.bindings.find(row => row.chatId === event.chatId);
-      if (binding && event.kind === "bot_removed") binding.boundAt = nextBindingGeneration(binding.boundAt, now());
+      if (binding && event.kind === "bot_removed") {
+        binding.boundAt = nextBindingGeneration(binding.boundAt, now());
+        approvalLane.clearAllAutoAllow();
+      }
     });
     kick();
   }
@@ -3289,7 +3314,7 @@ function createRoleQueue(
     if (verdict.kind === "ignore") return {};
     if (verdict.kind === "forbidden") return { toast: { type: "error", content: texts().approvalForbidden } };
     if (verdict.kind === "stale" || !approvalCurrent(verdict.approval)) return { toast: { type: "error", content: texts().approvalStale } };
-    if (verdict.kind === "settled") return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts()) } };
+    if (verdict.kind === "settled") return { card: { type: "raw", data: core.renderApprovalCard(verdict.approval, texts(), approvalLane.metaOf(verdict.approval.id)) } };
     return approvalLane.accept(verdict.approval.id, verdict.choice.id);
   }
 

@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
-import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
+import type { AgentProgress, PermissionDetailType, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
 import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
@@ -24,6 +24,7 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+const DETAIL_TYPES = new Set<PermissionDetailType>(["shell", "read", "edit", "write", "search", "fetch"]);
 function detailText(value: unknown): unknown {
   const detail = record(value);
   switch (detail?.type) {
@@ -54,6 +55,10 @@ function normalizePermission(value: unknown): PermissionRequest | null {
   const requestId = nonEmptyString(request.id);
   if (requestId === null) return null;
   const { kind, name, title, description, detail, metadata, actions, input: rawInput } = request;
+  const detailRec = record(detail);
+  const rawType = detailRec?.type;
+  const detailType: PermissionDetailType | null = typeof rawType === "string" && DETAIL_TYPES.has(rawType as PermissionDetailType) ? rawType as PermissionDetailType : null;
+  const detailCwd = detailType === "shell" ? nonEmptyString(detailRec?.cwd) : null;
   const input = Array.isArray(rawInput) ? undefined : record(rawInput);
   const normalizedActions: PermissionRequest["actions"] = [];
   if (Array.isArray(actions)) {
@@ -84,15 +89,10 @@ function normalizePermission(value: unknown): PermissionRequest | null {
     }
   }
   return {
-    requestId,
-    kind: kind === "tool" || kind === "plan" || kind === "question" ? kind : "other",
-    name: typeof name === "string" ? name : "",
-    title: nonEmptyString(title),
-    description: nonEmptyString(description),
-    detail: permissionDetail(detail, input),
-    planText: nonEmptyString(record(metadata)?.planText),
-    actions: normalizedActions,
-    questions,
+    requestId, kind: kind === "tool" || kind === "plan" || kind === "question" ? kind : "other",
+    name: typeof name === "string" ? name : "", title: nonEmptyString(title), description: nonEmptyString(description),
+    detail: permissionDetail(detail, input), detailType, toolName: nonEmptyString(name) ?? nonEmptyString(detailRec?.toolName),
+    ...(detailCwd !== null ? { cwd: detailCwd } : {}), planText: nonEmptyString(record(metadata)?.planText), actions: normalizedActions, questions,
   };
 }
 
