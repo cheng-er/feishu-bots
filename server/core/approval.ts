@@ -142,7 +142,10 @@ function isHighRiskProgram(program: string): boolean {
 export type ApprovalTexts = Record<"approvalAllow" | "approvalDeny" | "approvalAllowed" | "approvalDenied" |
   "approvalChosen" | "approvalAnswering" | "approvalElsewhere" | "approvalAnswerInPaseo" | "approvalRetry" |
   "approvalForbidden" | "approvalStale" | "approvalTitleTool" | "approvalTitlePlan" |
-  "approvalTitleQuestion" | "approvalAllowTask" | "approvalAllowTaskHint" | "approvalAllowedTask" |
+  "approvalTitleQuestion" | "approvalAllowTask" | "approvalAllowTaskShell" | "approvalAllowTaskHint" |
+  "approvalAllowTaskHintShell" | "approvalAllowTaskHintDir" | "approvalAllowTaskHintSimple" |
+  "approvalAllowTaskScopeEdit" | "approvalAllowTaskScopeWrite" | "approvalAllowTaskScopeRead" |
+  "approvalAllowTaskScopeSearch" | "approvalAllowTaskScopeFetch" | "approvalAllowedTask" |
   "approvalRiskLow" | "approvalRiskMedium" | "approvalRiskHigh" | "approvalRiskSep" |
   "approvalActionShell" | "approvalActionEdit" | "approvalActionWrite" | "approvalActionRead" |
   "approvalActionSearch" | "approvalActionFetch" | "approvalInDirRun" | "approvalInDirAction" |
@@ -762,7 +765,8 @@ export function approvalViewMeta(request: PermissionRequest, cwd?: string | null
   const detailType = request.detailType ?? null;
   const risk = assessApprovalRisk(request, botCwd, pathCheck);
   const autoAllowKey = approvalAutoAllowKey(request, botCwd, pathCheck);
-  const displayCwd = detailType === "shell" ? (request.cwd ?? botCwd) : botCwd;
+  const reqCwd = typeof request.cwd === "string" && request.cwd.trim().length > 0 ? request.cwd : null;
+  const displayCwd = detailType === "shell" ? (reqCwd ?? botCwd) : botCwd;
   return {
     detailType,
     detail: request.detail ?? null,
@@ -775,13 +779,13 @@ export function approvalViewMeta(request: PermissionRequest, cwd?: string | null
 
 // ---------- Choices, titles, bodies, and card rendering ----------
 
-function toolChoices(texts: ApprovalTexts, allowTask = false): ApprovalChoice[] {
+function toolChoices(texts: ApprovalTexts, allowTaskLabel?: string): ApprovalChoice[] {
   const choices: ApprovalChoice[] = [
     { id: "allow", label: texts.approvalAllow, reply: { behavior: "allow" } },
     { id: "deny", label: texts.approvalDeny, reply: { behavior: "deny", message: "Denied in Feishu" } },
   ];
-  if (allowTask) {
-    choices.push({ id: ALLOW_TASK_CHOICE_ID, label: texts.approvalAllowTask, reply: { behavior: "allow" } });
+  if (allowTaskLabel !== undefined) {
+    choices.push({ id: ALLOW_TASK_CHOICE_ID, label: allowTaskLabel, reply: { behavior: "allow" } });
   }
   return choices;
 }
@@ -809,8 +813,10 @@ export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts
     }));
   }
   if (request.kind === "tool") {
-    const allowTask = approvalAutoAllowKey(request, opts?.cwd, opts?.pathCheck) !== null;
-    return toolChoices(texts, allowTask);
+    const key = approvalAutoAllowKey(request, opts?.cwd, opts?.pathCheck);
+    if (key === null) return toolChoices(texts);
+    const label = key.startsWith("shell:") ? texts.approvalAllowTaskShell : texts.approvalAllowTask;
+    return toolChoices(texts, label);
   }
   return toolChoices(texts);
 }
@@ -958,6 +964,24 @@ function approvalHeader(approval: Approval, texts: ApprovalTexts): object {
   return header("ended", kindTitle(approval, texts));
 }
 
+function allowTaskHint(meta: ApprovalViewMeta | null | undefined, texts: ApprovalTexts): string {
+  const key = meta?.autoAllowKey ?? null;
+  if (key !== null) {
+    if (key.startsWith("shell:")) return texts.approvalAllowTaskHintShell;
+    if (key.startsWith("edit:") || key.startsWith("write:")) {
+      const dir = shortDirName(meta?.cwd);
+      if (dir !== null) {
+        const action = key.startsWith("edit:") ? texts.approvalAllowTaskScopeEdit : texts.approvalAllowTaskScopeWrite;
+        return fillTemplate(texts.approvalAllowTaskHintDir, { dir, action });
+      }
+    }
+    if (key === "read") return fillTemplate(texts.approvalAllowTaskHintSimple, { action: texts.approvalAllowTaskScopeRead });
+    if (key === "search") return fillTemplate(texts.approvalAllowTaskHintSimple, { action: texts.approvalAllowTaskScopeSearch });
+    if (key === "fetch") return fillTemplate(texts.approvalAllowTaskHintSimple, { action: texts.approvalAllowTaskScopeFetch });
+  }
+  return texts.approvalAllowTaskHint;
+}
+
 export function renderApprovalCard(approval: Approval, texts: ApprovalTexts, meta?: ApprovalViewMeta | null): object {
   const elements: object[] = [];
   if (approval.kind === "plan") {
@@ -1007,7 +1031,7 @@ export function renderApprovalCard(approval: Approval, texts: ApprovalTexts, met
       if (primaryChoices.length > 0) elements.push(buttonGroup(approval, primaryChoices, false));
       if (allowTaskChoice !== undefined) {
         elements.push({ ...button(approval, allowTaskChoice, false), width: "fill" });
-        elements.push(note(texts.approvalAllowTaskHint));
+        elements.push(note(allowTaskHint(meta, texts)));
       }
       if (approval.note === "retry") {
         elements.push({ tag: "markdown", text_size: "notation", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },

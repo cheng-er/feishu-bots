@@ -61,11 +61,11 @@ function editReq(id: string, filePath: string, type: "edit" | "write" = "edit") 
   };
 }
 
-async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?: string; isLocal?: boolean } = {}) {
+async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?: string | null; isLocal?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "p025c-legacy-"));
   const clock = new FakeClock();
   const paseo = new FakePaseo(clock);
-  const botCwd = opts.cwd ?? defaultShellCwd;
+  const botCwd = "cwd" in opts ? opts.cwd : defaultShellCwd;
   let stopBusy = true;
   let activeTurnId: string | null = null;
   (paseo as any).agentInfo = async () => ({ archived: false, cwd: botCwd, ...(opts.isLocal === undefined ? {} : { isLocal: opts.isLocal }) });
@@ -618,8 +618,8 @@ test("C-20 end-to-end English locale approval card and allowed-task result card"
   assert.equal(card.header.title.content, en.approvalTitleTool);
   assert.equal(card.body.elements[0].content, "**Run a command** <text_tag color='orange'>Medium risk</text_tag>");
   assert.equal(card.body.elements[2].text.content, "Running in “daily”");
-  assert.equal(card.body.elements[4].text.content, "Allow for this task");
-  assert.equal(card.body.elements[5].text.content, "Similar actions in this task won’t ask again");
+  assert.equal(card.body.elements[4].text.content, "Skip for identical command");
+  assert.equal(card.body.elements[5].text.content, "Won’t ask again for this exact command in this folder during this task");
 
   const ap = (await f.savedState()).approvals[0];
   await f.click({ fb: 1, a: ap.id, n: ap.nonce, c: "allow_task" }, { openId: "owner", chatId: "chat", messageId: ap.messageId! });
@@ -1082,17 +1082,28 @@ test("P025-C-R12 vertical: shell auto-allow scopes to realpath cwd and risk tag 
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-dir-a-again", "npm test", dirA)]);
     assert.deepEqual(await rwObserve(f, "r12-dir-a-again"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
 
-    // Missing cwd on request -> sends confirmation card without allow_task.
+    // P026-X1: missing cwd on request falls back to agent's realpath cwd (dirA) -> matches dirA grant and auto-allows.
     const noCwdReq = {
       id: "r12-no-cwd", kind: "tool", name: "Bash", title: "Run npm test", description: "Run npm test",
       detail: { type: "shell", command: "npm test" },
     };
     f.paseo.pendingPermissionsByAgent.set("agent", [noCwdReq]);
-    assert.deepEqual(await rwObserve(f, "r12-no-cwd"), { card: true, color: "orange", allowTask: false, replies: [] });
+    assert.deepEqual(await rwObserve(f, "r12-no-cwd"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
 
     // Non-existent cwd on request (realpath fails) -> sends confirmation card without allow_task.
     f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r12-bad-cwd", "npm test", join(fixtureRoot, "no-such-dir"))]);
     assert.deepEqual(await rwObserve(f, "r12-bad-cwd"), { card: true, color: "orange", allowTask: false, replies: [] });
+  });
+
+  await t.test("Ruling 1 (P026-X1 fail-closed): missing request cwd AND missing agent cwd fails closed without allow_task", async st => {
+    const f = await setupLegacy(st, { cwd: null });
+    const noCwdReq = {
+      id: "r12-both-missing", kind: "tool", name: "Bash", title: "Run npm test", description: "Run npm test",
+      detail: { type: "shell", command: "npm test" },
+    };
+    f.paseo.pendingPermissionsByAgent.set("agent", [noCwdReq]);
+    await f.emit("m-rw4-both-missing");
+    assert.deepEqual(await rwObserve(f, "r12-both-missing"), { card: true, color: "orange", allowTask: false, replies: [] });
   });
 
   await t.test("Ruling 1: non-local agent fails closed with no allow_task for shell commands", async st => {

@@ -54,7 +54,7 @@ const OPEN_TOOL = head("Needs your approval", "orange", "approval_outlined", "or
 const allowDeny = () => [choiceOf(), choiceOf({ id: "deny", label: "Deny", reply: { behavior: "deny", message: "Denied in Feishu" } })];
 
 test("F5a-01 tool and other requests offer allow and deny", () => {
-  const expected = [{ id: "allow", label: "Allow", reply: { behavior: "allow" } },
+  const expected = [{ id: "allow", label: "Allow once", reply: { behavior: "allow" } },
     { id: "deny", label: "Deny", reply: { behavior: "deny", message: "Denied in Feishu" } }];
   assert.deepEqual(approvalChoices(requestOf({ kind: "tool" }), en), expected);
   assert.deepEqual(approvalChoices(requestOf({ kind: "other" }), en), expected);
@@ -75,7 +75,7 @@ test("F5a-02 plan actions become at most four choices", () => {
     { id: "act:a5", label: "Five", reply: { behavior: "allow", selectedActionId: "a5" } },
   ]);
   assert.deepEqual(approvalChoices(requestOf({ kind: "plan", actions: [] }), en),
-    [{ id: "allow", label: "Allow", reply: { behavior: "allow" } },
+    [{ id: "allow", label: "Allow once", reply: { behavior: "allow" } },
       { id: "deny", label: "Deny", reply: { behavior: "deny", message: "Denied in Feishu" } }]);
 });
 
@@ -123,7 +123,7 @@ test("F5a-06 newApproval builds the record from injected randomness", () => {
     kind: "tool",
     title: "Run a command",
     body: "rm -rf tmp",
-    choices: allowDeny(),
+    choices: [{ ...choiceOf(), label: "Allow once" }, choiceOf({ id: "deny", label: "Deny", reply: { behavior: "deny", message: "Denied in Feishu" } })],
     nonce: RANDOM2,
     state: "sending",
     chosen: null,
@@ -374,7 +374,7 @@ test("F5a-15 no function mutates its inputs", () => {
 
 test("F5a-16 approval texts match the table in both languages", () => {
   const table = [
-    ["approvalAllow", "Allow", "允许"],
+    ["approvalAllow", "Allow once", "允许一次"],
     ["approvalDeny", "Deny", "拒绝"],
     ["approvalAllowed", "Allowed", "已允许"],
     ["approvalDenied", "Denied", "已拒绝"],

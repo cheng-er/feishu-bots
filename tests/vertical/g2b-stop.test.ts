@@ -225,7 +225,7 @@ test("G2b-01 a confirmed stop posts no final reply and closes the card as stoppe
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone.");
 
   f.port.finalReplyResult = { kind: "reply", text: "partial body from the stopped turn" };
   f.clock.advance(5000);
@@ -252,7 +252,7 @@ test("G2b-02 a reply already waiting for a rate-limit retry is never posted afte
 
   await f.message("m_stop_queued", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone.");
   assert.ok((await f.state()).jobs[0].stoppedAt, "the queued reply job must be marked");
 
   f.clock.advance(120_000);
@@ -307,7 +307,7 @@ test("G2b-04 stopUncertain keeps the normal reply path", async t => {
 
   await f.message("m_stop_uncertain", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm whether it stopped. Check Paseo on your computer.");
 
   f.port.finalReplyResult = { kind: "reply", text: "normal answer" };
   f.clock.advance(5000);
@@ -332,7 +332,7 @@ test("X1 uncertainty before cancel keeps the normal reply path", async t => {
 
   await f.message("m_stop_uncertain", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm whether it stopped. Check Paseo on your computer.");
   assert.deepEqual(f.port.cancels, []);
 
   f.port.finalReplyResult = { kind: "reply", text: "normal answer" };

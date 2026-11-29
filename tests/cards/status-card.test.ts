@@ -106,7 +106,7 @@ test("F3-B01 normal round-trip from thinking to tool to writing to done", async 
   await f.emit("m1", "chat", "please help");
   await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
   assert.equal(f.statusSent()[0].uuid, statusCardUuid("m1"));
-  assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1" }));
+  assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, timeZone: tz, spinnerKey: "img_1", jobId: "m1", updatedAt: f.clock.now() }));
 
   // Append tool_call in same turn -> next poll updates progress -> patch to tool.
   const searchSteps = [{ kind: "tool" as const, action: "search" as const, name: "search", target: "q" }];
@@ -115,14 +115,14 @@ test("F3-B01 normal round-trip from thinking to tool to writing to done", async 
   f.clock.advance(2000);
   await f.until(() => f.lark.patched.length === 1);
   assert.equal(f.lark.patched[0].messageId, "card_msg_1");
-  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
+  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, timeZone: tz, spinnerKey: "img_1", jobId: "m1", steps: searchSteps, updatedAt: f.clock.now() }));
 
   // Append assistant_message -> next poll sees writing -> patch to writing.
   f.paseo.append("agent", "m1", { type: "assistant_message", text: "final answer" });
   f.clock.advance(4000);
   await f.until(() => f.lark.patched.length === 2);
   assert.equal(f.lark.patched[1].messageId, "card_msg_1");
-  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "writing", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
+  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "writing", endedAt: null }, { texts: en, timeZone: tz, spinnerKey: "img_1", jobId: "m1", steps: searchSteps, updatedAt: f.clock.now() }));
 
   // Turn completes -> formal reply sent -> card patched to done with endedAt.
   f.paseo.finish = "idle";
@@ -154,7 +154,7 @@ test("F3-B02 queued second job has no spinner then switches to thinking", async 
   await f.until(() => f.statusSent().length === 2 && f.paseo.waits === 1);
 
   const secondCreate = f.statusSent().find(c => c.uuid === statusCardUuid("m2"))!;
-  assert.deepEqual(secondCreate.card, renderStatusCard({ kind: "queued", endedAt: null }, { texts: en, jobId: "m2" }));
+  assert.deepEqual(secondCreate.card, renderStatusCard({ kind: "queued", endedAt: null }, { texts: en, timeZone: tz, jobId: "m2", updatedAt: f.clock.now() }));
   assert.ok(!JSON.stringify(secondCreate.card).includes("img_"));
 
   // Gate m2 before its first worker update() so thinking can only come from m1 completion kick.
@@ -192,12 +192,12 @@ test("F3-B03 pendingPermissions shows waiting then returns to active phase", asy
     detail: { type: "search", query: "q" }, error: null, status: "completed" });
   f.clock.advance(2000);
   await f.until(() => f.lark.patched.length === 1);
-  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "waiting", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
+  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "waiting", endedAt: null }, { texts: en, timeZone: tz, spinnerKey: "img_1", jobId: "m1", steps: searchSteps, updatedAt: f.clock.now() }));
 
   f.paseo.pendingPermissions = [];
   f.clock.advance(4000);
   await f.until(() => f.lark.patched.length === 2);
-  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
+  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, timeZone: tz, spinnerKey: "img_1", jobId: "m1", steps: searchSteps, updatedAt: f.clock.now() }));
 });
 
 test("F3-B04 three final views: interrupted, archived agent, rejected reply", async t => {
@@ -643,7 +643,7 @@ test("F3-B10 image upload webp fallback to gif, 1h cooldown, no final badge uplo
     assert.deepEqual(f.lark.uploaded[0].bytes, new Uint8Array(Buffer.from(statusAssets.spinnerWebp.base64, "base64")));
     assert.equal(f.lark.uploaded[1].imageType, "message");
     assert.deepEqual(f.lark.uploaded[1].bytes, new Uint8Array(Buffer.from(statusAssets.spinnerGif.base64, "base64")));
-    assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, spinnerKey: "img_gif", jobId: "m1" }));
+    assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, timeZone: tz, spinnerKey: "img_gif", jobId: "m1", updatedAt: f.clock.now() }));
 
     // P022 返工 1：终态改用飞书标准图标，不再上传终态徽章图片；转圈图已缓存，不重复上传。
     f.paseo.finish = "idle";

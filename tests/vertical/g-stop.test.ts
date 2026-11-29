@@ -270,7 +270,7 @@ test("G2-01 a bound owner's exact stop is deduped, creates no job, and preserves
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone.");
   assert.deepEqual(f.port.cancels, [agentId]);
   assert.deepEqual(f.port.sends, [], "the stop command must not prompt the agent");
 
@@ -304,7 +304,7 @@ test("G2-02 a running turn recorded by this binding is cancelled exactly once", 
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone.");
   assert.deepEqual(f.port.cancels, [agentId]);
 });
 
@@ -355,7 +355,7 @@ test("G2-04 stop stays inside its binding and leaves another group's turn alone"
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "bound group notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone.");
   assert.deepEqual(f.port.cancels, [agentId]);
 
   const state = await f.state();
@@ -387,7 +387,7 @@ test("G2-05 a failed cancel is reported as uncertain and is not retried", async 
 
   await f.message("m_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "uncertain notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm whether it stopped. Check Paseo on your computer.");
   assert.deepEqual(f.port.cancels, [agentId]);
 
   await f.message("m_stop", "停止");

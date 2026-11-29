@@ -116,10 +116,10 @@ test("C-01 shell npm test card matches 7-tool + F-tool structure and normalizePe
   });
   assert.equal(elements[3].tag, "column_set");
   assert.equal(elements[3].flex_mode, "none");
-  assert.deepEqual(elements[3].columns.map((c: CardNode) => c.elements[0].text.content), ["允许", "拒绝"]);
+  assert.deepEqual(elements[3].columns.map((c: CardNode) => c.elements[0].text.content), ["允许一次", "拒绝"]);
   assert.deepEqual(elements[4], {
     tag: "button",
-    text: { tag: "plain_text", content: "这次都允许" },
+    text: { tag: "plain_text", content: "相同命令免问" },
     type: "default",
     behaviors: [{
       type: "callback",
@@ -134,7 +134,7 @@ test("C-01 shell npm test card matches 7-tool + F-tool structure and normalizePe
   });
   assert.deepEqual(elements[5], {
     tag: "div",
-    text: { tag: "plain_text", content: "这次任务里，同类操作不再问你", text_size: "notation", text_color: "grey" },
+    text: { tag: "plain_text", content: "这次任务里，同一目录下一字不差的这条命令不再问你", text_size: "notation", text_color: "grey" },
   });
 
   // Backticks in command must not break out of the code fence.
@@ -221,7 +221,7 @@ test("C-03 every high-risk wordlist category marks red high-risk and omits allow
     const { card } = renderWithMeta(req, zh, { cwd: "D:\\Work\\daily" });
     assert.equal(card.body.elements[0].content, "**运行一条命令**　<text_tag color='red'>高风险</text_tag>", command);
     assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, `allow_task must be absent for: ${command}`);
-    assert.equal(plainTexts(card).includes("这次任务里，同类操作不再问你"), false, `allow_task hint must be absent for: ${command}`);
+    assert.equal(plainTexts(card).includes("这次任务里，同一目录下一字不差的这条命令不再问你"), false, `allow_task hint must be absent for: ${command}`);
   }
 });
 
@@ -471,22 +471,22 @@ test("C-11/C-13/C-19 auto-allow key rules for shell programs, edit/write inside 
 
 test("C-20 English locale renders translated titles, risk tags, buttons, hints, and allowed-task result header", () => {
   const cwd = "D:\\Work\\daily";
-  const cases: Array<[string, string, string, string]> = [
-    ["shell", "npm test", "**Run a command** <text_tag color='orange'>Medium risk</text_tag>", "Running in “daily”"],
-    ["edit", "D:\\Work\\daily\\a.ts", "**Edit a file** <text_tag color='orange'>Medium risk</text_tag>", "In “daily”"],
-    ["write", "D:\\Work\\daily\\b.ts", "**Create a file** <text_tag color='orange'>Medium risk</text_tag>", "In “daily”"],
-    ["read", "D:\\Work\\daily\\c.ts", "**Read a file** <text_tag color='green'>Low risk</text_tag>", "In “daily”"],
-    ["search", "needle", "**Search files** <text_tag color='green'>Low risk</text_tag>", "In “daily”"],
-    ["fetch", "https://example.com", "**Open a web page** <text_tag color='orange'>Medium risk</text_tag>", ""],
+  const cases: Array<[string, string, string, string, string, string]> = [
+    ["shell", "npm test", "**Run a command** <text_tag color='orange'>Medium risk</text_tag>", "Running in “daily”", "Skip for identical command", "Won’t ask again for this exact command in this folder during this task"],
+    ["edit", "D:\\Work\\daily\\a.ts", "**Edit a file** <text_tag color='orange'>Medium risk</text_tag>", "In “daily”", "Skip similar this task", "Won’t ask again for editing files in “daily” during this task"],
+    ["write", "D:\\Work\\daily\\b.ts", "**Create a file** <text_tag color='orange'>Medium risk</text_tag>", "In “daily”", "Skip similar this task", "Won’t ask again for creating files in “daily” during this task"],
+    ["read", "D:\\Work\\daily\\c.ts", "**Read a file** <text_tag color='green'>Low risk</text_tag>", "In “daily”", "Skip similar this task", "Won’t ask again for reading files during this task"],
+    ["search", "needle", "**Search files** <text_tag color='green'>Low risk</text_tag>", "In “daily”", "Skip similar this task", "Won’t ask again for searching during this task"],
+    ["fetch", "https://example.com", "**Open a web page** <text_tag color='orange'>Medium risk</text_tag>", "", "Skip similar this task", "Won’t ask again for web requests during this task"],
   ];
 
-  for (const [detailType, detail, expectedHeaderLine, expectedDir] of cases) {
+  for (const [detailType, detail, expectedHeaderLine, expectedDir, expectedThirdBtn, expectedHint] of cases) {
     const req = makeRequest({ detailType, detail, title: null, description: null, cwd: detailType === "shell" ? cwd : null });
     const { card } = renderWithMeta(req, enMap, { cwd });
     assert.equal(card.body.elements[0].content, expectedHeaderLine, detailType);
     if (expectedDir) assert.ok(plainTexts(card).includes(expectedDir), `${detailType}: ${expectedDir}`);
-    assert.ok(plainTexts(card).includes("Allow for this task"), detailType);
-    assert.ok(plainTexts(card).includes("Similar actions in this task won’t ask again"), detailType);
+    assert.ok(plainTexts(card).includes(expectedThirdBtn), detailType);
+    assert.ok(plainTexts(card).includes(expectedHint), detailType);
   }
 
   // High risk in English

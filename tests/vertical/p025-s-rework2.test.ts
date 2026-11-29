@@ -511,7 +511,7 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     cardBudget.release(APP_ID);
     await until(() => lark.patched.some(p => panelsOf(p.card).length > 0), "deferred panel patch sent after release", 250);
     const panelPatch = lark.patched.findLast(p => panelsOf(p.card).length > 0)!;
-    assert.equal(panelTitleOf(panelsOf(panelPatch.card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
+    assert.equal(panelTitleOf(panelsOf(panelPatch.card)[0]), "<font color='grey'>处理记录 · 2 步</font>");
   });
 
   await t.test("panel create and fallback retry obey SharedCardBudget cooldown windows", async st => {
@@ -674,7 +674,7 @@ test("P025-S-R7 panel sends, updates, and fallback retries respect same-App Shar
     cardBudget.release(ROLE_APP_ID);
     await until(() => roleLark.patched.some(p => panelsOf(p.card).length > 0), "role deferred panel patch sent", 250);
     const panelPatch = roleLark.patched.findLast(p => panelsOf(p.card).length > 0)!;
-    assert.equal(panelTitleOf(panelsOf(panelPatch.card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
+    assert.equal(panelTitleOf(panelsOf(panelPatch.card)[0]), "<font color='grey'>处理记录 · 2 步</font>");
   });
 });
 
@@ -765,14 +765,16 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
     })) as { toast?: { content: string } };
     assert.equal(res?.toast?.content, zhCN.cardStopping);
 
-    await until(() => lark.sent.some(s => s.uuid.startsWith("stop:")), "stop result notice sent", 100);
+    await until(async () => (await savedJobIfPresent(id))?.card?.closed === true, "cancelled card closed", 250);
     const job = (await savedJob(id))!;
-    const notice = lark.sent.find(s => s.uuid.startsWith("stop:"))!;
     assert.equal(crossedBoundary, true);
     assert.equal(job.dispatch, "sent");
     assert.equal(port.cancelCalls.length, 1, "stop must reload latest dispatched job and cancel host turn");
     assert.ok(job.stoppedAt, "job must be marked stopped");
-    assert.ok(JSON.stringify(notice.card).includes(zhCN.stopDone), "notice must report stopDone");
+    assert.equal(lark.sent.filter(s => s.uuid.startsWith("stop:")).length, 0, "button click must not send extra stop notice");
+    const lastPatch = lark.patched.findLast(p => p.messageId === msgId)!;
+    assert.ok(JSON.stringify(lastPatch.card).includes(zhCN.cardCancelled), "status card must show cancelled");
+    assert.ok(JSON.stringify(lastPatch.card).includes(zhCN.cardCancelledDetail), "status card must show cancelled detail");
   });
 
   await t.test("role queued stop follows job into dispatched turn", async st => {
@@ -859,12 +861,13 @@ test("P025-S-R8 card stop racing with queued-to-dispatched transition reloads la
     const res = await roleLark.invoke(click) as { toast?: { content: string } };
     assert.equal(res?.toast?.content, zhCN.cardStopping);
 
-    await until(() => roleLark.sent.some(s => s.uuid.startsWith("stop:")), "role stop notice sent", 100);
+    await until(() => roleStorage.state.get().jobs.find(r => r.id === id)?.card?.closed === true, "role cancelled card closed", 250);
     const job = roleStorage.state.get().jobs.find(r => r.id === id)!;
     assert.equal(crossedBoundary, true);
     assert.equal(port.cancelCalls.length, 1);
     assert.ok(port.turnOfCalls[0].startsWith("fb-role:"));
     assert.ok(job.stoppedAt);
+    assert.equal(roleLark.sent.filter(s => s.uuid.startsWith("stop:")).length, 0, "role button click must not send extra stop notice");
   });
 });
 

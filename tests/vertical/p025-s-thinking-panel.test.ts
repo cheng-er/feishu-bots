@@ -392,7 +392,7 @@ test("P025-S-T02 read, narration, shell, then final answer renders collapsed 3-s
   assert.equal(panel.vertical_spacing, "4px");
   assert.equal(panel.padding, "6px 8px 6px 8px");
   assert.deepEqual(panel.header, {
-    title: { tag: "markdown", content: "<font color='grey'>思考过程 · 3 步</font>", text_size: "notation" },
+    title: { tag: "markdown", content: "<font color='grey'>处理记录 · 3 步</font>", text_size: "notation" },
     vertical_align: "center",
     icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey", size: "16px 16px" },
     icon_position: "follow_text",
@@ -461,7 +461,7 @@ test("P025-S-T04 translates all five tool categories, unknown tools, missing tar
   ]);
 
   const enCard = renderCardWithSteps({ kind: "tool", endedAt: null }, { texts: en, jobId: "j_en", steps: prog.steps });
-  assert.equal(panelTitleOf(panelsOf(enCard)[0]), "<font color='grey'>Thinking · 9 steps</font>");
+  assert.equal(panelTitleOf(panelsOf(enCard)[0]), "<font color='grey'>Activity · 9 steps</font>");
   assert.deepEqual(panelLinesOf(panelsOf(enCard)[0]), [
     "1. Read file: src/app.ts",
     "2. Search: handleStop",
@@ -517,7 +517,7 @@ test("P025-S-T06 caps display to latest 30 steps with earlier summary, shows tot
   const card = renderCardWithSteps({ kind: "tool", endedAt: null }, { texts: zhCN, jobId: "j_t06", steps });
   const panel = panelsOf(card)[0];
   assert.ok(panel, "panel present");
-  assert.equal(panelTitleOf(panel), "<font color='grey'>思考过程 · 40 步</font>");
+  assert.equal(panelTitleOf(panel), "<font color='grey'>处理记录 · 40 步</font>");
   const lines = panelLinesOf(panel);
   assert.equal(lines.length, 31, "1 earlier summary line + 30 latest steps");
   assert.equal(lines[0], "…前面还有 10 步");
@@ -539,7 +539,7 @@ test("P025-S-T06 caps display to latest 30 steps with earlier summary, shows tot
   );
   assert.ok(Buffer.byteLength(JSON.stringify(tightCard), "utf8") <= 2500);
   const tightPanel = panelsOf(tightCard)[0];
-  assert.equal(panelTitleOf(tightPanel), "<font color='grey'>思考过程 · 20 步</font>");
+  assert.equal(panelTitleOf(tightPanel), "<font color='grey'>处理记录 · 20 步</font>");
   const tightLines = panelLinesOf(tightPanel);
   assert.match(tightLines[0], /^…前面还有 \d+ 步$/);
   assert.ok(tightLines.at(-1)!.startsWith("20. "), "must keep latest step when dropping earliest");
@@ -563,7 +563,7 @@ test("P025-S-T07 unchanged step count across 10 progress polls emits zero extra 
   f.lane.kick("j_t07");
   await f.flush(2000);
   assert.equal(f.patched.length, 1);
-  assert.equal(panelTitleOf(panelsOf(f.patched[0].card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
+  assert.equal(panelTitleOf(panelsOf(f.patched[0].card)[0]), "<font color='grey'>处理记录 · 2 步</font>");
 
   // Poll 10 times with identical step count (2) and phase (tool) -> 0 patches.
   for (let i = 0; i < 10; i++) {
@@ -597,7 +597,7 @@ test("P025-S-T08 steps growing 1->2->3 within 2 seconds throttles updates and fl
   f.lane.kick("j_t08");
   await f.flush();
   assert.equal(f.patched.length, 1);
-  assert.equal(panelTitleOf(panelsOf(f.patched[0].card)[0]), "<font color='grey'>思考过程 · 1 步</font>");
+  assert.equal(panelTitleOf(panelsOf(f.patched[0].card)[0]), "<font color='grey'>处理记录 · 1 步</font>");
 
   // Within the next 2 seconds, steps jump 1 -> 2 -> 3.
   f.clock.advance(500);
@@ -615,7 +615,7 @@ test("P025-S-T08 steps growing 1->2->3 within 2 seconds throttles updates and fl
   // Once the 2s gap expires, final flush fires with all 3 steps.
   await f.flush(1100);
   assert.equal(f.patched.length, 2, "at most 1 initial + 1 final flush");
-  assert.equal(panelTitleOf(panelsOf(f.patched[1].card)[0]), "<font color='grey'>思考过程 · 3 步</font>");
+  assert.equal(panelTitleOf(panelsOf(f.patched[1].card)[0]), "<font color='grey'>处理记录 · 3 步</font>");
   assert.equal(panelLinesOf(panelsOf(f.patched[1].card)[0]).length, 3);
 });
 
@@ -655,7 +655,7 @@ test("P025-S-T09 done card keeps collapsed panel with no button/body when N>=1 a
   assert.deepEqual(buttonsOf(doneWithSteps), []);
   assert.equal(panelsOf(doneWithSteps).length, 1);
   assert.equal(panelsOf(doneWithSteps)[0].expanded, false);
-  assert.equal(panelTitleOf(panelsOf(doneWithSteps)[0]), "<font color='grey'>思考过程 · 2 步</font>");
+  assert.equal(panelTitleOf(panelsOf(doneWithSteps)[0]), "<font color='grey'>处理记录 · 2 步</font>");
   assert.ok(!JSON.stringify(doneWithSteps).includes("FORMAL_REPLY_OUTSIDE_STATUS"));
 
   // N = 0
@@ -728,7 +728,7 @@ test("P025-S-T10 stopped, cancelled, and failed cards with N>=1 keep standard he
       assert.deepEqual(buttonsOf(finalCard), []);
       assert.equal(panelsOf(finalCard).length, 1);
       assert.equal(panelsOf(finalCard)[0].expanded, false);
-      assert.equal(panelTitleOf(panelsOf(finalCard)[0]), "<font color='grey'>思考过程 · 1 步</font>");
+      assert.equal(panelTitleOf(panelsOf(finalCard)[0]), "<font color='grey'>处理记录 · 1 步</font>");
     });
   }
 });
@@ -979,14 +979,14 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
 
     const activePatch = f.lark.patched.findLast(p => p.messageId === msgId)!;
     assert.equal(buttonsOf(activePatch.card).length, 1, "active card keeps Stop button");
-    assert.equal(panelTitleOf(panelsOf(activePatch.card)[0]), "<font color='grey'>思考过程 · 2 步</font>");
+    assert.equal(panelTitleOf(panelsOf(activePatch.card)[0]), "<font color='grey'>处理记录 · 2 步</font>");
     assert.equal(panelsOf(activePatch.card)[0].expanded, false);
 
     // Once later assistant text arrives while running, earlier narration joins the panel while final text stays out.
     f.appendItem("m_e2e_single", { type: "assistant_message", text: "E2E_SINGLE_FINAL_REPLY" });
     await f.until(() => f.lark.patched.some(p => p.messageId === msgId &&
       panelsOf(p.card).length === 1 &&
-      panelTitleOf(panelsOf(p.card)[0]) === "<font color='grey'>思考过程 · 3 步</font>"),
+      panelTitleOf(panelsOf(p.card)[0]) === "<font color='grey'>处理记录 · 3 步</font>"),
     "single-app patched card updates to 3 steps after later assistant text arrives", 500);
     const activeThreePatch = f.lark.patched.findLast(p => p.messageId === msgId)!;
     assert.ok(!JSON.stringify(activeThreePatch.card).includes("E2E_SINGLE_FINAL_REPLY"));
@@ -996,7 +996,7 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
     const finalPatch = f.lark.patched.findLast(p => p.messageId === msgId)!;
     assert.match(JSON.stringify(finalPatch.card), /\*\*已回复\*\*/);
     assert.deepEqual(buttonsOf(finalPatch.card), []);
-    assert.equal(panelTitleOf(panelsOf(finalPatch.card)[0]), "<font color='grey'>思考过程 · 3 步</font>");
+    assert.equal(panelTitleOf(panelsOf(finalPatch.card)[0]), "<font color='grey'>处理记录 · 3 步</font>");
     assert.ok(!JSON.stringify(finalPatch.card).includes("E2E_SINGLE_FINAL_REPLY"));
   });
 
@@ -1089,7 +1089,7 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
 
     const roleActivePatch = roleLark.patched.findLast(p => p.messageId === statusMsgId)!;
     assert.equal(buttonsOf(roleActivePatch.card).length, 1);
-    assert.equal(panelTitleOf(panelsOf(roleActivePatch.card)[0]), "<font color='grey'>思考过程 · 1 步</font>");
+    assert.equal(panelTitleOf(panelsOf(roleActivePatch.card)[0]), "<font color='grey'>处理记录 · 1 步</font>");
     assert.deepEqual(panelLinesOf(panelsOf(roleActivePatch.card)[0]), ["1. 搜索：role-panel"]);
 
     paseo.append(AGENT, roleTurnId, { type: "assistant_message", text: "ROLE_FINAL_REPLY_TEXT" });
@@ -1100,7 +1100,7 @@ test("P025-S-T15 end-to-end panel on both single-app runtime and multi-bot role 
     const roleFinalPatch = roleLark.patched.findLast(p => p.messageId === statusMsgId)!;
     assert.match(JSON.stringify(roleFinalPatch.card), /\*\*已回复\*\*/);
     assert.deepEqual(buttonsOf(roleFinalPatch.card), []);
-    assert.equal(panelTitleOf(panelsOf(roleFinalPatch.card)[0]), "<font color='grey'>思考过程 · 1 步</font>");
+    assert.equal(panelTitleOf(panelsOf(roleFinalPatch.card)[0]), "<font color='grey'>处理记录 · 1 步</font>");
     assert.ok(!JSON.stringify(roleFinalPatch.card).includes("ROLE_FINAL_REPLY_TEXT"));
   });
 });

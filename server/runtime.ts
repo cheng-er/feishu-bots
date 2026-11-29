@@ -29,7 +29,7 @@ import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, ReplyThreadTarget, SendResult } from "./core/types.ts";
 import { MAX_INTERRUPT_ATTEMPTS, PluginStateSchema, type Approval, type Binding, type Job, type OwnerUnionRecord, type PluginState } from "../shared/state.ts";
 import {
-  executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
+  deliverStopNotice, executeStop, hasStopRequest, isStopCommand, isStopEventExpired, rememberStopRequest, turnHasStopped,
   type StopAgent, type StopResult,
 } from "./commands/stop.ts";
 import { type ErrorCode, UserFacingError } from "./core/errors.ts";
@@ -1473,7 +1473,7 @@ export function createRuntime(deps: Dependencies) {
       return matchesStopBinding(fresh, binding);
     };
     const hasPending = targetJobId !== undefined && store.get().jobs.some(j => j.id === targetJobId && j.dispatch === "pending"); if (!hasPending && (!connection || !stopSnapshot || !turnOf || !cancelAgent)) {
-      whenLive(token, active => active.notify(message.chatId, texts().stopChanged, "stop:" + message.messageId, stillCurrent));
+      if (targetJobId === undefined) void deliverStopNotice({ source: channel, chatId: message.chatId, text: texts().stopChanged, key: "stop:" + message.messageId, tone: "info", message, clock, signal, stillCurrent }); else statusLane?.markStopUncertain(targetJobId);
       return Promise.resolve();
     }
     let cancelInvoked = false;
@@ -1555,13 +1555,13 @@ export function createRuntime(deps: Dependencies) {
           }
         }
         if (!stillCurrent()) return;
+        const uncertainId = targetJobId ?? intent?.jobId ?? (result === "stopUncertain" ? (readJobs().find(j => j.dispatch === "sending" || j.dispatch === "sent")?.id ?? readJobs()[0]?.id) : undefined);
+        if (uncertainId && (result === "stopUncertain" || (targetJobId !== undefined && (result === "stopRecordFailed" || result === "stopUnverified")))) statusLane?.markStopUncertain(uncertainId);
+        if (targetJobId !== undefined) return;
         const text = result === "stopDone"
-          ? stopOutcome === "alreadyReplied" ? texts().stopDoneReplied
-          : stopOutcome === "unpersisted" ? texts().stopDoneUnpersisted
-          : texts().stopDone
+          ? (stopOutcome === "alreadyReplied" ? texts().stopDoneReplied : stopOutcome === "unpersisted" ? texts().stopDoneUnpersisted : texts().stopDone)
           : texts()[result];
-        whenLive(token, active =>
-          active.notify(message.chatId, text, "stop:" + message.messageId, stillCurrent, stopTone(result)));
+        await deliverStopNotice({ source: channel, chatId: message.chatId, text, key: "stop:" + message.messageId, tone: stopTone(result), message, clock, signal, stillCurrent });
       })
       .catch(() => {
         if (stillCurrent()) logDiagnostic("INTERNAL", { operation: "stop" });
@@ -3317,10 +3317,10 @@ function createRoleQueue(
     if (!accepted) return;
     const generation = bindingGeneration(acceptedState, message.chatId);
     if (generation === null) return;
-    void launchRoleStop(message.chatId, generation, "stop:" + message.messageId);
+    void launchRoleStop(message.chatId, generation, "stop:" + message.messageId, undefined, undefined, message);
   }
 
-  function launchRoleStop(chatId: string, generation: string, noticeKey: string, targetJobId?: string, onDone?: () => void): Promise<void> {
+  function launchRoleStop(chatId: string, generation: string, noticeKey: string, targetJobId?: string, onDone?: () => void, sourceMessage?: NormalizedMessage): Promise<void> {
     const binding: Binding = { chatId, ownerOpenId: target.ownerOpenId, agentId: target.agentId, boundAt: target.boundAt };
     const stillCurrent = () => {
       if (signal.aborted) return false;
@@ -3338,7 +3338,8 @@ function createRoleQueue(
       const hasPending = targetJobId !== undefined && jobs.some(job => job.dispatch === "pending");
       if (!jobs.length || (!hasPending && (!agent.stopSnapshot || !agent.turnOf || !agent.cancelAgent)) ||
           hasStopInGeneration(chatId, generation)) {
-        notices.notify(chatId, jobs.length ? texts().stopChanged : texts().stopIdle, noticeKey, stillCurrent);
+        if (targetJobId === undefined) await deliverStopNotice({ source, chatId, text: jobs.length ? texts().stopChanged : texts().stopIdle, key: noticeKey, tone: "info", message: sourceMessage, clock, signal, stillCurrent });
+        else if (jobs.length && !hasStopInGeneration(chatId, generation) && statusCardsEnabled) statusLane.markStopUncertain(targetJobId);
         return;
       }
       const requestKey = (id: string) => store.get().jobs.find(job => job.id === id)?.requestKey ?? id;
@@ -3416,7 +3417,11 @@ function createRoleQueue(
           if (unissuedStops.has(intent.jobId)) await releaseRoleStop(intent);
           else recoverRoleStop(intent);
         }
-        if (stillCurrent()) notices.notify(chatId, texts()[result], noticeKey, stillCurrent, stopTone(result));
+        if (stillCurrent()) {
+          const uncertainId = targetJobId ?? intent?.jobId ?? (result === "stopUncertain" ? (readJobs().find(j => j.dispatch === "sending" || j.dispatch === "sent")?.id ?? readJobs()[0]?.id) : undefined);
+          if (uncertainId && statusCardsEnabled && (result === "stopUncertain" || (targetJobId !== undefined && (result === "stopRecordFailed" || result === "stopUnverified")))) statusLane.markStopUncertain(uncertainId);
+          if (targetJobId === undefined) await deliverStopNotice({ source, chatId, text: texts()[result], key: noticeKey, tone: stopTone(result), message: sourceMessage, clock, signal, stillCurrent });
+        }
       } catch {
         if (!signal.aborted) logDiagnostic("INTERNAL", { operation: "role.stop" });
         if (!intent) return;

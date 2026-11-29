@@ -387,6 +387,10 @@ test("P025-S-A01-01 non-final status cards render top-right Stop button matching
               },
             ],
           },
+          {
+            tag: "div",
+            text: { tag: "plain_text", content: "之前已经做完的操作不会撤销", text_size: "notation", text_color: "grey" },
+          },
           { tag: "markdown", element_id: "body", text_size: "normal", content: sampleBody },
         ],
       },
@@ -611,7 +615,7 @@ test("P025-S-A05-01 rapid double click invokes the stop flow only once", async t
 
   assert.equal(f.port.cancelCalls.length, 1);
   assert.equal(f.port.turnOfCalls.length, 1);
-  assert.equal(f.lark.sent.filter(s => s.uuid.startsWith("stop:")).length, 1);
+  assert.equal(f.lark.sent.filter(s => s.uuid.startsWith("stop:")).length, 0);
 });
 
 // ---------- A06: 停止流程失败或超时 → 回调已返回，无 unhandledRejection，卡片不卡住 ----------
@@ -632,10 +636,15 @@ test("P025-S-A06-01 stop failure and timeout leave no unhandled rejection and ca
 
     const response = await f.clickStop({ action: "stop_job", jobId: "m_a06_err" }, { messageId });
     assert.deepEqual(response, { toast: { type: "info", content: "正在停止…" } });
-    await f.until(() => f.lark.sent.some(s => s.uuid.startsWith("stop:")), "uncertain notice sent", 100);
+    await f.until(
+      () => f.lark.patched.some(p => p.messageId === messageId && JSON.stringify(p.card).includes(zhCN.cardStopUncertain)),
+      "uncertain status card patched",
+      500,
+    );
     assert.equal(f.port.cancelCalls.length, 1);
-    const errNotice = f.lark.sent.find(s => s.uuid.startsWith("stop:"))!;
-    assert.ok(JSON.stringify(errNotice.card).includes(zhCN.stopUncertain), "must send stopUncertain notice");
+    const uncertainPatch = f.lark.patched.findLast(p => p.messageId === messageId)!;
+    assert.ok(JSON.stringify(uncertainPatch.card).includes(zhCN.cardStopUncertainDetail), "must show Paseo hint");
+    assert.equal(f.lark.sent.filter(s => s.uuid.startsWith("stop:")).length, 0, "button click must not send extra notice");
     assert.equal((await f.savedJob("m_a06_err"))?.stoppedAt, undefined);
 
     // Turn later finishes naturally; card must not be stuck and must transition to done without button.
@@ -657,8 +666,13 @@ test("P025-S-A06-01 stop failure and timeout leave no unhandled rejection and ca
     assert.deepEqual(response, { toast: { type: "info", content: "正在停止…" } });
     await f.until(() => f.port.cancelCalls.length === 1, "cancel started");
 
-    // Advance past 15s STOP_CANCEL_TIMEOUT_MS -> settles as stopUncertain without rejection.
-    await f.until(() => f.lark.sent.some(s => s.uuid.startsWith("stop:")), "timeout notice sent", 2000);
+    // Advance past 15s STOP_CANCEL_TIMEOUT_MS -> settles as stopUncertain on status card without rejection or extra notice.
+    await f.until(
+      () => f.lark.patched.some(p => p.messageId === messageId && JSON.stringify(p.card).includes(zhCN.cardStopUncertain)),
+      "timeout uncertain status card patched",
+      2000,
+    );
+    assert.equal(f.lark.sent.filter(s => s.uuid.startsWith("stop:")).length, 0, "button click must not send extra notice");
     assert.equal((await f.savedJob("m_a06_timeout"))?.stoppedAt, undefined);
     f.port.finalReplyResult = { kind: "reply", text: "completed after timeout" };
     await f.until(async () => (await f.savedJobIfPresent("m_a06_timeout"))?.card?.closed === true, "card still closes cleanly", 1000);

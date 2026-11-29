@@ -259,7 +259,7 @@ for (const failure of ["cancel error", "verification error"] as const) {
     };
     await f.message("m_first_stop", "停止");
     await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
-    assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
+    assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm whether it stopped. Check Paseo on your computer.");
     assert.deepEqual(f.port.cancels, [agentId]);
     const firstIntent = await loadPendingStops(f.root);
     const activeAfterFirst = f.runtime.status().pendingJobs;
@@ -267,7 +267,7 @@ for (const failure of ["cancel error", "verification error"] as const) {
     await f.message("m_retry_stop", "停止");
     await f.waitFor(() => f.stopNotices().length === 2, "second stop receipt");
     assert.deepEqual(f.port.cancels, [agentId, agentId], "the busy turn must still be attributed to the group");
-    assert.equal(f.noticeText(f.stopNotices()[1]), "Stopped the current task.");
+    assert.equal(f.noticeText(f.stopNotices()[1]), "Stopped. Completed steps won’t be undone.");
     assert.deepEqual(firstIntent, [], "the uncertain stop releases its durable intent");
     assert.equal(activeAfterFirst, 1, "the group still has an active job after the uncertain stop");
   });
@@ -313,7 +313,7 @@ test("X1 natural completion after an uncertain stop posts the reply once without
   f.port.cancelError = new Error("cancel connection lost");
   await f.message("m_uncertain_natural", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm whether it stopped. Check Paseo on your computer.");
 
   snapshot = idle;
   f.port.finalReplyResult = { kind: "reply", text: "natural answer" };
@@ -362,7 +362,7 @@ test("Y1 failed stop intent removal does not block the active turn or later work
   await f.message("m_q4_stop", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "uncertain stop receipt");
   await f.waitFor(() => attempts === 1, "failed journal removal");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm the task stopped. Check Paseo on your computer.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Couldn’t confirm whether it stopped. Check Paseo on your computer.");
   const pollsBeforeFailureSettled = polls;
   await f.message("m_next_q4", "new work");
   const deadline = Date.parse(f.clock.now()) + 60_000;
@@ -409,7 +409,7 @@ test("Y1 a second stop can replace the remaining intent without a stale deletion
   assert.deepEqual((await loadPendingStops(f.root)).map(row => row.jobId), ["m_active"]);
   secondCancel.resolve();
   await f.waitFor(() => f.stopNotices().length === 2, "second stop receipt");
-  assert.equal(f.noticeText(f.stopNotices()[1]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[1]), "Stopped. Completed steps won’t be undone.");
   await f.waitFor(async () => (await loadPendingStops(f.root)).length === 0, "settled stop journal cleared");
 });
 
@@ -553,7 +553,7 @@ test("R1 the final reply is blocked by the wire guard when the stop latch closed
   await Promise.race([entered.promise, delay(1000)]);
   await f.message("m_stop_wire", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop notice");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the current task.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone.");
   release.resolve();
   await delay(60);
   assert.equal(f.lark.sent.filter(row => row.uuid === "m_active:0").length, 0,
@@ -579,7 +579,7 @@ test("R2 a failed stop-marker write keeps the in-memory latch, retries persisten
   });
   await f.message("m_stop_disk", "停止");
   await f.waitFor(() => f.stopNotices().length === 1, "stop receipt");
-  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped the task, but the stop record wasn’t saved.");
+  assert.equal(f.noticeText(f.stopNotices()[0]), "Stopped. Completed steps won’t be undone, but the stop record wasn’t saved.");
   assert.equal((await f.state()).jobs[0].stoppedAt, undefined);
 
   f.port.finalReplyResult = { kind: "reply", text: "must not post" };

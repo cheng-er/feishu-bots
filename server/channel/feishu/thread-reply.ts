@@ -104,3 +104,16 @@ export function createThreadedNoticeChannel(
     },
   };
 }
+
+export function createMessageThreadTarget(
+  message: Pick<NormalizedMessage, "chatId" | "chatType" | "messageId" | "threadId" | "rootId">,
+): ReplyThreadTarget | undefined {
+  if (message.chatType !== "group") return undefined;
+  return Object.freeze({
+    chatId: message.chatId,
+    replyToMessageId: message.messageId,
+    replyInThread: true as const,
+    ...(message.threadId ? { threadId: message.threadId } : {}),
+    ...(message.rootId ? { rootId: message.rootId } : {}),
+  });
+}

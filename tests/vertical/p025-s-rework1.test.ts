@@ -535,9 +535,14 @@ test("P025-S-R2 queued stop persistence failure produces zero unhandledRejection
     await delay(80);
     assert.deepEqual(unhandled, [], "queued stop rejection must not produce unhandledRejection");
 
-    await until(() => roleLark.sent.some(s => s.uuid.startsWith("stop:")), "stopRecordFailed notice sent", 100);
-    const notice = roleLark.sent.find(s => s.uuid.startsWith("stop:"))!;
-    assert.ok(JSON.stringify(notice.card).includes(zhCN.stopRecordFailed), "must report stopRecordFailed");
+    await until(
+      () => roleLark.patched.some(p => JSON.stringify(p.card).includes(zhCN.cardStopUncertain)),
+      "uncertain status card patch sent on stopRecordFailed",
+      250,
+    );
+    const uncertainPatch = roleLark.patched.findLast(p => JSON.stringify(p.card).includes(zhCN.cardStopUncertain))!;
+    assert.ok(JSON.stringify(uncertainPatch.card).includes(zhCN.cardStopUncertainDetail), "must show Paseo hint");
+    assert.equal(roleLark.sent.filter(s => s.uuid.startsWith("stop:")).length, 0, "button click must not send extra notice");
 
     // Job can still finish normally after failed stop write.
     port.finalReplyResult = { kind: "reply", text: "finished after disk hiccup" };

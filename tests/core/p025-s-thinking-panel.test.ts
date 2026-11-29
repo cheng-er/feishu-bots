@@ -57,7 +57,7 @@ test("P025-S-T06-02 renderStatusCard omits panel when steps are all blank and us
     { kind: "done", endedAt: NOW },
     { texts: en, timeZone: "Asia/Shanghai", steps: [{ kind: "tool", action: "read", name: "read", target: "a.ts" }] },
   );
-  assert.ok(JSON.stringify(oneStep).includes("Thinking · 1 step"));
+  assert.ok(JSON.stringify(oneStep).includes("Activity · 1 step"));
   assert.ok(!JSON.stringify(oneStep).includes("1 steps"));
 
   const thirtyOne = Array.from({ length: STEPS_MAX_VISIBLE + 1 }, (_, i) => ({
@@ -67,7 +67,7 @@ test("P025-S-T06-02 renderStatusCard omits panel when steps are all blank and us
     target: `f${i + 1}.ts`,
   }));
   const card31 = renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, jobId: "j31", steps: thirtyOne });
-  assert.ok(JSON.stringify(card31).includes("Thinking · 31 steps"));
+  assert.ok(JSON.stringify(card31).includes("Activity · 31 steps"));
   assert.ok(JSON.stringify(card31).includes("…1 earlier step"));
   assert.ok(!JSON.stringify(card31).includes("1 earlier steps"));
 });

@@ -1,6 +1,14 @@
 import type { Binding, Job, StopRequestRecord } from "../../shared/state.ts";
+import type { NoticeTone } from "../../shared/card-kit.ts";
 import { stopCommand } from "../../shared/i18n/zh-CN.ts";
+import { backoff } from "../core/backoff.ts";
+import { cardUuid } from "../core/jobs.ts";
+import { noticeCard } from "../core/render.ts";
 import { jobMatchesBinding } from "../core/status-card.ts";
+import type { NormalizedMessage } from "../core/types.ts";
+import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
+import { createMessageThreadTarget } from "../channel/feishu/thread-reply.ts";
+import { logDiagnostic } from "../diag/log.ts";
 import { wait, type TimerClock } from "../paseo/deadline.ts";
 import type { StopTurnOrigin } from "../paseo/agents.ts";
 
@@ -329,5 +337,45 @@ export async function executeStop(input: {
     }
   } finally {
     budget.cancel();
+  }
+}
+
+export async function deliverStopNotice(input: {
+  source: Pick<FeishuChannel, "sendCard"> | undefined;
+  chatId: string;
+  text: string;
+  key: string;
+  tone: NoticeTone;
+  message?: Pick<NormalizedMessage, "chatId" | "chatType" | "messageId" | "threadId" | "rootId">;
+  clock: TimerClock;
+  signal: AbortSignal;
+  stillCurrent: () => boolean;
+}): Promise<void> {
+  if (!input.source || input.signal.aborted || !input.stillCurrent()) return;
+  const replyTo = input.message ? createMessageThreadTarget(input.message) : undefined;
+  const card = noticeCard(input.text, input.tone);
+  const uuid = cardUuid(input.key, 0);
+  try {
+    for (let attempt = 0; attempt < 3 && !input.signal.aborted; attempt++) {
+      if (!input.stillCurrent()) return;
+      const result = await input.source.sendCard(input.chatId, card, uuid, {
+        beforePost: input.stillCurrent,
+        ...(replyTo ? { replyTo } : {}),
+      });
+      if (input.signal.aborted || result.kind === "sent") return;
+      if (result.kind === "rejected") {
+        logDiagnostic("FEISHU_REJECTED", { operation: "notice" });
+        return;
+      }
+      const limited = result.kind === "rate_limited";
+      if (attempt === 2) {
+        logDiagnostic(limited ? "FEISHU_RATE_LIMIT" : "SEND_UNCERTAIN", { operation: "notice" });
+        return;
+      }
+      const delay = backoff(attempt);
+      await wait(limited ? Math.min(10_000, result.retryAfterMs ?? delay) : delay, input.signal, input.clock);
+    }
+  } catch {
+    if (!input.signal.aborted && input.stillCurrent()) logDiagnostic("INTERNAL", { operation: "notice" });
   }
 }

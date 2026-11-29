@@ -213,7 +213,7 @@ test("F5d2-02 sends approval card, submits allow response, updates card, and sen
           tag: "column_set",
           flex_mode: "none",
           horizontal_spacing: "8px",
-          columns: [approvalButton("Allow", "primary_filled", "allow"), approvalButton("Deny", "danger", "deny")],
+          columns: [approvalButton("Allow once", "primary_filled", "allow"), approvalButton("Deny", "danger", "deny")],
         },
       ],
     },

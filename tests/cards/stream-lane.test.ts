@@ -160,6 +160,7 @@ const off = { config: { streaming_mode: false } };
 const on = { config: { streaming_mode: true, summary: { content: "Working" },
   streaming_config: { print_frequency_ms: { default: 50 }, print_step: { default: 2 }, print_strategy: "fast" } } };
 const toolLine = "<text_tag color='blue'>Working on it</text_tag>";
+const toolLineUpdated = `${toolLine}\n<font color='grey'>Updated 00:00</font>`;
 
 function sequences(calls: Call[]) {
   return calls.map(c => Number(c.args.at(-1)));
@@ -298,7 +299,7 @@ test("F4b4-09 streams only the status line while streaming is on", async t => {
   await f.flush(1000);
   await f.until(() => f.card()?.shown?.kind === "tool", "tool status persisted");
   assert.deepEqual(f.methods().slice(5), ["streamCardContent"]);
-  assert.deepEqual(f.calls().at(-1)?.args.slice(0, 3), ["card_1", "st", toolLine]);
+  assert.deepEqual(f.calls().at(-1)?.args.slice(0, 3), ["card_1", "st", toolLineUpdated]);
 });
 
 test("F4b4-10 disables streaming before replacing the done card and closes it", async t => {
@@ -612,7 +613,7 @@ test("F4b5-L1 unknown body push keeps the earlier 300 ms status wait", async t =
   await f.flush(1);
   const status = f.calls()[before];
   assert.equal(status?.method, "streamCardContent");
-  assert.deepEqual(status.args.slice(0, 3), ["card_1", "st", toolLine]);
+  assert.deepEqual(status.args.slice(0, 3), ["card_1", "st", toolLineUpdated]);
   assert.equal(status.at, now + 300);
 });
 

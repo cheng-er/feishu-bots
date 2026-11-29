@@ -41,7 +41,8 @@ export function desiredView(job: Job, ctx: { ahead: boolean; progress: AgentProg
 
 export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWorking" | "cardThinking" |
   "cardTool" | "cardWriting" | "cardWaiting" | "cardWaitingDetail" | "cardDone" | "cardStopped" |
-  "cardCancelled" | "cardFailed" | "cardStop" |
+  "cardCancelled" | "cardCancelledDetail" | "cardStopUncertain" | "cardStopUncertainDetail" |
+  "cardFailed" | "cardStop" | "cardUpdatedAt" |
   "cardStepsTitle" | "cardStepsTitleOne" | "cardStepsEarlier" | "cardStepsEarlierOne" |
   "cardStepSep" | "cardStepRead" | "cardStepSearch" | "cardStepShell" | "cardStepEdit" |
   "cardStepBrowse" | "cardStepTool", string>;
@@ -150,7 +151,8 @@ export function finalStatusText(view: CardView, texts: StatusCardTexts, timeZone
     : view.kind === "cancelled" ? texts.cardCancelled
     : texts.cardFailed;
   const time = view.endedAt !== null ? " <font color='grey'>" + cardTime(view.endedAt, timeZone) + "</font>" : "";
-  return "**" + label + "**" + time;
+  const detail = view.kind === "cancelled" ? "\n<font color='grey'>" + texts.cardCancelledDetail + "</font>" : "";
+  return "**" + label + "**" + time + detail;
 }
 
 export function cardTime(iso: string, timeZone?: string): string {
@@ -188,9 +190,12 @@ function activeParts(kind: CardView["kind"], texts: StatusCardTexts): { label: s
   return { label: texts.cardWaiting, detail: texts.cardWaitingDetail, color: "orange" };
 }
 
-function activeLine(kind: CardView["kind"], texts: StatusCardTexts): string {
+function activeLine(kind: CardView["kind"], texts: StatusCardTexts, updatedAt?: string | null, timeZone?: string): string {
   const { label, detail, color } = activeParts(kind, texts);
-  return "<text_tag color='" + color + "'>" + label + "</text_tag>" + (detail ? " <font color='grey'>" + detail + "</font>" : "");
+  const base = "<text_tag color='" + color + "'>" + label + "</text_tag>" + (detail ? " <font color='grey'>" + detail + "</font>" : "");
+  if (typeof updatedAt !== "string" || updatedAt.length === 0) return base;
+  const updated = fillTemplate(texts.cardUpdatedAt, { time: cardTime(updatedAt, timeZone) });
+  return base + "\n<font color='grey'>" + updated + "</font>";
 }
 
 function stopButton(jobId: string, label: string): object {
@@ -206,13 +211,35 @@ function stopButton(jobId: string, label: string): object {
 
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
   spinnerKey?: string | null; entity?: boolean; body?: string | null;
-  keepBody?: boolean; jobId?: string | null; steps?: readonly ProgressStep[] | null; maxBytes?: number }): object {
+  keepBody?: boolean; jobId?: string | null; steps?: readonly ProgressStep[] | null; maxBytes?: number;
+  updatedAt?: string | null; stopUncertainAt?: string | null }): object {
   const config = { update_multi: true, width_mode: "compact" };
   const entity = opts.entity === true;
   const maxBytes = opts.maxBytes ?? STATUS_CARD_MAX_BYTES;
   if (!isFinal(view.kind)) {
+    if (typeof opts.stopUncertainAt === "string" && opts.stopUncertainAt.length > 0) {
+      const headerRow = { tag: "column_set", flex_mode: "none",
+        horizontal_spacing: "8px", columns: [
+          { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
+            { tag: "markdown", icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
+              content: "**" + opts.texts.cardStopUncertain + "**" }] },
+          { tag: "column", width: "auto", vertical_align: "center", elements: [plain(cardTime(opts.stopUncertainAt, opts.timeZone))] },
+        ] };
+      const detailEl = plain(opts.texts.cardStopUncertainDetail);
+      const bodyEl = entity && typeof opts.body === "string" && opts.body.trim() !== "" ? bodyMarkdown(opts.body) : null;
+      return attachStepsPanel(
+        panel => ({
+          schema: "2.0",
+          config,
+          body: { padding: "8px 12px 8px 12px", elements: [headerRow, detailEl, ...(panel ? [panel] : []), ...(bodyEl ? [bodyEl] : [])] },
+        }),
+        opts.steps,
+        opts.texts,
+        maxBytes,
+      );
+    }
     const tag: { tag: string; text_size: string; content: string; element_id?: string } = { tag: "markdown", text_size: "notation",
-      content: activeLine(view.kind, opts.texts) };
+      content: activeLine(view.kind, opts.texts, opts.updatedAt, opts.timeZone) };
     if (entity) tag.element_id = "st";
     const spinnerKey = opts.spinnerKey ?? "";
     const hasSpinner = spinnerKey !== "" && view.kind !== "queued";
@@ -264,6 +291,7 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
         { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
       { tag: "column", width: "auto", vertical_align: "center", elements: [plain(cardTime(view.endedAt, opts.timeZone))] },
     ] };
+  const detailEl = view.kind === "cancelled" ? plain(opts.texts.cardCancelledDetail) : null;
   const bodyEl = entity && (view.kind === "stopped" || view.kind === "cancelled" ||
       (view.kind === "failed" && opts.keepBody === true)) &&
       typeof opts.body === "string" && opts.body.trim() !== ""
@@ -273,7 +301,7 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
     panel => ({
       schema: "2.0",
       config,
-      body: { padding: "8px 12px 8px 12px", elements: [headerRow, ...(panel ? [panel] : []), ...(bodyEl ? [bodyEl] : [])] },
+      body: { padding: "8px 12px 8px 12px", elements: [headerRow, ...(detailEl ? [detailEl] : []), ...(panel ? [panel] : []), ...(bodyEl ? [bodyEl] : [])] },
     }),
     opts.steps,
     opts.texts,
@@ -285,9 +313,9 @@ function bodyMarkdown(content: string): object {
   return { tag: "markdown", element_id: "body", text_size: "normal", content };
 }
 
-export function renderStatusLine(view: CardView, texts: StatusCardTexts): string {
+export function renderStatusLine(view: CardView, texts: StatusCardTexts, updatedAt?: string | null, timeZone?: string): string {
   if (isFinal(view.kind)) throw new Error("INVALID_VIEW");
-  return activeLine(view.kind, texts);
+  return activeLine(view.kind, texts, updatedAt, timeZone);
 }
 
 export function streamSettings(on: boolean, texts: StatusCardTexts): object {

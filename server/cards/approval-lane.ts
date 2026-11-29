@@ -102,7 +102,7 @@ async function resolveExistingRealPath(raw: string | null | undefined): Promise<
 
 /**
  * Verifies approval paths using fs.realpath on this host:
- * - shell: resolves request.cwd via realpath (fails closed with resolvedCwd: null if missing/unresolvable/non-local).
+ * - shell: resolves request.cwd, falling back to agent cwd when request.cwd is empty (fails closed with resolvedCwd: null if missing/unresolvable/non-local).
  * - edit/write: resolves cwd and target (falling back to nearest existing ancestor) and verifies containment.
  */
 export async function verifyApprovalPath(
@@ -113,7 +113,8 @@ export async function verifyApprovalPath(
   const detailType = request.detailType ?? null;
   if (detailType === "shell") {
     if (opts?.isLocal === false) return { resolvedCwd: null };
-    return { resolvedCwd: await resolveExistingRealPath(request.cwd) };
+    const rawCwd = typeof request.cwd === "string" && request.cwd.trim().length > 0 ? request.cwd : cwd;
+    return { resolvedCwd: await resolveExistingRealPath(rawCwd) };
   }
   if (detailType === null || !(HIGH_RISK_RULES.outsideCwdActions as readonly string[]).includes(detailType)) {
     return undefined;

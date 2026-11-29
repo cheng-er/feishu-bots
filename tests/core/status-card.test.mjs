@@ -33,13 +33,16 @@ const image = (key, alt) => ({ tag: "img", img_key: key, alt: { tag: "plain_text
   size: "28px 28px", scale_type: "crop_center", transparent: true, preview: false });
 const config = () => ({ update_multi: true, width_mode: "compact" });
 // P022 终态卡：左边标准图标 + 粗体标签，右边灰色时间。
-const finalCard = (label, token, color, time) => ({
+const finalCard = (label, token, color, time, detail) => ({
   schema: "2.0", config: config(),
-  body: { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns: [
-    { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
-      { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
-    { tag: "column", width: "auto", vertical_align: "center", elements: [plain(time)] },
-  ] }] },
+  body: { padding: "8px 12px 8px 12px", elements: [
+    { tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns: [
+      { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
+        { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
+      { tag: "column", width: "auto", vertical_align: "center", elements: [plain(time)] },
+    ] },
+    ...(detail ? [plain(detail)] : []),
+  ] },
 });
 const spinnerCard = (alt, content) => ({
   schema: "2.0", config: config(),
@@ -138,7 +141,7 @@ test("F3-A2-01 active and final cards with images (en)", () => {
   assert.deepEqual(renderStatusCard(viewOf("tool"), opts), spinnerCard("Working", "<text_tag color='blue'>Working on it</text_tag>"));
   assert.deepEqual(renderStatusCard(viewOf("writing"), opts), spinnerCard("Working", "<text_tag color='blue'>Writing a reply</text_tag>"));
   assert.deepEqual(renderStatusCard(viewOf("stopped", NOW), opts), finalCard("Interrupted", "warning_filled", "orange", "14:05"));
-  assert.deepEqual(renderStatusCard(viewOf("cancelled", NOW), opts), finalCard("Stopped", "pause_filled", "grey", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("cancelled", NOW), opts), finalCard("Stopped", "pause_filled", "grey", "14:05", en.cardCancelledDetail));
   assert.ok(!JSON.stringify(renderStatusCard(viewOf("done", NOW), opts)).includes("img_b"));
 });
 
@@ -157,7 +160,7 @@ test("F3-A2-02 active and final cards with images (zh-CN)", () => {
   assert.deepEqual(renderStatusCard(viewOf("tool"), opts), spinnerCard("处理中", "<text_tag color='blue'>正在操作</text_tag>"));
   assert.deepEqual(renderStatusCard(viewOf("writing"), opts), spinnerCard("处理中", "<text_tag color='blue'>正在写回复</text_tag>"));
   assert.deepEqual(renderStatusCard(viewOf("stopped", NOW), opts), finalCard("已中断", "warning_filled", "orange", "14:05"));
-  assert.deepEqual(renderStatusCard(viewOf("cancelled", NOW), opts), finalCard("已停止", "pause_filled", "grey", "14:05"));
+  assert.deepEqual(renderStatusCard(viewOf("cancelled", NOW), opts), finalCard("已停止", "pause_filled", "grey", "14:05", zhCN.cardCancelledDetail));
 });
 
 test("F3-A2-03 cards without images use standard icons for final states", () => {
