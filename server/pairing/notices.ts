@@ -41,12 +41,13 @@ export function createNotices(source: Pick<FeishuChannel, "sendCard">, clock: Ti
     inflight.add(task);
     void task.then(() => inflight.delete(task));
   }
-  function hint(chatId: string, key: string) {
+  function hint(chatId: string, key: string, chatType: "group" | "p2p" = "group") {
     const now = Date.parse(clock.now());
     if (now - (hints.get(chatId) ?? -Infinity) < core.HINT_INTERVAL_MS) return;
     hints.set(chatId, now);
     if (hints.size > 500) hints.delete(hints.keys().next().value!);
-    notify(chatId, texts().unboundHint, key);
+    const strings = texts();
+    notify(chatId, chatType === "p2p" ? strings.unboundPrivateHint : strings.unboundHint, key);
   }
   function mediaDenied(chatId: string, key: string, current?: () => boolean) {
     const now = Date.parse(clock.now());

@@ -57,8 +57,8 @@ export type GroupStatusFacts = {
   sampledAt: string;
 };
 
-export type GroupStatusRequest = {
-  scope: GroupStatusScope;
+export type GroupStatusRequest<Scope extends Pick<GroupStatusScope, "chatId" | "agentId"> = GroupStatusScope> = {
+  scope: Scope;
   messageId: string;
   send: (text: string, key: string) => Promise<SendResult>;
 };
@@ -233,7 +233,7 @@ export function renderGroupStatus(facts: GroupStatusFacts, texts: GroupStatusTex
   ].join("\n");
 }
 
-export type GroupStatusDeps = {
+export type GroupStatusDeps<Scope extends Pick<GroupStatusScope, "chatId" | "agentId"> = GroupStatusScope> = {
   isStopped?: (job: Job) => boolean;
   now: () => number;
   clock: TimerClock & { now(): string };
@@ -243,7 +243,7 @@ export type GroupStatusDeps = {
   state: () => PluginState | null;
   texts: () => GroupStatusTexts;
   timeZone?: string;
-  verify: (scope: GroupStatusScope) => boolean;
+  verify: (scope: Scope) => boolean;
 };
 
 // Resolves with the timeout sentinel instead of rejecting; late settlements and cleanup failures are contained.
@@ -270,7 +270,7 @@ function limit<T>(operation: Promise<T>, ms: number, clock: TimerClock): Promise
   });
 }
 
-async function readTurn(deps: GroupStatusDeps, connection: StatusConnection, agentId: string,
+async function readTurn(deps: Pick<GroupStatusDeps, "refresh" | "clock">, connection: StatusConnection, agentId: string,
   activeStartedAt: string | null): Promise<GroupStatusTurn> {
   if (connection !== "connected") return { kind: "unknown" };
   let operation: Promise<{ busy: boolean } | null>;
@@ -294,9 +294,9 @@ function report(result: SendResult) {
   }
 }
 
-export function createGroupStatus(deps: GroupStatusDeps) {
+export function createGroupStatus<Scope extends Pick<GroupStatusScope, "chatId" | "agentId"> = GroupStatusScope>(deps: GroupStatusDeps<Scope>) {
   const gate = createStatusGate(deps.now);
-  async function run(request: GroupStatusRequest): Promise<void> {
+  async function run(request: GroupStatusRequest<Scope>): Promise<void> {
     try {
       if (!deps.active()) return;
       const { scope } = request;

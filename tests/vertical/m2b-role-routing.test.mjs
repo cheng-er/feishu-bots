@@ -45,7 +45,7 @@ async function until(condition, timeout = 3500) {
   assert.fail("expected observable effect");
 }
 
-async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false, pinFailure = false, importPolicy, importVerificationEvent } = {}) {
+async function fixture(t, { compatibility = false, missingBot = false, hold = false, media = false, privateMedia = false, noCards = false, ignoreAbort = false, onClose = () => {}, f7 = false, g6 = false, g4 = false, f6 = false, oldNotice = false, pinFailure = false, importPolicy, importVerificationEvent } = {}) {
   const root = await mkdtemp(join(tmpdir(), "m2b-"));
   const larks = apps.map((_, n) => {
     const fake = new FakeLark();
@@ -138,7 +138,7 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
     root, home: root, feishu: larks[0].deps, connect: async () => compat, ...(noCards ? { statusCards: false } : {}),
     importPolicy, importVerificationEvent,
     ...(g4 || f6 || oldNotice ? {claimApplication:async()=>async()=>{}} : {}),
-    mediaCapabilitiesForApp: async id => ({ load: async () => {}, snapshot: () => ({ status: "disabled" }), approve: (binding, appId, capability) => media && (media === "both" || id === apps[0]) && appId === id && ["receive_media", "send_file"].includes(capability) && binding.chatId === "group" && binding.boundAt === now ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null }),
+    mediaCapabilitiesForApp: async id => roleMediaCapabilities(id, media, privateMedia),
     feishuForApp: async id => {
       const n = apps.indexOf(id), deps = larks[n].deps;
       return { ...deps, createClient: (credentials, ...args) => {
@@ -688,8 +688,22 @@ test("M5a-06 a stop with an unknown receipt is reconciled after restart", async 
 });
 
 
-test("M5a-07 media requires an app-scoped group binding and capability", async t => {
-  const { larks, hosts, resourceReads, persisted, root } = await fixture(t, { media: true, hold: true });
+function roleMediaCapabilities(id, media, privateMedia) {
+  return {
+    load: async () => {},
+    snapshot: () => media ? { status: "loaded", declaration: { appId: id, bindings: [{ chatId: "group" }] } } : { status: "disabled" },
+    approve(binding, appId, capability) {
+      if (appId !== id || binding.boundAt !== now) return null;
+      const inGroup = media && (media === "both" || id === apps[0]) && binding.chatId === "group" &&
+        ["receive_media", "send_file"].includes(capability);
+      const inPrivate = privateMedia && id === apps[0] && binding.chatId === "media-dm" && capability === "receive_media";
+      return inGroup || inPrivate ? { binding, declaration: {}, declarationBinding: { bindingId: "fixture" } } : null;
+    },
+  };
+}
+
+test("M5a-07 group media respects explicit app-scoped permissions and keeps references in memory", async t => {
+  const { larks, hosts, resourceReads, persisted } = await fixture(t, { media: true, hold: true });
   const fileEvent = (i, id, chatId = "group", chatType = "group") => {
     const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner" + i } },
       message: { message_type: "file", message_id: id, chat_id: chatId, chat_type: chatType,
@@ -706,10 +720,8 @@ test("M5a-07 media requires an app-scoped group binding and capability", async t
   assert.deepEqual(hosts.map(host => host.uploads.length), [1, 0]);
   assert.equal(hosts[0].sends[0].attachments[0].id, "up");
   assert.deepEqual((await persisted(1)).jobs.map(job => job.id), []);
-  const saved = (await persisted(0)).jobs[0].media;
-  assert.match(saved.path, /^media\//);
-  assert.equal(await readFile(join(root, "apps", apps[0], saved.path), "utf8"), "fictional test file");
-  await assert.rejects(readFile(join(root, "apps", apps[1], saved.path)));
+  assert.equal((await persisted(0)).jobs[0].media ?? null, null);
+  assert.equal(Buffer.from(hosts[0].uploads[0].bytes).toString("utf8"), "fictional test file");
   await until(() => statusCards(larks[0]).length === 1);
   assert.equal(larks[0].sent.filter(row => row.uuid === "media:allowed-file:0").length, 0);
 });
@@ -916,7 +928,7 @@ test("M5a-19 a failed approval card falls back only in its original conversation
   assert.equal(larks[1].sent.length, 0);
 });
 
-test("M5a-20 reconciles an accepted media send before checking expiry after restart", async t => {
+test("M5a-20 reconciles an accepted legacy media send before checking expiry after restart", async t => {
   const { coordinator, larks, hosts, persisted, root } = await fixture(t, { media: true, hold: true });
   hosts[0].dropReceipt = true;
   const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
@@ -929,7 +941,12 @@ test("M5a-20 reconciles an accepted media send before checking expiry after rest
   const path = join(root, "apps", apps[0], "state.json");
   const data = JSON.parse(await readFile(path, "utf8"));
   assert.equal(data.jobs[0].dispatch, "sending");
-  data.jobs[0].media.savedAt = "2020-01-01T00:00:00.000Z";
+  data.jobs[0].media = {
+    kind: "file", fileKey: "fictional-key", fileName: "fictional.txt", appId: apps[0],
+    binding: { chatId: "group", agentId: "agent0", ownerOpenId: "owner0", boundAt: now },
+    stage: "uploaded", path: "media/legacy/old.txt", savedAt: "2020-01-01T00:00:00.000Z",
+    mimeType: "text/plain", upload: hosts[0].sends[0].attachments[0],
+  };
   await writeFile(path, JSON.stringify(data));
   await coordinator.setEnabled(apps[0], true);
   await until(async () => (await persisted(0)).jobs[0]?.dispatch === "sent");
@@ -1190,11 +1207,11 @@ test("M5a-R2-03c shutdown drops an already published stop intent before cancel w
   assert.ok((await persisted(0)).jobs.find(job => job.id === "prepared-target").stoppedAt);
 });
 
-async function emitFixtureFile(lark, id) {
+async function emitPrivateFixtureFile(lark, id) {
   const raw = wireEvent({
     sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
     message: {
-      message_type: "file", message_id: id, chat_id: "group", chat_type: "group",
+      message_type: "file", message_id: id, chat_id: "media-dm", chat_type: "p2p",
       content: JSON.stringify({ file_key: "fictional-key", file_name: "fictional.txt" }),
       mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()),
     },
@@ -1203,10 +1220,10 @@ async function emitFixtureFile(lark, id) {
 }
 
 test("M5a-R2-03b late inbound file publishes after state fence", async t => {
-  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { media: true, hold: true });
+  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { privateMedia: true, hold: true });
   const mediaDir = join(root, "apps", apps[0], "media");
   const publish = pauseTemporaryClose(t, path => path.startsWith(mediaDir));
-  await emitFixtureFile(larks[0], "late-file");
+  await emitPrivateFixtureFile(larks[0], "late-file");
   await publish.entered;
   await coordinator.setEnabled(apps[0], false);
   const [bindingDir] = await readdir(mediaDir);
@@ -1222,7 +1239,7 @@ test("M5a-R2-03b late inbound file publishes after state fence", async t => {
 });
 
 test("M5a-R2-03d shutdown removes saved bytes if their state reference never commits", async t => {
-  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { media: true, hold: true });
+  const { coordinator, larks, hosts, root, persisted } = await fixture(t, { privateMedia: true, hold: true });
   const roleRoot = join(root, "apps", apps[0]);
   const mediaDir = join(roleRoot, "media");
   const entered = Promise.withResolvers(), publish = Promise.withResolvers();
@@ -1239,7 +1256,7 @@ test("M5a-R2-03d shutdown removes saved bytes if their state reference never com
   };
   syncBuiltinESMExports();
   try {
-    await emitFixtureFile(larks[0], "file-without-reference");
+    await emitPrivateFixtureFile(larks[0], "file-without-reference");
     const temporary = await entered.promise;
     const [bindingDir] = await readdir(mediaDir);
     const directory = join(mediaDir, bindingDir);
@@ -1306,7 +1323,7 @@ test("M5a-R2-01 old outbound upload completion can overwrite a new process ledge
   }
 });
 
-for (const grants of [true, "both"]) test(`M5a-media-01 bare group file with ${grants === "both" ? "two" : "one"} grants is isolated`, async t => {
+for (const grants of [true, "both"]) test(`M5a-media-01 pending group file with ${grants === "both" ? "two" : "one"} grants is isolated`, async t => {
   const { larks, hosts, persisted, resourceReads } = await fixture(t, { media: grants, hold: true });
   const deniedBefore = await persisted(1);
   const make = (i, id, type = "group", chatId = "group") => {
@@ -1318,10 +1335,16 @@ for (const grants of [true, "both"]) test(`M5a-media-01 bare group file with ${g
     await larks[i].emit(make(i,"private-file","p2p","private-"+i));
     await larks[i].emit(make(i,"bare-file"));
   }
+  assert.deepEqual(resourceReads.map(rows => rows.length), [0, 0]);
+  assert.deepEqual((await persisted(0)).jobs, []);
+  assert.deepEqual(await persisted(1), deniedBefore, "bare group file makes no state change");
+  for (const i of (grants === "both" ? [0, 1] : [0])) {
+    await larks[i].emit(event(i, "use-file", { mentions: [mention(ids[i], "@_bot")] }));
+  }
   await until(()=>hosts[0].uploads.length===1);
   if (grants === "both") await until(()=>hosts[1].uploads.length===1);
-  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),["bare-file"]);
-  assert.deepEqual((await persisted(1)).jobs.map(j=>j.id),grants === "both" ? ["bare-file"] : []);
+  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),["use-file"]);
+  assert.deepEqual((await persisted(1)).jobs.map(j=>j.id),grants === "both" ? ["use-file"] : []);
   if (grants !== "both") assert.deepEqual(await persisted(1), deniedBefore, "denied media makes no state change");
   assert.deepEqual(resourceReads.map(rows=>rows.map(row=>row.path.message_id)),grants === "both" ? [["bare-file"],["bare-file"]] : [["bare-file"],[]]);
   assert.deepEqual(hosts.map(h=>h.uploads.length),grants === "both" ? [1,1] : [1,0]);
@@ -1627,7 +1650,7 @@ test("集成2-03 import policy is checked again before publishing a consumed F6 
   assert.deepEqual(await persisted(0), stateBefore);
 });
 
-test("X2-03 bare group image is read only for the owner with matching binding and grant", async t => {
+test("X2-03 pending group image is read after the owner mentions the app, subject to its explicit grant", async t => {
   const { larks, persisted, resourceReads } = await fixture(t, { media: true, hold: true });
   const image = (i, id, sender, chat) => {
     const raw = wireEvent({sender:{sender_type:"user",sender_id:{open_id:sender}},message:{message_type:"image",message_id:id,chat_id:chat,chat_type:"group",content:JSON.stringify({image_key:"fictional-image-key"}),mentions:[],create_time:String(Date.now())}});
@@ -1640,8 +1663,10 @@ test("X2-03 bare group image is read only for the owner with matching binding an
   assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),[]);
   assert.deepEqual((await persisted(1)).jobs.map(j=>j.id),[]);
   await larks[0].emit(image(0,"owner-image","owner0","group"));
+  assert.deepEqual(resourceReads.map(x=>x.length),[0,0]);
+  await larks[0].emit(event(0, "use-image", { mentions: [mention(ids[0], "@_bot")] }));
   await until(()=>resourceReads[0].length===1);
   assert.equal(resourceReads[0][0].path.message_id,"owner-image");
-  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),["owner-image"]);
+  assert.deepEqual((await persisted(0)).jobs.map(j=>j.id),["use-image"]);
   assert.deepEqual(resourceReads[1],[]);
 });

@@ -1,6 +1,8 @@
 import { defineAgentTool, type AgentToolResult } from "@getpaseo/plugin/server";
 import { GSendFileInputSchema, G_TOOL_NAMES } from "../../shared/g-common.ts";
 import type { Locale } from "../../shared/settings.ts";
+import type { FeishuChannel } from "../channel/feishu/feishu-channel.ts";
+import { noticeCard } from "../core/render.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { messages } from "../i18n.ts";
 import { MediaRequestStore } from "../store/media-files.ts";
@@ -17,7 +19,11 @@ function toolResult(result: MediaSendResult, texts: ReturnType<typeof messages>)
       : result.reason === "host_failed" ? texts.mediaRejected
       : texts.mediaInvalidType
     : (texts as Record<string, string>)[`err${result.code}`] ?? texts.mediaRejected;
-  return { structuredContent: { status: result.status, code: result.code, retryAfterMs: result.retryAfterMs }, text, isError: true };
+  return {
+    structuredContent: { status: result.status, code: result.code, retryAfterMs: result.retryAfterMs },
+    text: texts.mediaSendFailed.replace("{{reason}}", () => text),
+    isError: true,
+  };
 }
 
 // G1: one tool for approved foreground interactive agents. The plugin reloads
@@ -35,7 +41,18 @@ export function createMediaAgentTool(
   void (async () => {
     requests = new MediaRequestStore({ root, signal });
     await requests.load();
-    outbound = createMediaOutbound({ readSession, capabilities, requests, now, signal });
+    outbound = createMediaOutbound({
+      readSession, capabilities, requests, now, signal,
+      async notifyResult(source, chatId, uuid, result, current) {
+        const channel = source as typeof source & Partial<Pick<FeishuChannel, "sendCard">>;
+        if (!channel.sendCard) return;
+        const { text } = toolResult(result, messages(locale()));
+        if (!text) return;
+        const posted = await channel.sendCard(chatId, noticeCard(text, result.status === "confirmed" ? "ok" : "warn"),
+          uuid, { beforePost: current });
+        if (posted.kind !== "sent" && current()) logDiagnostic("FEISHU_UNAVAILABLE", { operation: "media.sendNotice" });
+      },
+    });
   })().catch(() => {
     logDiagnostic("INTERNAL", { operation: "media.requests" });
   });

@@ -289,8 +289,7 @@ test("P019-续接1-01 completed provisioned bot accepts owner DM image/file and 
   assert.equal(sentFile.receiveIdType, "chat_id");
 });
 
-test("P019-续接1-02 creator DM media grant does not open non-owner DM or undeclared group chats while declared group still works", async t => {
-  const warn = t.mock.method(console, "warn", () => {});
+test("P019-续接1-02 creator DM grant stays private while the owner can attach group media after mentioning the bot", async t => {
   const root = await mkdtemp(join(tmpdir(), "p019-c1-02-"));
   await seedCompletedProvisionBot(root, { phase: "complete", origin: "register", groupChatId: "oc_undeclared_grp" });
   await writeFile(join(root, "grp-secret.txt"), "do not leak");
@@ -299,6 +298,7 @@ test("P019-续接1-02 creator DM media grant does not open non-owner DM or undec
   const roleLark = new FakeLark();
   const roleFake = createRoleMediaFeishu(roleLark, {
     "dm-ok:img_ok:image": { bytes: PNG, contentType: "image/png" },
+    "grp-img-1:img_grp:image": { bytes: PNG, contentType: "image/png" },
   });
 
   const sentToAgent: { text: string; files: unknown[] }[] = [];
@@ -352,7 +352,7 @@ test("P019-续接1-02 creator DM media grant does not open non-owner DM or undec
   assert.equal(roleFake.resourceReads.length, 0);
   assert.equal(roleLark.sent.length, 0);
 
-  // 2. Owner sends image in bound group (with NO capabilities.v1.json) -> NOT allowed, must emit explicit mediaDisabled notice.
+  // 2. Owner sends a group image without a mention. It stays pending until the next question.
   const grpImg = wireEvent({
     sender: { sender_type: "user", sender_id: { open_id: "creator" } },
     message: {
@@ -361,9 +361,9 @@ test("P019-续接1-02 creator DM media grant does not open non-owner DM or undec
     },
   });
   await roleLark.emit({ ...grpImg, header: { ...grpImg.header, app_id: roleAppId, event_id: "ev-grp-img" } });
-  await waitUntil(() => roleLark.sent.some(s => s.chatId === "oc_undeclared_grp"), 2000, "undeclared group gets explicit notice");
+  assert.equal(roleLark.sent.length, 0);
   assert.equal(roleFake.resourceReads.length, 0);
-  assert.ok(warn.mock.calls.some(call => call.arguments[1] === "G_NOT_AUTHORIZED"));
+  assert.equal(sentToAgent.length, 0);
 
   // 3. Even if creator DM already happened, a group turn cannot use DM grant to send_file (tool rejected & not granted).
   const creatorDmImg = wireEvent({
@@ -389,6 +389,8 @@ test("P019-续接1-02 creator DM media grant does not open non-owner DM or undec
   });
   await roleLark.emit({ ...grpText, header: { ...grpText.header, app_id: roleAppId, event_id: "ev-grp-txt" } });
   await waitUntil(() => sentToAgent.length === 2, 3000, "group turn dispatched");
+  assert.equal(sentToAgent[1].files.length, 1);
+  assert.deepEqual(roleFake.resourceReads.at(-1), { messageId: "grp-img-1", fileKey: "img_grp", type: "image" });
   assert.equal(coordinator.mediaToolsFor("role-agent-1").length, 0, "group turn must not expose send_file without declaration");
   const grpAttempt = await dmTool.execute(
     dmTool.input.parse({ requestId: "22345678-9abc-4def-8abc-123456789abc", relativePath: "grp-secret.txt" }),
@@ -460,7 +462,19 @@ test("P019-续接1-02b provisioned bot with explicit group capabilities.v1.json 
     },
   });
   await roleLark.emit({ ...grpImg, header: { ...grpImg.header, app_id: roleAppId, event_id: "ev-grp-ok" } });
+  assert.deepEqual(roleFake.resourceReads, []);
+  assert.deepEqual(sentToAgent, []);
+  const question = wireEvent({
+    sender: { sender_type: "user", sender_id: { open_id: "creator" } },
+    message: {
+      message_id: "grp-ask", chat_id: "oc_declared_grp", chat_type: "group", message_type: "text",
+      content: JSON.stringify({ text: "@_bot inspect" }),
+      mentions: [{ key: "@_bot", name: "Bot", id: { open_id: "bot" } }], create_time: String(Date.now()),
+    },
+  });
+  await roleLark.emit({ ...question, header: { ...question.header, app_id: roleAppId, event_id: "ev-grp-ask" } });
   await waitUntil(() => sentToAgent.length === 1, 3000, "declared group image delivered");
+  assert.equal((sentToAgent[0] as unknown[]).length, 1);
   assert.equal(coordinator.mediaToolsFor("role-agent-1").length, 1);
   const tool = coordinator.mediaToolsFor("role-agent-1")[0];
   const res = await tool.execute(

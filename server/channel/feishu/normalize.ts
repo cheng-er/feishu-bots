@@ -77,13 +77,14 @@ function normalizeMention(raw: unknown): Mention[] {
 
 const postNode = z.object({
   tag: z.string(), text: z.string().optional(), user_id: z.string().optional(),
+  image_key: z.string().min(1).max(512).optional().catch(undefined),
 });
 const post = z.object({
   title: z.string().optional(),
   content: z.array(z.array(z.unknown())),
 });
 
-function readText(type: "text" | "post", raw: string): string | null {
+function readText(type: "text" | "post", raw: string, mentions: Mention[]): { text: string; postImages?: MediaAttachment[] } | null {
   let content: unknown;
   try {
     content = JSON.parse(raw);
@@ -91,20 +92,24 @@ function readText(type: "text" | "post", raw: string): string | null {
     return null;
   }
   if (type === "text") {
-    return z.object({ text: z.string() }).safeParse(content).data?.text ?? null;
+    return z.object({ text: z.string() }).safeParse(content).data ?? null;
   }
   const localized = record.safeParse(content).data;
   const body = post.safeParse(content).data ?? Object.values(localized ?? {})
     .map(value => post.safeParse(value).data).find(value => value !== undefined);
   if (!body) return null;
+  const images = new Set<string>();
   const lines = body.content.map(row => row.map(value => {
     const node = postNode.safeParse(value).data;
     if (!node) return "";
-    if (node.tag === "at") return node.user_id ?? "";
+    if (node.tag === "at") return mentions.find(mention => mention.openId === node.user_id)?.key ?? node.user_id ?? "";
+    if (node.tag === "img" && node.image_key) images.add(node.image_key);
     return node.text ?? "";
   }).join(""));
   if (body.title) lines.unshift(body.title);
-  return lines.join("\n");
+  const text = lines.join("\n");
+  const postImages = Array.from(images, (fileKey): MediaAttachment => ({ kind: "image", fileKey, fileName: null }));
+  return postImages.length ? { text, postImages } : { text };
 }
 
 const imageContent = z.object({ image_key: z.string().min(1).max(512) });
@@ -148,14 +153,15 @@ export function normalizeEvent(raw: unknown, botOpenId: string | null): Normaliz
   const media = kind ? readMedia(kind, message.content) : null;
   // A resource message without its one expected key is not a usable event.
   if (kind && !media) return ignore();
-  const text = kind ? "" : readText(message.message_type === "post" ? "post" : "text", message.content);
-  if (text === null) return reject("message_content");
+  const mentions = (message.mentions ?? []).flatMap(normalizeMention);
+  const content = kind ? { text: "" } : readText(message.message_type === "post" ? "post" : "text", message.content, mentions);
+  if (content === null) return reject("message_content");
   return {
     messageId: message.message_id, chatId: message.chat_id, chatType: message.chat_type,
     senderOpenId: sender.sender_id.open_id,
     ...(sender.sender_id.union_id ? { senderUnionId: sender.sender_id.union_id } : {}),
     senderType: sender.sender_type === "user" || sender.sender_type === "app" ? sender.sender_type : "unknown",
-    text, mentions: (message.mentions ?? []).flatMap(normalizeMention), createdAt: message.create_time,
+    ...content, mentions, createdAt: message.create_time,
     ...(media ? { media } : {}),
     ...(message.thread_id ? { threadId: message.thread_id } : {}),
     ...(message.root_id ? { rootId: message.root_id } : {}),

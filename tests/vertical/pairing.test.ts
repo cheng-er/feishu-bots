@@ -192,7 +192,7 @@ test("F1-V10-R2a-group-and-p2p-hints", async t => {
   f.clock.advance(1); await f.message("again", { mention: true, id: "next" });
   await f.message("p2p", { p2p: true, chat: "private", id: "private" });
   f.card(1, "A", en.unboundHint, "hint:next:0", "info");
-  f.card(2, "private", en.unboundHint, "hint:private:0", "info");
+  f.card(2, "private", en.unboundPrivateHint, "hint:private:0", "info");
 });
 
 test("F1-V11-R2a-R3-membership-dedupe-and-shared-throttle", async t => {

@@ -119,7 +119,7 @@ test("F5b-05 normalizeCardAction preserves undefined value without returning nul
   assert.equal(normalized?.value, undefined);
 });
 
-test("F5b-06 timeout returns empty object and catches late rejection", async () => {
+test("F5b-06 timeout returns a processing toast and catches late rejection", async () => {
   assert.equal(CARD_ACTION_BUDGET_MS, 2500);
   const clock = new FakeClock();
   let unhandled = 0;
@@ -133,7 +133,7 @@ test("F5b-06 timeout returns empty object and catches late rejection", async () 
     const resultPromise = handler(wireCardAction());
     assert.equal(clock.pending, 1);
     clock.advance(100);
-    assert.deepEqual(await resultPromise, {});
+    assert.deepEqual(await resultPromise, { toast: { type: "info", content: "正在处理，请稍候…" } });
     assert.equal(clock.pending, 0);
 
     deferred.reject(new Error("late failure"));
@@ -240,7 +240,7 @@ test("F5b-11 sync phase consumes default 2500ms budget", async t => {
   clock.advance(1);
   await setImmediate();
   assert.equal(settled, true);
-  assert.deepEqual(await resultPromise, {});
+  assert.deepEqual(await resultPromise, { toast: { type: "info", content: "正在处理，请稍候…" } });
   assert.equal(clock.pending, 0);
   assert.equal(Date.parse(clock.now()) - start, 2500);
 
@@ -321,7 +321,7 @@ test("F5b-13 late fulfillment does not read fields and late rejection logs one I
     const deferred1 = Promise.withResolvers<CardActionResponse>();
     const p1 = cardActionHandler(() => deferred1.promise, { clock, budgetMs: 100 })(wireCardAction());
     clock.advance(100);
-    assert.deepEqual(await p1, {});
+    assert.deepEqual(await p1, { toast: { type: "info", content: "正在处理，请稍候…" } });
 
     let toastReads = 0;
     let cardReads = 0;
@@ -345,7 +345,7 @@ test("F5b-13 late fulfillment does not read fields and late rejection logs one I
     const deferred2 = Promise.withResolvers<CardActionResponse>();
     const p2 = cardActionHandler(() => deferred2.promise, { clock, budgetMs: 100 })(wireCardAction());
     clock.advance(100);
-    assert.deepEqual(await p2, {});
+    assert.deepEqual(await p2, { toast: { type: "info", content: "正在处理，请稍候…" } });
     assert.equal(warn.mock.calls.length, 0);
 
     deferred2.reject(new Error("late failure"));
@@ -428,7 +428,7 @@ test("F5b-15 default budget times out at 2500ms without explicit budgetMs", asyn
   clock.advance(1);
   await setImmediate();
   assert.equal(settled, true);
-  assert.deepEqual(await resultPromise, {});
+  assert.deepEqual(await resultPromise, { toast: { type: "info", content: "正在处理，请稍候…" } });
   assert.equal(clock.pending, 0);
 });
 
@@ -447,7 +447,7 @@ test("F5b-16 getter throwing after timeout does not log INTERNAL", async t => {
   })(wireCardAction());
   await setImmediate();
   await setImmediate();
-  assert.deepEqual(result, {});
+  assert.deepEqual(result, { toast: { type: "info", content: "正在处理，请稍候…" } });
   assert.equal(warn.mock.calls.length, 0);
   assert.equal(clock.pending, 0);
 });
