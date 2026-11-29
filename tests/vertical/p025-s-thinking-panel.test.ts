@@ -851,11 +851,12 @@ test("P025-S-T13 stale async progress resolving after stop or supersede does not
     await f.lark.invoke(wireCardAction({ action: "stop_job", jobId: "m_stopped" }, {
       openId: OWNER, chatId: CHAT, messageId: msgId, eventId: "evt-t13-stop",
     }));
-    await f.until(async () => (await f.savedJob("m_stopped"))?.card?.closed === true, "stopped card closed", 500);
+    await f.until(async () => Boolean((await f.savedJob("m_stopped"))?.stoppedAt), "stoppedAt persisted before card closes", 50);
 
-    // Release stale progress after stop settled.
+    // Release stale progress after stop settled in state, while the terminal status card is still waiting out the 2s gap.
     gate.resolve();
     await delay(50);
+    await f.until(async () => (await f.savedJob("m_stopped"))?.card?.closed === true, "stopped card closed", 500);
     f.clock.advance(2500);
     await delay(50);
 
