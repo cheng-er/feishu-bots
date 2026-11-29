@@ -53,13 +53,14 @@ test("F3-B32 phase tracks last tool_call or assistant_message of matching turn o
   paseo.append("a", "other-mid", msgItem("noise from other turn"));
   assert.deepEqual(await paseo.progress("a", after, "req-1"), { turnFound: true, phase: "thinking", waiting: false });
 
+  const searchStep = { kind: "tool", action: "search", name: "search", target: "q" };
   paseo.append("a", "turn-1", toolCall("tc-1"));
   paseo.append("a", "other-after", msgItem("other turn assistant"));
-  assert.deepEqual(await paseo.progress("a", after, "req-1"), { turnFound: true, phase: "tool", waiting: false });
+  assert.deepEqual(await paseo.progress("a", after, "req-1"), { turnFound: true, phase: "tool", waiting: false, steps: [searchStep] });
 
   paseo.append("a", "turn-1", msgItem("drafting"));
   paseo.append("a", "other-end", toolCall("tc-other-2"));
-  assert.deepEqual(await paseo.progress("a", after, "req-1"), { turnFound: true, phase: "writing", waiting: false });
+  assert.deepEqual(await paseo.progress("a", after, "req-1"), { turnFound: true, phase: "writing", waiting: false, steps: [searchStep] });
 });
 
 test("F3-B33 missing turn, timeline invalidation flags, frozen cursor, and 20 page limit", async () => {
@@ -88,7 +89,12 @@ test("F3-B33 missing turn, timeline invalidation flags, frozen cursor, and 20 pa
   const after20 = await twenty.tail("a");
   twenty.append("a", "t20", { type: "user_message", messageId: "k20", text: "go" });
   for (let i = 0; i < 19; i++) twenty.append("a", "t20", toolCall("tc-" + i));
-  assert.deepEqual(await twenty.progress("a", after20, "k20"), { turnFound: true, phase: "tool", waiting: false });
+  assert.deepEqual(await twenty.progress("a", after20, "k20"), {
+    turnFound: true,
+    phase: "tool",
+    waiting: false,
+    steps: Array.from({ length: 19 }, () => ({ kind: "tool", action: "search", name: "search", target: "q" })),
+  });
 
   let fetches = 0;
   const origRef = twenty.api.agents.ref;

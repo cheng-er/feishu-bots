@@ -1,5 +1,6 @@
 import type { Binding, CardView, Job, PluginState, StatusCard } from "../../shared/state.ts";
-import type { AgentProgress, CardAction, SendResult } from "./types.ts";
+import { escapeMarkdown, fillTemplate } from "../../shared/card-kit.ts";
+import type { AgentProgress, CardAction, ProgressStep, SendResult } from "./types.ts";
 import { backoff } from "./backoff.ts";
 
 const FINAL_KINDS = new Set<CardView["kind"]>(["done", "stopped", "cancelled", "failed"]);
@@ -40,7 +41,93 @@ export function desiredView(job: Job, ctx: { ahead: boolean; progress: AgentProg
 
 export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWorking" | "cardThinking" |
   "cardTool" | "cardWriting" | "cardWaiting" | "cardWaitingDetail" | "cardDone" | "cardStopped" |
-  "cardCancelled" | "cardFailed" | "cardStop", string>;
+  "cardCancelled" | "cardFailed" | "cardStop" |
+  "cardStepsTitle" | "cardStepsTitleOne" | "cardStepsEarlier" | "cardStepsEarlierOne" |
+  "cardStepSep" | "cardStepRead" | "cardStepSearch" | "cardStepShell" | "cardStepEdit" |
+  "cardStepBrowse" | "cardStepTool", string>;
+
+export const STEP_LINE_MAX_CHARS = 80;
+export const STEPS_MAX_VISIBLE = 30;
+export const STATUS_CARD_MAX_BYTES = 12288;
+
+const encoder = new TextEncoder();
+
+function cleanSingleLine(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]+/g, " ").trim();
+}
+
+function clampStepLine(raw: string): string {
+  const single = cleanSingleLine(raw);
+  const chars = [...single];
+  return chars.length > STEP_LINE_MAX_CHARS ? chars.slice(0, STEP_LINE_MAX_CHARS - 1).join("") + "…" : single;
+}
+
+/** Pure formatter turning one progress step into a single escaped markdown line. */
+export function formatProgressStep(step: ProgressStep, texts: StatusCardTexts): string {
+  if (step.kind === "text") {
+    return escapeMarkdown(clampStepLine(step.text));
+  }
+  const label = step.action === "read" ? texts.cardStepRead
+    : step.action === "search" ? texts.cardStepSearch
+    : step.action === "shell" ? texts.cardStepShell
+    : step.action === "edit" ? texts.cardStepEdit
+    : step.action === "browse" ? texts.cardStepBrowse
+    : texts.cardStepTool;
+  const rawTarget = step.action === "other" ? step.name : (step.target ?? "");
+  const cleanTarget = cleanSingleLine(rawTarget);
+  const raw = cleanTarget ? label + texts.cardStepSep + cleanTarget : label;
+  return escapeMarkdown(clampStepLine(raw));
+}
+
+function makeStepsPanel(formatted: readonly string[], visibleCount: number, texts: StatusCardTexts): object {
+  const total = formatted.length;
+  const dropped = total - visibleCount;
+  const lines: string[] = [];
+  if (dropped > 0) {
+    lines.push(dropped === 1 ? texts.cardStepsEarlierOne : fillTemplate(texts.cardStepsEarlier, { count: dropped }));
+  }
+  for (let i = dropped; i < total; i++) {
+    lines.push((i + 1) + ". " + formatted[i]);
+  }
+  const title = total === 1 ? texts.cardStepsTitleOne : fillTemplate(texts.cardStepsTitle, { count: total });
+  return {
+    tag: "collapsible_panel",
+    element_id: "steps",
+    expanded: false,
+    background_color: "grey-50",
+    header: {
+      title: { tag: "markdown", content: "<font color='grey'>" + title + "</font>", text_size: "notation" },
+      vertical_align: "center",
+      icon: { tag: "standard_icon", token: "down-small-ccm_outlined", color: "grey", size: "16px 16px" },
+      icon_position: "follow_text",
+      icon_expanded_angle: -180,
+    },
+    border: { color: "grey", corner_radius: "6px" },
+    vertical_spacing: "4px",
+    padding: "6px 8px 6px 8px",
+    elements: [
+      { tag: "markdown", text_size: "notation", content: "<font color='grey'>" + lines.join("\n") + "</font>" },
+    ],
+  };
+}
+
+function attachStepsPanel(
+  buildCard: (panel: object | null) => object,
+  steps: readonly ProgressStep[] | null | undefined,
+  texts: StatusCardTexts,
+  maxBytes: number,
+): object {
+  if (!steps || steps.length === 0) return buildCard(null);
+  const formatted = steps.map(step => formatProgressStep(step, texts)).filter(line => line.length > 0);
+  if (formatted.length === 0) return buildCard(null);
+  let visible = Math.min(formatted.length, STEPS_MAX_VISIBLE);
+  while (visible > 0) {
+    const candidate = buildCard(makeStepsPanel(formatted, visible, texts));
+    if (encoder.encode(JSON.stringify(candidate)).length <= maxBytes) return candidate;
+    visible -= 1;
+  }
+  return buildCard(null);
+}
 
 // G2c: a successfully delivered normal reply must collapse the streamed preview once.
 export function shouldCollapsePreview(job: Job): boolean {
@@ -118,9 +205,10 @@ function stopButton(jobId: string, label: string): object {
 
 export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts; timeZone?: string;
   spinnerKey?: string | null; entity?: boolean; body?: string | null;
-  keepBody?: boolean; jobId?: string | null }): object {
+  keepBody?: boolean; jobId?: string | null; steps?: readonly ProgressStep[] | null; maxBytes?: number }): object {
   const config = { update_multi: true, width_mode: "compact" };
   const entity = opts.entity === true;
+  const maxBytes = opts.maxBytes ?? STATUS_CARD_MAX_BYTES;
   if (!isFinal(view.kind)) {
     const tag: { tag: string; text_size: string; content: string; element_id?: string } = { tag: "markdown", text_size: "notation",
       content: activeLine(view.kind, opts.texts) };
@@ -140,9 +228,13 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
         ],
       }
       : tag;
-    const body: { elements: object[] } = { elements: [top] };
-    if (entity && typeof opts.body === "string" && opts.body.trim() !== "") body.elements.push(bodyMarkdown(opts.body));
-    return { schema: "2.0", config, body };
+    const bodyEl = entity && typeof opts.body === "string" && opts.body.trim() !== "" ? bodyMarkdown(opts.body) : null;
+    return attachStepsPanel(
+      panel => ({ schema: "2.0", config, body: { elements: [top, ...(panel ? [panel] : []), ...(bodyEl ? [bodyEl] : [])] } }),
+      opts.steps,
+      opts.texts,
+      maxBytes,
+    );
   }
   if (view.endedAt === null) throw new Error("INVALID_VIEW");
   const label = view.kind === "done" ? opts.texts.cardDone
@@ -150,18 +242,27 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
     : view.kind === "cancelled" ? opts.texts.cardCancelled
     : opts.texts.cardFailed;
   const [token, color] = FINAL_ICONS[view.kind as keyof typeof FINAL_ICONS];
-  const body: { padding: string; elements: object[] } = { padding: "8px 12px 8px 12px", elements: [{ tag: "column_set", flex_mode: "none",
+  const headerRow = { tag: "column_set", flex_mode: "none",
     horizontal_spacing: "8px", columns: [
       { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [
         { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
       { tag: "column", width: "auto", vertical_align: "center", elements: [plain(cardTime(view.endedAt, opts.timeZone))] },
-    ] }] };
-  if (entity && (view.kind === "stopped" || view.kind === "cancelled" ||
+    ] };
+  const bodyEl = entity && (view.kind === "stopped" || view.kind === "cancelled" ||
       (view.kind === "failed" && opts.keepBody === true)) &&
-      typeof opts.body === "string" && opts.body.trim() !== "") {
-    body.elements.push(bodyMarkdown(opts.body));
-  }
-  return { schema: "2.0", config, body };
+      typeof opts.body === "string" && opts.body.trim() !== ""
+    ? bodyMarkdown(opts.body)
+    : null;
+  return attachStepsPanel(
+    panel => ({
+      schema: "2.0",
+      config,
+      body: { padding: "8px 12px 8px 12px", elements: [headerRow, ...(panel ? [panel] : []), ...(bodyEl ? [bodyEl] : [])] },
+    }),
+    opts.steps,
+    opts.texts,
+    maxBytes,
+  );
 }
 
 function bodyMarkdown(content: string): object {

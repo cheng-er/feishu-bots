@@ -490,7 +490,7 @@ export function createRuntime(deps: Dependencies) {
             unwatchTurn(job.id);
             if (outcome === "canceled") {
               previewReader?.unwatch(job.id);
-              progressMap.delete(job.id);
+              const priorProgress = progressMap.get(job.id); if (priorProgress?.steps?.length) progressMap.set(job.id, { turnFound: true, phase: priorProgress.phase, waiting: false, steps: priorProgress.steps }); else progressMap.delete(job.id);
               kickAgentCards(job.agentId, job.id);
             }
             if (outcome !== "failed") wakeAgent(job.agentId);
@@ -539,7 +539,7 @@ export function createRuntime(deps: Dependencies) {
         const observed = await agent.progress(job.agentId, job.after!, job.id, signal);
         if (generation !== token || !live) return;
         const current = store.get().jobs.find(j => j.id === job.id);
-        if (!current || current.reply !== null) return;
+        if (!current || current.reply !== null || isTerminal(current) || !jobBindingCurrent(current)) return;
         // P022-B4: the read may have taken seconds; re-check its waiting flag against the latest approvals.
         progressMap.set(job.id, core.openWaiting(observed, store.get().approvals, current.agentId)!);
         statusLane?.kick(job.id);
@@ -1969,7 +1969,7 @@ export function createRuntime(deps: Dependencies) {
           timeZone: deps.timeZone,
           ...(reader ? { streaming: true, previewOf: (id: string) => reader.previewOf(id) } : {}),
           isStopped,
-          isStopInFlight: id => stopLatches.get(id) === "inFlight" || cardStopInFlight.has(id), onCardCreated: (id, mid) => { liveStopCards.set(id, mid); }, onCardClosed: id => { liveStopCards.delete(id); },
+          isStopInFlight: id => stopLatches.get(id) === "inFlight" || cardStopInFlight.has(id), onCardCreated: (id, mid) => { liveStopCards.set(id, mid); }, onCardClosed: id => { liveStopCards.delete(id); progressMap.delete(id); },
           onCreateFailed: job => {
             const current = resumableJobs().find(row => row.id === job.id);
             if (current?.media && current.reply === null && current.turnEnded === undefined &&
@@ -2470,7 +2470,7 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "permissionsRead" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "permissionsRead" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent"> & Partial<Pick<AgentPort, "progress">>;
 
 function isRoleGroupChat(data: PluginState, chatId: string): boolean {
   return data.bindings.some(entry => entry.chatId === chatId) ||
@@ -2584,6 +2584,32 @@ function createRoleQueue(
   };
   const limiter = cardLimiter ?? createRateLimiter(clock);
   const progress = new Map<string, AgentProgress>();
+  const progressInflight = new Set<string>();
+  function clearRoleProgressKeepSteps(jobId: string) {
+    const prior = progress.get(jobId);
+    if (prior?.steps?.length) progress.set(jobId, { turnFound: true, phase: prior.phase, waiting: false, steps: prior.steps });
+    else progress.delete(jobId);
+  }
+  function observeRoleProgress(job: Job, workSignal: AbortSignal) {
+    if (!statusCardsEnabled || !agent.progress || !job.after || !job.requestKey || progressInflight.has(job.id)) return;
+    const readProgress = agent.progress;
+    const requestKey = job.requestKey;
+    progressInflight.add(job.id);
+    void (async () => {
+      try {
+        const observed = await readProgress.call(agent, job.agentId, job.after!, requestKey, workSignal);
+        if (signal.aborted || workSignal.aborted) return;
+        const current = store.get().jobs.find(row => row.id === job.id);
+        if (!current || current.reply !== null || current.stoppedAt || current.supersededBy || !working(current)) return;
+        progress.set(job.id, core.openWaiting(observed, store.get().approvals, current.agentId)!);
+        kickStatus(job.id);
+      } catch {
+        // Ignore progress errors without affecting reply polling.
+      } finally {
+        progressInflight.delete(job.id);
+      }
+    })();
+  }
   const approvalBelongs = (approval: Approval) => {
     const job = store.get().jobs.find(row => row.id === approval.jobId);
     return !!job && allowed(job) && approval.appId === appId && approval.chatId === job.chatId &&
@@ -2667,7 +2693,7 @@ function createRoleQueue(
     isStopped: job => !!job.stoppedAt,
     isStopInFlight: id => stopIntents.has(id) || cardStopInFlight.has(id),
     onCardCreated: (id, mid) => { liveStopCards.set(id, mid); },
-    onCardClosed: id => { liveStopCards.delete(id); },
+    onCardClosed: id => { liveStopCards.delete(id); progress.delete(id); },
     onCreateFailed: job => {
       const current = store.get().jobs.find(row => row.id === job.id);
       if (!current?.media || current.reply !== null || current.turnEnded !== undefined || !mediaCurrent(current)) return;
@@ -2924,13 +2950,15 @@ function createRoleQueue(
         const requests = await agent.permissions(job.agentId, workSignal);
         if (allowed(job)) {
           await approvalLane.reconcile(job.agentId, requests.map(request => request.requestId));
-          if (!requests.length) { progress.delete(job.id); kickStatus(job.id); }
+          if (!requests.length) { clearRoleProgressKeepSteps(job.id); kickStatus(job.id); }
         }
       }
+      observeRoleProgress(job, workSignal);
       return 1000;
     }
     if (result.kind === "attention" && result.reason === "permission") {
-      progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true });
+      const priorSteps = progress.get(job.id)?.steps;
+      progress.set(job.id, { turnFound: true, phase: "thinking", waiting: true, ...(priorSteps ? { steps: priorSteps } : {}) });
       kickStatus(job.id);
       // P022-B4: the finish status was read before this list. Keep waiting for every listed request,
       // count unreadable entries as still waiting, and without a count leave the flag as read.
@@ -2938,8 +2966,10 @@ function createRoleQueue(
       const requests = read ? read.requests : await agent.permissions(job.agentId, workSignal);
       if (!allowed(job)) return 0;
       if (read && progress.get(job.id)?.waiting) {
+        const latestSteps = progress.get(job.id)?.steps;
         const listed: AgentProgress = { turnFound: true, phase: "thinking", waiting: true,
-          pendingIds: [...requests.map(request => request.requestId), ...Array<string>(read.unreadable).fill("")] };
+          pendingIds: [...requests.map(request => request.requestId), ...Array<string>(read.unreadable).fill("")],
+          ...(latestSteps ? { steps: latestSteps } : {}) };
         progress.set(job.id, listed);
         // Nothing left, or only requests already answered here: refresh the card now.
         if (!core.openWaiting(listed, store.get().approvals, job.agentId)!.waiting) kickStatus(job.id);
@@ -2970,7 +3000,7 @@ function createRoleQueue(
       for (const id of created) approvalLane.kick(id);
       return 1000;
     }
-    progress.delete(job.id);
+    clearRoleProgressKeepSteps(job.id);
     await approvalLane.reconcile(job.agentId, []);
     if (!working(job)) { clearJobDispatchAttempts(job.id); return 0; }
     clearJobDispatchAttempts(job.id); onDispatchCode?.(null);
@@ -3465,6 +3495,8 @@ function createRoleQueue(
       if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
       liveStopCards.clear();
       cardStopInFlight.clear();
+      progressInflight.clear();
+      progress.clear();
       await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
       await worker;
       await settleSavedMedia();

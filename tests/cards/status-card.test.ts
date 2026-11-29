@@ -109,19 +109,20 @@ test("F3-B01 normal round-trip from thinking to tool to writing to done", async 
   assert.deepEqual(f.statusSent()[0].card, renderStatusCard({ kind: "thinking", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1" }));
 
   // Append tool_call in same turn -> next poll updates progress -> patch to tool.
+  const searchSteps = [{ kind: "tool" as const, action: "search" as const, name: "search", target: "q" }];
   f.paseo.append("agent", "m1", { type: "tool_call", callId: "c1", name: "search",
     detail: { type: "search", query: "q" }, error: null, status: "completed" });
   f.clock.advance(2000);
   await f.until(() => f.lark.patched.length === 1);
   assert.equal(f.lark.patched[0].messageId, "card_msg_1");
-  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1" }));
+  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
 
   // Append assistant_message -> next poll sees writing -> patch to writing.
   f.paseo.append("agent", "m1", { type: "assistant_message", text: "final answer" });
   f.clock.advance(4000);
   await f.until(() => f.lark.patched.length === 2);
   assert.equal(f.lark.patched[1].messageId, "card_msg_1");
-  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "writing", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1" }));
+  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "writing", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
 
   // Turn completes -> formal reply sent -> card patched to done with endedAt.
   f.paseo.finish = "idle";
@@ -131,7 +132,7 @@ test("F3-B01 normal round-trip from thinking to tool to writing to done", async 
   await f.until(() => f.lark.patched.length === 3);
   const doneTime = f.clock.now();
   assert.equal(f.lark.patched[2].messageId, "card_msg_1");
-  assert.deepEqual(f.lark.patched[2].card, renderStatusCard({ kind: "done", endedAt: doneTime }, { texts: en, timeZone: tz, badgeKey: "img_2" }));
+  assert.deepEqual(f.lark.patched[2].card, renderStatusCard({ kind: "done", endedAt: doneTime }, { texts: en, timeZone: tz, steps: searchSteps }));
   assert.equal(f.statusSent().length, 1);
   assert.deepEqual(f.replySent()[0].card, { schema: "2.0", config: { update_multi: true },
     body: { elements: [{ tag: "markdown", content: "final answer" }] } });
@@ -185,17 +186,18 @@ test("F3-B03 pendingPermissions shows waiting then returns to active phase", asy
   await f.emit("m1");
   await f.until(() => f.statusSent().length === 1 && f.paseo.waits === 1);
 
+  const searchSteps = [{ kind: "tool" as const, action: "search" as const, name: "search", target: "q" }];
   f.paseo.pendingPermissions = [{ id: "p1" }];
   f.paseo.append("agent", "m1", { type: "tool_call", callId: "c1", name: "search",
     detail: { type: "search", query: "q" }, error: null, status: "completed" });
   f.clock.advance(2000);
   await f.until(() => f.lark.patched.length === 1);
-  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "waiting", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1" }));
+  assert.deepEqual(f.lark.patched[0].card, renderStatusCard({ kind: "waiting", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
 
   f.paseo.pendingPermissions = [];
   f.clock.advance(4000);
   await f.until(() => f.lark.patched.length === 2);
-  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1" }));
+  assert.deepEqual(f.lark.patched[1].card, renderStatusCard({ kind: "tool", endedAt: null }, { texts: en, spinnerKey: "img_1", jobId: "m1", steps: searchSteps }));
 });
 
 test("F3-B04 three final views: interrupted, archived agent, rejected reply", async t => {
@@ -417,7 +419,9 @@ test("F3-B07 active patch cools down 60s after 3 failures; final patch closes af
   const f = await setup(t);
   f.paseo.finish = "timeout";
   f.paseo.responseItems = [];
-  let patchFailsLeft = 3;
+  // 1st rejected patch carries collapsible_panel and immediately falls back without panel,
+  // then 3 plain-patch failures enter the 60s cooldown before succeeding on the next retry.
+  let patchFailsLeft = 4;
   f.lark.patch = () => {
     if (patchFailsLeft-- > 0) return { body: { code: 42 } };
     return { body: { code: 0 } };
@@ -428,19 +432,21 @@ test("F3-B07 active patch cools down 60s after 3 failures; final patch closes af
   f.paseo.append("agent", "m1", { type: "tool_call", callId: "c1", name: "s",
     detail: { type: "search", query: "q" }, error: null, status: "completed" });
 
-  // 2s card gap -> patch attempt 1 fails -> +1s attempt 2 fails -> +3s attempt 3 fails -> 60s cooldown.
+  // 2s card gap -> panel patch rejected + immediate plain fallback fails (attempt 1) -> +1s attempt 2 fails -> +3s attempt 3 fails -> 60s cooldown.
   f.clock.advance(2000);
-  await f.until(() => f.lark.patched.length === 1);
-  f.clock.advance(1000);
   await f.until(() => f.lark.patched.length === 2);
-  f.clock.advance(3000);
+  assert.ok(JSON.stringify(f.lark.patched[0].card).includes("collapsible_panel"));
+  assert.ok(!JSON.stringify(f.lark.patched[1].card).includes("collapsible_panel"));
+  f.clock.advance(1000);
   await f.until(() => f.lark.patched.length === 3);
+  f.clock.advance(3000);
+  await f.until(() => f.lark.patched.length === 4);
 
   f.clock.advance(59_999);
   await tick();
-  assert.equal(f.lark.patched.length, 3);
+  assert.equal(f.lark.patched.length, 4);
   f.clock.advance(1);
-  await f.until(() => f.lark.patched.length === 4);
+  await f.until(() => f.lark.patched.length === 5);
 
   // Now fail 3 final patches -> closed and no 4th attempt.
   patchFailsLeft = 10;
@@ -449,15 +455,15 @@ test("F3-B07 active patch cools down 60s after 3 failures; final patch closes af
   f.clock.advance(5000);
   await f.until(() => f.replySent().length === 1);
   f.clock.advance(2000);
-  await f.until(() => f.lark.patched.length === 5);
-  f.clock.advance(1000);
   await f.until(() => f.lark.patched.length === 6);
-  f.clock.advance(3000);
+  f.clock.advance(1000);
   await f.until(() => f.lark.patched.length === 7);
+  f.clock.advance(3000);
+  await f.until(() => f.lark.patched.length === 8);
   await f.untilSaved(jobs => jobs[0]?.card?.closed === true);
   f.clock.advance(120_000);
   await tick();
-  assert.equal(f.lark.patched.length, 7);
+  assert.equal(f.lark.patched.length, 8);
 });
 
 test("F3-B08 plugin-wide rate limit max 5 Feishu calls in any 1000ms window across upload, patch, create", async t => {

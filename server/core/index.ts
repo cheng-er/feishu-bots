@@ -5,7 +5,8 @@ export { MAX_REPLY_ATTEMPTS, createJob, markSending, markSent, markDispatchFaile
   applySendResult, applyCardResult, cardUuid, dueReplies, resumable } from "./jobs.ts";
 export { backoff } from "./backoff.ts";
 export { CARD_GAP_MS, CARD_CREATE_WINDOW_MS, CARD_MAX_FAILURES, CARD_COOLDOWN_MS,
-  CARD_RATE_LIMIT_MIN_MS, desiredView, cardTime, badgeFor, renderStatusCard, renderStatusLine,
+  CARD_RATE_LIMIT_MIN_MS, STEP_LINE_MAX_CHARS, STEPS_MAX_VISIBLE, STATUS_CARD_MAX_BYTES,
+  desiredView, cardTime, badgeFor, formatProgressStep, renderStatusCard, renderStatusLine,
   streamSettings, statusCardUuid, newStatusCard, nextCardStep, applyCardStep,
   shouldCollapsePreview, keepsPreview, finalStatusText, judgeStopCardAction } from "./status-card.ts";
 export type { StatusCardTexts, CardStep, StopCardActionVerdict } from "./status-card.ts";

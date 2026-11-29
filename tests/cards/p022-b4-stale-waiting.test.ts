@@ -138,17 +138,23 @@ test("P022-B4-02 a stale waiting for a request handled elsewhere never reaches t
 
 test("P022-B4-03 reverse: a request that is still open keeps the waiting view", async t => {
   const f = await staleScenario(t, ["open"], ["r1"]);
-  assert.deepEqual(f.patches(), ["waiting"], "shown: " + f.shownKinds().join(" > "));
+  assert.deepEqual(f.patches(), ["waiting", "waiting"], "shown: " + f.shownKinds().join(" > "));
+  assert.ok(!JSON.stringify(f.lark.patched[0].card).includes("collapsible_panel"));
+  assert.ok(JSON.stringify(f.lark.patched[1].card).includes("collapsible_panel"));
 });
 
 test("P022-B4-04 reverse: one answered and one unknown request still shows waiting", async t => {
   const f = await staleScenario(t, ["answered"], ["r1", "r2"]);
-  assert.deepEqual(f.patches(), ["waiting"], "shown: " + f.shownKinds().join(" > "));
+  assert.deepEqual(f.patches(), ["waiting", "waiting"], "shown: " + f.shownKinds().join(" > "));
+  assert.ok(!JSON.stringify(f.lark.patched[0].card).includes("collapsible_panel"));
+  assert.ok(JSON.stringify(f.lark.patched[1].card).includes("collapsible_panel"));
 });
 
 test("P022-B4-05 reverse: without any approval record (approvals off) a pending request shows waiting", async t => {
   const f = await staleScenario(t, [], ["r1"]);
-  assert.deepEqual(f.patches(), ["waiting"], "shown: " + f.shownKinds().join(" > "));
+  assert.deepEqual(f.patches(), ["waiting", "waiting"], "shown: " + f.shownKinds().join(" > "));
+  assert.ok(!JSON.stringify(f.lark.patched[0].card).includes("collapsible_panel"));
+  assert.ok(JSON.stringify(f.lark.patched[1].card).includes("collapsible_panel"));
 });
 
 test("P022-B4-06 the live race: progress read before the click, returned after the answer", async t => {

@@ -3,7 +3,7 @@ import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import {
   applyStreamOp, cardSequence, newStreamMemory, nextBodyOp, statusOpFor, BODY_GAP_MS, STREAM_OFF_MS, type StreamMemory, type StreamOp,
 } from "../core/stream-card.ts";
-import type { AgentProgress, CardkitResult, EntityResult, SendResult } from "../core/types.ts";
+import type { AgentProgress, CardkitResult, EntityResult, ProgressStep, SendResult } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
@@ -38,7 +38,7 @@ export interface StatusLaneDeps {
 interface JobContext {
   job: Job;
   now: string;
-  view: CardView;
+  view: CardView; steps?: readonly ProgressStep[];
 }
 
 type CollapseFailure = { cardId: string; nextCard: StatusCard; unknown: boolean };
@@ -52,6 +52,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const pendingEntityViews = new Map<string, CardView>();
   const streams = new Map<string, StreamMemory>();
   const collapseFailures = new Map<string, CollapseFailure>();
+  const jobSteps = new Map<string, readonly ProgressStep[]>();
+  const shownStepCounts = new Map<string, number>();
+  let panelsDisabled = false;
   const channel = deps.channel;
   const entity = deps.streaming === true && channel.createCardEntity && channel.sendCardEntity &&
     channel.updateCardEntity && channel.streamCardContent && channel.setCardStreaming
@@ -121,7 +124,17 @@ export function createStatusLane(deps: StatusLaneDeps) {
       : job.turnEnded === "canceled" && !cancellationPending && job.stoppedAt === undefined && !deps.isStopped?.(job)
         ? { kind: "stopped", endedAt: job.card?.shown?.endedAt ?? now }
         : core.desiredView(job, { ahead, progress, now });
-    return { job, now, view };
+    let steps: readonly ProgressStep[] | undefined;
+    if (!entity && !panelsDisabled) {
+      if (!FINAL_KINDS.has(view.kind)) {
+        if (progress?.turnFound && Array.isArray(progress.steps)) jobSteps.set(jobId, progress.steps);
+      } else if (progress?.turnFound && Array.isArray(progress.steps) && progress.steps.length > (jobSteps.get(jobId)?.length ?? 0)) {
+        jobSteps.set(jobId, progress.steps);
+      }
+      const cached = jobSteps.get(jobId);
+      if (cached && cached.length > 0) steps = cached;
+    }
+    return { job, now, view, steps };
   }
 
   function cardTexts(job: Job): core.StatusCardTexts {
@@ -171,9 +184,21 @@ export function createStatusLane(deps: StatusLaneDeps) {
   function decideStep(ctx: JobContext): core.CardStep {
     const rawStep = core.nextCardStep(ctx.job, ctx.view, ctx.now);
     const uncreated = ctx.job.card === null || ctx.job.card.messageId === null;
-    return FINAL_KINDS.has(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))
-      ? { kind: "abandon" as const }
-      : rawStep;
+    if (FINAL_KINDS.has(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))) {
+      return { kind: "abandon" as const };
+    }
+    if (rawStep.kind === "none" && !entity && !panelsDisabled &&
+        ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null &&
+        !FINAL_KINDS.has(ctx.view.kind)) {
+      const count = ctx.steps?.length ?? 0;
+      const shownCount = shownStepCounts.get(ctx.job.id) ?? 0;
+      if (count > 0 && count !== shownCount) {
+        return Date.parse(ctx.now) < Date.parse(ctx.job.card.nextAt)
+          ? { kind: "wait" as const, at: ctx.job.card.nextAt }
+          : { kind: "patch" as const };
+      }
+    }
+    return rawStep;
   }
 
   type RecheckResult = { ok: true; ctx: JobContext } | { ok: false; abandon?: JobContext };
@@ -208,10 +233,15 @@ export function createStatusLane(deps: StatusLaneDeps) {
          (step === "abandon" && !FINAL_KINDS.has(ctx.view.kind)))) {
       deps.onCreateFailed?.(ctx.job);
     }
+    if (result?.kind === "sent") {
+      shownStepCounts.set(jobId, ctx.steps?.length ?? 0);
+    }
     if (step === "create" && result?.kind === "sent" && !nextCard.closed && nextCard.messageId !== null) {
       deps.onCardCreated?.(jobId, nextCard.messageId);
     }
     if (nextCard.closed) {
+      shownStepCounts.delete(jobId);
+      jobSteps.delete(jobId);
       deps.onCardClosed?.(jobId);
       if (nextCard.cardId !== null) {
         pendingEntityViews.delete(nextCard.cardId);
@@ -220,8 +250,12 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     const post = readContext(jobId);
+    const stepsChanged = !entity && !panelsDisabled && post !== null &&
+      !FINAL_KINDS.has(post.view.kind) &&
+      (post.steps?.length ?? 0) > 0 &&
+      (post.steps?.length ?? 0) !== (shownStepCounts.get(jobId) ?? 0);
     const previewReady = entity && deps.previewOf && nextCard.cardId !== null && result?.kind === "sent";
-    if (post && (!sameView(nextCard.shown, post.view) || previewReady)) kick(jobId);
+    if (post && (!sameView(nextCard.shown, post.view) || stepsChanged || previewReady)) kick(jobId);
   }
 
   async function runEntitySend(jobId: string) {
@@ -317,16 +351,37 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
 
     // Stay synchronous from the final active/context/step check into the channel call.
-    const latest = check.ctx;
+    let latest = check.ctx;
+    const withPanel = !entity && !panelsDisabled && Boolean(latest.steps?.length);
     const payload = core.renderStatusCard(latest.view, {
       texts: deps.texts(),
       timeZone: deps.timeZone,
       spinnerKey: latest.view.kind === "queued" ? null : spinnerKey,
       jobId,
+      ...(withPanel ? { steps: latest.steps } : {}),
     });
     recordCall();
-    const result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
-    await finishCardStep(jobId, latest, "create", result);
+    let result = await deps.channel.sendCard(latest.job.chatId, payload, core.statusCardUuid(latest.job.id), { silent: true });
+    if (withPanel && result.kind === "rejected" && result.code !== "STOPPED" && !panelsDisabled) {
+      panelsDisabled = true;
+      logDiagnostic("FEISHU_REJECTED", { operation: "statusCard.panelFallback", errorCode: result.code, messageId: latest.job.id });
+      await waitForSlot();
+      const retry = recheckSync(jobId, "create");
+      if (!retry.ok) {
+        await abandonChecked(jobId, retry);
+        return;
+      }
+      latest = { ...retry.ctx, steps: undefined };
+      const fallback = core.renderStatusCard(latest.view, {
+        texts: deps.texts(),
+        timeZone: deps.timeZone,
+        spinnerKey: latest.view.kind === "queued" ? null : spinnerKey,
+        jobId,
+      });
+      recordCall();
+      result = await deps.channel.sendCard(latest.job.chatId, fallback, core.statusCardUuid(latest.job.id), { silent: true });
+    }
+    await finishCardStep(jobId, withPanel && !panelsDisabled ? latest : { ...latest, steps: undefined }, "create", result);
   }
 
   function streamMemory(cardId: string): StreamMemory {
@@ -565,10 +620,31 @@ export function createStatusLane(deps: StatusLaneDeps) {
         ? { kind: "sent", messageId: card.messageId! } : result);
       return;
     }
-    const payload = core.renderStatusCard(latest.view, options);
+    const withPanel = !panelsDisabled && Boolean(latest.steps?.length);
+    const payload = core.renderStatusCard(latest.view, withPanel ? { ...options, steps: latest.steps } : options);
     recordCall();
-    const result = await deps.channel.patchCard(card.messageId!, payload);
-    await finishCardStep(jobId, latest, "patch", result);
+    let result = await deps.channel.patchCard(card.messageId!, payload);
+    let settledCtx = withPanel ? latest : { ...latest, steps: undefined };
+    if (withPanel && result.kind === "rejected" && result.code !== "STOPPED" && !panelsDisabled) {
+      panelsDisabled = true;
+      logDiagnostic("FEISHU_REJECTED", { operation: "statusCard.panelFallback", errorCode: result.code, messageId: card.messageId! });
+      await waitForSlot();
+      if (!active()) return;
+      const fresh = readContext(jobId);
+      if (!fresh || !fresh.job.card?.messageId || fresh.job.card.closed) return;
+      const freshBadge = core.badgeFor(fresh.view.kind);
+      const fallback = core.renderStatusCard(fresh.view, {
+        texts: cardTexts(fresh.job),
+        timeZone: deps.timeZone,
+        spinnerKey: freshBadge || fresh.view.kind === "queued" ? null : spinnerKey,
+        keepBody: core.keepsPreview(fresh.job, fresh.view),
+        jobId,
+      });
+      settledCtx = { ...fresh, steps: undefined };
+      recordCall();
+      result = await deps.channel.patchCard(fresh.job.card.messageId, fallback);
+    }
+    await finishCardStep(jobId, settledCtx, "patch", result);
   }
 
   function bodyCard(ctx: JobContext, step: core.CardStep) {
@@ -704,6 +780,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
     pendingEntityViews.clear();
     streams.clear();
     collapseFailures.clear();
+    jobSteps.clear();
+    shownStepCounts.clear();
     streamOffUntil = null;
     images.clear();
     return running ?? Promise.resolve();

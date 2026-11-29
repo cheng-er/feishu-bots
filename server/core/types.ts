@@ -97,7 +97,14 @@ export type SendResult =
   | { kind: "rejected"; code: string }
   | { kind: "unknown" };
 
-// F3: what the agent is doing in the turn for one job. Types only; no text enters a card.
+// P025-S: one collected step from a turn's timeline for the collapsible status panel.
+export type ToolStepAction = "read" | "search" | "shell" | "edit" | "browse" | "other";
+
+export type ProgressStep =
+  | { kind: "tool"; action: ToolStepAction; name: string; target: string | null }
+  | { kind: "text"; text: string };
+
+// F3: what the agent is doing in the turn for one job.
 export type AgentProgress = {
   turnFound: boolean;
   phase: "thinking" | "tool" | "writing";
@@ -105,6 +112,8 @@ export type AgentProgress = {
   // P022-B4: ids of the requests behind `waiting` when the reader knows them ("" = unreadable entry).
   // Absent means unknown, and the waiting flag is then trusted as is.
   pendingIds?: string[];
+  // P025-S: ordered tool calls and intermediate narration segments before the final text.
+  steps?: ProgressStep[];
 };
 
 // F1: the bot joined or left a chat (im.chat.member.bot.added_v1 / deleted_v1).

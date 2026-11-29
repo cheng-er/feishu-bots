@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { UserFacingError } from "../core/errors.ts";
-import type { AgentProgress, PermissionReply, PermissionRequest, RespondResult, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
+import type { AgentProgress, PermissionReply, PermissionRequest, ProgressStep, RespondResult, ToolStepAction, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
 import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
 
@@ -541,16 +541,16 @@ export function createAgentPort(conn: {
       const pendingIds = waiting ? pending.map(entry => {
         try { return normalizePermission(entry)?.requestId ?? ""; } catch { return ""; }
       }) : [];
-      let phase: AgentProgress["phase"] = "thinking";
+      const tracker = createProgressTracker();
       const found = await walkTurn(agent, after, requestKey, signal, {
         maxPages: PROGRESS_MAX_PAGES,
         onTurnEntry(item) {
-          if (item.type === "tool_call") phase = "tool";
-          else if (item.type === "assistant_message") phase = "writing";
+          tracker.onEntry(item);
         },
       });
-      const extra = waiting ? { pendingIds } : {};
-      return found ? { turnFound: true, phase, waiting, ...extra } : { turnFound: false, phase: "thinking", waiting, ...extra };
+      const extra = { ...(waiting ? { pendingIds } : {}), ...(found && tracker.steps.length > 0 ? { steps: tracker.steps } : {}) };
+      return found ? { turnFound: true, phase: tracker.phase(), waiting, ...extra }
+        : { turnFound: false, phase: "thinking", waiting, ...extra };
     },
     async readTurn(id, cursor, requestKey, signal) {
       const agent = ref(id);
@@ -653,4 +653,115 @@ function originOf(entry: TimelineEntry, requestKey: string, turnId: string): Sto
   return item.messageId === requestKey || item.clientMessageId === requestKey
     ? { kind: "ours", turnId }
     : { kind: "other" };
+}
+
+const READ_TOOLS = new Set(["read", "read_file", "readfile", "view", "view_file", "viewfile", "cat", "open_file", "file_read"]);
+const SEARCH_TOOLS = new Set(["search", "grep", "grep_search", "glob", "find", "find_by_name", "find_files", "ripgrep", "rg", "list_dir", "list_directory", "ls", "code_search"]);
+const SHELL_TOOLS = new Set(["shell", "bash", "exec", "exec_command", "run_command", "run_shell", "terminal", "powershell", "cmd", "sh"]);
+const EDIT_TOOLS = new Set(["edit", "edit_file", "write", "write_file", "write_to_file", "apply_patch", "patch", "replace_file_content", "multi_replace_file_content", "str_replace", "notebookedit", "notebook_edit", "create_file"]);
+const BROWSE_TOOLS = new Set(["fetch", "web_fetch", "webfetch", "web_search", "websearch", "search_web", "read_url_content", "browse", "open_url", "curl"]);
+
+function trimNonEmpty(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function classifyToolName(name: string): ToolStepAction {
+  const lower = name.trim().toLowerCase();
+  if (READ_TOOLS.has(lower)) return "read";
+  if (BROWSE_TOOLS.has(lower)) return "browse";
+  if (SEARCH_TOOLS.has(lower)) return "search";
+  if (SHELL_TOOLS.has(lower)) return "shell";
+  if (EDIT_TOOLS.has(lower)) return "edit";
+  return "other";
+}
+
+function extractFallbackTarget(detail: Record<string, unknown> | undefined, action: ToolStepAction): string | null {
+  if (!detail) return null;
+  if (detail.type === "plain_text") return trimNonEmpty(detail.label) ?? trimNonEmpty(detail.text);
+  const input = detail.type === "unknown" ? record(detail.input) : detail;
+  if (!input) return null;
+  const keys = action === "read" || action === "edit"
+    ? ["filePath", "file_path", "path", "target_file", "targetFile", "AbsolutePath", "TargetFile"]
+    : action === "shell"
+    ? ["command", "cmd", "CommandLine"]
+    : action === "browse"
+    ? ["url", "Url", "query", "Query"]
+    : ["query", "Query", "pattern", "Pattern", "path", "SearchPath"];
+  for (const key of keys) {
+    const found = trimNonEmpty(input[key]);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractToolStep(item: Extract<TimelineEntry["item"], { type: "tool_call" }>): Extract<ProgressStep, { kind: "tool" }> {
+  const name = typeof item.name === "string" ? item.name.trim() : "";
+  const detail = record(item.detail);
+  const detailType = typeof detail?.type === "string" ? detail.type : "";
+  if (detailType === "read") return { kind: "tool", action: "read", name, target: trimNonEmpty(detail?.filePath) };
+  if (detailType === "shell") return { kind: "tool", action: "shell", name, target: trimNonEmpty(detail?.command) };
+  if (detailType === "edit" || detailType === "write") return { kind: "tool", action: "edit", name, target: trimNonEmpty(detail?.filePath) };
+  if (detailType === "fetch") return { kind: "tool", action: "browse", name, target: trimNonEmpty(detail?.url) };
+  if (detailType === "search") {
+    const browse = detail?.toolName === "web_search" || classifyToolName(name) === "browse";
+    return { kind: "tool", action: browse ? "browse" : "search", name, target: trimNonEmpty(detail?.query) };
+  }
+  const action = classifyToolName(name);
+  return { kind: "tool", action, name, target: action === "other" ? null : extractFallbackTarget(detail, action) };
+}
+
+function firstNonEmptyLine(text: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return null;
+}
+
+function createProgressTracker() {
+  let phase: AgentProgress["phase"] = "thinking";
+  const steps: ProgressStep[] = [];
+  const toolIndex = new Map<string, number>();
+  const messageText = new Map<string | undefined, string>();
+  let pendingText = "";
+
+  return {
+    steps,
+    phase: () => phase,
+    onEntry(item: TimelineEntry["item"]) {
+      if (item.type === "reasoning" || item.type === "user_message") return;
+      if (item.type === "assistant_message") {
+        phase = "writing";
+        const previous = messageText.get(item.messageId) ?? "";
+        const cumulative = item.text.length > previous.length && item.text.startsWith(previous);
+        const delta = cumulative ? item.text.slice(previous.length) : item.text;
+        messageText.set(item.messageId, previous + delta);
+        pendingText += delta;
+        return;
+      }
+      if (item.type === "tool_call") {
+        phase = "tool";
+        const step = extractToolStep(item);
+        const callId = typeof item.callId === "string" && item.callId.length > 0 ? item.callId : null;
+        if (callId !== null && toolIndex.has(callId)) {
+          const idx = toolIndex.get(callId)!;
+          const prev = steps[idx];
+          if (prev.kind === "tool") {
+            steps[idx] = { ...step, target: step.target ?? prev.target };
+          }
+          return;
+        }
+        const narration = firstNonEmptyLine(pendingText);
+        if (narration !== null) {
+          steps.push({ kind: "text", text: narration });
+          pendingText = "";
+          messageText.clear();
+        }
+        steps.push(step);
+        if (callId !== null) toolIndex.set(callId, steps.length - 1);
+      }
+    },
+  };
 }
