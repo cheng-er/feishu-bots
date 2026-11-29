@@ -83,34 +83,127 @@ export const HIGH_RISK_RULES = {
   } as const,
   outsideCwdActions: ["edit", "write"] as const,
   nonSimpleTokens: [";", "&&", "||", "|", ">", "<", "`", "$(", "%(", "\n", "\r"] as const,
-  nonAutoAllowCommands: [
-    "cmd",
-    "powershell",
-    "pwsh",
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ash",
-    "ksh",
-    "fish",
-    "node",
-    "python",
-    "python3",
-    "npx",
-    "invoke-expression",
-    "start-process",
-    "invoke-command",
+  wrapperCommands: [
     "sudo",
     "env",
-    "xargs",
-    "exec",
-    "eval",
     "command",
     "builtin",
     "nohup",
     "nice",
     "time",
+    "exec",
+    "xargs",
+    "wsl",
+  ] as const,
+  autoAllowWhitelist: {
+    inspect: [
+      "ls",
+      "dir",
+      "get-childitem",
+      "cat",
+      "type",
+      "get-content",
+      "pwd",
+      "get-location",
+      "echo",
+      "write-output",
+      "rg",
+      "grep",
+      "findstr",
+      "select-string",
+      "wc",
+      "head",
+      "tail",
+      "which",
+      "where",
+      "get-command",
+    ] as const,
+    devTools: [
+      "git",
+      "npm",
+      "pnpm",
+      "yarn",
+      "tsc",
+      "eslint",
+      "prettier",
+    ] as const,
+  } as const,
+  autoAllowEvalFlags: [
+    "-c",
+    "-e",
+    "--eval",
+    "--exec",
+    "-command",
+    "--command",
+    "--script-shell",
+  ] as const,
+  subcommandPrograms: ["git", "npm", "pnpm", "yarn"] as const,
+  blockedSubcommands: {
+    npm: ["exec", "x", "create", "init"] as const,
+    pnpm: ["dlx", "exec", "create"] as const,
+    yarn: ["dlx", "exec", "create"] as const,
+  } as const,
+  gitBlockedGlobalFlags: [
+    "-c",
+    "-C",
+    "--config-env",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+  ] as const,
+  gitBuiltinSubcommands: [
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "checkout",
+    "switch",
+    "restore",
+    "add",
+    "commit",
+    "fetch",
+    "pull",
+    "push",
+    "merge",
+    "rebase",
+    "cherry-pick",
+    "revert",
+    "reset",
+    "stash",
+    "tag",
+    "remote",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "ls-remote",
+    "blame",
+    "grep",
+    "shortlog",
+    "describe",
+    "reflog",
+    "mv",
+    "init",
+    "clone",
+    "worktree",
+    "apply",
+    "format-patch",
+    "am",
+    "notes",
+    "range-diff",
+    "check-ignore",
+    "cat-file",
+    "hash-object",
+    "merge-base",
+    "name-rev",
+    "show-ref",
+    "symbolic-ref",
+    "for-each-ref",
+    "help",
+    "version",
+    "whatchanged",
+    "sparse-checkout",
   ] as const,
 } as const;
 
@@ -122,21 +215,35 @@ const DISK_SYSTEM_COMMANDS = new Set<string>(HIGH_RISK_RULES.diskSystem);
 const REMOTE_FETCH_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.fetch);
 const SHELL_EXEC_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.exec);
 const OUTSIDE_CWD_ACTIONS = new Set<string>(HIGH_RISK_RULES.outsideCwdActions);
-const NON_AUTO_ALLOW_COMMANDS = new Set<string>(HIGH_RISK_RULES.nonAutoAllowCommands);
+const WRAPPER_COMMANDS = new Set<string>(HIGH_RISK_RULES.wrapperCommands);
+const AUTO_ALLOW_WHITELIST = new Set<string>([
+  ...HIGH_RISK_RULES.autoAllowWhitelist.inspect,
+  ...HIGH_RISK_RULES.autoAllowWhitelist.devTools,
+]);
+const SUBCOMMAND_PROGRAMS = new Set<string>(HIGH_RISK_RULES.subcommandPrograms);
+const BLOCKED_SUBCOMMANDS = new Map<string, ReadonlySet<string>>(
+  Object.entries(HIGH_RISK_RULES.blockedSubcommands).map(([prog, subs]) => [prog, new Set<string>(subs)]),
+);
+const GIT_BUILTIN_SUBCOMMANDS = new Set<string>(HIGH_RISK_RULES.gitBuiltinSubcommands);
+const GIT_SAFE_NOARG_GLOBAL_FLAGS = new Set([
+  "--no-pager",
+  "--paginate",
+  "--no-replace-objects",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+]);
+const PKG_SAFE_NOARG_FLAGS = new Set(["-s", "--silent", "-q", "--quiet"]);
 const DATABASE_PATTERNS = HIGH_RISK_RULES.database.map(phrase => {
   const body = phrase.trim().split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
   return new RegExp(`(?<![A-Za-z0-9_.-])${body}(?![A-Za-z0-9_.-])`, "i");
 });
 const EXEC_EXT_RE = /\.(?:exe|cmd|bat|ps1|com)$/i;
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const PYTHON_VER_RE = /^python\d+(?:\.\d+)*$/;
 
 function resolveCommandAlias(program: string): string {
   return COMMAND_ALIAS_MAP.get(program) ?? program;
-}
-
-function isNonAutoAllowCommand(program: string): boolean {
-  return NON_AUTO_ALLOW_COMMANDS.has(program) || PYTHON_VER_RE.test(program);
 }
 
 export type ApprovalTexts = Record<"approvalAllow" | "approvalDeny" | "approvalAllowed" | "approvalDenied" |
@@ -413,6 +520,7 @@ function normalizeProgramName(token: string | undefined): string | null {
 
 const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-U"]);
 const XARGS_ARG_FLAGS = new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"]);
+const WSL_ARG_FLAGS = new Set(["-d", "--distribution", "-u", "--user", "--cd", "--shell-type"]);
 const GIT_GLOBAL_ARG_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
 
 function unwrapCommand(tokens: string[]): { program: string; args: string[] } | null {
@@ -426,15 +534,20 @@ function unwrapCommand(tokens: string[]): { program: string; args: string[] } | 
     const rawProg = normalizeProgramName(raw);
     if (!rawProg) return null;
     const prog = resolveCommandAlias(rawProg);
-    if (prog === "sudo" || prog === "env" || prog === "command" || prog === "builtin" || prog === "nohup" || prog === "nice" || prog === "time" || prog === "exec" || prog === "xargs") {
+    if (WRAPPER_COMMANDS.has(prog)) {
       i++;
       while (i < tokens.length) {
         const arg = tokens[i];
         if (arg === "--") { i++; break; }
+        const argLower = arg.toLowerCase();
+        if (prog === "wsl" && (argLower === "-e" || argLower === "--exec")) { i++; break; }
         if (prog === "env" && ENV_ASSIGN_RE.test(arg)) { i++; continue; }
         if (arg.startsWith("-")) {
           i++;
-          if ((prog === "sudo" && SUDO_ARG_FLAGS.has(arg)) || (prog === "xargs" && XARGS_ARG_FLAGS.has(arg)) || (prog === "nice" && arg === "-n")) {
+          if ((prog === "sudo" && SUDO_ARG_FLAGS.has(arg)) ||
+              (prog === "xargs" && XARGS_ARG_FLAGS.has(arg)) ||
+              (prog === "nice" && arg === "-n") ||
+              (prog === "wsl" && WSL_ARG_FLAGS.has(argLower))) {
             i++;
           }
           continue;
@@ -610,12 +723,12 @@ function isHighRiskCommand(command: string, depth = 0): boolean {
 }
 
 function isSimpleCommand(command: string): boolean {
+  for (const token of HIGH_RISK_RULES.nonSimpleTokens) {
+    if (command.includes(token)) return false;
+  }
   const trimmed = command.trim();
   if (!trimmed) return false;
   if (/^[({\[!&]/.test(trimmed)) return false;
-  for (const token of HIGH_RISK_RULES.nonSimpleTokens) {
-    if (trimmed.includes(token)) return false;
-  }
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i];
@@ -635,7 +748,30 @@ function isSimpleCommand(command: string): boolean {
   return quote === null;
 }
 
-function extractShellProgram(command: string): string | null {
+function hasAutoAllowEvalFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    const lower = arg.toLowerCase();
+    for (const flag of HIGH_RISK_RULES.autoAllowEvalFlags) {
+      if (lower === flag || lower.startsWith(flag + "=")) return true;
+    }
+  }
+  return false;
+}
+
+function isBlockedGitGlobalFlag(arg: string): boolean {
+  const lower = arg.toLowerCase();
+  for (const flag of HIGH_RISK_RULES.gitBlockedGlobalFlags) {
+    if (/^-[A-Za-z]$/.test(flag)) {
+      if (arg === flag || arg.startsWith(flag)) return true;
+    } else {
+      const flagLower = flag.toLowerCase();
+      if (lower === flagLower || lower.startsWith(flagLower + "=")) return true;
+    }
+  }
+  return false;
+}
+
+function extractShellAutoAllow(command: string): { program: string; key: string } | null {
   if (!isSimpleCommand(command)) return null;
   const trimmed = command.trim();
   const tokens = tokenizeSegment(trimmed);
@@ -646,9 +782,39 @@ function extractShellProgram(command: string): string | null {
   const rawProgram = normalizeProgramName(tokens[0]);
   if (!rawProgram) return null;
   const program = resolveCommandAlias(rawProgram);
-  if (isNonAutoAllowCommand(program)) return null;
+  if (!AUTO_ALLOW_WHITELIST.has(program)) return null;
   if (DELETE_COMMANDS.has(program) || DISK_SYSTEM_COMMANDS.has(program) || program.startsWith("mkfs.")) return null;
-  return program;
+
+  const args = tokens.slice(1);
+  if (hasAutoAllowEvalFlag(args)) return null;
+
+  if (SUBCOMMAND_PROGRAMS.has(program)) {
+    let i = 0;
+    while (i < args.length) {
+      const arg = args[i];
+      if (arg === "--") return null;
+      if (arg.startsWith("-")) {
+        if (program === "git") {
+          if (isBlockedGitGlobalFlag(arg) || !GIT_SAFE_NOARG_GLOBAL_FLAGS.has(arg.toLowerCase())) return null;
+        } else if (!PKG_SAFE_NOARG_FLAGS.has(arg.toLowerCase())) {
+          return null;
+        }
+        i++;
+        continue;
+      }
+      break;
+    }
+    const sub = args[i]?.toLowerCase();
+    if (!sub || !/^[a-z0-9][a-z0-9-]*$/.test(sub)) return null;
+    if (program === "git") {
+      if (!GIT_BUILTIN_SUBCOMMANDS.has(sub)) return null;
+    } else if (BLOCKED_SUBCOMMANDS.get(program)?.has(sub)) {
+      return null;
+    }
+    return { program, key: `shell:${program}:${sub}` };
+  }
+
+  return { program, key: `shell:${program}` };
 }
 
 function structuredTargetPath(request: PermissionRequest): string | null {
@@ -701,8 +867,7 @@ export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | 
   if (detailType === "shell") {
     const command = structuredShellCommand(request);
     if (command === null) return null;
-    const program = extractShellProgram(command);
-    return program !== null ? "shell:" + program : null;
+    return extractShellAutoAllow(command)?.key ?? null;
   }
   if (detailType !== null && OUTSIDE_CWD_ACTIONS.has(detailType)) {
     const targetPath = structuredTargetPath(request);
@@ -725,7 +890,7 @@ export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | 
 export function approvalAutoAllowTarget(request: PermissionRequest): string {
   if (request.detailType === "shell") {
     const command = structuredShellCommand(request);
-    return ((command !== null ? extractShellProgram(command) : null) ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
+    return ((command !== null ? extractShellAutoAllow(command)?.program : null) ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
   }
   if (request.detailType === "read" || (request.detailType !== null && request.detailType !== undefined && OUTSIDE_CWD_ACTIONS.has(request.detailType))) {
     return (structuredTargetPath(request) ?? request.toolName ?? request.name ?? request.detailType).slice(0, 80);

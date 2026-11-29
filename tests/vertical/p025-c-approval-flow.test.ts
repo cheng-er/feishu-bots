@@ -256,17 +256,17 @@ test("C-11 same task auto-allows matching program with diagnostic log and asks f
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
   assert.equal(f.approvalSent().length, 1);
 
-  // Next request in same task: npm run build -> auto-allowed without sending card!
-  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm run build --token=xyz")]);
+  // Next request in same task: npm test -- --token=xyz -> auto-allowed without sending card!
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test -- --token=xyz")]);
   await f.advanceUntil(() => f.paseo.responds.some(r => r.requestId === "r2"), "r2 auto-allowed");
-  assert.equal(f.approvalSent().length, 1, "must not send card for auto-allowed npm run build");
+  assert.equal(f.approvalSent().length, 1, "must not send card for auto-allowed npm test");
   assert.deepEqual(f.paseo.responds.find(r => r.requestId === "r2")?.response, { behavior: "allow" });
   const diag = warn.mock.calls.filter(c => (c.arguments[2] as Record<string, unknown>)?.operation === "approval.autoAllow");
   assert.equal(diag.length, 1);
   assert.equal((diag[0].arguments[2] as Record<string, unknown>).jobId, "m-c11");
   assert.equal((diag[0].arguments[2] as Record<string, unknown>).actionType, "shell");
   assert.equal((diag[0].arguments[2] as Record<string, unknown>).target, "npm");
-  assert.equal(JSON.stringify(diag[0].arguments).includes("npm run build"), false);
+  assert.equal(JSON.stringify(diag[0].arguments).includes("token=xyz"), false);
 
   // Different program in same task: curl -> sends confirmation card!
   f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r3", "curl https://example.com")]);
@@ -358,7 +358,7 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     await f.advanceUntil(() => f.replySent("m-end-1").length === 1, "task 1 finished");
 
     f.paseo.finish = "permission";
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm run build")]);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test -- --watch")]);
     await f.emit("m-end-2");
     await f.advanceUntil(() => f.approvalSent().length === 2, "task 2 must send confirmation card");
     assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
@@ -381,7 +381,7 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     }));
     await f.advanceUntil(async () => !!(await f.savedState()).jobs.find(j => j.id === "m-stop-1")?.stoppedAt, "job 1 stopped");
 
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm run build")]);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test -- --watch")]);
     await f.emit("m-stop-2");
     await f.advanceUntil(() => f.approvalSent().length === 2, "after stop, next task asks again");
     assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
@@ -400,7 +400,7 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     await f.advanceUntil(() => f.replySent("m-err-1").length === 1, "task 1 errored out");
 
     f.paseo.finish = "permission";
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm run build")]);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test -- --watch")]);
     await f.emit("m-err-2");
     await f.advanceUntil(() => f.approvalSent().length === 2, "after error, next task asks again");
     assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
@@ -426,13 +426,13 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     await f.advanceUntil(async () => (await f.savedState()).bindings.some(b => b.chatId === "chat"), "rebound");
 
     // Advance clock: old job must NOT auto-allow r2 after rebind; then start a new task on the new binding.
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm run build")]);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test -- --watch")]);
     await f.advanceUntil(() => f.replySent("m-rebind-1").length === 1, "old job ends via attention fallback after rebind");
     assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
 
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r3", "npm run build")]);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r3", "npm test -- --watch")]);
     await f.emit("m-rebind-2", "after rebind");
-    await f.advanceUntil(() => f.approvalSent().length === 2, "after rebind, npm run build asks again");
+    await f.advanceUntil(() => f.approvalSent().length === 2, "after rebind, npm test asks again");
     assert.equal(f.paseo.responds.some(r => r.requestId === "r3"), false);
   });
 
@@ -446,8 +446,8 @@ test("C-14 auto-allow clears after task end, stop, error, rebind, and plugin res
     await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
 
     await f.restart();
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm run build")]);
-    await f.advanceUntil(() => f.approvalSent().length === 2, "after restart, npm run build asks again");
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r2", "npm test -- --watch")]);
+    await f.advanceUntil(() => f.approvalSent().length === 2, "after restart, npm test asks again");
     assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
   });
 });
@@ -464,24 +464,24 @@ test("C-15 two role bots and two tasks of the same bot do not leak auto-allow to
   await botA.click({ fb: 1, a: apA.id, n: apA.nonce, c: "allow_task" }, apA.messageId!);
   await botA.advanceUntil(() => botA.storage.state.get().approvals[0]?.state === "answered", "botA answered");
 
-  // Bot B receives npm run build -> must still send confirmation card!
-  botB.paseo.pendingPermissionsByAgent.set("agent-b", [shellReq("rb1", "npm run build", "D:\\Work\\b")]);
+  // Bot B receives npm test -> must still send confirmation card!
+  botB.paseo.pendingPermissionsByAgent.set("agent-b", [shellReq("rb1", "npm test -- --watch", "D:\\Work\\b")]);
   await botB.sendMsg("msg-b1");
   await botB.advanceUntil(() => botB.approvalSent().length === 1, "botB must still ask");
   assert.equal(botB.paseo.responds.length, 0);
 
-  // Bot A receives npm run build in same task -> auto-allowed!
-  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra2", "npm run build", "D:\\Work\\a")]);
+  // Bot A receives npm test in same task -> auto-allowed!
+  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra2", "npm test -- --watch", "D:\\Work\\a")]);
   await botA.advanceUntil(() => botA.paseo.responds.some(r => r.requestId === "ra2"), "botA auto-allowed in same task");
   assert.equal(botA.approvalSent().length, 1);
 
-  // Bot A finishes task 1 and starts task 2 -> npm run lint asks again!
+  // Bot A finishes task 1 and starts task 2 -> npm test asks again!
   botA.paseo.append("agent-a", botA.storage.state.get().jobs[0].requestKey!, { type: "assistant_message", text: "Done A1" });
   botA.paseo.finish = "idle";
   await botA.advanceUntil(() => botA.storage.state.get().jobs[0].reply?.state === "sent", "botA task 1 done");
 
   botA.paseo.finish = "permission";
-  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra3", "npm run lint", "D:\\Work\\a")]);
+  botA.paseo.pendingPermissionsByAgent.set("agent-a", [shellReq("ra3", "npm test -- --coverage", "D:\\Work\\a")]);
   await botA.sendMsg("msg-a2", "second task");
   await botA.advanceUntil(() => botA.approvalSent().length === 2, "botA task 2 asks again");
   assert.equal(botA.paseo.responds.some(r => r.requestId === "ra3"), false);
@@ -505,7 +505,7 @@ test("C-16 non-owner clicking allow_task gets forbidden toast with zero reply an
   assert.equal(current.chosen, null);
 
   // Subsequent same-kind request must still ask.
-  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test"), shellReq("r2", "npm run build")]);
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test"), shellReq("r2", "npm test -- --watch")]);
   await f.advanceUntil(() => f.approvalSent().length === 2, "r2 still asks after forbidden click");
   assert.equal(f.paseo.responds.length, 0);
 });
@@ -527,7 +527,7 @@ test("C-17 failed Paseo reply on allow_task does not record auto-allow and falls
 
   assert.equal(f.lark.patched.some(p => JSON.stringify(p.card).includes("已允许，这次不再问")), false);
   // Subsequent same-kind request must NOT auto-allow!
-  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test"), shellReq("r2", "npm run build")]);
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("r1", "npm test"), shellReq("r2", "npm test -- --watch")]);
   await f.advanceUntil(() => f.approvalSent().length === 2, "r2 must still send card");
   assert.equal(f.paseo.responds.some(r => r.requestId === "r2"), false);
 });
@@ -572,7 +572,7 @@ test("C-19 provider suggestions and allow_always actions are never forwarded in 
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "r1 answered");
   assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow" });
 
-  f.paseo.pendingPermissionsByAgent.set("agent", [{ ...withSuggestions, id: "r2", detail: { type: "shell", command: "npm run build", cwd: "D:\\Work\\daily" } }]);
+  f.paseo.pendingPermissionsByAgent.set("agent", [{ ...withSuggestions, id: "r2", detail: { type: "shell", command: "npm test -- --watch", cwd: "D:\\Work\\daily" } }]);
   await f.advanceUntil(() => f.paseo.responds.length === 2, "r2 auto-allowed");
   assert.deepEqual(f.paseo.responds[1].response, { behavior: "allow" });
 });
@@ -731,7 +731,7 @@ test("P025-C-R4 vertical: post-restart old card registers allow_task only when j
       "restarted alive job answered with allowed-task header",
     );
 
-    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("after-restart-click", "npm run build")]);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("after-restart-click", "npm test -- --watch")]);
     const actual = await rwObserve(f, "after-restart-click");
     assert.deepEqual(actual, { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
   });
@@ -788,7 +788,7 @@ test("P025-C-R5 vertical: unconfirmed allow_task removed by provider reconciles 
   await f.advanceUntil(() => f.paseo.responds.some(r => r.requestId === "uncertain"), "provider reply sent");
   gate.reject(Error("simulated dropped confirmation"));
 
-  const next = shellReq("uncertain-after", "npm run build");
+  const next = shellReq("uncertain-after", "npm test -- --watch");
   f.paseo.pendingPermissionsByAgent.set("agent", [next]);
   const actual = await rwObserve(f, next.id);
   await f.advanceUntil(async () => (await f.savedState()).approvals.find(a => a.id === row.id)?.state === "elsewhere", "reconciled to elsewhere");
@@ -826,7 +826,7 @@ test("P025-C-R7 vertical: click after provider drops request before poll does ze
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "elsewhere", "reconciled to elsewhere before submit");
   assert.equal(f.paseo.responds.filter(r => r.requestId === "provider-expired").length, 0);
 
-  const next = shellReq("after-expired-before-poll", "npm run build");
+  const next = shellReq("after-expired-before-poll", "npm test -- --watch");
   f.paseo.pendingPermissionsByAgent.set("agent", [next]);
   const actual = await rwObserve(f, next.id);
   assert.equal(actual.card, true);
@@ -836,10 +836,129 @@ test("P025-C-R7 vertical: click after provider drops request before poll does ze
 test("P025-C-R8 vertical: duplicate requestId within a single poll submits at most once while preserving distinct requests", async t => {
   const f = await setupLegacy(t);
   await rwGrant(f, shellReq("grant", "npm test"), "m-rw1-r8");
-  const dup = shellReq("b-duplicate", "npm run build");
-  f.paseo.pendingPermissionsByAgent.set("agent", [dup, shellReq("a-after", "npm --version"), dup]);
+  const dup = shellReq("b-duplicate", "npm test -- --a");
+  f.paseo.pendingPermissionsByAgent.set("agent", [dup, shellReq("a-after", "npm test -- --b"), dup]);
   await f.advanceUntil(() => f.paseo.responds.some(r => r.requestId === "a-after"), "second id processed");
   for (let i = 0; i < 5; i++) { f.clock.advance(1000); await delay(20); }
   const ids = f.paseo.responds.slice(1).map(r => r.requestId);
   assert.deepEqual(ids, ["b-duplicate", "a-after"]);
+});
+
+test("P025-C-R10 vertical: non-whitelisted runners, unknown programs, blocked subcommands, and git global/alias commands never auto-allow", async t => {
+  // Non-whitelisted runners & unknown programs must not offer allow_task (so dangerous follow-ups never auto-allow).
+  for (const [id, firstCmd, followCmd, followColor] of [
+    ["py", "py --version", "py -c \"__import__('shutil').rmtree('dist')\"", "orange"],
+    ["pythonw", "pythonw --version", "pythonw -c \"1\"", "orange"],
+    ["wsl", "wsl ls", "wsl rm -rf ./dist", "red"],
+    ["bun", "bun --version", "bun -e \"require('fs').rmSync('dist')\"", "orange"],
+    ["deno", "deno --version", "deno eval \"Deno.removeSync('dist')\"", "orange"],
+    ["perl", "perl -v", "perl -e \"unlink 'x'\"", "orange"],
+    ["uvx", "uvx --version", "uvx some-tool", "orange"],
+    ["unknown", "foo.exe --help", "foo.exe --delete-all", "orange"],
+    ["node", "node --version", "node -e \"process.exit(0)\"", "orange"],
+  ] as const) {
+    await t.test(`runner blocked: ${id}`, async st => {
+      const f = await setupLegacy(st);
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("g-" + id, firstCmd)]);
+      await f.emit("m-rw2-" + id);
+      const first = await rwObserve(f, "g-" + id);
+      assert.equal(first.card, true, firstCmd);
+      assert.equal(first.allowTask, false, `must not offer allow_task for ${firstCmd}`);
+      assert.deepEqual(first.replies, []);
+
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("f-" + id, followCmd)]);
+      const follow = await rwObserve(f, "f-" + id);
+      assert.deepEqual(follow, { card: true, color: followColor, allowTask: false, replies: [] }, followCmd);
+    });
+  }
+
+  // After granting npm test, npm exec/x/create/init and npm publish must NOT auto-allow.
+  await t.test("npm blocked subcommands after npm test", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-npm", "npm test"), "m-rw2-npm");
+    for (const [id, cmd] of [
+      ["npm-exec", "npm exec -- node -e \"1\""],
+      ["npm-x", "npm x some-pkg"],
+      ["npm-create", "npm create vite"],
+      ["npm-init", "npm init -y"],
+    ] as const) {
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd)]);
+      const obs = await rwObserve(f, id);
+      assert.deepEqual(obs, { card: true, color: "orange", allowTask: false, replies: [] }, cmd);
+    }
+  });
+
+  // After granting pnpm test, pnpm dlx/exec/create must NOT auto-allow.
+  await t.test("pnpm blocked subcommands after pnpm test", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-pnpm", "pnpm test"), "m-rw2-pnpm");
+    for (const [id, cmd] of [
+      ["pnpm-dlx", "pnpm dlx rimraf dist"],
+      ["pnpm-exec", "pnpm exec tsc"],
+      ["pnpm-create", "pnpm create vite"],
+    ] as const) {
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd)]);
+      const obs = await rwObserve(f, id);
+      assert.deepEqual(obs, { card: true, color: "orange", allowTask: false, replies: [] }, cmd);
+    }
+  });
+
+  // After granting yarn test, yarn dlx/exec/create must NOT auto-allow.
+  await t.test("yarn blocked subcommands after yarn test", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-yarn", "yarn test"), "m-rw2-yarn");
+    for (const [id, cmd] of [
+      ["yarn-dlx", "yarn dlx rimraf dist"],
+      ["yarn-exec", "yarn exec tsc"],
+      ["yarn-create", "yarn create vite"],
+    ] as const) {
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd)]);
+      const obs = await rwObserve(f, id);
+      assert.deepEqual(obs, { card: true, color: "orange", allowTask: false, replies: [] }, cmd);
+    }
+  });
+
+  // After granting git status, git -c alias / --config-env / --exec-path / -C / alias subcommands must NOT auto-allow.
+  await t.test("git global flags and aliases blocked after git status", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-git", "git status"), "m-rw2-git");
+    for (const [id, cmd] of [
+      ["git-c-alias", "git -c alias.x=\"!rm -rf dist\" x"],
+      ["git-config-env", "git --config-env=alias.x=VAL x"],
+      ["git-exec-path", "git --exec-path=/evil status"],
+      ["git-C", "git -C /other status"],
+      ["git-alias-sub", "git myalias"],
+    ] as const) {
+      f.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd)]);
+      const obs = await rwObserve(f, id);
+      assert.deepEqual(obs, { card: true, color: "orange", allowTask: false, replies: [] }, cmd);
+    }
+  });
+});
+
+test("P025-C-R10 vertical positive: whitelisted git/npm/ls auto-allow matching subcommand or inspect command while blocking different subcommands", async t => {
+  await t.test("git status allows git status -s but asks for git push", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-git-pos", "git status"), "m-rw2-pos-git");
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("git-s", "git status -s")]);
+    assert.deepEqual(await rwObserve(f, "git-s"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("git-push", "git push origin main")]);
+    assert.deepEqual(await rwObserve(f, "git-push"), { card: true, color: "orange", allowTask: true, replies: [] });
+  });
+
+  await t.test("npm test allows npm test -- --watch but asks for npm publish", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-npm-pos", "npm test"), "m-rw2-pos-npm");
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("npm-watch", "npm test -- --watch")]);
+    assert.deepEqual(await rwObserve(f, "npm-watch"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("npm-pub", "npm publish")]);
+    assert.deepEqual(await rwObserve(f, "npm-pub"), { card: true, color: "orange", allowTask: true, replies: [] });
+  });
+
+  await t.test("ls allows ls src", async st => {
+    const f = await setupLegacy(st);
+    await rwGrant(f, shellReq("g-ls-pos", "ls"), "m-rw2-pos-ls");
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("ls-src", "ls src")]);
+    assert.deepEqual(await rwObserve(f, "ls-src"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
+  });
 });

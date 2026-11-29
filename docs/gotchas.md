@@ -55,3 +55,5 @@
   - **审核与生效时长不能把 T 推广到现网**：T 在仅所有者（及 5 人以内可用范围）条件下页面提示「本次发布免审核」，提交发布到显示「已发布」耗时约 7.6～8.2 秒；网页版端菜单生效页面标注「5 分钟内」，实测回退消失约 52 秒、上线出现约 119 秒。现网必须以创建版本和版本详情页实际显示的审核状态为准，需审核时等审核通过至「已发布」后再验证。
 
 - 派发阶段（`dispatch === "pending"`）调用 `agent.snapshot` / `agent.tail` 抛出非连接类错误时，连续失败次数（`DISPATCH_MAX_ATTEMPTS = 8`）与 `sending` 阶段退避计数均保存在内存中，插件重启后从 0 重新计数（`docs` / `server/paseo/dispatch-errors.ts`）；而重启前已走 `failDispatch`（`dispatch === "failed"`）并完成失败回复发送（`reply.state === "sent"`）的任务不会再被 `resumable` 选中，也不会重发失败提示。
+
+- P025-C 确认卡的路径越界校验与 `isLocal`：`@getpaseo/protocol` 的 `AgentSnapshotPayload` / `AgentListItemPayload` 目前不包含 agent 主机或远端标识（`host` / `serverId`），且插件通过 `connectLocalDaemon` 仅连接本机 daemon，因此无法从 SDK 快照字段区分远端 agent。`server/paseo/path-check.ts` 保留 fail-closed 做法：对工作目录和目标路径均调用本机 `fs.realpath`（目标尚未创建时解析最近已存在上级目录再拼接剩余段），只要任一 `realpath` 失败或显式传入 `isLocal === false`，一律按越界高风险处理且不生成自动放行键；不为此修改持久化存储。
