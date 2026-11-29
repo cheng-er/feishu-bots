@@ -92,12 +92,21 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
   }
 }
 
+// Providers a Feishu bot may run on (user decision 2026-11-29): GPT via codex, Gemini via antigravity,
+// and terminal Claude. Paseo's built-in claude provider is never offered, even when enabled.
+export const BOT_PROVIDER_ALLOWLIST: readonly string[] = ["codex", "antigravity", "terminal-claude"];
+
+export function isBotProviderAllowed(provider: string): boolean {
+  return BOT_PROVIDER_ALLOWLIST.includes(provider);
+}
+
 // Read each provider's models from the daemon; never derive options from profiles.
 export async function readWizardCatalog(home: string, opts?: { signal?: AbortSignal; connect?: typeof connectLocalDaemon }) {
   const conn = await (opts?.connect ?? connectLocalDaemon)(home, { signal: opts?.signal, clientId: "feishu-bots-setup:" + randomUUID() });
   try {
     const snapshot = await within(conn.api.providers.waitForReady({ timeoutMs: 30_000 }), 30_000, opts?.signal);
-    const providers = snapshot.entries.filter(entry => entry.enabled && ["ready", "available"].includes(String(entry.status)));
+    const providers = snapshot.entries.filter(entry =>
+      entry.enabled && ["ready", "available"].includes(String(entry.status)) && isBotProviderAllowed(String(entry.provider)));
     return await Promise.all(providers.map(async entry => {
       const models = await within(conn.api.providers.listModels(entry.provider), 8_000, opts?.signal);
       if (models.error) throw new Error("Provider models unavailable");
