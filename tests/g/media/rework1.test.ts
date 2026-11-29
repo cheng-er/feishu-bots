@@ -381,14 +381,14 @@ test("G1-R1-14 the media tool reports distinct path, size and empty-file message
   const invoke = (input: unknown) => tool.tool.execute(tool.tool.input.parse(input), context);
   assert.deepEqual(await invoke({ requestId, relativePath: "../outside.txt" }), {
     structuredContent: { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null },
-    text: "The file path is not allowed.", isError: true,
+    text: "The file was created, but the attachment wasn’t sent: The file path is not allowed.", isError: true,
   });
   assert.deepEqual(await invoke({ requestId: "12345678-9abc-4def-8abc-000000000201", relativePath: "big.png" }), {
     structuredContent: { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null },
-    text: "That attachment is too large. Images can be up to 10 MB and files up to 30 MB.", isError: true,
+    text: "The file was created, but the attachment wasn’t sent: That attachment is too large. Images can be up to 10 MB and files up to 30 MB.", isError: true,
   });
   assert.deepEqual(await invoke({ requestId: "12345678-9abc-4def-8abc-000000000202", relativePath: "empty.txt" }), {
     structuredContent: { status: "rejected", code: "G_INVALID_DATA", retryAfterMs: null },
-    text: "This type of attachment isn’t supported yet.", isError: true,
+    text: "The file was created, but the attachment wasn’t sent: This type of attachment isn’t supported yet.", isError: true,
   });
 });

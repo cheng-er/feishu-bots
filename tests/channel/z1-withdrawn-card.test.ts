@@ -484,14 +484,14 @@ test("Z1-返工1-Timing1 slow cancel inside 2500ms sends 0 PATCH before 10s and 
   assert.equal(f.fake.patched.length, 1, "must not PATCH a second time");
 });
 
-test("Z1-返工1-Timing2 timeout >2500ms returns empty response, sends 0 PATCH before 10s/peer receipt, and patches once >=10s", async t => {
+test("Z1-返工1-Timing2 timeout >2500ms returns processing toast, sends 0 PATCH before 10s/peer receipt, and patches once >=10s", async t => {
   const f = await createTimingFixture(t, { active: false });
   f.holdNextStoreUpdate(2610);
   const response = await f.invokeCancel("confirm");
-  assert.deepEqual(response, {});
+  assert.deepEqual(response, { toast: { type: "info", content: "正在处理，请稍候…" } });
   const closedAt = f.getNow();
 
-  // Delayed transport peer receives {} well before 10s confirmation PATCH fires.
+  // Delayed transport peer receives the toast well before the 10s confirmation PATCH fires.
   await delay(340);
   assert.equal(f.fake.patched.length, 0, "sweep must not race ahead of delayed callback timeout receipt");
 
