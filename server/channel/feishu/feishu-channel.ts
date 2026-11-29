@@ -21,8 +21,8 @@ import type { ErrorCode } from "../../../shared/errors.ts";
 import { G_CARD_PIN_PAGE_LIMIT } from "../../../shared/g-cards.ts";
 import type { Binding, Job } from "../../../shared/state.ts";
 import { UserFacingError } from "../../core/errors.ts";
-import { cardUuid } from "../../core/jobs.ts";
-import { formatReplyFileName, renderLongReplyFirstCard, replyCards, replyPageCount } from "../../core/render.ts";
+import { applyCardResult, cardUuid } from "../../core/jobs.ts";
+import { decorateReplyCard, decorateReplyCards, formatReplyFileName, replyCards } from "../../core/render.ts";
 import { logDiagnostic } from "../../diag/log.ts";
 import type { messages } from "../../i18n.ts";
 import type { MediaCapabilitySource } from "../../media/capabilities.ts";
@@ -1333,42 +1333,76 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     uuid: string,
     beforePost: () => boolean,
     signal?: AbortSignal,
+    replyTo?: ReplyThreadTarget,
   ): Promise<{ kind: "cancelled_before_post" } | { kind: "not_dispatched"; result: SendResult } | { kind: "dispatched"; result: SendResult }> {
     const channelSignal = this.#requests.signal;
     if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
     const now = this.#deps.now ?? Date.now;
     this.#f7Client ??= this.#deps.createClient(this.#cred, channelSignal, "f7Card");
     const guarded = F7_GUARDED_CLIENT in this.#f7Client;
-    let wireDispatched = !guarded;
-    const guard = () => {
-      if (channelSignal.aborted || signal?.aborted || !beforePost()) return false;
-      wireDispatched = true;
-      return true;
-    };
-    const data = {
-      receive_id: chatId,
-      msg_type: kind,
-      content: JSON.stringify(kind === "image" ? { image_key: key } : { file_key: key }),
-      uuid,
-      [F7_REQUEST_GUARD]: guard,
-    };
-    try {
-      const { body, headers } = unwrapF7Response(
-        await this.#f7Client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data }),
-      );
-      return { kind: "dispatched", result: classify(body, false, now, undefined, headers) };
-    } catch (error) {
-      if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
-      if (!wireDispatched) {
-        if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
-        if (isRecord(error) && F7_TOKEN_RESPONSE in error && isRecord(error[F7_TOKEN_RESPONSE])) {
-          const tokenEnv = error[F7_TOKEN_RESPONSE] as { body: unknown; headers: unknown };
-          return { kind: "not_dispatched", result: classify(tokenEnv.body, true, now, undefined, tokenEnv.headers) };
+    const content = JSON.stringify(kind === "image" ? { image_key: key } : { file_key: key });
+    const post = async (
+      run: (guard: () => boolean) => Promise<unknown>,
+    ): Promise<{ kind: "cancelled_before_post" } | { kind: "not_dispatched"; result: SendResult } | { kind: "dispatched"; result: SendResult }> => {
+      let wireDispatched = !guarded;
+      const guard = () => {
+        if (channelSignal.aborted || signal?.aborted || !beforePost()) return false;
+        wireDispatched = true;
+        return true;
+      };
+      try {
+        const { body, headers } = unwrapF7Response(await run(guard));
+        return { kind: "dispatched", result: classify(body, false, now, undefined, headers) };
+      } catch (error) {
+        if (isRecord(error) && F7_PRE_SEND_ABORT in error) return { kind: "cancelled_before_post" };
+        if (!wireDispatched) {
+          if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+          if (isRecord(error) && F7_TOKEN_RESPONSE in error && isRecord(error[F7_TOKEN_RESPONSE])) {
+            const tokenEnv = error[F7_TOKEN_RESPONSE] as { body: unknown; headers: unknown };
+            return { kind: "not_dispatched", result: classify(tokenEnv.body, true, now, undefined, tokenEnv.headers) };
+          }
+          return { kind: "not_dispatched", result: classifyF7Failure(error, now) };
         }
-        return { kind: "not_dispatched", result: classifyF7Failure(error, now) };
+        return { kind: "dispatched", result: classifyF7Failure(error, now) };
       }
-      return { kind: "dispatched", result: classifyF7Failure(error, now) };
+    };
+
+    const replyApi = replyTo ? this.#f7Client.im.v1.message.reply : undefined;
+    if (replyTo && typeof replyApi === "function") {
+      const replyAttempt = await post(guard =>
+        replyApi({
+          path: { message_id: replyTo.replyToMessageId },
+          data: {
+            msg_type: kind,
+            content,
+            reply_in_thread: replyTo.replyInThread,
+            uuid,
+            [F7_REQUEST_GUARD]: guard,
+          },
+        }),
+      );
+      if (replyAttempt.kind === "dispatched" && replyAttempt.result.kind === "rejected" && replyAttempt.result.code.startsWith("FEISHU_")) {
+        if (recordThreadFallback(replyTo)) {
+          logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+        }
+        if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+      } else {
+        return replyAttempt;
+      }
     }
+
+    return post(guard =>
+      this.#f7Client!.im.v1.message.create({
+        params: { receive_id_type: "chat_id" },
+        data: {
+          receive_id: chatId,
+          msg_type: kind,
+          content,
+          uuid,
+          [F7_REQUEST_GUARD]: guard,
+        },
+      }),
+    );
   }
 
   async createCardEntity(card: object): Promise<EntityResult> {
@@ -1575,16 +1609,6 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
 }
 
 const LONG_REPLY_MIN_PAGES = 4;
-const longReplyFileMemory = new WeakMap<FeishuChannel, Map<string, "sent" | "uncertain">>();
-
-function longFileStateFor(channel: FeishuChannel): Map<string, "sent" | "uncertain"> {
-  let map = longReplyFileMemory.get(channel);
-  if (!map) {
-    map = new Map();
-    longReplyFileMemory.set(channel, map);
-  }
-  return map;
-}
 
 export function canSendReplyFile(
   capabilities: MediaCapabilitySource | undefined,
@@ -1603,14 +1627,16 @@ export async function sendReplyWithLongFileSupport(input: {
   channel: FeishuChannel;
   job: Job;
   texts: ReturnType<typeof messages>;
-  now: string;
+  now: string | (() => string);
   timeZone?: string;
   signal: AbortSignal;
   beforePost: () => boolean;
   replyTo?: () => ReplyThreadTarget | undefined;
   canSendFile: () => boolean;
-}): Promise<{ totalCards: number; result: SendResult }> {
-  const { channel, job, texts, now, timeZone, signal, beforePost, replyTo, canSendFile } = input;
+  persist?: (settled: Job) => Promise<void>;
+}): Promise<{ totalCards: number; result: SendResult; settled?: Job }> {
+  const { channel, job, texts, now, timeZone, signal, beforePost, replyTo, canSendFile, persist } = input;
+  const readNow = () => (typeof now === "function" ? now() : now);
   const reply = job.reply!;
   const index = reply.cardsSent;
   const foldEnabled = isReplyCodeFoldingEnabled();
@@ -1618,77 +1644,104 @@ export async function sendReplyWithLongFileSupport(input: {
     const target = replyTo?.();
     return { guard: "reply" as const, beforePost, ...(target ? { replyTo: target } : {}) };
   };
-  const sendFirstLongCard = async (footer: string): Promise<{ totalCards: number; result: SendResult }> => {
-    let firstCard = renderLongReplyFirstCard(reply.text, footer, { texts, foldCode: foldEnabled });
-    let result = await channel.sendCard(job.chatId, firstCard, cardUuid(job.id, 0), sendOpts());
-    if (beforePost() && shouldFallbackCodeFold(foldEnabled, firstCard, result)) {
-      tripReplyCodeFoldFallback(reply.text, reply.outcome, texts);
-      firstCard = renderLongReplyFirstCard(reply.text, footer, { texts, foldCode: false });
-      result = await channel.sendCard(job.chatId, firstCard, cardUuid(job.id, 0), sendOpts());
+
+  let baseCards = replyCards(reply.text, reply.outcome, { texts, foldCode: foldEnabled });
+  let decorated = decorateReplyCards(baseCards, { texts });
+  let result = await channel.sendCard(job.chatId, decorated[index], cardUuid(job.id, index), sendOpts());
+  if (beforePost() && shouldFallbackCodeFold(foldEnabled, decorated[index], result)) {
+    baseCards = tripReplyCodeFoldFallback(reply.text, reply.outcome, texts);
+    decorated = decorateReplyCards(baseCards, { texts });
+    result = await channel.sendCard(job.chatId, decorated[index], cardUuid(job.id, index), sendOpts());
+  }
+
+  // Only attempt long-reply file delivery immediately after card 1 succeeds (cardsSent was 0).
+  // Resumed deliveries with cardsSent >= 1 strictly continue sending remaining card pages.
+  if (
+    index !== 0 ||
+    result.kind !== "sent" ||
+    reply.outcome === "error" ||
+    baseCards.length < LONG_REPLY_MIN_PAGES ||
+    !beforePost() ||
+    signal.aborted ||
+    !canSendFile()
+  ) {
+    return { totalCards: baseCards.length, result };
+  }
+
+  const bytes = new TextEncoder().encode(reply.text);
+  if (bytes.byteLength === 0 || bytes.byteLength > MEDIA_FILE_MAX_BYTES) {
+    return { totalCards: baseCards.length, result };
+  }
+
+  // Persist cardsSent = 1 before attempting file upload/send so any restart or channel rebuild
+  // resumes from page 2 and never re-attempts file delivery.
+  const settledCard1 = applyCardResult(job, 0, baseCards.length, result, readNow());
+  if (persist) await persist(settledCard1);
+
+  if (!beforePost() || signal.aborted || !canSendFile()) {
+    return { totalCards: baseCards.length, result, settled: settledCard1 };
+  }
+
+  const fileName = formatReplyFileName(readNow(), texts.replyFullFileName, timeZone);
+  let upload: MediaUploadResult;
+  try {
+    upload = await channel.uploadMedia({ kind: "file", fileName, bytes }, signal);
+  } catch {
+    upload = { kind: "unknown" };
+  }
+
+  // Re-verify working state and send_file authorization after upload completes (ZR-02).
+  if (!beforePost() || signal.aborted || upload.kind !== "uploaded" || !canSendFile()) {
+    return { totalCards: baseCards.length, result, settled: settledCard1 };
+  }
+
+  let wire: Awaited<ReturnType<FeishuChannel["sendMediaMessageGuarded"]>>;
+  try {
+    wire = await channel.sendMediaMessageGuarded(
+      job.chatId,
+      "file",
+      upload.key,
+      cardUuid(job.id + ":file", 0),
+      () => beforePost() && canSendFile(),
+      signal,
+      replyTo?.(),
+    );
+  } catch {
+    wire = { kind: "dispatched", result: { kind: "unknown" } };
+  }
+
+  const fileDelivered = wire.kind === "dispatched" && wire.result.kind === "sent" && Boolean(wire.result.messageId);
+  const fileUncertain = wire.kind === "dispatched" && wire.result.kind === "unknown";
+  if (!fileDelivered && !fileUncertain) {
+    // Definite failure / rejection / pre-post revocation: continue sending pages 2..n.
+    return { totalCards: baseCards.length, result, settled: settledCard1 };
+  }
+
+  // Confirmed or uncertain: patch card 1 in place with the corresponding footer (best-effort)
+  // and mark all n cards sent so pages 2..n are not sent and the file is never resent.
+  const footer = fileDelivered ? texts.replyLongFileFooter : texts.replyLongFileUncertainFooter;
+  if (beforePost() && !signal.aborted && typeof channel.patchCard === "function") {
+    const patchedCard1 = decorateReplyCard(baseCards[0], {
+      pageIndex: 0,
+      totalPages: 1,
+      texts,
+      footer,
+      paginate: false,
+    });
+    try {
+      await channel.patchCard(result.messageId, patchedCard1);
+    } catch {
+      // Footer patch failure is non-fatal per ruling.
     }
-    if (result.kind === "sent" || result.kind === "rejected") {
-      longFileStateFor(channel).delete(job.id);
-    }
-    return { totalCards: 1, result };
+  }
+
+  if (!beforePost() || signal.aborted) {
+    return { totalCards: baseCards.length, result, settled: settledCard1 };
+  }
+  const settledDone: Job = {
+    ...settledCard1,
+    reply: { ...settledCard1.reply!, cardsSent: baseCards.length, state: "sent", code: null },
   };
-
-  const memory = longFileStateFor(channel);
-  const remembered = index === 0 ? memory.get(job.id) : undefined;
-  if (remembered) {
-    return sendFirstLongCard(remembered === "sent" ? texts.replyLongFileFooter : texts.replyLongFileUncertainFooter);
-  }
-
-  if (index === 0 && reply.outcome !== "error" && replyPageCount(reply.text) >= LONG_REPLY_MIN_PAGES && canSendFile()) {
-    const bytes = new TextEncoder().encode(reply.text);
-    if (bytes.byteLength > 0 && bytes.byteLength <= MEDIA_FILE_MAX_BYTES) {
-      if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
-      const fileName = formatReplyFileName(now, texts.replyFullFileName, timeZone);
-      let upload: MediaUploadResult;
-      try {
-        upload = await channel.uploadMedia({ kind: "file", fileName, bytes }, signal);
-      } catch {
-        upload = { kind: "unknown" };
-      }
-      if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
-      if (upload.kind === "uploaded") {
-        let wire: Awaited<ReturnType<FeishuChannel["sendMediaMessageGuarded"]>>;
-        try {
-          wire = await channel.sendMediaMessageGuarded(
-            job.chatId,
-            "file",
-            upload.key,
-            cardUuid(job.id + ":file", 0),
-            beforePost,
-            signal,
-          );
-        } catch {
-          wire = { kind: "dispatched", result: { kind: "unknown" } };
-        }
-        if (wire.kind === "cancelled_before_post") {
-          return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
-        }
-        if (wire.kind === "dispatched") {
-          if (wire.result.kind === "sent" && wire.result.messageId) {
-            memory.set(job.id, "sent");
-            if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
-            return sendFirstLongCard(texts.replyLongFileFooter);
-          }
-          if (wire.result.kind === "unknown") {
-            memory.set(job.id, "uncertain");
-            if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
-            return sendFirstLongCard(texts.replyLongFileUncertainFooter);
-          }
-        }
-        if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
-      }
-    }
-  }
-
-  let cards = replyCards(reply.text, reply.outcome, { texts, foldCode: foldEnabled });
-  let result = await channel.sendCard(job.chatId, cards[index], cardUuid(job.id, index), sendOpts());
-  if (beforePost() && shouldFallbackCodeFold(foldEnabled, cards[index], result)) {
-    cards = tripReplyCodeFoldFallback(reply.text, reply.outcome, texts);
-    result = await channel.sendCard(job.chatId, cards[index], cardUuid(job.id, index), sendOpts());
-  }
-  return { totalCards: cards.length, result };
+  if (persist) await persist(settledDone);
+  return { totalCards: baseCards.length, result, settled: settledDone };
 }

@@ -134,7 +134,7 @@ test("F3-B01 normal round-trip from thinking to tool to writing to done", async 
   assert.equal(f.lark.patched[2].messageId, "card_msg_1");
   assert.deepEqual(f.lark.patched[2].card, renderStatusCard({ kind: "done", endedAt: doneTime }, { texts: en, timeZone: tz, steps: searchSteps }));
   assert.equal(f.statusSent().length, 1);
-  assert.deepEqual(f.replySent()[0].card, { schema: "2.0", config: { update_multi: true },
+  assert.deepEqual(f.replySent()[0].card, { schema: "2.0", config: { update_multi: true, summary: { content: "final answer" } },
     body: { elements: [{ tag: "markdown", content: "final answer" }] } });
 });
 

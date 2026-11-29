@@ -128,7 +128,7 @@ function bodyElement(call: CardkitCall): { content: string } | undefined {
 }
 
 function replyCard(content: string) {
-  return { schema: "2.0", config: { update_multi: true }, body: { elements: [{ tag: "markdown", content }] } };
+  return { schema: "2.0", config: { update_multi: true, summary: { content } }, body: { elements: [{ tag: "markdown", content }] } };
 }
 
 test("F4b5-01 streams turn text and sends one separate final reply", async t => {

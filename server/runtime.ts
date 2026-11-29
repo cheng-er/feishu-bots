@@ -950,8 +950,13 @@ export function createRuntime(deps: Dependencies) {
       if (latched()) return 0;
       const beforePost = () => live && generation === token && !signal.aborted && !latched() && jobBindingCurrent(job);
       const canSendFile = () => canSendReplyFile(deps.mediaCapabilities, store.get().bindings.find(row => row.chatId === job.chatId && row.agentId === job.agentId), channelAppId);
-      const { totalCards, result } = await sendReplyWithLongFileSupport({
-        channel: channel!, job, texts: texts(), now, timeZone: deps.timeZone, signal, beforePost, replyTo: () => threadDestinations.get(job.id), canSendFile,
+      const persist = async (next: Job) => {
+        if (generation !== token || !live || !jobBindingCurrent(job)) return;
+        const cur = store.get().jobs.find(j => j.id === job.id);
+        if (cur && !isTerminal(cur)) await update(next);
+      };
+      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
+        channel: channel!, job, texts: texts(), now: () => clock.now(), timeZone: deps.timeZone, signal, beforePost, replyTo: () => threadDestinations.get(job.id), canSendFile, persist,
       });
       if (generation !== token || !live) return 0;
       if (!jobBindingCurrent(job)) {
@@ -970,8 +975,8 @@ export function createRuntime(deps: Dependencies) {
       }
       const current = store.get().jobs.find(j => j.id === job.id);
       if (!current || isTerminal(current)) return 0;
-      const settled = core.applyCardResult(job, i, totalCards, result, clock.now());
-      await update(settled);
+      const settled = preSettled ?? core.applyCardResult(job, i, totalCards, result, clock.now());
+      if (!preSettled) await update(settled);
       if (settled.reply?.state === "sent" && stopCleanups.has(job.id)) void releaseStopIntent(job.id, token);
       replyFollowUps.onReplySettled({ previousState: job.reply.state, settled, latest: store.get().jobs.find(j => j.id === job.id), result, channel, appId: channelAppId, contents: () => replyFollowUpTexts(texts()), signal, canPush: latest => generation === token && live && !isTerminal(latest) && !stopLatches.has(job.id) && isReplyFollowUpBindingCurrent(latest, channelAppId, store.get().bindings), stillCurrent: latest => generation === token && live && !signal.aborted && isReplyFollowUpBindingCurrent(latest, channelAppId, store.get().bindings) }); return 0;
     }
@@ -2892,19 +2897,20 @@ function createRoleQueue(
           : { chatId: job.chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt };
         return canSendReplyFile(mediaCapabilities, binding, appId);
       };
-      const { totalCards, result } = await sendReplyWithLongFileSupport({
+      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
         channel: source,
         job,
         texts: texts(),
-        now: time,
+        now,
         signal,
         beforePost: () => working(job),
         replyTo: () => threadDestinations.get(job.id),
         canSendFile,
+        persist: async next => { if (ownsRunnableJob(job)) await update(next); },
       });
-      const settled = core.applyCardResult(job, index, totalCards, result, now());
+      const settled = preSettled ?? core.applyCardResult(job, index, totalCards, result, now());
       // Quiescing waits for the worker so a posted reply can record its receipt.
-      if (ownsRunnableJob(job)) await update(settled);
+      if (!preSettled && ownsRunnableJob(job)) await update(settled);
       replyFollowUps.onReplySettled({
         previousState: job.reply.state,
         settled,

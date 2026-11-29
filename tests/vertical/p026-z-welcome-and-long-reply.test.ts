@@ -11,7 +11,7 @@ import { createFeishuDeps, FeishuChannel, type FeishuDeps } from "../../server/c
 import { loadLark, type LarkModule } from "../../server/channel/feishu/runtime-loader.ts";
 import { resetReplyFollowUpStateForTest } from "../../server/channel/feishu/follow-up.ts";
 import { isSettingsCommand } from "../../server/commands/settings.ts";
-import { renderReply, replyCards } from "../../server/core/render.ts";
+import { decorateReplyCards, renderReply, REPLY_DECORATION_HEADROOM_BYTES, replyCards } from "../../server/core/render.ts";
 import { createMediaCapabilities } from "../../server/media/capabilities.ts";
 import { createRoleRuntime, createRuntime } from "../../server/runtime.ts";
 import type { PreferenceSource } from "../../server/settings/preferences.ts";
@@ -49,7 +49,7 @@ const SAMPLE_CATALOG = [{
 
 type FollowUpCall = { messageId: string; followUps: string[] };
 type FileUploadCall = { fileType: string; fileName: string; bytes: Uint8Array };
-type FileSendCall = { chatId: string; fileKey: string; uuid: string };
+type FileSendCall = { chatId: string; fileKey: string; uuid: string; replyToMessageId?: string; replyInThread?: boolean };
 type CardSendCall = { receiveIdType: string; receiveId: string; card: Record<string, unknown>; uuid: string };
 
 function prefsFor(locale: Locale): PreferenceSource {
@@ -134,6 +134,24 @@ function attachMediaAndFollowUpSpy(
         const http = axios.create({
           adapter: async config => {
             const data = JSON.parse(config.data);
+            const replyMatch = typeof config.url === "string"
+              ? /\/open-apis\/im\/v1\/messages\/([^/]+)\/reply$/.exec(config.url)
+              : null;
+            if (replyMatch && data.msg_type === "file") {
+              const parsed = JSON.parse(data.content) as { file_key: string };
+              const call: FileSendCall = {
+                chatId: "",
+                fileKey: parsed.file_key,
+                uuid: data.uuid,
+                replyToMessageId: replyMatch[1],
+                replyInThread: data.reply_in_thread,
+              };
+              fileSends.push(call);
+              const result = opts.onFileSend
+                ? await opts.onFileSend(call)
+                : { code: 0, data: { message_id: `file-reply-${fileSends.length}` } };
+              return { status: 200, statusText: "OK", headers: {}, config, data: result };
+            }
             const result = await dispatchMessage({ params: { receive_id_type: "chat_id" }, data });
             return { status: 200, statusText: "OK", headers: {}, config, data: result };
           },
@@ -145,6 +163,9 @@ function attachMediaAndFollowUpSpy(
           constructor(options: { httpInstance: { request(opts: object): Promise<unknown> } }) {
             baseClient.im.v1.message.create = ({ data }) => options.httpInstance.request({
               method: "POST", url: "/open-apis/im/v1/messages", data,
+            });
+            baseClient.im.v1.message.reply = ({ path, data }) => options.httpInstance.request({
+              method: "POST", url: `/open-apis/im/v1/messages/${path.message_id}/reply`, data,
             });
             return baseClient as unknown as SpyClient;
           }
@@ -620,7 +641,11 @@ test("P026-Z-06 新建确认卡：文案写实为 Z2 指定句子（中英文同
 
 test("P026-Z-07 回复分 3 张：每张第一行有「（第 k 张，共 3 张）」，去掉标号后正文与原文逐字一致", () => {
   const text = makeChineseReplyForPages(3);
-  const cards = renderReply(text, { foldCode: false }) as Array<{
+  const rawCards = renderReply(text, { foldCode: false }) as Array<{
+    body: { elements: Array<{ tag: string; content: string }> };
+  }>;
+  assert.equal(rawCards.length, 3);
+  const cards = decorateReplyCards(rawCards) as Array<{
     body: { elements: Array<{ tag: string; content: string }> };
     config: { summary?: { content: string } };
   }>;
@@ -632,7 +657,8 @@ test("P026-Z-07 回复分 3 张：每张第一行有「（第 k 张，共 3 张�
     const content = cards[i].body.elements[0].content;
     const expectedPrefix = `<font color='grey'>（第 ${i + 1} 张，共 3 张）</font>\n`;
     assert.ok(content.startsWith(expectedPrefix), `card ${i + 1} missing label prefix`);
-    assert.ok(Buffer.byteLength(JSON.stringify(cards[i])) <= 18000);
+    assert.ok(Buffer.byteLength(JSON.stringify(cards[i])) <= 18000 + REPLY_DECORATION_HEADROOM_BYTES);
+    assert.equal(content.slice(expectedPrefix.length), rawCards[i].body.elements[0].content);
     stripped.push(content.slice(expectedPrefix.length));
   }
   assert.equal(stripped.join(""), text);
@@ -640,7 +666,7 @@ test("P026-Z-07 回复分 3 张：每张第一行有「（第 k 张，共 3 张�
 
 test("P026-Z-08 回复只有 1 张：没有分页标号，且设置 config.summary", () => {
   const text = "这是一条单卡回复，包含 `main` 分支说明。";
-  const cards = renderReply(text) as Array<{
+  const cards = decorateReplyCards(renderReply(text)) as Array<{
     body: { elements: Array<{ tag: string; content: string }> };
     config: { summary?: { content: string } };
   }>;
@@ -651,24 +677,27 @@ test("P026-Z-08 回复只有 1 张：没有分页标号，且设置 config.summa
   assert.equal(cards[0].config.summary?.content, "这是一条单卡回复，包含 main 分支说明。");
 });
 
-test("P026-Z-09 某张加标号后超限：扣预算重分页后每张不超限，内容不丢不重", () => {
+test("P026-Z-09 某张加标号后超限：装饰余量 512 字节内每张不超限，内容不丢不重", () => {
   const maxBytes = 600;
-  // Build a reply whose raw page 1 sits right at the edge of maxBytes so adding label + summary overflows 600 bytes.
   const line = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉。\n";
   const text = line.repeat(24);
-  const cards = renderReply(text, { maxBytes, foldCode: false }) as Array<{
+  const rawCards = renderReply(text, { maxBytes, foldCode: false }) as Array<{
+    body: { elements: Array<{ tag: string; content: string }> };
+  }>;
+  const cards = decorateReplyCards(rawCards, { maxBytes }) as Array<{
     body: { elements: Array<{ tag: string; content: string }> };
     config: { summary?: { content: string } };
   }>;
+  assert.equal(cards.length, rawCards.length);
   assert.ok(cards.length >= 2);
   const stripped: string[] = [];
   for (let i = 0; i < cards.length; i++) {
     const serializedBytes = Buffer.byteLength(JSON.stringify(cards[i]));
-    assert.ok(serializedBytes <= maxBytes, `card ${i + 1} bytes ${serializedBytes} > ${maxBytes}`);
+    assert.ok(serializedBytes <= maxBytes + REPLY_DECORATION_HEADROOM_BYTES, `card ${i + 1} bytes ${serializedBytes}`);
     assert.equal(cards[i].body.elements.length, 1);
     const content = cards[i].body.elements[0].content;
     const prefix = `<font color='grey'>（第 ${i + 1} 张，共 ${cards.length} 张）</font>\n`;
-    assert.ok(content.startsWith(prefix), `card ${i + 1} must keep pagination label after re-pagination`);
+    assert.ok(content.startsWith(prefix), `card ${i + 1} must keep pagination label`);
     assert.ok(cards[i].config.summary?.content, `card ${i + 1} must have summary`);
     stripped.push(content.slice(prefix.length));
   }
@@ -677,7 +706,7 @@ test("P026-Z-09 某张加标号后超限：扣预算重分页后每张不超限�
 
 test("P026-Z-15 回复开头有行内代码、加粗、链接：config.summary 去记号且不超 60 字，正文不变", () => {
   const shortText = "## 检查结果\n当前位于 `main` 分支，**构建通过**，详情见 [发布文档](https://example.test/doc)。\n\n第二段不会进入摘要。";
-  const shortCards = renderReply(shortText) as Array<{
+  const shortCards = decorateReplyCards(renderReply(shortText)) as Array<{
     body: { elements: Array<{ content: string }> };
     config: { summary?: { content: string } };
   }>;
@@ -693,7 +722,7 @@ test("P026-Z-15 回复开头有行内代码、加粗、链接：config.summary �
   assert.ok([...graphemes.segment(shortSummary)].length <= 60);
 
   const longOpening = "这是一段超过六十个字的长开头，用来验证包含 `main` 与 **加粗** 和 [链接](https://example.test) 的超长首段在预览摘要中会被正确截断到最多六十个字并且以省略号结尾。";
-  const longCards = renderReply(longOpening) as Array<{
+  const longCards = decorateReplyCards(renderReply(longOpening)) as Array<{
     body: { elements: Array<{ content: string }> };
     config: { summary?: { content: string } };
   }>;
@@ -704,7 +733,7 @@ test("P026-Z-15 回复开头有行内代码、加粗、链接：config.summary �
   assert.equal(/[`*#\[\]]/.test(longSummary), false);
 });
 
-test("P026-Z-16 预算极小放不下固定标号或摘要：降级为不加标号不加摘要，与 22c6b917 一致", () => {
+test("P026-Z-16 renderReply 与 22c6b917 完全一致，decorateReplyCards 在 maxBytes+512 内独立装饰", () => {
   const overhead = Buffer.byteLength(JSON.stringify(renderReply("")[0]));
   const tiny1 = renderReply("11111\n\n2\n33333", { maxBytes: overhead + 12 }) as Array<{
     body: { elements: Array<{ content: string }> };
@@ -721,18 +750,18 @@ test("P026-Z-16 预算极小放不下固定标号或摘要：降级为不加标�
   assert.deepEqual(tiny2.map(c => c.body.elements[0].content), ["aaaa\n", "bbbbbb"]);
   assert.equal(tiny2[0].config.summary, undefined);
 
-  // Contrast: normal budget DOES include config.summary.
-  const normal = renderReply("11111\n\n2\n33333") as Array<{
+  // Decorated cards include summary within maxBytes + 512 headroom.
+  const decorated = decorateReplyCards(renderReply("11111\n\n2\n33333")) as Array<{
     config: { summary?: { content: string } };
   }>;
-  assert.equal(normal[0].config.summary?.content, "11111");
+  assert.equal(decorated[0].config.summary?.content, "11111");
 });
 
 // =========================================================================
-// Z4: 4+ pages long reply -> first card + .md file & 3 outcomes + auth rules
+// Z4: 4+ pages long reply -> card 1 -> .md file -> patch card 1 & 3 outcomes
 // =========================================================================
 
-test("P026-Z-10 回复分 5 张、私聊、能发文件：只发 1 张首卡 + 1 个 .md 文件，内容逐字一致，状态卡不泄正文", async t => {
+test("P026-Z-10 回复分 5 张、私聊、能发文件：先发首卡、再发 .md 文件并原地改尾注，内容逐字一致，状态卡不泄正文", async t => {
   const replyText = makeChineseReplyForPages(5);
   assert.equal(renderReply(replyText, { foldCode: false }).length, 5);
 
@@ -755,9 +784,9 @@ test("P026-Z-10 回复分 5 张、私聊、能发文件：只发 1 张首卡 + 1
 
   const replyCardsSent = f.spy.cards.filter(c => c.uuid.startsWith("om_z10:"));
   assert.equal(replyCardsSent.length, 1, "must send only 1 reply card");
-  const cardBody = allTexts(replyCardsSent[0].card).join("\n");
-  assert.ok(cardBody.includes("全文较长，完整内容见下面的文件。"), "first card must end with Z4 file hint");
-  assert.equal(cardBody.includes("（第 1 张"), false, "first card + file must not carry multi-card label");
+  const patchedReply = f.lark.patched.find(p => allTexts(p.card).join("\n").includes("全文较长，完整内容在下面的文件里。"));
+  assert.ok(patchedReply, "first card must be patched in place with Z4 file hint");
+  assert.equal(allTexts(patchedReply.card).join("\n").includes("（第 1 张"), false, "patched card must not keep multi-card label");
 
   assert.equal(f.spy.fileUploads.length, 1, "must upload exactly 1 .md file");
   assert.match(f.spy.fileUploads[0].fileName, /^回复全文-\d{4}\.md$/);
@@ -793,7 +822,7 @@ test("P026-Z-11 同 Z-10，文件发送失败：退回 5 张多卡分页", async
 
   const replyCardsSent = f.spy.cards.filter(c => c.uuid.startsWith("om_z11:"));
   assert.equal(replyCardsSent.length, 5, "failed file send must fall back to 5 paginated cards");
-  assert.equal(allTexts(replyCardsSent[0].card).join("\n").includes("全文较长"), false);
+  assert.equal(f.lark.patched.length, 0, "failed file send must not patch card 1 with file footer");
   for (let i = 0; i < 5; i++) {
     const body = (replyCardsSent[i].card as { body: { elements: Array<{ content: string }> } }).body.elements[0].content;
     assert.ok(body.startsWith(`<font color='grey'>（第 ${i + 1} 张，共 5 张）</font>\n`));
@@ -819,7 +848,7 @@ test("P026-Z-11 同 Z-10，文件发送失败：退回 5 张多卡分页", async
   assert.equal(fUploadFail.spy.cards.filter(c => c.uuid.startsWith("om_z11_up:")).length, 5);
 });
 
-test("P026-Z-12 同 Z-10，文件发送结果不确定：只有首卡加 Z4 不确定提示，没有多卡，不重发", async t => {
+test("P026-Z-12 同 Z-10，文件发送结果不确定：首卡原地改 Z4 不确定提示，没有多卡，不重发", async t => {
   const replyText = makeChineseReplyForPages(5);
   const f = await createRoleReplyFixture(t, {
     chatId: "oc_dm_z12",
@@ -841,11 +870,10 @@ test("P026-Z-12 同 Z-10，文件发送结果不确定：只有首卡加 Z4 不�
 
   const replyCardsSent = f.spy.cards.filter(c => c.uuid.startsWith("om_z12:"));
   assert.equal(replyCardsSent.length, 1, "uncertain file send must emit only the first card, never multi-cards");
-  const cardBody = allTexts(replyCardsSent[0].card).join("\n");
-  assert.ok(
-    cardBody.includes("完整内容的文件可能没发出去，可以让我再发一次。"),
-    `expected uncertain footer, got: ${cardBody.slice(-120)}`,
+  const patchedUncertain = f.lark.patched.find(p =>
+    allTexts(p.card).join("\n").includes("完整内容的文件可能没发出去，可以让我再发一次。"),
   );
+  assert.ok(patchedUncertain, "first card must be patched in place with Z4 uncertain footer");
   assert.equal(f.spy.fileUploads.length, 1, "must not re-upload file");
   assert.equal(f.spy.fileSends.length, 1, "must not resend file");
 });
@@ -894,6 +922,8 @@ test("P026-Z-13 群里没有发文件授权、回复分 5 张：直接多卡分�
   await fGranted.waitJobSettled("om_z13_ok");
   assert.equal(fGranted.spy.fileUploads.length, 1, "group with send_file grant should upload .md file");
   assert.equal(fGranted.spy.fileSends.length, 1, "group with send_file grant should send .md file");
+  assert.equal(fGranted.spy.fileSends[0].replyToMessageId, "om_z13_ok", "group file message must reply in same thread");
+  assert.equal(fGranted.spy.fileSends[0].replyInThread, true, "group file message must preserve replyInThread");
   assert.equal(fGranted.spy.cards.filter(c => c.uuid.startsWith("om_z13_ok:")).length, 1);
 });
 

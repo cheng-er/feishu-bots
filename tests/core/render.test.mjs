@@ -4,23 +4,15 @@ import { renderReply } from "../../server/core/render.ts";
 
 function parts(text, maxBytes) {
   const cards = renderReply(text, { maxBytes });
-  const labeled = cards.length > 1 && cards[0].body.elements[0].content.startsWith(`<font color='grey'>（第 1 张，共 ${cards.length} 张）</font>\n`);
-  for (let i = 0; i < cards.length; i++) {
-    const card = cards[i];
+  for (const card of cards) {
     assert.equal(card.schema, "2.0");
     assert.equal(card.config.update_multi, true);
     assert.equal(card.body.elements.length, 1);
     assert.equal(card.body.elements[0].tag, "markdown");
     assert.ok(Buffer.byteLength(JSON.stringify(card)) <= (maxBytes ?? 18000));
     assert.ok(card.body.elements[0].content.isWellFormed());
-    if (labeled) {
-      assert.ok(card.body.elements[0].content.startsWith(`<font color='grey'>（第 ${i + 1} 张，共 ${cards.length} 张）</font>\n`));
-    }
   }
-  return cards.map((card, i) => {
-    const raw = card.body.elements[0].content;
-    return labeled ? raw.slice(`<font color='grey'>（第 ${i + 1} 张，共 ${cards.length} 张）</font>\n`.length) : raw;
-  });
+  return cards.map(card => card.body.elements[0].content);
 }
 
 test("B7-default-long-chinese", () => {
