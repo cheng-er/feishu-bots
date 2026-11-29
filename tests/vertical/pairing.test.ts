@@ -14,6 +14,7 @@ import { StateStore } from "../../server/store/state-store.ts";
 import { PluginStateSchema } from "../../shared/state.ts";
 import { en } from "../../shared/i18n/en.ts";
 import { renderReply } from "../../server/core/index.ts";
+import { decorateReplyCards } from "../../server/core/render.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark, wireEvent, wireMembership } from "../fakes/fake-lark.ts";
 import { FakePaseo } from "../fakes/fake-paseo.ts";
@@ -75,7 +76,7 @@ async function fixture(t: TestContext, options: { secret?: boolean; full?: boole
     const nonStatus = lark.sent.filter(c => !c.uuid.startsWith("st:") && !c.uuid.startsWith("fs-"));
     const expected = tone ? { schema: "2.0", config: { update_multi: true }, body: { elements: [
       { tag: "markdown", content: text, icon: { tag: "standard_icon", token: ICONS[tone][0], color: ICONS[tone][1] } }] } }
-      : renderReply(text)[0];
+      : decorateReplyCards(renderReply(text))[0];
     assert.deepEqual(nonStatus[index], { chatId, uuid, card: expected });
   }
   const file = join(root, "state.json");
