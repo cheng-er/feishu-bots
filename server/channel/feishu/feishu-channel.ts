@@ -101,6 +101,10 @@ interface ClientLike {
         path: { message_id: string };
         data: { content: string; [F7_REQUEST_GUARD]?: () => boolean };
       }): Promise<unknown>;
+      pushFollowUp?(options: {
+        path: { message_id: string };
+        data: { follow_ups: { content: string }[] };
+      }): Promise<unknown>;
     };
     messageResource: {
       get(options: {
@@ -148,7 +152,7 @@ interface ClientLike {
     };
   } };
 }
-export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card" | "stopReceipt";
+export type FeishuClientPurpose = "chatName" | "statusCard" | "groupCreate" | "f7Card" | "stopReceipt" | "followUp";
 export interface FeishuDeps {
   createClient(cred: Credentials, signal?: AbortSignal, purpose?: FeishuClientPurpose): ClientLike;
   createStatusClient?(cred: Credentials, signal?: AbortSignal): ClientLike;
@@ -631,6 +635,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
   #groupClient?: ClientLike;
   #f7Client?: ClientLike;
   #mediaClient?: ClientLike;
+  #followUpClient?: ClientLike;
   #session?: ConnectSession;
   #stopping?: Promise<void>;
   readonly #awaitClose: boolean;
@@ -658,6 +663,14 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     }
     this.#groupClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "groupCreate");
     return this.#groupClient;
+  }
+
+  #followUp(signal?: AbortSignal): ClientLike {
+    if (signal) {
+      return this.#deps.createClient(this.#cred, AbortSignal.any([this.#requests.signal, signal]), "followUp");
+    }
+    this.#followUpClient ??= this.#deps.createClient(this.#cred, this.#requests.signal, "followUp");
+    return this.#followUpClient;
   }
 
   botName() { return this.#name; }
@@ -860,6 +873,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     this.#groupClient = undefined;
     this.#f7Client = undefined;
     this.#mediaClient = undefined;
+    this.#followUpClient = undefined;
     this.#openId = null;
     if (!session) return;
     clearTimeout(session.timer);
@@ -1051,6 +1065,41 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
       data: { content: JSON.stringify(card), ...(beforeWrite ? { [F7_REQUEST_GUARD]: beforeWrite } : {}) },
     });
     return classify(result, false, this.#deps.now ?? Date.now, messageId);
+  }
+
+  async pushFollowUp(messageId: string, followUps: readonly string[], signal?: AbortSignal): Promise<void> {
+    const effectiveSignal = signal ? AbortSignal.any([this.#requests.signal, signal]) : this.#requests.signal;
+    if (effectiveSignal.aborted) throw new UserFacingError("STOPPED");
+    if (!messageId || !followUps.length) return;
+    const api = this.#followUp(signal).im.v1.message.pushFollowUp;
+    if (typeof api !== "function") return;
+    const now = this.#deps.now ?? Date.now;
+    let raw: unknown;
+    try {
+      raw = await api({
+        path: { message_id: messageId },
+        data: { follow_ups: followUps.map(content => ({ content })) },
+      });
+    } catch (error) {
+      if (effectiveSignal.aborted) throw new UserFacingError("STOPPED");
+      if (error instanceof UserFacingError) throw error;
+      const limited = rateLimitResult(error, now);
+      if (limited?.kind === "rate_limited") throw new UserFacingError("FEISHU_RATE_LIMIT");
+      const { code } = responseBody(error).body;
+      if (typeof code === "number" && code !== 0) {
+        throw new UserFacingError(GROUP_AUTH_CODES.has(code) ? "FEISHU_AUTH" : "FEISHU_REJECTED", `FEISHU_${code}`);
+      }
+      throw new UserFacingError("FEISHU_UNAVAILABLE");
+    }
+    if (effectiveSignal.aborted) throw new UserFacingError("STOPPED");
+    const limited = rateLimitResult(raw, now);
+    if (limited?.kind === "rate_limited") throw new UserFacingError("FEISHU_RATE_LIMIT");
+    const { code } = responseBody(raw).body;
+    if (code === 0) return;
+    if (typeof code === "number" && code !== 0) {
+      throw new UserFacingError(GROUP_AUTH_CODES.has(code) ? "FEISHU_AUTH" : "FEISHU_REJECTED", `FEISHU_${code}`);
+    }
+    throw new UserFacingError("FEISHU_UNAVAILABLE");
   }
 
   /** Lists every pin in the chat in order; an incomplete or malformed page list fails closed. */

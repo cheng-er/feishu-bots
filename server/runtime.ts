@@ -40,7 +40,7 @@ import type { Outcome } from "./core/pairing.ts";
 import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
-import { probe } from "./channel/feishu/probe.ts";
+import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyFollowUpBindingCurrent, replyFollowUpTexts } from "./channel/feishu/follow-up.ts";
 import { createApprovalLane } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
@@ -168,7 +168,7 @@ export function createRuntime(deps: Dependencies) {
   function clearAgentCode(onlyPaseo = false) {
     if (code === "PASEO_UNAVAILABLE" || (!onlyPaseo && code === "AGENT_UNAVAILABLE")) code = null;
   }
-  const retries = new Map<string, number>(), dispatchAttempts = new Map<string, number>(), sendingBackoffAttempts = new Map<string, number>(), reserveRetryAt = new Map<string, number>();
+  const retries = new Map<string, number>(), dispatchAttempts = new Map<string, number>(), sendingBackoffAttempts = new Map<string, number>(), reserveRetryAt = new Map<string, number>(), replyFollowUps = createReplyFollowUpTracker();
   function clearJobDispatchAttempts(jobId: string) { dispatchAttempts.delete(jobId); sendingBackoffAttempts.delete(jobId); reserveRetryAt.delete(jobId); }
   const mediaAttempts = new Map<string, number>();
   const mediaFirstSend = new Set<string>();
@@ -411,7 +411,7 @@ export function createRuntime(deps: Dependencies) {
   }
 
   async function terminalizeLegacyJob(jobId: string, receipt?: "accepted" | "uncertain"): Promise<void> {
-    clearJobDispatchAttempts(jobId);
+    clearJobDispatchAttempts(jobId); replyFollowUps.forget(jobId);
     await store.update(draft => {
       const row = draft.jobs.find(entry => entry.id === jobId);
       if (!row || row.reply?.state === "sent") return;
@@ -971,7 +971,7 @@ export function createRuntime(deps: Dependencies) {
       const settled = core.applyCardResult(job, i, cards.length, result, clock.now());
       await update(settled);
       if (settled.reply?.state === "sent" && stopCleanups.has(job.id)) void releaseStopIntent(job.id, token);
-      return 0;
+      replyFollowUps.onReplySettled({ previousState: job.reply.state, settled, latest: store.get().jobs.find(j => j.id === job.id), result, channel, appId: channelAppId, contents: () => replyFollowUpTexts(texts()), signal, canPush: latest => generation === token && live && !isTerminal(latest) && !stopLatches.has(job.id) && isReplyFollowUpBindingCurrent(latest, channelAppId, store.get().bindings), stillCurrent: latest => generation === token && live && !signal.aborted && isReplyFollowUpBindingCurrent(latest, channelAppId, store.get().bindings) }); return 0;
     }
     if (job.dispatch === "pending" || job.dispatch === "sending") {
       queuedAfterIntentFailure.delete(job.id);
@@ -1302,10 +1302,10 @@ export function createRuntime(deps: Dependencies) {
     let statusLimited = false;
     let queuedMedia = false, mediaDenied = false;
     let stopRequest: StopRequest | null = null;
-    let evictedStop: string | undefined;
+    let evictedStop: string | undefined; let createdPrivateJobId: string | undefined; let evictedJobId: string | undefined;
     let pendingUnion: OwnerUnionRecord | undefined;
     const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
-    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined; mediaDenied = false;
+    const receiveUpdate = async () => { await store.update(draft => { pendingUnion = undefined; mediaDenied = false; createdPrivateJobId = undefined; evictedJobId = undefined;
       if (deps.withIdentityLock && (!accepting || generation !== token)) throw new UserFacingError("STOPPED");
       const now = clock.now();
       const bypassSeen = stopCommand && draft.bindings.some(row =>
@@ -1410,7 +1410,7 @@ export function createRuntime(deps: Dependencies) {
         const stopped = draft.jobs.findIndex(isTerminal);
         const evict = completed >= 0 ? completed : stoppedDone >= 0 ? stoppedDone : stopped;
         if (evict >= 0) {
-          const [removed] = draft.jobs.splice(evict, 1);
+          const [removed] = draft.jobs.splice(evict, 1); evictedJobId = removed.id;
           if (stopLatches.has(removed.id) || stopCleanups.has(removed.id)) evictedStop = removed.id;
         }
       }
@@ -1418,8 +1418,8 @@ export function createRuntime(deps: Dependencies) {
       job.boundAt = binding?.boundAt ?? null;
       job.appId = appId;
       job.ownerOpenId = binding?.ownerOpenId;
-      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job);
-    }); await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
+      draft.jobs.push(message.media && binding ? { ...job, media: newInboundMedia(message.media, appId, binding) } : job); if (m.chatType === "p2p") createdPrivateJobId = job.id;
+    }); if (evictedJobId) replyFollowUps.forget(evictedJobId); if (createdPrivateJobId && accepting && generation === token) replyFollowUps.rememberPrivate(createdPrivateJobId); await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
     if (stopRequest !== null) {
@@ -2107,7 +2107,7 @@ export function createRuntime(deps: Dependencies) {
     const pendingExtensions = extensions?.stop();
     extensions = undefined;
     noteSender = undefined;
-    progressMap.clear();
+    progressMap.clear(); replyFollowUps.reset();
     progressInflight.clear();
     follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
@@ -2453,6 +2453,7 @@ function createRoleQueue(
   const dispatchAttempts = new Map<string, number>();
   const sendingBackoffAttempts = new Map<string, number>();
   const reserveRetryAt = new Map<string, number>();
+  const replyFollowUps = createReplyFollowUpTracker();
   const clearJobDispatchAttempts = (jobId: string) => { dispatchAttempts.delete(jobId); sendingBackoffAttempts.delete(jobId); reserveRetryAt.delete(jobId); };
   let dispatchBackingOffJobId: string | undefined;
   let lastStepDispatchBackoff = false;
@@ -2740,8 +2741,21 @@ function createRoleQueue(
       const result = await source.sendCard(job.chatId, cards[index], core.cardUuid(job.id, index), {
         guard: "reply", beforePost: () => working(job),
       });
+      const settled = core.applyCardResult(job, index, cards.length, result, now());
       // Quiescing waits for the worker so a posted reply can record its receipt.
-      if (ownsRunnableJob(job)) await update(core.applyCardResult(job, index, cards.length, result, now()));
+      if (ownsRunnableJob(job)) await update(settled);
+      replyFollowUps.onReplySettled({
+        previousState: job.reply.state,
+        settled,
+        latest: store.get().jobs.find(row => row.id === job.id),
+        result,
+        channel: source,
+        appId,
+        contents: () => replyFollowUpTexts(texts()),
+        signal,
+        canPush: latest => !paused && ownsRunnableJob(latest),
+        stillCurrent: latest => !signal.aborted && !paused && ownsRunnableJob(latest),
+      });
       return 0;
     }
     if (job.dispatch === "pending") {
@@ -3050,8 +3064,12 @@ function createRoleQueue(
       }
     }
     let deniedInTx = false;
+    let createdPrivateJobId: string | undefined;
+    let evictedJobId: string | undefined;
     await admit(draft => {
       deniedInTx = false;
+      createdPrivateJobId = undefined;
+      evictedJobId = undefined;
       if (signal.aborted || !authorized(draft) || core.isSeen(draft.seen, message.messageId) ||
           draft.jobs.some(job => job.id === message.messageId)) return;
       const binding = message.chatType === "p2p"
@@ -3076,7 +3094,8 @@ function createRoleQueue(
         const evict = draft.jobs.findIndex(job => !job.legacyResult && (job.reply?.state === "sent" ||
           (job.reply?.state === "failed" && job.reply.code !== "SEND_UNCERTAIN") || (job.dispatch === "failed" && !job.reply)));
         if (evict < 0) throw new UserFacingError("INTERNAL");
-        draft.jobs.splice(evict, 1);
+        const [removed] = draft.jobs.splice(evict, 1);
+        evictedJobId = removed.id;
       }
       draft.seen = core.remember(draft.seen, message.messageId);
       draft.jobs.push({
@@ -3084,7 +3103,10 @@ function createRoleQueue(
         appId, ownerOpenId: target.ownerOpenId, boundAt, requestKey: "fb-role:" + hash([appId, message.messageId]),
         ...(message.media && binding ? { media: newInboundMedia(message.media, appId, binding) } : {}),
       });
+      if (message.chatType === "p2p") createdPrivateJobId = message.messageId;
     });
+    if (evictedJobId) replyFollowUps.forget(evictedJobId);
+    if (createdPrivateJobId && !signal.aborted) replyFollowUps.rememberPrivate(createdPrivateJobId);
     if (deniedInTx) {
       notifyDeniedMedia(message);
       return;
@@ -3308,6 +3330,7 @@ function createRoleQueue(
         paused = true;
         resumeWait = new Promise<void>(resolve => { releaseWait = resolve; });
       }
+      replyFollowUps.abortInFlight();
       workerAbort?.abort();
       await worker;
       await store.drain();
@@ -3322,6 +3345,7 @@ function createRoleQueue(
       kick();
     },
     drain: async () => {
+      replyFollowUps.reset();
       unsubscribeMedia();
       if (mediaCleanupTimer !== undefined) clock.clearTimeout(mediaCleanupTimer);
       await Promise.all([statusLane.stop(), approvalLane.stop(), notices.stop(), mediaCleanup]);
