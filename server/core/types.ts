@@ -158,7 +158,7 @@ export type PermissionReply =
 export type RespondResult = { kind: "resolved" | "gone" | "invalid" | "busy" | "uncertain" };
 
 // F5: a Feishu card.action.trigger callback, normalized, and what the handler returns.
-export type CardAction = { operatorOpenId: string; chatId: string; messageId: string; value: unknown; formValue?: unknown };
+export type CardAction = { operatorOpenId: string; chatId: string; messageId: string; value: unknown; formValue?: unknown; option?: string };
 export type CardActionResponse = {
   toast?: { type: "info" | "error"; content: string };
   card?: { type: "raw"; data: object };

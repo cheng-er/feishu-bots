@@ -38,7 +38,7 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   m3Welcome: "直接在这里给我发消息就行。\n拉我进群后，@我 提问；我在群里的回复，群成员都能看到。",
   m3WelcomeRejected: "机器人已经建好，但欢迎消息没发出去。可以直接给它发条消息试试。",
   m3WelcomeUnconfirmed: "机器人已经建好，但不确定欢迎消息是否送达。可以直接给它发条消息试试。",
-  m3Confirm: "去确认", m3Cancel: "取消", m3Cancelled: "已取消创建", m3Created: "机器人已就绪", m3CreatedBody: "它已经给你发了一条欢迎消息，去和它聊聊吧。",
+  m3Confirm: "去确认", m3Cancel: "取消", m3Cancelled: "已取消创建", m3Created: "机器人已就绪", m3CreatedBody: "它已经给你发了一条欢迎消息。", m3Chat: "去聊天",
   m3Failed: "没能建好机器人", m3FailedBody: "这次没有建成。请重新点菜单「新建机器人」再试；如果一直不行，请到电脑上的 Paseo 查看插件状态。",
   m3Busy: "上一个机器人还没建完，请先在它的确认卡片里完成或取消，再新建。", m3BusyRemaining: "它的确认链接还剩 {{minutes}} 分钟有效。",
   m3SetupUnavailable: "没读到可用的模型或工作目录。请确认电脑上的 Paseo 正在运行，稍后再试。",
@@ -302,4 +302,4 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
 export const stopCommand = "停止";
 
 // M4 管理
-export const managementZhCN = { title: "我的机器人", empty: "还没有机器人。点下方菜单「新建机器人」创建第一个。", online: "在线", disabled: "已停用", error: "出错", repair: "需要处理", disable: "停用", enable: "启用", delete: "移除", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "请确认", disableImpact: "停用后它不再回复消息，之后可以随时启用。", deleteImpact: "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。", tasksImpact: "它还有 {{count}} 个任务在进行，会先被停止。", loading: "正在加载…", unavailable: "操作没有成功，请重新打开「我的机器人」再试", done: "已完成", doneRefresh: "已完成，重新打开列表可看到最新状态", enabled: "已启用", enabledRefresh: "已启用，重新打开列表可看到最新状态", confirmNewCard: "请在下方新卡片里确认", modelLabel: "模型", dirLabel: "目录", autoDir: "{{name}}（自动新建）", disableTitle: "停用「{{name}}」？", deleteTitle: "移除「{{name}}」？", confirmDisable: "停用", confirmDelete: "移除", doneDisable: "已停用「{{name}}」", doneDelete: "已移除「{{name}}」", doneCancel: "已取消，没有做任何改动", pathLabel: "工作目录：{{path}}", doneDisableBody: "可以在「我的机器人」里随时启用。", doneDeleteBody: "工作目录和飞书里的应用都已保留。", unnamed: "未命名" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;
+export const managementZhCN = { title: "我的机器人", empty: "还没有机器人。点下方菜单「新建机器人」创建第一个。", online: "在线", disabled: "已停用", error: "出错", repair: "需要处理", chat: "去聊天", disable: "停用", enable: "启用", delete: "移除", previous: "上一页", next: "下一页", confirm: "确认", cancel: "取消", confirmation: "请确认", disableImpact: "停用后它不再回复消息，之后可以随时启用。", deleteImpact: "移除后它会从列表中消失，并且不再回复消息。工作目录会保留；飞书里的应用也会保留，如需彻底删除，请到飞书开放平台操作。", tasksImpact: "它还有 {{count}} 个任务在进行，会先被停止。", loading: "正在加载…", unavailable: "操作没有成功，请重新打开「我的机器人」再试", done: "已完成", doneRefresh: "已完成，重新打开列表可看到最新状态", enabled: "已启用", enabledRefresh: "已启用，重新打开列表可看到最新状态", confirmNewCard: "请在下方新卡片里确认", modelLabel: "模型", dirLabel: "目录", autoDir: "{{name}}（自动新建）", disableTitle: "停用「{{name}}」？", deleteTitle: "移除「{{name}}」？", confirmDisable: "停用", confirmDelete: "移除", doneDisable: "已停用「{{name}}」", doneDelete: "已移除「{{name}}」", doneCancel: "已取消，没有做任何改动", pathLabel: "工作目录：{{path}}", doneDisableBody: "可以在「我的机器人」里随时启用。", doneDeleteBody: "工作目录和飞书里的应用都已保留。", unnamed: "未命名" } satisfies Record<keyof typeof import("./en.ts").managementEn, string>;

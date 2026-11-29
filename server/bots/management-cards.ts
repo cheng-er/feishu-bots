@@ -1,7 +1,8 @@
 ﻿import { managementEn } from "../../shared/i18n/en.ts";
 import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
-import { buttonRow, callbackButton, card, escapeMarkdown, field, fillTemplate, header, hr, inlineButtons, markdown, note, standardIcon, text } from "../../shared/card-kit.ts";
+import { buttonRow, callbackButton, card, escapeMarkdown, field, fillTemplate, header, hr, inlineButtons, markdown, note, plain, standardIcon, text } from "../../shared/card-kit.ts";
 import type { WizardSnapshot } from "../../shared/provision.ts";
+import { botChatButton } from "./setup-cards.ts";
 
 export type ManagementLocale = "en" | "zh-CN";
 export type ManagementStatus = "online" | "disabled" | "error" | "repair";
@@ -60,10 +61,22 @@ export function managementListCard(rows: readonly ManagementRow[], options: { lo
     elements.push(field(t.modelLabel, bounded(modelLabel(row.model, options.display), 100)));
     elements.push(field(t.dirLabel, bounded(directoryLabel(row.cwd, t, options.display), 300)));
     const value = (action: string) => ({ action, appId: row.appId, generation: row.generation });
-    const buttons = row.status === "disabled" ? [callbackButton(t.enable, "primary", value("enable")), callbackButton(t.delete, "danger", value("delete"))]
-      : row.status === "repair" ? [callbackButton(t.delete, "danger", value("delete"))]
-      : [callbackButton(t.disable, "default", value("disable")), callbackButton(t.delete, "danger", value("delete"))];
-    elements.push(inlineButtons(...buttons));
+    const moreOptions: { text: object; value: string }[] = [];
+    if (row.status === "online" || row.status === "error") moreOptions.push({ text: plain(t.disable), value: "disable" });
+    moreOptions.push({ text: plain(t.delete), value: "delete" });
+    const more = { tag: "overflow", options: moreOptions, value: value("more") };
+    const actions: object[] = [];
+    if (row.status === "online") {
+      const chat = botChatButton(t.chat, row.appId, { size: "small" });
+      if (chat) actions.push(chat);
+    } else if (row.status === "disabled") {
+      actions.push(callbackButton(t.enable, "primary", value("enable"), { size: "small" }));
+    }
+    actions.push(more);
+    elements.push({
+      tag: "column_set", flex_mode: "none", horizontal_spacing: "8px",
+      columns: actions.map(item => ({ tag: "column", width: "auto", vertical_align: "center", elements: [item] })),
+    });
   });
   const pager: object[] = [];
   if (options.previousToken) pager.push(callbackButton(t.previous, "default", { action: "page", token: options.previousToken }));

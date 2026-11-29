@@ -64,7 +64,7 @@ test("P022-A2 成功卡带名字，没名字退回「机器人已就绪」；失
     { title: "「测试bot」已就绪", subtitle: undefined, template: "green", icon: "succeed_filled" });
   const plain = setup.setupResultCard({ locale: "zh-CN", state: "created" });
   assert.equal((plain as any).header.title.content, "机器人已就绪");
-  assert.ok(texts(plain).includes("它已经给你发了一条欢迎消息，去和它聊聊吧。"));
+  assert.ok(texts(plain).includes("它已经给你发了一条欢迎消息。"));
   assert.deepEqual(headerOf(setup.setupResultCard({ locale: "zh-CN", state: "failed" })),
     { title: "没能建好机器人", subtitle: undefined, template: "red", icon: "error_filled" });
   assert.equal((setup.setupResultCard({ locale: "en", state: "created", name: "Bot" } as any) as any).header.title.content, "“Bot” is ready");
@@ -196,9 +196,11 @@ test("P022-D1 列表：友好模型名、目录短名、彩色状态标签、小
   assert.equal(JSON.stringify(card).includes("3ef3145f"), false);
   assert.equal(JSON.stringify(card).includes("删除本地记录"), false);
   assert.deepEqual(callbackValues(card), [
-    { action: "disable", appId: "cli_1", generation: "g1" }, { action: "delete", appId: "cli_1", generation: "g1" },
-    { action: "enable", appId: "cli_2", generation: "g2" }, { action: "delete", appId: "cli_2", generation: "g2" },
+    { action: "enable", appId: "cli_2", generation: "g2" },
     { action: "page", token: "tok" }]);
+  assert.deepEqual(nodes(card).filter(n => n.tag === "overflow").map(n => ({ value: n.value, options: n.options.map((o: Node) => o.value) })), [
+    { value: { action: "more", appId: "cli_1", generation: "g1" }, options: ["disable", "delete"] },
+    { value: { action: "more", appId: "cli_2", generation: "g2" }, options: ["delete"] }]);
   assert.ok(nodes(card).filter(n => n.tag === "button").every(n => n.size === "small"));
 });
 

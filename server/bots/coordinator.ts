@@ -701,7 +701,9 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           !op.confirmationMessageId || (op.confirmationNextAt ?? 0) > now() ||
           !mayRun() || legacy.provisionRegistrationPending(op.id)) return;
       const locale = legacy.locale();
-      const card = reportFailure ? setupWelcomeFailureCard(locale, op.errorCode!, op.name) : setupResultCard({ locale, state: "created", name: op.name });
+      const card = reportFailure
+        ? setupWelcomeFailureCard(locale, op.errorCode!, op.name, op.appId)
+        : setupResultCard({ locale, state: "created", name: op.name, appId: op.appId });
       const result = await legacy.finishProvisionCard(op.managerAppId, op.confirmationMessageId, card, mayRun);
       if (result?.kind !== "dispatched" || !mayRun()) return;
       const receipt = result.result;

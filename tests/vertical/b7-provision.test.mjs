@@ -182,7 +182,9 @@ test("B7-01 waits for ready, sends from the new app, patches the original card, 
   const [patch] = f.larks[manager].patched;
   assert.equal(patch.messageId, "original-card");
   assert.equal(patch.card.header.title.content, "“Fixture” is ready");
-  assert.doesNotMatch(JSON.stringify(patch.card), /callback|open_url/);
+  assert.doesNotMatch(JSON.stringify(patch.card), /callback|launcher|example\.test/);
+  const okOpenUrls = patch.card.body.elements.flatMap(e => e.behaviors ?? []).filter(b => b.type === "open_url");
+  assert.deepEqual(okOpenUrls, [{ type: "open_url", default_url: `https://applink.feishu.cn/client/bot/open?appId=${app}` }]);
   const question = wireEvent({
     sender: { sender_type: "user", sender_id: { open_id: "creator" } },
     message: { message_type: "text", message_id: "first", chat_id: "role-dm", chat_type: "p2p",
@@ -296,7 +298,9 @@ test("B7-返工1 R1 a refused welcome stays terminal and explains the Feishu err
   const [patch] = f.larks[manager].patched;
   assert.equal(patch.messageId, "original-card");
   assert.match(JSON.stringify(patch.card), /FEISHU_230001/);
-  assert.doesNotMatch(JSON.stringify(patch.card), /Created|open_url|callback/);
+  assert.doesNotMatch(JSON.stringify(patch.card), /Created|callback|launcher|example\.test/);
+  const failOpenUrls = patch.card.body.elements.flatMap(e => e.behaviors ?? []).filter(b => b.type === "open_url");
+  assert.deepEqual(failOpenUrls, [{ type: "open_url", default_url: `https://applink.feishu.cn/client/bot/open?appId=${app}` }]);
 });
 
 test("B7-返工1 R1 a rejection after unknown keeps the original outcome uncertain and stops replaying", async t => {

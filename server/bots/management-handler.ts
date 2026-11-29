@@ -88,7 +88,7 @@ export function createManagementHandler(ports: Ports) {
         if (!identityValid(card.owner, card.verifiedAt)) return denied();
         return { card: { type: 'raw', data: listCard(page) } };
       }
-      if (typeof value.appId !== 'string' || typeof value.generation !== 'string') return denied();
+      if (typeof value.appId !== 'string' || !value.appId || typeof value.generation !== 'string' || !value.generation) return denied();
       if (value.action === 'enable') {
         await ports.service.enable(ctx, value.appId, value.generation);
         try {
@@ -100,20 +100,21 @@ export function createManagementHandler(ports: Ports) {
           return { card: { type: 'raw', data }, toast: { type: 'info', content: t.enabled } };
         } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' }); return { toast: { type: 'info', content: t.enabledRefresh } }; }
       }
-      if (value.action !== 'disable' && value.action !== 'delete') return denied();
+      const selected = value.action === 'more' ? input.option : value.action;
+      if (selected !== 'disable' && selected !== 'delete') return denied();
       // Resolve the name from an authorized page, never from button data.
       let page = await ports.service.list(ctx);
       let row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation);
       while (!row && page.nextToken) { page = await ports.service.list(ctx, page.nextToken); row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation); }
       if (!row) return denied();
-      const prepared = await ports.service.prepare(ctx, value.action, value.appId, value.generation);
+      const prepared = await ports.service.prepare(ctx, selected, value.appId, value.generation);
       if (!identityValid(card.owner, card.verifiedAt)) return denied();
-      const confirmation = await ports.send(card.owner, managementConfirmCard({ action: value.action, token: prepared.token, name: row.name, locale: ports.locale,
+      const confirmation = await ports.send(card.owner, managementConfirmCard({ action: selected, token: prepared.token, name: row.name, locale: ports.locale,
         inFlightCount: prepared.inFlightCount, cwd: row.cwd }));
       if (!identityValid(card.owner, card.verifiedAt) || confirmation.chatId !== card.chatId || !confirmation.messageId) throw new Error('Confirmation delivery unavailable');
       await ports.service.bindConfirmation(ctx, prepared.token, confirmation.messageId);
       if (!identityValid(card.owner, card.verifiedAt)) return denied();
-      remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId, action: value.action, name: row.name });
+      remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId, action: selected, name: row.name });
       return { toast: { type: 'info', content: t.confirmNewCard } };
     } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementAction' }); return denied(); }
   }

@@ -73,6 +73,7 @@ export function normalizeCardAction(raw: unknown): CardAction | null {
   const deliveryId = nonEmptyString(header?.event_id) ?? nonEmptyString(raw.event_id);
   const normalized: CardAction = { operatorOpenId, chatId, messageId, value: action.value };
   if (Object.hasOwn(action, "form_value")) normalized.formValue = action.form_value;
+  if (typeof action.option === "string") normalized.option = action.option;
   if (deliveryId !== null) deliveryIds.set(normalized, deliveryId);
   return normalized;
 }
