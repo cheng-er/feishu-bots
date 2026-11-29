@@ -56,7 +56,7 @@ test("P025-R-I02 25-line code block is not folded and stays byte-for-byte identi
   assert.equal(cards.length, 1);
   assert.deepEqual(cards[0], {
     schema: "2.0",
-    config: { update_multi: true },
+    config: { update_multi: true, summary: { content: "line_1 line_2 line_3 line_4 line_5 line_6 line_7 line_8 lin…" } },
     body: { elements: [{ tag: "markdown", content: code }] },
   });
 });
@@ -131,7 +131,7 @@ test("P025-R-I05 tilde fences, inner backtick lines, and unclosed fences do not 
   assert.equal(unclosedCards.length, 1);
   assert.deepEqual(unclosedCards[0], {
     schema: "2.0",
-    config: { update_multi: true },
+    config: { update_multi: true, summary: { content: "unclosed_1 unclosed_2 unclosed_3 unclosed_4 unclosed_5 uncl…" } },
     body: { elements: [{ tag: "markdown", content: unclosed }] },
   });
 });
@@ -142,11 +142,15 @@ test("P025-R-I06 oversized single code block falls back to plain multi-card fenc
   const maxBytes = 18000;
   const cards = renderReply(hugeCode, { maxBytes, texts: zhCN } as never) as CardLike[];
   assert.ok(cards.length >= 2, "oversized code block must split across multiple cards");
-  for (const card of cards) {
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i];
     assert.ok(Buffer.byteLength(JSON.stringify(card)) <= maxBytes, "every card must stay within byte budget");
     assert.equal(card.body.elements.length, 1);
     assert.equal(card.body.elements[0].tag, "markdown", "oversized code must not use collapsible_panel");
-    const content = String(card.body.elements[0].content);
+    const raw = String(card.body.elements[0].content);
+    const prefix = `<font color='grey'>（第 ${i + 1} 张，共 ${cards.length} 张）</font>\n`;
+    assert.ok(raw.startsWith(prefix), "multi-card split must carry Z3 pagination label");
+    const content = raw.slice(prefix.length);
     assert.ok(content.startsWith("```ts\n"), "split cards must reopen ts fence");
     assert.ok(content.endsWith("\n```"), "split cards must close ts fence");
   }

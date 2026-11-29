@@ -19,8 +19,15 @@ import type {
 } from "../../core/types.ts";
 import type { ErrorCode } from "../../../shared/errors.ts";
 import { G_CARD_PIN_PAGE_LIMIT } from "../../../shared/g-cards.ts";
+import type { Binding, Job } from "../../../shared/state.ts";
 import { UserFacingError } from "../../core/errors.ts";
+import { cardUuid } from "../../core/jobs.ts";
+import { formatReplyFileName, renderLongReplyFirstCard, replyCards, replyPageCount } from "../../core/render.ts";
 import { logDiagnostic } from "../../diag/log.ts";
+import type { messages } from "../../i18n.ts";
+import type { MediaCapabilitySource } from "../../media/capabilities.ts";
+import { MEDIA_FILE_MAX_BYTES } from "../../media/model.ts";
+import { isReplyCodeFoldingEnabled, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./follow-up.ts";
 import { recordThreadFallback } from "./thread-reply.ts";
 import type { GCardPinList } from "../../extensions/port.ts";
 import { cardActionHandler } from "./card-action.ts";
@@ -1565,4 +1572,123 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     logDiagnostic("F6_MEMBER_UNCONFIRMED", { op: "feishu.chatHasMember", reason: "page_limit" });
     return { kind: "unknown", code: "F6_MEMBER_UNCONFIRMED" };
   }
+}
+
+const LONG_REPLY_MIN_PAGES = 4;
+const longReplyFileMemory = new WeakMap<FeishuChannel, Map<string, "sent" | "uncertain">>();
+
+function longFileStateFor(channel: FeishuChannel): Map<string, "sent" | "uncertain"> {
+  let map = longReplyFileMemory.get(channel);
+  if (!map) {
+    map = new Map();
+    longReplyFileMemory.set(channel, map);
+  }
+  return map;
+}
+
+export function canSendReplyFile(
+  capabilities: MediaCapabilitySource | undefined,
+  binding: Binding | undefined,
+  appId: string | undefined,
+): boolean {
+  if (!capabilities || !binding || !appId) return false;
+  try {
+    return capabilities.approve(binding, appId, "send_file") !== null;
+  } catch {
+    return false;
+  }
+}
+
+export async function sendReplyWithLongFileSupport(input: {
+  channel: FeishuChannel;
+  job: Job;
+  texts: ReturnType<typeof messages>;
+  now: string;
+  timeZone?: string;
+  signal: AbortSignal;
+  beforePost: () => boolean;
+  replyTo?: () => ReplyThreadTarget | undefined;
+  canSendFile: () => boolean;
+}): Promise<{ totalCards: number; result: SendResult }> {
+  const { channel, job, texts, now, timeZone, signal, beforePost, replyTo, canSendFile } = input;
+  const reply = job.reply!;
+  const index = reply.cardsSent;
+  const foldEnabled = isReplyCodeFoldingEnabled();
+  const sendOpts = () => {
+    const target = replyTo?.();
+    return { guard: "reply" as const, beforePost, ...(target ? { replyTo: target } : {}) };
+  };
+  const sendFirstLongCard = async (footer: string): Promise<{ totalCards: number; result: SendResult }> => {
+    let firstCard = renderLongReplyFirstCard(reply.text, footer, { texts, foldCode: foldEnabled });
+    let result = await channel.sendCard(job.chatId, firstCard, cardUuid(job.id, 0), sendOpts());
+    if (beforePost() && shouldFallbackCodeFold(foldEnabled, firstCard, result)) {
+      tripReplyCodeFoldFallback(reply.text, reply.outcome, texts);
+      firstCard = renderLongReplyFirstCard(reply.text, footer, { texts, foldCode: false });
+      result = await channel.sendCard(job.chatId, firstCard, cardUuid(job.id, 0), sendOpts());
+    }
+    if (result.kind === "sent" || result.kind === "rejected") {
+      longFileStateFor(channel).delete(job.id);
+    }
+    return { totalCards: 1, result };
+  };
+
+  const memory = longFileStateFor(channel);
+  const remembered = index === 0 ? memory.get(job.id) : undefined;
+  if (remembered) {
+    return sendFirstLongCard(remembered === "sent" ? texts.replyLongFileFooter : texts.replyLongFileUncertainFooter);
+  }
+
+  if (index === 0 && reply.outcome !== "error" && replyPageCount(reply.text) >= LONG_REPLY_MIN_PAGES && canSendFile()) {
+    const bytes = new TextEncoder().encode(reply.text);
+    if (bytes.byteLength > 0 && bytes.byteLength <= MEDIA_FILE_MAX_BYTES) {
+      if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
+      const fileName = formatReplyFileName(now, texts.replyFullFileName, timeZone);
+      let upload: MediaUploadResult;
+      try {
+        upload = await channel.uploadMedia({ kind: "file", fileName, bytes }, signal);
+      } catch {
+        upload = { kind: "unknown" };
+      }
+      if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
+      if (upload.kind === "uploaded") {
+        let wire: Awaited<ReturnType<FeishuChannel["sendMediaMessageGuarded"]>>;
+        try {
+          wire = await channel.sendMediaMessageGuarded(
+            job.chatId,
+            "file",
+            upload.key,
+            cardUuid(job.id + ":file", 0),
+            beforePost,
+            signal,
+          );
+        } catch {
+          wire = { kind: "dispatched", result: { kind: "unknown" } };
+        }
+        if (wire.kind === "cancelled_before_post") {
+          return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
+        }
+        if (wire.kind === "dispatched") {
+          if (wire.result.kind === "sent" && wire.result.messageId) {
+            memory.set(job.id, "sent");
+            if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
+            return sendFirstLongCard(texts.replyLongFileFooter);
+          }
+          if (wire.result.kind === "unknown") {
+            memory.set(job.id, "uncertain");
+            if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
+            return sendFirstLongCard(texts.replyLongFileUncertainFooter);
+          }
+        }
+        if (!beforePost() || signal.aborted) return { totalCards: 1, result: { kind: "rejected", code: "STOPPED" } };
+      }
+    }
+  }
+
+  let cards = replyCards(reply.text, reply.outcome, { texts, foldCode: foldEnabled });
+  let result = await channel.sendCard(job.chatId, cards[index], cardUuid(job.id, index), sendOpts());
+  if (beforePost() && shouldFallbackCodeFold(foldEnabled, cards[index], result)) {
+    cards = tripReplyCodeFoldFallback(reply.text, reply.outcome, texts);
+    result = await channel.sendCard(job.chatId, cards[index], cardUuid(job.id, index), sendOpts());
+  }
+  return { totalCards: cards.length, result };
 }

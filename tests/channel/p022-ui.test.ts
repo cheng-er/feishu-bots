@@ -73,7 +73,7 @@ test("P022-A2 成功卡带名字，没名字退回「机器人已就绪」；失
 test("P022-A3 欢迎卡：有名字时自我介绍，没名字时兜底标题", () => {
   const card = (setup.setupWelcomeCard as any)("zh-CN", "测试bot");
   assert.deepEqual(headerOf(card), { title: "你好，我是「测试bot」", subtitle: undefined, template: "wathet", icon: "robot_outlined" });
-  assert.ok(texts(card).includes(zhCN.m3Welcome));
+  assert.ok(texts(card).some(s => s.includes(zhCN.m3Welcome)));
   assert.equal((setup.setupWelcomeCard("zh-CN") as any).header.title.content, "你好，我已就绪");
 });
 

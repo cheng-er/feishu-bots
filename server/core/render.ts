@@ -1,20 +1,28 @@
-import { noticeCard } from "../../shared/card-kit.ts";
+import { fillTemplate, noticeCard } from "../../shared/card-kit.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
 
 export { noticeCard };
 
-function card(content: string) {
-  return { schema: "2.0", config: { update_multi: true },
-    body: { elements: [{ tag: "markdown", content }] } };
+function card(content: string, summary?: string) {
+  return {
+    schema: "2.0",
+    config: summary ? { update_multi: true, summary: { content: summary } } : { update_multi: true },
+    body: { elements: [{ tag: "markdown", content }] },
+  };
 }
 
-function cardWithElements(elements: object[]) {
-  return { schema: "2.0", config: { update_multi: true }, body: { elements } };
+function cardWithElements(elements: object[], summary?: string) {
+  return {
+    schema: "2.0",
+    config: summary ? { update_multi: true, summary: { content: summary } } : { update_multi: true },
+    body: { elements },
+  };
 }
 
 export type ReplyRenderTexts = {
   replyCodeFoldLang: string;
   replyCodeFoldPlain: string;
+  replyPageLabel?: string;
 };
 
 export type ReplyRenderOptions = {
@@ -89,8 +97,65 @@ function bytes(text: string): number {
   return encoder.encode(JSON.stringify(text)).length - 2;
 }
 
-function cardByteLength(elements: object[]): number {
-  return encoder.encode(JSON.stringify(cardWithElements(elements))).length;
+function cardByteLength(elements: object[], summary?: string): number {
+  return encoder.encode(JSON.stringify(cardWithElements(elements, summary))).length;
+}
+
+const SUMMARY_MAX_CHARS = 60;
+
+/** Extracts plain text from the opening paragraph for Feishu card config.summary (max 60 graphemes). */
+export function extractReplySummary(text: string): string {
+  const paragraphs = text.split(/\r?\n[ \t]*\r?\n+/);
+  for (const rawParagraph of paragraphs) {
+    const lines = rawParagraph.split(/\r?\n/).filter(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return false;
+      if (/^ {0,3}(?:`{3,}|~{3,})/.test(line)) return false;
+      if (/^ {0,3}(?:[-*_][ \t]*){3,}$/.test(line)) return false;
+      return true;
+    }).map(line =>
+      line
+        .replace(/^ {0,3}(?:>[ \t]*)+/, "")
+        .replace(/^ {0,3}#{1,6}[ \t]+/, "")
+        .replace(/^ {0,3}(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, ""),
+    );
+    if (!lines.length) continue;
+    let plain = lines.join(" ");
+    plain = plain.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    plain = plain.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    plain = plain.replace(/(`+)([\s\S]*?)\1/g, "$2");
+    plain = plain.replace(/(\*\*\*|___)([\s\S]*?)\1/g, "$2");
+    plain = plain.replace(/(\*\*|__)([\s\S]*?)\1/g, "$2");
+    plain = plain.replace(/~~([\s\S]*?)~~/g, "$1");
+    plain = plain.replace(/\*([^*\n]+)\*/g, "$1");
+    plain = plain.replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1$2");
+    plain = plain.replace(/<\/?(?:font|text_tag|at|br)\b[^>]*>/gi, "");
+    plain = plain.replace(/\\([\\`*_{}[\]()#+\-.!~|>])/g, "$1");
+    plain = plain.replace(/\s+/g, " ").trim();
+    if (!plain) continue;
+    const units = [...graphemes.segment(plain)].map(s => s.segment);
+    if (units.length <= SUMMARY_MAX_CHARS) return plain;
+    return units.slice(0, SUMMARY_MAX_CHARS - 1).join("") + "\u2026";
+  }
+  return "";
+}
+
+function pageLabelPrefix(index: number, total: number, texts: ReplyRenderTexts): string {
+  const label = fillTemplate(texts.replyPageLabel ?? zhCN.replyPageLabel, { index, total });
+  return `<font color='grey'>${label}</font>\n`;
+}
+
+export function formatReplyFileName(isoNow: string, template: string, timeZone?: string): string {
+  const date = new Date(isoNow);
+  const hhmm = Number.isNaN(date.getTime())
+    ? "0000"
+    : new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(date).replace(":", "");
+  return fillTemplate(template, { time: hhmm });
 }
 
 function formatCodeLanguage(rawInfo: string): string | null {
@@ -309,9 +374,15 @@ function splitPlainPages(text: string, maxBytes: number): PlainPage[] {
   return pages;
 }
 
-function renderFoldedPage(page: PlainPage, maxBytes: number, texts: ReplyRenderTexts): object {
+function renderFoldedPage(
+  page: PlainPage,
+  maxBytes: number,
+  texts: ReplyRenderTexts,
+  prefix = "",
+  summary?: string,
+): object {
   const { segments, hasFoldable } = splitCodeSegments(page.content, page.syntheticOpen, page.syntheticClose);
-  if (!hasFoldable) return card(page.content);
+  if (!hasFoldable) return card(prefix + page.content, summary);
   const elements: object[] = [];
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
@@ -324,18 +395,106 @@ function renderFoldedPage(page: PlainPage, maxBytes: number, texts: ReplyRenderT
     if (i + 1 < segments.length && segments[i + 1].kind === "code") content = content.replace(/(?:\r?\n)+$/, "");
     if (content) elements.push({ tag: "markdown", content });
   }
-  if (elements.length === 0 || cardByteLength(elements) > maxBytes) {
-    return card(page.content);
+  if (prefix) {
+    const first = elements[0] as { tag?: string; content?: string } | undefined;
+    if (first?.tag === "markdown" && typeof first.content === "string") {
+      first.content = prefix + first.content;
+    } else {
+      elements.unshift({ tag: "markdown", content: prefix.trimEnd() });
+    }
   }
-  return cardWithElements(elements);
+  if (elements.length === 0 || cardByteLength(elements, summary) > maxBytes) {
+    return card(prefix + page.content, summary);
+  }
+  return cardWithElements(elements, summary);
+}
+
+function buildDecoratedCards(
+  pages: readonly PlainPage[],
+  maxBytes: number,
+  foldCode: boolean,
+  texts: ReplyRenderTexts,
+  includeLabel: boolean,
+  includeSummary: boolean,
+): { cards: object[]; maxOverflow: number } {
+  const total = pages.length;
+  const cards: object[] = [];
+  let maxOverflow = 0;
+  for (let i = 0; i < total; i++) {
+    const page = pages[i];
+    const prefix = includeLabel && total >= 2 ? pageLabelPrefix(i + 1, total, texts) : "";
+    const summary = includeSummary ? extractReplySummary(page.content) || undefined : undefined;
+    const rendered = foldCode
+      ? renderFoldedPage(page, maxBytes, texts, prefix, summary)
+      : card(prefix + page.content, summary);
+    const overflow = encoder.encode(JSON.stringify(rendered)).length - maxBytes;
+    if (overflow > maxOverflow) maxOverflow = overflow;
+    cards.push(rendered);
+  }
+  return { cards, maxOverflow };
+}
+
+export function replyPageCount(text: string, opts?: { maxBytes?: number }): number {
+  return splitPlainPages(text, opts?.maxBytes ?? 18000).length;
+}
+
+export function renderLongReplyFirstCard(text: string, footer: string, opts?: ReplyRenderOptions): object {
+  const maxBytes = opts?.maxBytes ?? 18000;
+  const foldCode = opts?.foldCode !== false;
+  const texts = opts?.texts ?? zhCN;
+  const suffix = "\n\n" + footer;
+  const attempt = (pageMaxBytes: number) => {
+    const first = splitPlainPages(text, pageMaxBytes)[0];
+    const summary = extractReplySummary(first.content) || undefined;
+    const withFooter: PlainPage = { ...first, content: first.content + suffix };
+    const rendered = foldCode
+      ? renderFoldedPage(withFooter, maxBytes, texts, "", summary)
+      : card(withFooter.content, summary);
+    const overflow = encoder.encode(JSON.stringify(rendered)).length - maxBytes;
+    return { rendered, overflow };
+  };
+
+  let res = attempt(maxBytes);
+  if (res.overflow <= 0) return res.rendered;
+  let adjusted = maxBytes - res.overflow;
+  for (let step = 0; step < 6 && adjusted > overhead; step++) {
+    try {
+      res = attempt(adjusted);
+    } catch (error) {
+      if (error instanceof RangeError) break;
+      throw error;
+    }
+    if (res.overflow <= 0) return res.rendered;
+    adjusted -= res.overflow;
+  }
+  return card(splitPlainPages(text, maxBytes)[0].content + suffix);
 }
 
 export function renderReply(text: string, opts?: ReplyRenderOptions): object[] {
   const maxBytes = opts?.maxBytes ?? 18000;
-  const pages = splitPlainPages(text, maxBytes);
-  if (opts?.foldCode === false) return pages.map(page => card(page.content));
+  const foldCode = opts?.foldCode !== false;
   const texts = opts?.texts ?? zhCN;
-  return pages.map(page => renderFoldedPage(page, maxBytes, texts));
+  const initialPages = splitPlainPages(text, maxBytes);
+
+  const initial = buildDecoratedCards(initialPages, maxBytes, foldCode, texts, true, true);
+  if (initial.maxOverflow === 0) return initial.cards;
+
+  let adjustedMaxBytes = maxBytes - initial.maxOverflow;
+  for (let step = 0; step < 6 && adjustedMaxBytes > overhead; step++) {
+    let repaged: PlainPage[];
+    try {
+      repaged = splitPlainPages(text, adjustedMaxBytes);
+    } catch (error) {
+      if (error instanceof RangeError) break;
+      throw error;
+    }
+    const next = buildDecoratedCards(repaged, maxBytes, foldCode, texts, true, true);
+    if (next.maxOverflow === 0) return next.cards;
+    adjustedMaxBytes -= next.maxOverflow;
+  }
+
+  // Budget is too small to fit the fixed label/summary overhead; degrade to exact 22c6b917 output.
+  return buildDecoratedCards(initialPages, maxBytes, foldCode, texts, false, false).cards;
 }
 
 export function cardHasCollapsiblePanel(replyCard: object): boolean {
@@ -353,7 +512,17 @@ export function replyCards(
   opts?: ReplyRenderOptions,
 ): object[] {
   const cards = renderReply(text, opts);
+  const maxBytes = opts?.maxBytes ?? 18000;
   // 提示卡比回复卡多一个图标：按提示卡自己的开销算，放得下才换；放不下就照常发回复卡（张数仍是 1）。
-  const fitsNotice = bytes(text) <= (opts?.maxBytes ?? 18000) - noticeOverhead;
-  return outcome === "error" && cards.length === 1 && fitsNotice ? [noticeCard(text, "warn")] : cards;
+  const fitsNotice = bytes(text) <= maxBytes - noticeOverhead;
+  if (outcome === "error" && cards.length === 1 && fitsNotice) {
+    const base = noticeCard(text, "warn") as { schema: string; config: Record<string, unknown>; body: object };
+    const summary = extractReplySummary(text);
+    if (summary) {
+      const withSummary = { ...base, config: { ...base.config, summary: { content: summary } } };
+      if (encoder.encode(JSON.stringify(withSummary)).length <= maxBytes) return [withSummary];
+    }
+    return [base];
+  }
+  return cards;
 }
