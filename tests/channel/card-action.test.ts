@@ -451,3 +451,51 @@ test("F5b-16 getter throwing after timeout does not log INTERNAL", async t => {
   assert.equal(warn.mock.calls.length, 0);
   assert.equal(clock.pending, 0);
 });
+
+test("P025-M-CA1 normalizeCardAction forwards string action.option and keeps non-option callbacks identical", async () => {
+  const lark = await loadLark();
+  const dispatcher = new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error });
+  const received: CardAction[] = [];
+  dispatcher.register({
+    "card.action.trigger": cardActionHandler(async action => {
+      received.push(action);
+      return { toast: { type: "info", content: "ok" } };
+    }),
+  });
+  const overflowEvent = {
+    schema: "2.0",
+    header: { event_id: "evt_ov", event_type: "card.action.trigger" },
+    event: {
+      operator: { open_id: "ou_1" },
+      action: { value: { action: "more", appId: "cli_1", generation: "g1" }, tag: "overflow", option: "disable" },
+      context: { open_message_id: "om_1", open_chat_id: "oc_1" },
+    },
+  };
+  await dispatcher.invoke(overflowEvent, { needCheck: false });
+  assert.deepEqual(received, [
+    {
+      operatorOpenId: "ou_1",
+      chatId: "oc_1",
+      messageId: "om_1",
+      value: { action: "more", appId: "cli_1", generation: "g1" },
+      option: "disable",
+    },
+  ]);
+
+  // Boundary: callbacks without option or with non-string option must not gain an option key.
+  const plain = normalizeCardAction(wireCardAction());
+  assert.deepEqual(plain, {
+    operatorOpenId: "ou_1",
+    chatId: "oc_1",
+    messageId: "om_1",
+    value: { fb: 1, a: "ap_x", n: "n", c: "allow" },
+  });
+  assert.equal(Object.hasOwn(plain!, "option"), false);
+
+  const nonStringOption = normalizeCardAction({
+    operator: { open_id: "ou_1" },
+    action: { value: { action: "more" }, tag: "overflow", option: 42 },
+    context: { open_message_id: "om_1", open_chat_id: "oc_1" },
+  });
+  assert.equal(Object.hasOwn(nonStringOption!, "option"), false);
+});

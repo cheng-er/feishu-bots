@@ -1,7 +1,9 @@
 ﻿import { managementEn } from "../../shared/i18n/en.ts";
 import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
-import { buttonRow, callbackButton, card, escapeMarkdown, field, fillTemplate, header, hr, inlineButtons, markdown, note, standardIcon, text } from "../../shared/card-kit.ts";
+import { buttonRow, callbackButton, card, escapeMarkdown, field, fillTemplate, header, hr, inlineButtons, markdown, note, plain, standardIcon, text } from "../../shared/card-kit.ts";
 import type { WizardSnapshot } from "../../shared/provision.ts";
+import { messages } from "../i18n.ts";
+import { botChatButton, fieldHeader, translateMode, translateThinking } from "./setup-cards.ts";
 
 export type ManagementLocale = "en" | "zh-CN";
 export type ManagementStatus = "online" | "disabled" | "error" | "repair";
@@ -60,10 +62,23 @@ export function managementListCard(rows: readonly ManagementRow[], options: { lo
     elements.push(field(t.modelLabel, bounded(modelLabel(row.model, options.display), 100)));
     elements.push(field(t.dirLabel, bounded(directoryLabel(row.cwd, t, options.display), 300)));
     const value = (action: string) => ({ action, appId: row.appId, generation: row.generation });
-    const buttons = row.status === "disabled" ? [callbackButton(t.enable, "primary", value("enable")), callbackButton(t.delete, "danger", value("delete"))]
-      : row.status === "repair" ? [callbackButton(t.delete, "danger", value("delete"))]
-      : [callbackButton(t.disable, "default", value("disable")), callbackButton(t.delete, "danger", value("delete"))];
-    elements.push(inlineButtons(...buttons));
+    const moreOptions: { text: object; value: string }[] = [];
+    if (row.status === "online") moreOptions.push({ text: plain(t.settings), value: "settings" });
+    if (row.status === "online" || row.status === "error") moreOptions.push({ text: plain(t.disable), value: "disable" });
+    moreOptions.push({ text: plain(t.delete), value: "delete" });
+    const more = { tag: "overflow", options: moreOptions, value: value("more") };
+    const actions: object[] = [];
+    if (row.status === "online") {
+      const chat = botChatButton(t.chat, row.appId, { size: "small" });
+      if (chat) actions.push(chat);
+    } else if (row.status === "disabled") {
+      actions.push(callbackButton(t.enable, "primary", value("enable"), { size: "small" }));
+    }
+    actions.push(more);
+    elements.push({
+      tag: "column_set", flex_mode: "none", horizontal_spacing: "8px",
+      columns: actions.map(item => ({ tag: "column", width: "auto", vertical_align: "center", elements: [item] })),
+    });
   });
   const pager: object[] = [];
   if (options.previousToken) pager.push(callbackButton(t.previous, "default", { action: "page", token: options.previousToken }));
@@ -99,4 +114,198 @@ export function managementResultCard(input: { action: "disable" | "delete" | "ca
 export function managementDoneToast(action: "disable" | "delete", name: string, locale?: ManagementLocale): string {
   const t = strings(locale);
   return fillTemplate(action === "disable" ? t.doneDisable : t.doneDelete, { name: nameOf(name, t) });
+}
+
+export type BotSettingsProvider = WizardSnapshot["providers"][number];
+export type BotSettingsValues = {
+  model: string | null;
+  thinkingOptionId: string | null;
+  modeId: string | null;
+};
+export type ThinkingAdjustment =
+  | { kind: "changed"; id: string; label: string }
+  | { kind: "cleared" };
+
+const shortModeLabel = (full: string) => full.split(" · ")[0] || full;
+
+function formatSettingsSummary(
+  provider: BotSettingsProvider,
+  values: BotSettingsValues,
+  locale: ManagementLocale,
+) {
+  const m = messages(locale);
+  const modelEntry = values.model ? provider.models.find(item => item.id === values.model) : undefined;
+  const modelText = modelEntry
+    ? `${provider.label} · ${modelEntry.label}`
+    : values.model || m.botSettingsNone;
+  const thinkingEntry = values.thinkingOptionId
+    ? modelEntry?.thinkingOptions.find(item => item.id === values.thinkingOptionId)
+    : undefined;
+  const thinkingText = values.thinkingOptionId
+    ? translateThinking(values.thinkingOptionId, thinkingEntry?.label ?? values.thinkingOptionId, m)
+    : m.botSettingsNone;
+  const modeEntry = values.modeId ? provider.modes.find(item => item.id === values.modeId) : undefined;
+  const modeText = values.modeId
+    ? shortModeLabel(translateMode(values.modeId, modeEntry?.label ?? values.modeId, m))
+    : m.botSettingsNone;
+  return { modelText, thinkingText, modeText, modelEntry };
+}
+
+export function botSettingsCard(input: {
+  locale?: ManagementLocale;
+  appId: string;
+  generation: string;
+  name?: string;
+  provider: BotSettingsProvider;
+  current: BotSettingsValues;
+}) {
+  const locale = input.locale ?? "zh-CN";
+  const m = messages(locale);
+  const t = strings(locale);
+  const subtitle = input.name?.trim() ? bounded(input.name, 120).trim() : t.unnamed;
+  const summary = formatSettingsSummary(input.provider, input.current, locale);
+
+  const select = (name: string, placeholder: string, items: { id: string; label: string }[], initial?: string | null) => ({
+    tag: "select_static",
+    name,
+    required: true,
+    width: "fill",
+    placeholder: plain(placeholder),
+    options: items.map(item => ({ text: plain(item.label), value: item.id })),
+    ...(initial && items.some(item => item.id === initial) ? { initial_option: initial } : {}),
+  });
+
+  const elements: object[] = [
+    markdown(`**${m.botSettingsCurrent}**`),
+    field(m.botSettingsLabelModel, bounded(summary.modelText, 120)),
+    field(m.botSettingsLabelThinking, bounded(summary.thinkingText, 80)),
+    field(m.botSettingsLabelMode, bounded(summary.modeText, 80)),
+    hr(),
+    fieldHeader(m.b6ProviderModel, m.botSettingsModelDesc),
+    select(
+      "model",
+      m.b6ProviderModelPlaceholder,
+      input.provider.models.map(item => ({ id: item.id, label: `${input.provider.label} · ${item.label}` })),
+      input.current.model,
+    ),
+  ];
+
+  const activeModel = summary.modelEntry ?? input.provider.models[0];
+  const thinkingOptions = activeModel?.thinkingOptions ?? [];
+  if (thinkingOptions.length) {
+    elements.push(
+      fieldHeader(m.b6Thinking, m.b6ThinkingDesc),
+      select(
+        "thinkingOptionId",
+        m.b6ThinkingPlaceholder,
+        thinkingOptions.map(item => ({ id: item.id, label: translateThinking(item.id, item.label, m) })),
+        input.current.thinkingOptionId,
+      ),
+    );
+  }
+
+  if (input.provider.modes.length) {
+    elements.push(
+      fieldHeader(m.b6Mode, m.b6ModeDesc),
+      select(
+        "modeId",
+        m.b6ModePlaceholder,
+        input.provider.modes.map(item => ({ id: item.id, label: translateMode(item.id, item.label, m) })),
+        input.current.modeId,
+      ),
+    );
+  }
+
+  const baseValue = { action: "bot_settings", appId: input.appId, generation: input.generation };
+  elements.push(
+    note(m.botSettingsHint),
+    buttonRow(
+      callbackButton(m.botSettingsSave, "primary_filled", { ...baseValue, op: "save" }, { name: "save", form_action_type: "submit" }),
+      callbackButton(m.m3Cancel, "default", { ...baseValue, op: "cancel" }, { name: "cancel" }),
+    ),
+  );
+
+  return card(header("form", m.botSettingsTitle, { subtitle, icon: "setting_outlined" }), [
+    { tag: "form", name: "bot_settings_form", elements },
+  ]);
+}
+
+export function botSettingsUpdatedCard(input: {
+  locale?: ManagementLocale;
+  name?: string;
+  provider: BotSettingsProvider;
+  values: BotSettingsValues;
+  thinkingAdjusted?: ThinkingAdjustment | null;
+}) {
+  const locale = input.locale ?? "zh-CN";
+  const m = messages(locale);
+  const t = strings(locale);
+  const subtitle = input.name?.trim() ? bounded(input.name, 120).trim() : t.unnamed;
+  const summary = formatSettingsSummary(input.provider, input.values, locale);
+  const elements: object[] = [
+    field(m.botSettingsLabelModel, bounded(summary.modelText, 120)),
+    field(m.botSettingsLabelThinking, bounded(summary.thinkingText, 80)),
+    field(m.botSettingsLabelMode, bounded(summary.modeText, 80)),
+  ];
+  if (input.thinkingAdjusted?.kind === "changed") {
+    const label = translateThinking(input.thinkingAdjusted.id, input.thinkingAdjusted.label, m);
+    elements.push(note(fillTemplate(m.botSettingsThinkingChanged, { thinking: label })));
+  } else if (input.thinkingAdjusted?.kind === "cleared") {
+    elements.push(note(m.botSettingsThinkingCleared));
+  }
+  elements.push(note(m.botSettingsUpdatedHint));
+  return card(header("success", m.botSettingsUpdatedTitle, { subtitle }), elements);
+}
+
+export function botSettingsFailedCard(input: {
+  locale?: ManagementLocale;
+  name?: string;
+  provider: BotSettingsProvider;
+  failedStep: "config" | "model" | "thinking" | "mode";
+  busy?: boolean;
+  actual?: BotSettingsValues | null;
+}) {
+  const locale = input.locale ?? "zh-CN";
+  const m = messages(locale);
+  const t = strings(locale);
+  const subtitle = input.name?.trim() ? bounded(input.name, 120).trim() : t.unnamed;
+  const stepName = input.failedStep === "model" ? m.botSettingsStepModel
+    : input.failedStep === "thinking" ? m.botSettingsStepThinking
+    : input.failedStep === "mode" ? m.botSettingsStepMode
+    : undefined;
+  const reason = input.busy
+    ? m.botSettingsBusy
+    : stepName
+    ? fillTemplate(m.botSettingsFailedStep, { step: stepName })
+    : m.botSettingsFailedConfig;
+  const elements: object[] = [text(reason)];
+  if (input.actual) {
+    const summary = formatSettingsSummary(input.provider, input.actual, locale);
+    elements.push(
+      hr(),
+      markdown(`**${m.botSettingsActual}**`),
+      field(m.botSettingsLabelModel, bounded(summary.modelText, 120)),
+      field(m.botSettingsLabelThinking, bounded(summary.thinkingText, 80)),
+      field(m.botSettingsLabelMode, bounded(summary.modeText, 80)),
+    );
+  }
+  return card(header("error", m.botSettingsFailedTitle, { subtitle }), elements);
+}
+
+export function botSettingsExpiredCard(input: { locale?: ManagementLocale; name?: string } = {}) {
+  const locale = input.locale ?? "zh-CN";
+  const m = messages(locale);
+  const subtitle = input.name?.trim() ? bounded(input.name, 120).trim() : undefined;
+  return card(header("ended", m.botSettingsExpiredTitle, { subtitle, icon: "time_outlined" }), [
+    text(m.botSettingsExpiredBody),
+  ]);
+}
+
+export function botSettingsCancelledCard(input: { locale?: ManagementLocale; name?: string } = {}) {
+  const locale = input.locale ?? "zh-CN";
+  const m = messages(locale);
+  const subtitle = input.name?.trim() ? bounded(input.name, 120).trim() : undefined;
+  return card(header("ended", m.m3Cancel, { subtitle, icon: "close_outlined" }), [
+    note(m.botSettingsCancelled),
+  ]);
 }

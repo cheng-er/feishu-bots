@@ -21,6 +21,19 @@ function findButton(card, name) {
   throw new Error('missing button ' + name);
 }
 
+function findOverflow(card, optionValue) {
+  const queue = [card];
+  while (queue.length) {
+    const node = queue.shift();
+    if (!node || typeof node !== 'object') continue;
+    if (node.tag === 'overflow' && Array.isArray(node.options) && node.options.some(o => o.value === optionValue)) {
+      return { value: node.value, option: optionValue };
+    }
+    queue.push(...Object.values(node));
+  }
+  throw new Error('missing overflow option ' + optionValue);
+}
+
 test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async t => {
   const root = await mkdtemp(join(tmpdir(), 'c4-vertical-'));
   const managerId = 'cli_0000000000000101', roleId = 'cli_0000000000000102', now = '2026-01-01T00:00:00.000Z';
@@ -45,8 +58,9 @@ test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async
   const menu=wireEvent({event_key:'list_bots',operator:{operator_id:{open_id:'owner'}}},'application.bot.menu_v6'); menu.header.app_id=managerId;
   await managerLark.invoke(menu);
   assert.equal(sent.length,1); assert.equal(managerLark.patched.length,1);
-  const click=async (value,id)=>{const action=wireCardAction(value,{chatId:'private',messageId:id}); action.header.app_id=managerId; return managerLark.invoke(action);};
-  assert.equal((await click(findButton(managerLark.patched.at(-1).card,'disable'),'msg1')).toast.type,'info');
+  const click=async (value,id,option)=>{const action=wireCardAction(value,{chatId:'private',messageId:id}); if(option!==undefined){action.event.action.tag='overflow';action.event.action.option=option;} action.header.app_id=managerId; return managerLark.invoke(action);};
+  const disOverflow=findOverflow(managerLark.patched.at(-1).card,'disable');
+  assert.equal((await click(disOverflow.value,'msg1',disOverflow.option)).toast.type,'info');
   assert.equal((await click(findButton(sent[1],'confirm'),'msg2')).toast.type,'info');
   assert.equal(coordinator.status(roleId).connection,'stopped');
   roleLark.autoReady=false;
@@ -56,7 +70,8 @@ test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async
   roleLark.sockets.at(-1).onReady();
   const enabled=await enabling;
   assert.equal(enabled.toast.type,'info'); assert.equal(coordinator.status(roleId).connection,'ready');
-  assert.equal((await click(findButton(enabled.card.data,'delete'),'msg1')).toast.type,'info');
+  const delOverflow=findOverflow(enabled.card.data,'delete');
+  assert.equal((await click(delOverflow.value,'msg1',delOverflow.option)).toast.type,'info');
   assert.equal((await click(findButton(sent[2],'confirm'),'msg3')).toast.type,'info');
   assert.equal((await (await coordinator.management()).listLocal()).length,0);
   assert.equal(roleLark.closed,2);

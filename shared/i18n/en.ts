@@ -36,7 +36,7 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   m3Welcome: "Just message me here.\nIn a group, mention me to ask a question. Everyone in the group can see my replies there.",
   m3WelcomeRejected: "Your bot is ready, but its welcome message wasn’t delivered. Try sending it a message.",
   m3WelcomeUnconfirmed: "Your bot is ready, but we couldn’t confirm the welcome message was delivered. Try sending it a message.",
-  m3Confirm: "Confirm", m3Cancel: "Cancel", m3Cancelled: "Setup cancelled", m3Created: "Your bot is ready", m3CreatedBody: "It has sent you a welcome message. Go say hi.",
+  m3Confirm: "Confirm", m3Cancel: "Cancel", m3Cancelled: "Setup cancelled", m3Created: "Your bot is ready", m3CreatedBody: "It has sent you a welcome message.", m3Chat: "Chat",
   m3Failed: "Couldn’t create the bot", m3FailedBody: "The bot wasn’t created. Tap “Create a bot” in the menu to try again. If it keeps failing, check the plugin in Paseo on your computer.",
   m3Busy: "Your previous bot isn’t finished yet. Finish or cancel it on its confirmation card first.", m3BusyRemaining: "Its confirmation link expires in {{minutes}} min.",
   m3SetupUnavailable: "No models or working directories are available. Make sure Paseo is running on your computer, then try again.",
@@ -286,6 +286,19 @@ export const en = { title: "Feishu Bots", status: "Not connected",
   groupStatusSampledAt: "Checked at: {{value}}",
   // M4 管理
   botStatusTitle: "Bot status", botStatusEmpty: "No bots", botOnline: "Online", botDisabled: "Disabled", botError: "Error", botRepair: "Needs review", botDisable: "Disable", botRefresh: "Refresh", botDisableQuestion: "Disable {{name}}?", botDisableImpact: "The bot connection will be stopped.", botDisableTasks: "There are {{count}} tasks in progress; disabling will stop them first.",
+  // P025-E 随时换模型
+  botSettingsTitle: "Settings", botSettingsCurrent: "Current", botSettingsModelDesc: "Switch models within the same provider",
+  botSettingsHint: "Chat history is kept. New settings apply from your next message", botSettingsSave: "Save",
+  botSettingsUpdatedTitle: "Settings updated", botSettingsUpdatedHint: "Chat history kept. Takes effect on your next message",
+  botSettingsLabelModel: "Model", botSettingsLabelThinking: "Thinking", botSettingsLabelMode: "Permission",
+  botSettingsThinkingChanged: "Thinking changed to {{thinking}} for this model",
+  botSettingsThinkingCleared: "Thinking isn’t supported by this model and was turned off", botSettingsNone: "None",
+  botSettingsCancelled: "Cancelled. Nothing changed",
+  botSettingsExpiredTitle: "Settings card expired", botSettingsExpiredBody: "This settings card has expired. Open Settings again.", botSettingsExpiredToast: "This settings card has expired. Open Settings again",
+  botSettingsFailedTitle: "Couldn’t update settings", botSettingsFailedStep: "Couldn’t update {{step}}. Try again later.", botSettingsFailedConfig: "Couldn’t update settings. Try again later.",
+  botSettingsBusy: "It’s busy right now. Try again in a moment.", botSettingsBusyToast: "It’s busy right now. Try again in a moment",
+  botSettingsActual: "Currently active", botSettingsStepModel: "Model", botSettingsStepThinking: "Thinking", botSettingsStepMode: "Permission",
+  botSettingsUnavailable: "Couldn’t open settings. Try again later.", botSettingsOpened: "Update settings on the card below",
   // P022 新增
   m3WelcomeTitle: "Hi, I’m “{{name}}”",
   m3WelcomeIssueTitle: "Your bot is ready",
@@ -313,4 +326,4 @@ export const en = { title: "Feishu Bots", status: "Not connected",
 } as const;
 
 // M4 管理
-export const managementEn = { title: "My bots", empty: "No bots yet. Tap “Create a bot” in the menu below to make your first one.", online: "Online", disabled: "Disabled", error: "Error", repair: "Needs attention", disable: "Disable", enable: "Enable", delete: "Remove", previous: "Previous", next: "Next", confirm: "Confirm", cancel: "Cancel", confirmation: "Please confirm", disableImpact: "It will stop replying. You can enable it again anytime.", deleteImpact: "It will disappear from this list and stop replying. Its working directory is kept, and so is the app in Feishu; to delete the app, use the Feishu developer console.", tasksImpact: "It has {{count}} tasks in progress. They will be stopped first.", loading: "Loading…", unavailable: "That didn’t work. Reopen “My bots” and try again", done: "Done", doneRefresh: "Done. Reopen the list to see the latest status", enabled: "Enabled", enabledRefresh: "Enabled. Reopen the list to see the latest status", confirmNewCard: "Confirm on the new card below", modelLabel: "Model", dirLabel: "Folder", autoDir: "{{name}} (auto-created)", disableTitle: "Disable “{{name}}”?", deleteTitle: "Remove “{{name}}”?", confirmDisable: "Disable", confirmDelete: "Remove", doneDisable: "Disabled “{{name}}”", doneDelete: "Removed “{{name}}”", doneCancel: "Cancelled. Nothing changed", pathLabel: "Working directory: {{path}}", doneDisableBody: "You can enable it again anytime in “My bots”.", doneDeleteBody: "Its working directory and Feishu app were kept.", unnamed: "Unnamed" } as const;
+export const managementEn = { title: "My bots", empty: "No bots yet. Tap “Create a bot” in the menu below to make your first one.", online: "Online", disabled: "Disabled", error: "Error", repair: "Needs attention", chat: "Chat", settings: "Settings", disable: "Disable", enable: "Enable", delete: "Remove", previous: "Previous", next: "Next", confirm: "Confirm", cancel: "Cancel", confirmation: "Please confirm", disableImpact: "It will stop replying. You can enable it again anytime.", deleteImpact: "It will disappear from this list and stop replying. Its working directory is kept, and so is the app in Feishu; to delete the app, use the Feishu developer console.", tasksImpact: "It has {{count}} tasks in progress. They will be stopped first.", loading: "Loading…", unavailable: "That didn’t work. Reopen “My bots” and try again", done: "Done", doneRefresh: "Done. Reopen the list to see the latest status", enabled: "Enabled", enabledRefresh: "Enabled. Reopen the list to see the latest status", confirmNewCard: "Confirm on the new card below", modelLabel: "Model", dirLabel: "Folder", autoDir: "{{name}} (auto-created)", disableTitle: "Disable “{{name}}”?", deleteTitle: "Remove “{{name}}”?", confirmDisable: "Disable", confirmDelete: "Remove", doneDisable: "Disabled “{{name}}”", doneDelete: "Removed “{{name}}”", doneCancel: "Cancelled. Nothing changed", pathLabel: "Working directory: {{path}}", doneDisableBody: "You can enable it again anytime in “My bots”.", doneDeleteBody: "Its working directory and Feishu app were kept.", unnamed: "Unnamed" } as const;

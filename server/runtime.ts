@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
+import type { ManagementSettingsPort } from "./bots/management-handler.ts";
+import { createBotSettingsController, findProviderInCatalog, isSettingsCommand } from "./commands/settings.ts";
 import { roleBindingGeneration, roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
 import type { ManagementService } from "./bots/management.ts";
 import { ACTIVE_APPROVAL_STATES, operationsForLegacy } from "./store/bot-catalog.ts";
@@ -19,7 +21,7 @@ import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingSt
 import { createFeishuDeps, FeishuChannel, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
-import { connectLocalDaemon } from "./paseo/daemon.ts";
+import { connectLocalDaemon, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
@@ -1853,6 +1855,7 @@ export function createRuntime(deps: Dependencies) {
           const service = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
             signal: controller.signal,
             management: deps.managementService?.(),
+            managementSettings: deps.managementSettings,
             identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
             config: async () => ({ directories: await readBotDirsConfig({ readText: name => readFile(join(deps.root, name), "utf8") }) }),
             send: (owner, card) => source.sendPrivateCard(owner, card, randomUUID()),
@@ -1906,7 +1909,7 @@ export function createRuntime(deps: Dependencies) {
           deps.approvals === true || deps.statusCards !== false || activeSetup ? (action: CardAction) => {
             const value = action.value;
             if (activeSetup && (activeSetup.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
-                (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt"))) return activeSetup.action(action);
+                (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt" || value.action === "bot_settings"))) return activeSetup.action(action);
             return cardAction(action, token);
           } : undefined,
           undefined,
@@ -3596,6 +3599,12 @@ export type RoleRuntimeDependencies = {
   onImportVerification?: (message: NormalizedMessage, signal: AbortSignal) => void;
   mediaCapabilitiesForApp?: (appId: string) => Promise<MediaCapabilitySource>;
   mediaLocale?: () => Locale;
+  botSettings?: {
+    port: BotSettingsDaemonPort;
+    validateTarget: (appId: string, agentId: string) => boolean;
+    roleName: (appId: string) => string;
+    roleGeneration: (appId: string) => string;
+  };
   statusCards?: boolean;
   cardLimiter?: RateLimiter;
   cardBudget?: SharedCardBudget;
@@ -3652,6 +3661,18 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   let f7Tool: ReturnType<typeof createF7AgentTool> | undefined;
   let roleNotices: ReturnType<typeof createNoticeManager> | undefined;
   let noticeTool: ReturnType<typeof createNoticeAgentTool> | undefined;
+  const roleLocale = () => deps.mediaLocale?.() ?? "zh-CN";
+  const roleSettings = deps.botSettings ? createBotSettingsController({
+    locale: roleLocale,
+    now: deps.clock ? () => Date.parse(deps.clock!.now()) : undefined,
+    isAuthorized: ownerOpenId => {
+      const id = storage.state.get().verifiedFeishuIdentity;
+      return !!role.target && id?.appId === appId && id.openId === role.target.ownerOpenId && ownerOpenId === role.target.ownerOpenId;
+    },
+    deniedToast: () => messages(roleLocale()).approvalForbidden,
+    validateTarget: session => !!role.target && role.target.agentId === session.agentId && deps.botSettings!.validateTarget(appId, session.agentId),
+    applyPort: deps.botSettings.port,
+  }) : undefined;
   let roleExtensions: ReturnType<typeof createExtensions> | undefined;
   let resumeRoleFeatures: (() => Promise<void>) | undefined;
   const canDispatch = () => !deps.importPolicy || deps.importPolicy() === "active";
@@ -3900,6 +3921,56 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           }, checkActive);
           return;
         }
+        if (queue && roleSettings && deps.botSettings && role.target && !message.media &&
+            message.chatType === "p2p" && message.senderType === "user" &&
+            message.senderOpenId === role.target.ownerOpenId && isSettingsCommand(message.text)) {
+          const snapshot = storage.state.get();
+          const id = snapshot.verifiedFeishuIdentity;
+          if (id?.appId === appId && id.openId === role.target.ownerOpenId && !isRoleGroupChat(snapshot, message.chatId)) {
+            if (core.isSeen(snapshot.seen, message.messageId)) return;
+            let accepted = false;
+            await storage.state.update(draft => {
+              checkActive();
+              if (core.isSeen(draft.seen, message.messageId)) return;
+              draft.seen = core.remember(draft.seen, message.messageId);
+              accepted = true;
+            }, checkActive);
+            if (!accepted || !roleActive() || !channel) return;
+            try {
+              const [currentConfig, rawCatalog] = await Promise.all([
+                deps.botSettings.port.readConfig(role.target.agentId),
+                deps.botSettings.port.readCatalog(),
+              ]);
+              if (!roleActive() || !channel || !currentConfig || currentConfig.archived) return;
+              const provider = findProviderInCatalog(rawCatalog, currentConfig.provider);
+              if (!provider || !provider.models.length) return;
+              const inspected = {
+                appId,
+                agentId: role.target.agentId,
+                name: deps.botSettings.roleName(appId),
+                generation: deps.botSettings.roleGeneration(appId),
+                provider,
+                current: currentConfig,
+              };
+              const sent = await channel.sendCard(message.chatId, roleSettings.buildCard(inspected), "settings:" + message.messageId);
+              if (sent.kind === "sent" && roleActive()) {
+                roleSettings.remember(sent.messageId, {
+                  appId,
+                  agentId: inspected.agentId,
+                  name: inspected.name,
+                  ownerOpenId: role.target.ownerOpenId,
+                  chatId: message.chatId,
+                  generation: inspected.generation,
+                  provider,
+                  current: currentConfig,
+                });
+              }
+            } catch {
+              logDiagnostic("INTERNAL", { operation: "bot.dmSettings" });
+            }
+            return;
+          }
+        }
         if (queue) return queue.receive(message);
         if (deps.onImportVerification) return;
         if (!verified &&
@@ -3933,6 +4004,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : (code === "AGENT_UNAVAILABLE" ? code : null);
       }, async action => {
         if (!roleActive() || state !== "ready") return {};
+        if (roleSettings?.isBotSettingsAction(action.value)) {
+          return await roleSettings.handleAction(action) ?? {};
+        }
         const result = await roleExtensions?.action(action, appId);
         if (result) return result;
         return roleActive() && state === "ready" ? await queue?.cardAction(action) ?? {} : {};
@@ -4209,6 +4283,7 @@ interface Dependencies {
   roleOwned?: (agentId: string) => boolean;
   managementAvailable?: () => boolean;
   managementService?: () => ManagementService | undefined;
+  managementSettings?: ManagementSettingsPort;
   setupRegisterApp?: RegisterApp;
   onProvisionRegistrationSettled?: (operationId: string) => void;
   prepareStorage?: () => Promise<ReturnType<typeof assembleStorage>>;

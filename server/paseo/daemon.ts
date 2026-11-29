@@ -68,6 +68,24 @@ export async function connectLocalDaemon(home: string, opts?: { connectTimeoutMs
         }
       },
       cancelAgent: (agentId: string) => active.cancelAgent(agentId),
+      supportsAgentConfigApply: () => active.getLastServerInfoMessage()?.features?.agentConfigApply === true,
+      readAgentConfig: async (agentId: string): Promise<AgentLiveConfig | null> => {
+        const snapshot = await within(api.agents.ref(agentId).refresh(), 8000, opts?.signal);
+        const agent = snapshot?.agent;
+        if (!agent) return null;
+        return {
+          provider: agent.provider,
+          model: agent.model ?? null,
+          thinkingOptionId: agent.thinkingOptionId ?? agent.effectiveThinkingOptionId ?? null,
+          modeId: agent.currentModeId ?? null,
+          archived: Boolean(agent.archivedAt),
+        };
+      },
+      applyAgentConfig: (agentId: string, config: AgentConfigUpdate) => active.applyAgentConfig(agentId, config),
+      setAgentModel: (agentId: string, modelId: string | null) => active.setAgentModel(agentId, modelId),
+      setAgentThinkingOption: (agentId: string, thinkingOptionId: string | null) =>
+        active.setAgentThinkingOption(agentId, thinkingOptionId),
+      setAgentMode: (agentId: string, modeId: string) => active.setAgentMode(agentId, modeId),
       async close() { try { await api.dispose(); } finally { await active.close(); } } };
   } catch {
     try { await client?.close(); } finally { throw new UserFacingError("PASEO_UNAVAILABLE"); }
@@ -86,4 +104,67 @@ export async function readWizardCatalog(home: string, opts?: { signal?: AbortSig
       return { ...entry, modes: entry.modes ?? [], models: models.models };
     }));
   } finally { await conn.close(); }
+}
+
+export type AgentLiveConfig = {
+  provider: string;
+  model: string | null;
+  thinkingOptionId: string | null;
+  modeId: string | null;
+  archived: boolean;
+};
+
+export type AgentConfigUpdate = {
+  modelId?: string | null;
+  thinkingOptionId?: string | null;
+  modeId?: string;
+};
+
+export interface BotSettingsDaemonPort {
+  readCatalog(): Promise<unknown>;
+  readConfig(agentId: string): Promise<AgentLiveConfig | null>;
+  supportsAgentConfigApply(): boolean;
+  applyAgentConfig(agentId: string, config: AgentConfigUpdate): Promise<unknown>;
+  setAgentModel(agentId: string, modelId: string | null): Promise<void>;
+  setAgentThinkingOption(agentId: string, thinkingOptionId: string | null): Promise<unknown>;
+  setAgentMode(agentId: string, modeId: string): Promise<unknown>;
+  /** Optional single-connection execution so live daemon checks features on the connected client. */
+  withConnection?<T>(work: (port: Omit<BotSettingsDaemonPort, "readCatalog" | "withConnection">) => Promise<T>): Promise<T>;
+}
+
+export function createDaemonBotSettingsPort(
+  home: string,
+  opts?: { signal?: AbortSignal; connect?: typeof connectLocalDaemon },
+): BotSettingsDaemonPort {
+  const open = () => (opts?.connect ?? connectLocalDaemon)(home, {
+    signal: opts?.signal,
+    clientId: "feishu-bots-settings:" + randomUUID(),
+  });
+  const withConnection = async <T>(
+    work: (port: Omit<BotSettingsDaemonPort, "readCatalog" | "withConnection">) => Promise<T>,
+  ): Promise<T> => {
+    const conn = await open();
+    try {
+      return await work({
+        readConfig: agentId => conn.readAgentConfig(agentId),
+        supportsAgentConfigApply: () => conn.supportsAgentConfigApply(),
+        applyAgentConfig: (agentId, config) => conn.applyAgentConfig(agentId, config),
+        setAgentModel: (agentId, modelId) => conn.setAgentModel(agentId, modelId),
+        setAgentThinkingOption: (agentId, thinkingId) => conn.setAgentThinkingOption(agentId, thinkingId),
+        setAgentMode: (agentId, modeId) => conn.setAgentMode(agentId, modeId),
+      });
+    } finally {
+      await conn.close();
+    }
+  };
+  return {
+    readCatalog: () => readWizardCatalog(home, opts),
+    readConfig: agentId => withConnection(p => p.readConfig(agentId)),
+    supportsAgentConfigApply: () => false,
+    applyAgentConfig: (agentId, config) => withConnection(p => p.applyAgentConfig(agentId, config)),
+    setAgentModel: (agentId, modelId) => withConnection(p => p.setAgentModel(agentId, modelId)),
+    setAgentThinkingOption: (agentId, thinkingId) => withConnection(p => p.setAgentThinkingOption(agentId, thinkingId)),
+    setAgentMode: (agentId, modeId) => withConnection(p => p.setAgentMode(agentId, modeId)),
+    withConnection,
+  };
 }

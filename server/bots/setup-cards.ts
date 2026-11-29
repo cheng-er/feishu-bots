@@ -7,6 +7,7 @@ import {
   type WizardSnapshot,
 } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
+import { AppIdSchema } from "../../shared/state.ts";
 import { buttonRow, callbackButton, card, field, fillTemplate, header, hr, markdown, note, plain, text } from "../../shared/card-kit.ts";
 import { messages } from "../i18n.ts";
 import { BOT_NAME_MAX } from "./default-name.ts";
@@ -26,7 +27,7 @@ function formatRecommended(base: string, recommended: boolean, locale: Locale, m
   return locale === "zh-CN" ? `${base}（${m.m3Recommended}）` : `${base} (${m.m3Recommended})`;
 }
 
-function translateThinking(optionId: string, fallback: string, m: Messages): string {
+export function translateThinking(optionId: string, fallback: string, m: Messages): string {
   switch (optionId.toLowerCase()) {
     case "low": return m.m3ThinkingLow;
     case "medium":
@@ -42,7 +43,7 @@ function translateThinking(optionId: string, fallback: string, m: Messages): str
   }
 }
 
-function translateMode(modeId: string, fallback: string, m: Messages): string {
+export function translateMode(modeId: string, fallback: string, m: Messages): string {
   switch (modeId) {
     case "full-access":
     case "bypassPermissions":
@@ -67,7 +68,7 @@ function translateMode(modeId: string, fallback: string, m: Messages): string {
 }
 
 /** 表单字段标题：粗体标题 + 灰色说明。 */
-function fieldHeader(title: string, description: string): object {
+export function fieldHeader(title: string, description: string): object {
   return markdown(`**${title}**\n<font color='grey'>${description}</font>`);
 }
 
@@ -97,11 +98,31 @@ export function setupConfirmationCard({ locale, operationId, url, expiresInSecon
   ]);
 }
 
-export function setupResultCard({ locale, state, name }: { locale: Locale; state: "created" | "failed"; name?: string }) {
+export function botChatUrl(appId?: string): string | null {
+  if (typeof appId !== "string" || !AppIdSchema.safeParse(appId).success) return null;
+  return `https://applink.feishu.cn/client/bot/open?appId=${encodeURIComponent(appId)}`;
+}
+
+export function botChatButton(label: string, appId: string, extra: Record<string, unknown> = {}) {
+  const url = botChatUrl(appId);
+  if (!url) return null;
+  return {
+    tag: "button",
+    text: plain(label),
+    type: "primary_filled",
+    behaviors: [{ type: "open_url", default_url: url }],
+    ...extra,
+  };
+}
+
+export function setupResultCard({ locale, state, name, appId }: { locale: Locale; state: "created" | "failed"; name?: string; appId?: string }) {
   const m = messages(locale);
   if (state === "failed") return card(header("error", m.m3Failed), [text(m.m3FailedBody)]);
   const who = named(name);
-  return card(header("success", who ? fillTemplate(m.m3CreatedTitle, { name: who }) : m.m3Created), [text(m.m3CreatedBody)]);
+  const chat = appId ? botChatButton(m.m3Chat, appId, { width: "fill" }) : null;
+  const elements: object[] = [text(m.m3CreatedBody)];
+  if (chat) elements.push(chat);
+  return card(header("success", who ? fillTemplate(m.m3CreatedTitle, { name: who }) : m.m3Created), elements);
 }
 
 /** 飞书页面上确认之后、欢迎消息送达之前，确认卡原地换成这张。 */
@@ -127,13 +148,14 @@ export function setupWelcomeCard(locale: Locale, name?: string) {
   return card(header("welcome", who ? fillTemplate(m.m3WelcomeTitle, { name: who }) : m.m3WelcomeTitleNoName), [text(m.m3Welcome)]);
 }
 
-export function setupWelcomeFailureCard(locale: Locale, code: string, name?: string) {
+export function setupWelcomeFailureCard(locale: Locale, code: string, name?: string, appId?: string) {
   const m = messages(locale);
   const reason = code === "WELCOME_RECEIPT_UNKNOWN" ? m.m3WelcomeUnconfirmed : m.m3WelcomeRejected;
-  return card(header("warn", m.m3WelcomeIssueTitle, { subtitle: named(name) }), [
-    text(reason),
-    note(fillTemplate(m.m3ErrorCode, { code })),
-  ]);
+  const chat = appId ? botChatButton(m.m3Chat, appId, { width: "fill" }) : null;
+  const elements: object[] = [text(reason)];
+  if (chat) elements.push(chat);
+  elements.push(note(fillTemplate(m.m3ErrorCode, { code })));
+  return card(header("warn", m.m3WelcomeIssueTitle, { subtitle: named(name) }), elements);
 }
 
 export function setupWizardCard({ locale, formId, revision, step, snapshot, draft }: {
