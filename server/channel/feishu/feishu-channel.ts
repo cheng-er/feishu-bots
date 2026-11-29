@@ -1334,6 +1334,7 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     beforePost: () => boolean,
     signal?: AbortSignal,
     replyTo?: ReplyThreadTarget,
+    options?: { allowThreadFallback?: boolean },
   ): Promise<{ kind: "cancelled_before_post" } | { kind: "not_dispatched"; result: SendResult } | { kind: "dispatched"; result: SendResult }> {
     const channelSignal = this.#requests.signal;
     if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
@@ -1368,26 +1369,35 @@ export class FeishuChannel implements GroupCreatePort, F7ChannelPort, MediaChann
     };
 
     const replyApi = replyTo ? this.#f7Client.im.v1.message.reply : undefined;
-    if (replyTo && typeof replyApi === "function") {
-      const replyAttempt = await post(guard =>
-        replyApi({
-          path: { message_id: replyTo.replyToMessageId },
-          data: {
-            msg_type: kind,
-            content,
-            reply_in_thread: replyTo.replyInThread,
-            uuid,
-            [F7_REQUEST_GUARD]: guard,
-          },
-        }),
-      );
-      if (replyAttempt.kind === "dispatched" && replyAttempt.result.kind === "rejected" && replyAttempt.result.code.startsWith("FEISHU_")) {
-        if (recordThreadFallback(replyTo)) {
-          logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+    if (replyTo) {
+      if (typeof replyApi === "function") {
+        const replyAttempt = await post(guard =>
+          replyApi({
+            path: { message_id: replyTo.replyToMessageId },
+            data: {
+              msg_type: kind,
+              content,
+              reply_in_thread: replyTo.replyInThread,
+              uuid,
+              [F7_REQUEST_GUARD]: guard,
+            },
+          }),
+        );
+        if (
+          options?.allowThreadFallback !== false &&
+          replyAttempt.kind === "dispatched" &&
+          replyAttempt.result.kind === "rejected" &&
+          replyAttempt.result.code.startsWith("FEISHU_")
+        ) {
+          if (recordThreadFallback(replyTo)) {
+            logDiagnostic("FEISHU_REJECTED", { operation: "reply.threadFallback" });
+          }
+          if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
+        } else {
+          return replyAttempt;
         }
-        if (channelSignal.aborted || signal?.aborted || !beforePost()) return { kind: "cancelled_before_post" };
-      } else {
-        return replyAttempt;
+      } else if (options?.allowThreadFallback === false) {
+        return { kind: "not_dispatched", result: { kind: "rejected", code: "FEISHU_THREAD_UNSUPPORTED" } };
       }
     }
 
@@ -1705,6 +1715,7 @@ export async function sendReplyWithLongFileSupport(input: {
       () => beforePost() && canSendFile(),
       signal,
       replyTo?.(),
+      { allowThreadFallback: false },
     );
   } catch {
     wire = { kind: "dispatched", result: { kind: "unknown" } };

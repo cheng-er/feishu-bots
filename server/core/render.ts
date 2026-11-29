@@ -171,6 +171,67 @@ function pickSentinel(source: string): [string, string] {
   return ["\uE000", "\uE001"];
 }
 
+/**
+ * Protects inline code spans using exact-length contiguous backtick-string matching (CommonMark §6.1),
+ * preserving inner backticks and internal whitespace verbatim.
+ */
+function protectInlineCode(
+  text: string,
+  openMark: string,
+  closeMark: string,
+): { work: string; tokens: string[] } {
+  const tokens: string[] = [];
+  let work = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let backslashes = 0;
+      for (let b = i - 1; b >= 0 && text[b] === "\\"; b--) backslashes++;
+      if (backslashes % 2 === 1) {
+        work += text[i++];
+        continue;
+      }
+      let openEnd = i;
+      while (openEnd < text.length && text[openEnd] === "`") openEnd++;
+      const delimLen = openEnd - i;
+
+      let j = openEnd;
+      let closeStart = -1;
+      while (j < text.length) {
+        if (text[j] === "`") {
+          let runEnd = j;
+          while (runEnd < text.length && text[runEnd] === "`") runEnd++;
+          if (runEnd - j === delimLen) {
+            closeStart = j;
+            break;
+          }
+          j = runEnd;
+        } else {
+          j++;
+        }
+      }
+
+      if (closeStart !== -1) {
+        let inner = text.slice(openEnd, closeStart);
+        if (inner.length >= 2 && inner.startsWith(" ") && inner.endsWith(" ") && /[^ ]/.test(inner)) {
+          inner = inner.slice(1, -1);
+        }
+        const idx = tokens.length;
+        tokens.push(inner);
+        work += `${openMark}${idx}${closeMark}`;
+        i = closeStart + delimLen;
+        continue;
+      }
+
+      work += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+    work += text[i++];
+  }
+  return { work, tokens };
+}
+
 /** Extracts plain text from the opening non-table paragraph for Feishu card config.summary (max 60 graphemes). */
 export function extractReplySummary(text: string): string {
   const paragraphs = text.split(/\r?\n[ \t]*\r?\n+/);
@@ -204,13 +265,10 @@ export function extractReplySummary(text: string): string {
 
     const joined = lines.join(" ");
     const [openMark, closeMark] = pickSentinel(joined);
-    const codeTokens: string[] = [];
-    // Protect inline code spans verbatim before stripping Markdown markers.
-    let work = joined.replace(/(`+)([\s\S]*?)\1/g, (_match, _ticks: string, inner: string) => {
-      const idx = codeTokens.length;
-      codeTokens.push(inner);
-      return `${openMark}${idx}${closeMark}`;
-    });
+    // Protect inline code spans verbatim before stripping Markdown markers or collapsing whitespace.
+    const protectedSpan = protectInlineCode(joined, openMark, closeMark);
+    let work = protectedSpan.work;
+    const codeTokens = protectedSpan.tokens;
 
     work = stripMarkdownLinks(work);
     work = work.replace(/(\*\*\*|___)([\s\S]*?)\1/g, "$2");
@@ -221,14 +279,16 @@ export function extractReplySummary(text: string): string {
     work = work.replace(/<\/?(?:font|text_tag|at|br)\b[^>]*>/gi, "");
     work = work.replace(/\\([\\`*_{}[\]()#+\-.!~|>])/g, "$1");
 
+    // Collapse runs of whitespace only outside inline code spans, then restore code literals via function replacer.
+    work = work.replace(/\s+/g, " ").trim();
     for (let idx = 0; idx < codeTokens.length; idx++) {
-      work = work.replaceAll(`${openMark}${idx}${closeMark}`, codeTokens[idx]);
+      const literal = codeTokens[idx];
+      work = work.replaceAll(`${openMark}${idx}${closeMark}`, () => literal);
     }
 
-    const plain = work.replace(/\s+/g, " ").trim();
-    if (!plain) continue;
-    const units = [...graphemes.segment(plain)].map(s => s.segment);
-    if (units.length <= SUMMARY_MAX_CHARS) return plain;
+    if (!work.trim()) continue;
+    const units = [...graphemes.segment(work)].map(s => s.segment);
+    if (units.length <= SUMMARY_MAX_CHARS) return work;
     return units.slice(0, SUMMARY_MAX_CHARS - 1).join("") + "\u2026";
   }
   return "";
