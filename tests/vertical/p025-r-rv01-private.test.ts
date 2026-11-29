@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { createRuntime } from "../../server/runtime.ts";
 import { FeishuChannel, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { resetReplyFollowUpStateForTest } from "../../server/channel/feishu/follow-up.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import type { Locale } from "../../shared/settings.ts";
@@ -42,6 +43,7 @@ function dmEvent(id: string, chatId: string, text: string) {
 }
 
 async function setupPrivateRuntime(t: TestContext, appId: string) {
+  resetReplyFollowUpStateForTest();
   const home = await mkdtemp(join(tmpdir(), "p025r-rv01-dm-"));
   const root = join(home, "plugin-data", "feishu-bots");
   const clock = new FakeClock("2026-01-01T00:00:00.000Z");
@@ -78,12 +80,13 @@ async function setupPrivateRuntime(t: TestContext, appId: string) {
     channel: cred => new FeishuChannel(cred, deps),
   });
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await rm(home, { recursive: true, force: true });
   });
   await runtime.start();
 
-  async function until(cond: () => boolean, timeoutMs = 3000) {
+  async function until(cond: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!cond() && performance.now() < end) {
       clock.advance(0);

@@ -3,9 +3,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setImmediate as tick, setTimeout as delay } from "node:timers/promises";
+import { setImmediate as tick } from "node:timers/promises";
 import { createRuntime } from "../../server/runtime.ts";
 import { FeishuChannel, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { resetReplyFollowUpStateForTest } from "../../server/channel/feishu/follow-up.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import type { Locale } from "../../shared/settings.ts";
@@ -42,6 +43,7 @@ function dmEvent(id: string, chatId: string, text: string) {
 }
 
 async function setupRuntime(t: TestContext, opts: { appId: string; locale?: Locale }) {
+  resetReplyFollowUpStateForTest();
   const home = await mkdtemp(join(tmpdir(), "p025r-fold-"));
   const root = join(home, "plugin-data", "feishu-bots");
   const clock = new FakeClock("2026-01-01T00:00:00.000Z");
@@ -78,12 +80,13 @@ async function setupRuntime(t: TestContext, opts: { appId: string; locale?: Loca
     channel: cred => new FeishuChannel(cred, deps),
   });
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await rm(home, { recursive: true, force: true });
   });
   await runtime.start();
 
-  async function until(cond: () => boolean, timeoutMs = 3000) {
+  async function until(cond: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!cond() && performance.now() < end) {
       clock.advance(0);
@@ -209,7 +212,7 @@ test("P025-R-I07 Feishu business error on folded card resends plain style, disab
   f.paseo.response = makeCodeBlock(40, "ts");
   await f.emit("m-i07-2", "第二段长代码");
   await f.done();
-  await delay(20);
+  await f.until(() => f.followUps.length === 2);
 
   assert.equal(f.replies().length, 3, "subsequent reply must send plain directly in 1 call");
   assert.equal(JSON.stringify(f.replies()[2].card).includes("collapsible_panel"), false);

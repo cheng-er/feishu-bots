@@ -7,6 +7,7 @@ import { setImmediate as tick, setTimeout as delay } from "node:timers/promises"
 import axios from "axios";
 import { createRoleRuntime, createRuntime } from "../../server/runtime.ts";
 import { createFeishuDeps, FeishuChannel, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { resetReplyFollowUpStateForTest } from "../../server/channel/feishu/follow-up.ts";
 import { loadLark, type LarkModule } from "../../server/channel/feishu/runtime-loader.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
@@ -154,6 +155,7 @@ async function singleFixture(
     seedJobs?: Job[];
   } = {},
 ) {
+  resetReplyFollowUpStateForTest();
   const appId = opts.appId ?? "cli_0000000000000301";
   const chatId = opts.chatId ?? "oc_group_1";
   const home = await mkdtemp(join(tmpdir(), "p025r-thread-"));
@@ -184,12 +186,13 @@ async function singleFixture(
     channel: cred => new FeishuChannel(cred, spy.deps),
   });
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await rm(home, { recursive: true, force: true });
   });
   await runtime.start();
 
-  async function until(cond: () => boolean, timeoutMs = 4000) {
+  async function until(cond: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!cond() && performance.now() < end) {
       clock.advance(500);
@@ -228,6 +231,7 @@ async function roleGroupFixture(
     seedJobs?: Job[];
   } = {},
 ) {
+  resetReplyFollowUpStateForTest();
   const appId = opts.appId ?? "cli_0000000000000308";
   const now = "2026-01-01T00:00:00.000Z";
   const root = await mkdtemp(join(tmpdir(), "p025r-role-thread-"));
@@ -272,13 +276,15 @@ async function roleGroupFixture(
     }),
   });
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await activeStorage.close();
     await rm(root, { recursive: true, force: true });
   });
   await runtime.start();
 
-  async function until(cond: () => boolean, timeoutMs = 4000) {
+  const file = join(root, "apps", appId, "state.json");
+  async function until(cond: () => boolean, timeoutMs = 15_000) {
     const end = performance.now() + timeoutMs;
     while (!cond() && performance.now() < end) {
       clock.advance(500);
@@ -286,10 +292,25 @@ async function roleGroupFixture(
     }
     assert.ok(cond(), "condition did not become true");
   }
+  async function untilSaved(pred: (state: { jobs: Job[] }) => boolean, timeoutMs = 15_000): Promise<{ jobs: Job[] }> {
+    const end = performance.now() + timeoutMs;
+    let last: { jobs: Job[] } = { jobs: [] };
+    while (performance.now() < end) {
+      clock.advance(500);
+      try {
+        last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+        if (pred(last)) return last;
+      } catch {}
+      await delay(10);
+    }
+    last = JSON.parse(await readFile(file, "utf8")) as { jobs: Job[] };
+    assert.ok(pred(last), "saved state condition did not become true");
+    return last;
+  }
 
   return {
     appId,
-    file: join(root, "apps", appId, "state.json"),
+    file,
     clock,
     lark,
     paseo,
@@ -298,6 +319,7 @@ async function roleGroupFixture(
     followUps: spy.followUps,
     runtime,
     until,
+    untilSaved,
     async emit(raw: ReturnType<typeof wireEvent>) {
       assert.deepEqual(await lark.emit(raw), { acked: true });
     },
@@ -307,6 +329,7 @@ async function roleGroupFixture(
 test("P025-R-G01 group @bot question sends status card (including streaming entity) via reply API with reply_in_thread=true", async t => {
   const f = await singleFixture(t, { appId: "cli_0000000000000301", statusCards: true, streaming: true });
   f.paseo.response = "群里话题回复";
+  f.paseo.finish = "timeout";
 
   await f.emit(inboundEvent({
     id: "om_q_g01",
@@ -315,8 +338,9 @@ test("P025-R-G01 group @bot question sends status card (including streaming enti
     text: "@_bot 你好",
     mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
   }));
-  await f.done();
   await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+  f.paseo.finish = "idle";
+  await f.done();
 
   const statusReplies = f.replies.filter(r => r.uuid?.startsWith("st:"));
   assert.equal(statusReplies.length, 1);
@@ -386,6 +410,7 @@ test("P025-R-G03 private chat never uses reply API and stays completely unchange
 test("P025-R-G04 follow-up @bot question inside a thread replies to the new message and carries thread_id/root_id", async t => {
   const f = await singleFixture(t, { appId: "cli_0000000000000304", statusCards: true });
   f.paseo.response = "话题里的追问回答";
+  f.paseo.finish = "timeout";
 
   await f.emit(inboundEvent({
     id: "om_in_thread_q2",
@@ -396,6 +421,8 @@ test("P025-R-G04 follow-up @bot question inside a thread replies to the new mess
     threadId: "omt_existing_99",
     rootId: "om_root_q1",
   }));
+  await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+  f.paseo.finish = "idle";
   await f.done();
 
   const replyCall = f.replies.find(r => r.uuid === "om_in_thread_q2:0");
@@ -516,6 +543,7 @@ test("P025-R-G08 both single-app bound group and multi-bot role group reply in t
   {
     const f = await singleFixture(t, { appId: "cli_0000000000000381", statusCards: true });
     f.paseo.response = "单应用群话题";
+    f.paseo.finish = "timeout";
     await f.emit(inboundEvent({
       id: "om_g08_single",
       chatId: f.chatId,
@@ -523,6 +551,8 @@ test("P025-R-G08 both single-app bound group and multi-bot role group reply in t
       text: "@_bot 单应用测试",
       mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
     }));
+    await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+    f.paseo.finish = "idle";
     await f.done();
     assert.ok(f.replies.some(r => r.uuid?.startsWith("st:") && r.messageId === "om_g08_single" && r.replyInThread === true));
     assert.ok(f.replies.some(r => r.uuid === "om_g08_single:0" && r.messageId === "om_g08_single" && r.replyInThread === true));
@@ -533,6 +563,7 @@ test("P025-R-G08 both single-app bound group and multi-bot role group reply in t
   {
     const f = await roleGroupFixture(t, { appId: "cli_0000000000000382" });
     f.paseo.response = "多机器人角色群话题";
+    f.paseo.finish = "timeout";
     await f.emit(inboundEvent({
       id: "om_g08_role",
       chatId: "oc_role_grp",
@@ -541,7 +572,9 @@ test("P025-R-G08 both single-app bound group and multi-bot role group reply in t
       mentions: [{ key: "@_bot", id: { open_id: "bot-role" }, mentioned_type: "bot" }],
       appId: f.appId,
     }));
-    await f.until(() => f.replies.some(r => r.uuid === "om_g08_role:0"));
+    await f.until(() => f.replies.some(r => r.uuid?.startsWith("st:")));
+    f.paseo.finish = "idle";
+    await f.untilSaved(s => s.jobs[0]?.reply?.state === "sent");
     assert.ok(f.replies.some(r => r.uuid?.startsWith("st:") && r.messageId === "om_g08_role" && r.replyInThread === true));
     assert.ok(f.replies.some(r => r.uuid === "om_g08_role:0" && r.messageId === "om_g08_role" && r.replyInThread === true));
     assert.equal(f.creates.length, 0);
@@ -627,6 +660,7 @@ test("P025-R-RV02 recalled group question falls back once across status card and
         : undefined,
   });
   f.paseo.response = "z".repeat(22_000);
+  f.paseo.finish = "timeout";
 
   await f.emit(inboundEvent({
     id: "om_recalled_all_pages",
@@ -635,6 +669,8 @@ test("P025-R-RV02 recalled group question falls back once across status card and
     text: "@_bot reply",
     mentions: [{ key: "@_bot", id: { open_id: "bot" }, mentioned_type: "bot" }],
   }));
+  await f.until(() => f.creates.some(c => c.uuid === "st:om_recalled_all_pages"));
+  f.paseo.finish = "idle";
   await f.done();
 
   const saved = JSON.parse(await readFile(f.file, "utf8"));

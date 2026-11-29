@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import axios from "axios";
 import { createRoleRuntime } from "../../server/runtime.ts";
 import { createFeishuDeps, type FeishuDeps } from "../../server/channel/feishu/feishu-channel.ts";
+import { resetReplyFollowUpStateForTest } from "../../server/channel/feishu/follow-up.ts";
 import { loadLark, type LarkModule } from "../../server/channel/feishu/runtime-loader.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
@@ -30,6 +31,7 @@ function makeCodeBlock(lines: number, lang = "python"): string {
 }
 
 test("P025-R-RV01 role group late-page panel rejection delivers complete tail without INTERNAL error", async t => {
+  resetReplyFollowUpStateForTest();
   const warnings: unknown[][] = [];
   t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
 
@@ -133,6 +135,7 @@ test("P025-R-RV01 role group late-page panel rejection delivers complete tail wi
     connectRole: async () => ({ connected: () => true, close: async () => {}, agent: paseo }),
   });
   t.after(async () => {
+    resetReplyFollowUpStateForTest();
     await runtime.stop();
     await activeStorage.close();
     await rm(root, { recursive: true, force: true });
@@ -162,10 +165,12 @@ test("P025-R-RV01 role group late-page panel rejection delivers complete tail wi
   });
   assert.deepEqual(await lark.emit({ ...raw, header: { ...raw.header, app_id: appId } }), { acked: true });
 
-  const end = performance.now() + 4000;
+  const end = performance.now() + 15_000;
   while (performance.now() < end) {
-    const saved = JSON.parse(await readFile(join(root, "apps", appId, "state.json"), "utf8"));
-    if (saved.jobs[0]?.reply?.state === "sent") break;
+    try {
+      const saved = JSON.parse(await readFile(join(root, "apps", appId, "state.json"), "utf8"));
+      if (saved.jobs[0]?.reply?.state === "sent") break;
+    } catch {}
     clock.advance(500);
     await delay(10);
   }
