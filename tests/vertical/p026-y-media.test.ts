@@ -3,11 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import { roleBindingGeneration } from "../../server/bots/role-stop.ts";
 import { createRoleRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
+import { zhCN } from "../../shared/i18n/zh-CN.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { wireEvent, wireMembership } from "../fakes/fake-lark.ts";
-import { FakeMediaLarkHttp, MediaPaseo, PNG, TEXT, appId } from "../g/media/media-support.ts";
+import { FakeMediaLarkHttp, MediaPaseo, PNG, TEXT, appId, declaration, installDeclaration } from "../g/media/media-support.ts";
 import { waitUntil } from "../helpers/wait.ts";
 
 const now = "2026-01-01T00:00:00.000Z";
@@ -16,7 +19,9 @@ const group = "oc_group";
 const agentId = "agent-y";
 const mention = { key: "@_user_1", name: "Bot", id: { open_id: "bot" }, mentioned_type: "bot" };
 
-async function fixture(t: TestContext) {
+type MediaMode = "inactive-session" | "invalid-declaration" | "non-role-chat" | "explicit-denial";
+
+async function fixture(t: TestContext, mode?: MediaMode) {
   const root = await mkdtemp(join(tmpdir(), "p026-y-media-"));
   const clock = new FakeClock(now);
   const lark = new FakeMediaLarkHttp();
@@ -28,8 +33,16 @@ async function fixture(t: TestContext) {
   await storage.state.update(draft => {
     draft.f6AppId = appId;
     draft.verifiedFeishuIdentity = { appId, openId: owner, verifiedAt: now };
-    draft.roleSessions = [{ chatId: group, generation: "old", active: true }];
+    if (mode !== "non-role-chat") {
+      draft.roleSessions = [{ chatId: group, generation: "old", active: mode !== "inactive-session" }];
+    }
   });
+  if (mode === "invalid-declaration") await installDeclaration(storage.sidecarRoot, "{not json");
+  if (mode === "explicit-denial") {
+    const boundAt = roleBindingGeneration(storage.state.get(), now, group);
+    assert.ok(boundAt, "explicit denial applies to the current role session");
+    await installDeclaration(storage.sidecarRoot, { ...declaration(agentId, group, boundAt), capabilities: [] });
+  }
   const host = new MediaPaseo(clock, root);
   host.receipts = true;
   const threadCards: { messageId: string; card: unknown }[] = [];
@@ -206,4 +219,49 @@ test("P026-Y-12 上传期间群会话换代，晚到结果不进入 agent", asyn
   assert.deepEqual(f.host.mediaSends[0].attachments, []);
   assert.match(f.host.mediaSends[0].text, /请检查$/);
   assert.equal(f.state().jobs.find(row => row.id === "om_old_question")?.dispatch, "failed");
+});
+
+test("P026-Y-23 主人单发媒体仅在明确拒收时提示，群内按 60 秒节流", async t => {
+  const assertNoMediaWork = (f: Awaited<ReturnType<typeof fixture>>) => {
+    assert.deepEqual(f.lark.mediaRequests, [], "没有下载资源");
+    assert.deepEqual(f.host.uploads, [], "没有上传给宿主");
+    assert.deepEqual(f.host.mediaSends, [], "没有派发给 agent");
+    assert.deepEqual(f.state().jobs, [], "没有建立任务");
+    assert.deepEqual(f.threadCards, [], "没有话题出站");
+  };
+
+  for (const [mode, label] of [
+    ["inactive-session", "角色会话已停，主人单发图片不提示"],
+    ["invalid-declaration", "声明文件损坏，主人单发图片不提示"],
+    ["non-role-chat", "非角色群，主人单发图片不提示"],
+  ] as const) {
+    await t.test(label, async t => {
+      const f = await fixture(t, mode);
+      await f.image("om_image", { thread: null });
+      await tick();
+      assert.deepEqual(f.lark.sent, [], "没有群出站");
+      assertNoMediaWork(f);
+    });
+  }
+
+  await t.test("明确拒收时首次回原提示，60 秒内只回一次", async t => {
+    const f = await fixture(t, "explicit-denial");
+    await f.image("om_first", { thread: null });
+    await waitUntil(() => f.lark.sent.length === 1, "first denial notice", { timeoutMs: 2000 });
+    assert.equal(f.lark.sent[0].chatId, group);
+    assert.ok(JSON.stringify(f.lark.sent[0].card).includes(zhCN.mediaDisabled));
+
+    await f.image("om_burst", { thread: null });
+    f.clock.advance(59_999);
+    await f.emit("om_file", "file", { file_key: "file_pending", file_name: "notes.txt" }, { thread: null });
+    await tick();
+    assert.equal(f.lark.sent.length, 1, "60 秒内的图片和文件共用节流");
+
+    f.clock.advance(1);
+    await f.image("om_after_cooldown", { thread: null });
+    await waitUntil(() => f.lark.sent.length === 2, "notice after cooldown", { timeoutMs: 2000 });
+    assert.equal(f.lark.sent[1].chatId, group);
+    assert.ok(JSON.stringify(f.lark.sent[1].card).includes(zhCN.mediaDisabled));
+    assertNoMediaWork(f);
+  });
 });
