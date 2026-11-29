@@ -41,7 +41,7 @@ import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts";
-import { createApprovalLane } from "./cards/approval-lane.ts";
+import { createApprovalLane, verifyApprovalPath, type PendingCheckResult } from "./cards/approval-lane.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
@@ -1214,13 +1214,14 @@ export function createRuntime(deps: Dependencies) {
         if (!live || generation !== token) return 0;
         return retry(false);
       }
-      const botCwd = await agent.agentInfo?.(job.agentId, signal).then(info => info?.cwd ?? null, () => null) ?? null;
-      const { remaining } = await lane.filterAutoAllow(job, requests, botCwd);
+      const agentInfo = await agent.agentInfo?.(job.agentId, signal).catch(() => null) ?? null;
+      const botCwd = agentInfo?.cwd ?? null, isLocal = agentInfo?.isLocal;
+      const { remaining } = await lane.filterAutoAllow(job, requests, botCwd, { isLocal });
       if (!live || generation !== token) return 0;
       if (!jobBindingCurrent(job)) { await terminalizeLegacyJob(job.id); return 0; }
+      const pathChecks = new Map(await Promise.all(remaining.map(async r => [r.requestId, await verifyApprovalPath(r, botCwd, { isLocal })] as const)));
       const pendingIds = remaining.map(r => r.requestId), pendingSet = new Set(pendingIds);
-      const created: string[] = [];
-      const metas: Array<[string, core.ApprovalViewMeta]> = [];
+      const created: string[] = [], metas: Array<[string, core.ApprovalViewMeta]> = [];
       let fallback = false, activeJob = false;
       await store.update(draft => {
         if (!live || generation !== token || !jobBindingCurrent(job)) return;
@@ -1233,23 +1234,22 @@ export function createRuntime(deps: Dependencies) {
           return;
         }
         for (const request of remaining) {
-          if (draft.approvals.some(a => a.agentId === current.agentId && a.requestId === request.requestId)) continue;
+          const existing = draft.approvals.find(a => a.agentId === current.agentId && a.requestId === request.requestId);
+          if (existing) { if (!lane.metaOf(existing.id)) metas.push([existing.id, core.approvalViewMeta(request, botCwd, pathChecks.get(request.requestId))]); continue; }
           if (draft.approvals.length >= 200) {
             const evict = oldestTerminalApprovalIndex(draft.approvals, current.agentId, pendingSet);
-            if (evict < 0) {
-              fallback = true;
-              break;
-            }
+            if (evict < 0) { fallback = true; break; }
             draft.approvals.splice(evict, 1);
           }
-          const approval = core.newApproval(current, request, texts(), clock.now(), random, { cwd: botCwd });
+          const pathCheck = pathChecks.get(request.requestId);
+          const approval = core.newApproval(current, request, texts(), clock.now(), random, { cwd: botCwd, pathCheck });
           approval.boundAt = current.boundAt ?? null;
           approval.appId = channelAppId;
           approval.ownerOpenId = current.ownerOpenId ??
             draft.bindings.find(entry => entry.chatId === current.chatId && entry.agentId === current.agentId)?.ownerOpenId;
           draft.approvals.push(approval);
           created.push(approval.id);
-          metas.push([approval.id, core.approvalViewMeta(request, botCwd)]);
+          metas.push([approval.id, core.approvalViewMeta(request, botCwd, pathCheck)]);
         }
       });
       if (!activeJob || !live || generation !== token) return 0;
@@ -2007,6 +2007,7 @@ export function createRuntime(deps: Dependencies) {
               const ok = row && row.reply === null && !isTerminal(row) && !stopLatches.has(row.id) && b?.agentId === row.agentId && (row.boundAt == null || b.boundAt === row.boundAt) && jobBindingCurrent(row);
               return ok ? connection.respondPermission(agentId, requestId, reply, signal) : { kind: "gone" };
             },
+            checkPending: (agentId, requestId, signal) => checkPendingOnPort(connection, agentId, requestId, signal),
           },
           clock,
           logic: {
@@ -2014,12 +2015,11 @@ export function createRuntime(deps: Dependencies) {
             markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED"
               ? { ...approval, state: "dropped", nextAt: now }
               : core.markApprovalSent(approval, result, now),
-            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals,
-            staleText: () => texts().approvalStale,
+            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale,
           },
           gate: { wait: signal => rawGate.wait(signal).catch(() => {}) },
           isActive: () => live && generation === token,
-          isJobCurrent: jobId => { const row = store.get().jobs.find(e => e.id === jobId); const b = row ? store.get().bindings.find(e => e.chatId === row.chatId) : undefined; return !!row && row.reply === null && !isTerminal(row) && !stopLatches.has(row.id) && b?.agentId === row.agentId && (row.boundAt == null || b.boundAt === row.boundAt) && jobBindingCurrent(row); },
+          isJobCurrent: jobId => { const snap = store.get(); const row = snap.jobs.find(e => e.id === jobId); const b = row ? snap.bindings.find(e => e.chatId === row.chatId) : undefined; return !!row && row.reply === null && !isTerminal(row) && !stopLatches.has(row.id) && b?.agentId === row.agentId && (row.boundAt == null || b.boundAt === row.boundAt) && jobBindingCurrent(row) && resumableJobs(snap).find(j => j.agentId === row.agentId)?.id === row.id; },
           onDropped: approval => schedule(approval.agentId),
         });
         approvalLane.resume();
@@ -2394,6 +2394,25 @@ type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
 type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "permissionsRead" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent">;
 
+async function checkPendingOnPort(
+  agent: Pick<AgentPort, "permissions" | "permissionsRead" | "agentInfo">,
+  agentId: string,
+  requestId: string,
+  signal?: AbortSignal,
+  fallbackCwd?: string | null,
+): Promise<PendingCheckResult> {
+  try {
+    const read = agent.permissionsRead ? await agent.permissionsRead(agentId, signal) : null;
+    const list = read ? read.requests : await agent.permissions(agentId, signal);
+    const req = list.find(item => item.requestId === requestId);
+    if (!req) return read && read.unreadable > 0 ? { kind: "unknown" } : { kind: "gone" };
+    const info = await agent.agentInfo?.(agentId, signal).catch(() => null) ?? null;
+    return { kind: "pending", request: req, cwd: fallbackCwd || info?.cwd || null, isLocal: info?.isLocal };
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
 function isRoleGroupChat(data: PluginState, chatId: string): boolean {
   return data.bindings.some(entry => entry.chatId === chatId) ||
     (data.roleSessions ?? []).some(entry => entry.chatId === chatId) ||
@@ -2547,6 +2566,7 @@ function createRoleQueue(
           ? agent.respondPermission(agentId, requestId, reply, activeSignal)
           : Promise.resolve({ kind: "gone" });
       },
+      checkPending: (agentId, requestId, activeSignal) => checkPendingOnPort(agent, agentId, requestId, activeSignal, target.cwd || null),
     },
     logic: {
       render: (approval, meta) => core.renderApprovalCard(approval, texts(), meta),
@@ -2555,7 +2575,7 @@ function createRoleQueue(
     },
     isJobCurrent: jobId => {
       const job = store.get().jobs.find(row => row.id === jobId);
-      return !!job && working(job) && job.reply === null && job.turnEnded === undefined;
+      return !!job && working(job) && job.reply === null && job.turnEnded === undefined && nextJob()?.id === jobId;
     },
     onDropped: approval => {
       void (async () => {
@@ -2870,8 +2890,12 @@ function createRoleQueue(
       const read = agent.permissionsRead ? await agent.permissionsRead(job.agentId, workSignal) : null;
       const requests = read ? read.requests : await agent.permissions(job.agentId, workSignal);
       if (!allowed(job)) return 0;
-      const botCwd = target.cwd || null;
-      const { remaining } = await approvalLane.filterAutoAllow(job, requests, botCwd);
+      const roleAgentInfo = await agent.agentInfo?.(job.agentId, workSignal).catch(() => null) ?? null;
+      const botCwd = target.cwd || roleAgentInfo?.cwd || null;
+      const isLocal = roleAgentInfo?.isLocal;
+      const { remaining } = await approvalLane.filterAutoAllow(job, requests, botCwd, { isLocal });
+      if (!allowed(job)) return 0;
+      const pathChecks = new Map(await Promise.all(remaining.map(async r => [r.requestId, await verifyApprovalPath(r, botCwd, { isLocal })] as const)));
       if (!allowed(job)) return 0;
       if (read && progress.get(job.id)?.waiting) {
         const listed: AgentProgress = { turnFound: true, phase: "thinking", waiting: true,
@@ -2891,16 +2915,21 @@ function createRoleQueue(
           return;
         }
         for (const request of remaining) {
-          if (draft.approvals.some(row => row.agentId === job.agentId && row.requestId === request.requestId)) continue;
+          const existing = draft.approvals.find(row => row.agentId === job.agentId && row.requestId === request.requestId);
+          if (existing) {
+            if (!approvalLane.metaOf(existing.id)) metas.push([existing.id, core.approvalViewMeta(request, botCwd, pathChecks.get(request.requestId))]);
+            continue;
+          }
           if (draft.approvals.length >= 200) {
             const evict = oldestTerminalApprovalIndex(draft.approvals, job.agentId, pendingIds);
             if (evict < 0) { fallback = true; break; }
             draft.approvals.splice(evict, 1);
           }
-          const approval = core.newApproval(job, request, texts(), now(), () => randomUUID().replaceAll("-", ""), { cwd: botCwd });
+          const pathCheck = pathChecks.get(request.requestId);
+          const approval = core.newApproval(job, request, texts(), now(), () => randomUUID().replaceAll("-", ""), { cwd: botCwd, pathCheck });
           approval.appId = appId; approval.boundAt = job.boundAt; approval.ownerOpenId = job.ownerOpenId;
           draft.approvals.push(approval); created.push(approval.id);
-          metas.push([approval.id, core.approvalViewMeta(request, botCwd)]);
+          metas.push([approval.id, core.approvalViewMeta(request, botCwd, pathCheck)]);
         }
       });
       for (const [id, meta] of metas) approvalLane.rememberMeta(id, meta);

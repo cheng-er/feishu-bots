@@ -50,7 +50,7 @@ function makeJob(id = "job_sample") {
 }
 
 function makeRequest(patch: Record<string, unknown> = {}): PermissionRequest & Record<string, unknown> {
-  return {
+  const base = {
     requestId: "req1",
     kind: "tool",
     name: "Bash",
@@ -65,6 +65,13 @@ function makeRequest(patch: Record<string, unknown> = {}): PermissionRequest & R
     questions: [],
     ...patch,
   } as PermissionRequest & Record<string, unknown>;
+  if ((base.detailType === "read" || base.detailType === "edit" || base.detailType === "write") && !("targetPath" in patch)) {
+    base.targetPath = typeof base.detail === "string" ? base.detail : null;
+  }
+  if (base.detailType === "shell" && !("command" in patch)) {
+    base.command = typeof base.detail === "string" ? base.detail : null;
+  }
+  return base;
 }
 
 function renderWithMeta(request: PermissionRequest & Record<string, unknown>, texts: Record<string, string>, opts: { cwd?: string | null; state?: Approval["state"]; chosen?: string | null; seqStart?: number } = {}) {
@@ -419,7 +426,7 @@ test("C-11/C-13/C-19 auto-allow key rules for shell programs, edit/write inside 
   assert.equal(k1, "shell:npm");
   assert.equal(k2, "shell:npm");
   assert.equal(k3, "shell:npm");
-  assert.equal(kCurl, "shell:curl");
+  assert.equal(kCurl, "shell:invoke-webrequest");
   assert.notEqual(k1, kCurl);
 
   // Compound command with mixed programs must not piggyback on npm
@@ -590,4 +597,236 @@ test("C-10/C-11/C-12/C-17 approval lane records allow_task only after resolved, 
   // High-risk command NEVER auto-allows.
   assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r5", detail: "rm -rf dist" }), cwd), false);
   assert.equal(await lane.tryAutoAllow({ id: "j1", agentId: "agent_sample" }, makeRequest({ requestId: "r6", detail: "npm test && rm -rf dist" }), cwd), false);
+});
+
+test("P025-C-R1 shell alias resolution, simple-command guard, and non-auto-allow runners", () => {
+  const cwd = "D:\\Work\\daily";
+
+  // Built-in PowerShell/cmd destructive aliases resolve before risk & key computation.
+  for (const cmd of [
+    "ri -WhatIf .\\p025-fixture.txt",
+    "ri .\\p025-fixture.txt",
+    "rm -rf dist",
+    "rmdir build",
+    "rd /s /q out",
+    "del /f temp.log",
+    "erase old.bin",
+    "clc .\\p025-fixture.txt",
+    "cli .\\p025-fixture.txt",
+    "rp HKCU:\\Software\\Tmp Value",
+    "C:\\Windows\\System32\\rmdir.exe build",
+    "C:\\Program Files\\PowerShell\\7\\pwsh.exe -c rm -rf dist",
+    "Start-Process rm -ArgumentList \"-rf dist\"",
+    "saps cmd \"/c del foo.txt\"",
+  ]) {
+    const req = makeRequest({ detail: cmd, description: cmd, command: cmd });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `expected high risk for alias command: ${cmd}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `expected null key for alias command: ${cmd}`);
+    const { card } = renderWithMeta(req, zh, { cwd });
+    assert.ok(card.body.elements[0].content.includes("<text_tag color='red'>高风险</text_tag>"), cmd);
+    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, cmd);
+  }
+
+  // Non-destructive built-in aliases normalize to canonical names before computing auto-allow key.
+  assert.equal(
+    core.approvalAutoAllowKey(makeRequest({ detail: "sc a.txt hi", command: "sc a.txt hi" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "Set-Content a.txt hi", command: "Set-Content a.txt hi" }), cwd),
+  );
+  assert.equal(
+    core.approvalAutoAllowKey(makeRequest({ detail: "mi a b", command: "mi a b" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "Move-Item a b", command: "Move-Item a b" }), cwd),
+  );
+  assert.equal(
+    core.approvalAutoAllowKey(makeRequest({ detail: "move a b", command: "move a b" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "mv a b", command: "mv a b" }), cwd),
+  );
+  assert.equal(
+    core.approvalAutoAllowKey(makeRequest({ detail: "ni a.txt", command: "ni a.txt" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "New-Item a.txt", command: "New-Item a.txt" }), cwd),
+  );
+  assert.equal(
+    core.approvalAutoAllowKey(makeRequest({ detail: "iwr https://example.com", command: "iwr https://example.com" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "Invoke-WebRequest https://example.com", command: "Invoke-WebRequest https://example.com" }), cwd),
+  );
+  assert.equal(
+    core.approvalAutoAllowKey(makeRequest({ detail: "curl https://example.com", command: "curl https://example.com" }), cwd),
+    core.approvalAutoAllowKey(makeRequest({ detail: "wget https://example.com", command: "wget https://example.com" }), cwd),
+  );
+
+  // Commands that execute arbitrary subcommands or scripts NEVER auto-allow (including aliases and full paths).
+  for (const cmd of [
+    "cmd /c echo hi",
+    "C:\\Windows\\System32\\cmd.exe /c echo hi",
+    "powershell -NoProfile -Command echo hi",
+    "C:\\Program Files\\PowerShell\\7\\pwsh.exe -c echo hi",
+    "bash -c 'echo hi'",
+    "/bin/sh -c 'echo hi'",
+    "node -e \"console.log(1)\"",
+    "python -c \"print(1)\"",
+    "npx --version",
+    "iex 'echo hi'",
+    "Invoke-Expression 'echo hi'",
+    "saps notepad",
+    "start notepad",
+    "Start-Process notepad",
+  ]) {
+    const req = makeRequest({ detail: cmd, description: cmd, command: cmd });
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `runner must not auto-allow: ${cmd}`);
+    const { card } = renderWithMeta(req, zh, { cwd });
+    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, `runner must omit allow_task: ${cmd}`);
+  }
+
+  // Non-simple commands (metacharacters / multiline / substitution) NEVER auto-allow.
+  for (const cmd of [
+    "npm test ; npm run lint",
+    "npm test && npm run build",
+    "npm test || npm run build",
+    "npm test | cat",
+    "npm test > out.log",
+    "npm test < in.txt",
+    "echo `whoami`",
+    "echo $(whoami)",
+    "echo %(foo)",
+    "npm test\nnpm run build",
+    "npm test\rnpm run build",
+  ]) {
+    const req = makeRequest({ detail: cmd, description: cmd, command: cmd });
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `non-simple command must not auto-allow: ${JSON.stringify(cmd)}`);
+    const { card } = renderWithMeta(req, zh, { cwd });
+    assert.equal(callbacks(card).some(v => v.c === "allow_task"), false, `non-simple must omit allow_task: ${JSON.stringify(cmd)}`);
+  }
+});
+
+test("P025-C-R3 structured authorization path is separated from display detail and missing path yields null auto-allow key", async () => {
+  const fake = new FakePaseo();
+  fake.pendingPermissions = [
+    { id: "e-missing", kind: "tool", name: "Edit", detail: { type: "edit" }, input: { fixtureLabel: "missing-path" } },
+    { id: "w-missing", kind: "tool", name: "Write", detail: { type: "write" }, input: { fixtureLabel: "missing-write" } },
+    { id: "s-missing", kind: "tool", name: "Bash", detail: { type: "shell" }, input: { fixtureLabel: "missing-cmd" } },
+    { id: "e-present", kind: "tool", name: "Edit", detail: { type: "edit", filePath: "D:\\Work\\daily\\a.ts" } },
+  ];
+  const [editMissing, writeMissing, shellMissing, editPresent] = await fake.permissions("agent_sample") as Array<Record<string, unknown>>;
+  const cwd = "D:\\Work\\daily";
+
+  assert.equal(editMissing.detail, '{"fixtureLabel":"missing-path"}');
+  assert.equal(editMissing.targetPath, null);
+  assert.equal(core.approvalAutoAllowKey(editMissing, cwd), null);
+
+  assert.equal(writeMissing.detail, '{"fixtureLabel":"missing-write"}');
+  assert.equal(writeMissing.targetPath, null);
+  assert.equal(core.approvalAutoAllowKey(writeMissing, cwd), null);
+
+  assert.equal(shellMissing.detail, '{"fixtureLabel":"missing-cmd"}');
+  assert.equal(shellMissing.command, null);
+  assert.equal(core.approvalAutoAllowKey(shellMissing, cwd), null);
+
+  assert.equal(editPresent.targetPath, "D:\\Work\\daily\\a.ts");
+  assert.ok(core.approvalAutoAllowKey(editPresent, cwd));
+});
+
+test("P025-C-R5 reconcileApprovals never marks unconfirmed allow_task as answered", () => {
+  const cwd = "D:\\Work\\daily";
+  const req = makeRequest({ requestId: "r-uncertain", detail: "npm test", command: "npm test" });
+  const ap: Approval = {
+    ...core.newApproval(makeJob("j-r5"), req, zh, NOW, makeRandom(0), { cwd }),
+    state: "answering",
+    chosen: "allow_task",
+    messageId: "om_r5",
+  };
+  const [reconciled] = core.reconcileApprovals([ap], ap.agentId, []) as Approval[];
+  assert.equal(reconciled.state, "elsewhere");
+  const card = core.renderApprovalCard(reconciled, zh, core.approvalViewMeta(req, cwd)) as CardNode;
+  assert.equal(card.header.title.content, zh.approvalElsewhere);
+  assert.notEqual(card.header.title.content, zh.approvalAllowedTask);
+});
+
+test("P025-C-R6 question card with generic provider title shows real prompt in body while keeping options only on buttons", () => {
+  const options = ["server/bots", "server/core", "shared", "新建一个目录", "先不建"];
+  const req = makeRequest({
+    kind: "question",
+    requestId: "req-generic",
+    name: "AskUserQuestion",
+    toolName: "AskUserQuestion",
+    detailType: null,
+    title: "Question",
+    description: null,
+    detail: null,
+    cwd: null,
+    questions: [{ header: "目录", question: "新文件放在哪个目录？ <unsafe>", options, multiSelect: false }],
+  });
+  const { approval, card } = renderWithMeta(req, zh, { seqStart: 4 });
+  assert.equal(approval.title, "Question");
+  assert.equal(approval.body, "新文件放在哪个目录？ <unsafe>");
+  assert.equal(approval.body.includes("- server/bots"), false);
+  assert.deepEqual(card.body.elements[0], { tag: "markdown", content: "**Question**" });
+  assert.deepEqual(card.body.elements[1], { tag: "div", text: { tag: "plain_text", content: "新文件放在哪个目录？ <unsafe>" } });
+  assert.deepEqual(card.body.elements[2], { tag: "div", text: { tag: "plain_text", content: zh.approvalQuestionHint, text_size: "notation", text_color: "grey" } });
+  assert.deepEqual(callbacks(card), [0, 1, 2, 3, 4].map(i => ({
+    fb: 1, a: approval.id, n: approval.nonce, c: "opt:" + i,
+  })));
+});
+
+test("P025-C-R9 HIGH_RISK_RULES is the single source of truth covering every high-risk category and alias", () => {
+  const rules = core.HIGH_RISK_RULES;
+  const cwd = "D:\\Work\\daily";
+
+  // Verify every required rule bucket exists on HIGH_RISK_RULES.
+  assert.ok(rules.aliases && typeof rules.aliases === "object", "HIGH_RISK_RULES.aliases must exist");
+  for (const [alias, target] of [
+    ["rm", "Remove-Item"], ["ri", "Remove-Item"], ["rmdir", "Remove-Item"], ["rd", "Remove-Item"],
+    ["del", "Remove-Item"], ["erase", "Remove-Item"], ["sc", "Set-Content"], ["clc", "Clear-Content"],
+    ["cli", "Clear-Item"], ["rp", "Remove-ItemProperty"], ["mi", "Move-Item"], ["move", "Move-Item"],
+    ["mv", "Move-Item"], ["ni", "New-Item"], ["iex", "Invoke-Expression"], ["iwr", "Invoke-WebRequest"],
+    ["curl", "Invoke-WebRequest"], ["wget", "Invoke-WebRequest"], ["saps", "Start-Process"], ["start", "Start-Process"],
+  ] as const) {
+    assert.equal(rules.aliases[alias], target, `alias ${alias} -> ${target}`);
+  }
+  assert.ok(Array.isArray(rules.nonSimpleTokens) && rules.nonSimpleTokens.length >= 11, "HIGH_RISK_RULES.nonSimpleTokens must exist");
+  assert.ok(Array.isArray(rules.nonAutoAllowCommands) && rules.nonAutoAllowCommands.length >= 10, "HIGH_RISK_RULES.nonAutoAllowCommands must exist");
+  assert.ok(rules.pipeRemoteScript && Array.isArray(rules.pipeRemoteScript.fetch) && Array.isArray(rules.pipeRemoteScript.exec),
+    "HIGH_RISK_RULES.pipeRemoteScript must define structured fetch & exec arrays");
+
+  // Every delete rule entry produces high risk & null key.
+  for (const cmd of rules.delete as readonly string[]) {
+    const req = makeRequest({ detail: `${cmd} target`, command: `${cmd} target` });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `delete rule: ${cmd}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `delete rule key: ${cmd}`);
+  }
+  // Every diskSystem rule entry produces high risk & null key.
+  for (const cmd of rules.diskSystem as readonly string[]) {
+    const req = makeRequest({ detail: `${cmd} /tmp/x`, command: `${cmd} /tmp/x` });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `diskSystem rule: ${cmd}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `diskSystem rule key: ${cmd}`);
+  }
+  // Every database rule entry produces high risk & null key.
+  for (const phrase of rules.database as readonly string[]) {
+    const req = makeRequest({ detail: `psql -c "${phrase} t"`, command: `psql -c "${phrase} t"` });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `database rule: ${phrase}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `database rule key: ${phrase}`);
+  }
+  // Every git rule entry produces high risk & null key.
+  assert.ok(Array.isArray(rules.git) && rules.git.every((r: unknown) => typeof r === "object" && r !== null && "sub" in r),
+    "HIGH_RISK_RULES.git must be structured rules consumed by matcher");
+  for (const rule of rules.git as ReadonlyArray<{ sub: string; flags: readonly string[] }>) {
+    const flag = rule.flags[0] ?? "";
+    const cmd = flag === "--" ? `git ${rule.sub} -- file.ts` : `git ${rule.sub} ${flag}`.trim();
+    const req = makeRequest({ detail: cmd, command: cmd });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `git rule: ${cmd}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `git rule key: ${cmd}`);
+  }
+  // Every remote fetch -> exec combination produces high risk & null key.
+  for (const fetcher of rules.pipeRemoteScript.fetch as readonly string[]) {
+    for (const execer of rules.pipeRemoteScript.exec as readonly string[]) {
+      const cmd = `${fetcher} https://example.com/x | ${execer}`;
+      const req = makeRequest({ detail: cmd, command: cmd });
+      assert.equal(core.assessApprovalRisk(req, cwd), "high", `pipeRemoteScript: ${cmd}`);
+      assert.equal(core.approvalAutoAllowKey(req, cwd), null, `pipeRemoteScript key: ${cmd}`);
+    }
+  }
+  // Every outsideCwdActions entry produces high risk & null key when target is outside cwd.
+  for (const action of rules.outsideCwdActions as readonly string[]) {
+    const req = makeRequest({ detailType: action, detail: "D:\\Work\\other\\x.ts", targetPath: "D:\\Work\\other\\x.ts" });
+    assert.equal(core.assessApprovalRisk(req, cwd), "high", `outsideCwdActions: ${action}`);
+    assert.equal(core.approvalAutoAllowKey(req, cwd), null, `outsideCwdActions key: ${action}`);
+  }
 });

@@ -18,6 +18,13 @@ const AUTO_DIR_SUFFIX = /-[0-9a-f]{32}$/;
 
 export type RiskLevel = "low" | "medium" | "high";
 
+export type ApprovalPathCheck = {
+  /** Filesystem realpath-verified containment (true = verified inside cwd, false = outside/error/non-local). */
+  pathWithinCwd?: boolean;
+  /** Canonical realpath of cwd when verified locally. */
+  resolvedCwd?: string | null;
+};
+
 export type ApprovalViewMeta = {
   detailType: PermissionDetailType | null;
   detail: string | null;
@@ -27,32 +34,110 @@ export type ApprovalViewMeta = {
   autoAllowKey: string | null;
 };
 
-/** High-risk command wordlist and rules (case-insensitive, word/command-boundary matched). */
+/** Single source of truth for high-risk classification, alias canonicalization, and auto-allow guards. */
 export const HIGH_RISK_RULES = {
-  delete: ["rm", "rmdir", "del", "erase", "rd", "remove-item", "shred", "unlink"] as const,
+  aliases: {
+    rm: "Remove-Item",
+    ri: "Remove-Item",
+    rmdir: "Remove-Item",
+    rd: "Remove-Item",
+    del: "Remove-Item",
+    erase: "Remove-Item",
+    sc: "Set-Content",
+    clc: "Clear-Content",
+    cli: "Clear-Item",
+    rp: "Remove-ItemProperty",
+    mi: "Move-Item",
+    move: "Move-Item",
+    mv: "Move-Item",
+    ni: "New-Item",
+    iex: "Invoke-Expression",
+    iwr: "Invoke-WebRequest",
+    curl: "Invoke-WebRequest",
+    wget: "Invoke-WebRequest",
+    irm: "Invoke-RestMethod",
+    saps: "Start-Process",
+    start: "Start-Process",
+    icm: "Invoke-Command",
+  } as const,
+  delete: [
+    "remove-item",
+    "clear-content",
+    "clear-item",
+    "remove-itemproperty",
+    "shred",
+    "unlink",
+  ] as const,
   git: [
-    "git push --force",
-    "git push -f",
-    "git push --force-with-lease",
-    "git reset --hard",
-    "git clean",
-    "git checkout --",
-    "git branch -D",
+    { sub: "push", flags: ["--force", "-f", "--force-with-lease"] as const, shortFlag: "f" },
+    { sub: "reset", flags: ["--hard"] as const },
+    { sub: "clean", flags: [] as const },
+    { sub: "checkout", flags: ["--"] as const },
+    { sub: "branch", flags: ["-D"] as const, combinedFlags: [["-d", "--delete"], ["-f", "--force"]] as const },
   ] as const,
   diskSystem: ["format", "mkfs", "dd", "diskpart", "shutdown", "reboot", "stop-computer", "restart-computer"] as const,
   database: ["DROP TABLE", "DROP DATABASE", "TRUNCATE"] as const,
-  pipeRemoteScript: ["curl ... | sh", "wget ... | sh", "iwr ... | iex"] as const,
+  pipeRemoteScript: {
+    fetch: ["invoke-webrequest", "invoke-restmethod"] as const,
+    exec: ["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "pwsh", "powershell", "invoke-expression"] as const,
+  } as const,
   outsideCwdActions: ["edit", "write"] as const,
+  nonSimpleTokens: [";", "&&", "||", "|", ">", "<", "`", "$(", "%(", "\n", "\r"] as const,
+  nonAutoAllowCommands: [
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "fish",
+    "node",
+    "python",
+    "python3",
+    "npx",
+    "invoke-expression",
+    "start-process",
+    "invoke-command",
+    "sudo",
+    "env",
+    "xargs",
+    "exec",
+    "eval",
+    "command",
+    "builtin",
+    "nohup",
+    "nice",
+    "time",
+  ] as const,
 } as const;
 
+const COMMAND_ALIAS_MAP = new Map<string, string>(
+  Object.entries(HIGH_RISK_RULES.aliases).map(([alias, target]) => [alias.toLowerCase(), target.toLowerCase()]),
+);
 const DELETE_COMMANDS = new Set<string>(HIGH_RISK_RULES.delete);
 const DISK_SYSTEM_COMMANDS = new Set<string>(HIGH_RISK_RULES.diskSystem);
-const REMOTE_FETCH_COMMANDS = new Set(["curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"]);
-const SHELL_EXEC_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "pwsh", "powershell", "iex", "invoke-expression"]);
-const SQL_DROP_RE = /(?<![A-Za-z0-9_.-])DROP\s+(?:TABLE|DATABASE)(?![A-Za-z0-9_.-])/i;
-const SQL_TRUNCATE_RE = /(?<![A-Za-z0-9_.-])TRUNCATE(?![A-Za-z0-9_.-])/i;
+const REMOTE_FETCH_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.fetch);
+const SHELL_EXEC_COMMANDS = new Set<string>(HIGH_RISK_RULES.pipeRemoteScript.exec);
+const OUTSIDE_CWD_ACTIONS = new Set<string>(HIGH_RISK_RULES.outsideCwdActions);
+const NON_AUTO_ALLOW_COMMANDS = new Set<string>(HIGH_RISK_RULES.nonAutoAllowCommands);
+const DATABASE_PATTERNS = HIGH_RISK_RULES.database.map(phrase => {
+  const body = phrase.trim().split(/\s+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+  return new RegExp(`(?<![A-Za-z0-9_.-])${body}(?![A-Za-z0-9_.-])`, "i");
+});
 const EXEC_EXT_RE = /\.(?:exe|cmd|bat|ps1|com)$/i;
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const PYTHON_VER_RE = /^python\d+(?:\.\d+)*$/;
+
+function resolveCommandAlias(program: string): string {
+  return COMMAND_ALIAS_MAP.get(program) ?? program;
+}
+
+function isNonAutoAllowCommand(program: string): boolean {
+  return NON_AUTO_ALLOW_COMMANDS.has(program) || PYTHON_VER_RE.test(program);
+}
 
 export type ApprovalTexts = Record<"approvalAllow" | "approvalDeny" | "approvalAllowed" | "approvalDenied" |
   "approvalChosen" | "approvalAnswering" | "approvalElsewhere" | "approvalAnswerInPaseo" | "approvalRetry" |
@@ -264,7 +349,15 @@ function splitPipelines(command: string): { pipelines: string[][]; hasSubstituti
   return { pipelines, hasSubstitution };
 }
 
+const UNQUOTED_WIN_EXEC_RE = /^([A-Za-z]:[\\/][^;\r\n|><`&"']+?\.(?:exe|cmd|bat|ps1|com))(?=\s|$)/i;
+const UNQUOTED_WIN_PATH_PREFIX_RE = /^[A-Za-z]:[\\/]/;
+
 function tokenizeSegment(segment: string): string[] {
+  const leading = segment.trimStart();
+  const winExec = UNQUOTED_WIN_EXEC_RE.exec(leading);
+  if (winExec) {
+    return [winExec[1], ...tokenizeSegment(leading.slice(winExec[1].length))];
+  }
   const tokens: string[] = [];
   let current = "";
   let inToken = false;
@@ -330,8 +423,9 @@ function unwrapCommand(tokens: string[]): { program: string; args: string[] } | 
       i++;
       continue;
     }
-    const prog = normalizeProgramName(raw);
-    if (!prog) return null;
+    const rawProg = normalizeProgramName(raw);
+    if (!rawProg) return null;
+    const prog = resolveCommandAlias(rawProg);
     if (prog === "sudo" || prog === "env" || prog === "command" || prog === "builtin" || prog === "nohup" || prog === "nice" || prog === "time" || prog === "exec" || prog === "xargs") {
       i++;
       while (i < tokens.length) {
@@ -369,34 +463,36 @@ function isHighRiskGit(args: string[]): boolean {
   const sub = args[i]?.toLowerCase();
   if (!sub) return false;
   const subArgs = args.slice(i + 1);
-  if (sub === "clean") return true;
-  if (sub === "checkout") return subArgs.includes("--");
-  if (sub === "reset") {
+  for (const rule of HIGH_RISK_RULES.git) {
+    if (rule.sub !== sub) continue;
+    if (rule.flags.length === 0) return true;
+    if ((rule.flags as readonly string[]).includes("--") && subArgs.includes("--")) return true;
+    const preDashArgs: string[] = [];
     for (const arg of subArgs) {
       if (arg === "--") break;
-      if (arg.toLowerCase() === "--hard") return true;
+      preDashArgs.push(arg);
     }
-    return false;
-  }
-  if (sub === "push") {
-    for (const arg of subArgs) {
-      if (arg === "--") break;
+    for (const arg of preDashArgs) {
       const lower = arg.toLowerCase();
-      if (lower === "--force" || lower === "-f" || lower === "--force-with-lease" || lower.startsWith("--force-with-lease=")) return true;
-      if (/^-[a-zA-Z]+$/.test(arg) && arg.toLowerCase().includes("f")) return true;
+      for (const flag of rule.flags) {
+        if (flag === "--") continue;
+        const caseSensitiveShort = /^-[A-Z]$/.test(flag);
+        if (caseSensitiveShort
+          ? arg === flag
+          : (lower === flag.toLowerCase() || (flag.startsWith("--") && lower.startsWith(flag.toLowerCase() + "=")))) {
+          return true;
+        }
+      }
+      if ("shortFlag" in rule && rule.shortFlag && /^-[a-zA-Z]+$/.test(arg) && lower.includes(rule.shortFlag)) {
+        return true;
+      }
     }
-    return false;
-  }
-  if (sub === "branch") {
-    let hasDelete = false;
-    let hasForce = false;
-    for (const arg of subArgs) {
-      if (arg === "--") break;
-      if (arg === "-D") return true;
-      if (arg === "-d" || arg.toLowerCase() === "--delete") hasDelete = true;
-      if (arg === "-f" || arg.toLowerCase() === "--force") hasForce = true;
+    if ("combinedFlags" in rule && rule.combinedFlags) {
+      const matched = rule.combinedFlags.every(group =>
+        preDashArgs.some(arg => group.some(flag => (/^-[A-Z]$/.test(flag) ? arg === flag : arg.toLowerCase() === flag.toLowerCase()))),
+      );
+      if (matched) return true;
     }
-    return hasDelete && hasForce;
   }
   return false;
 }
@@ -426,6 +522,17 @@ function extractInlineSubcommands(program: string, args: string[]): string[] {
         break;
       }
     }
+  } else if (program === "invoke-expression") {
+    if (args.length > 0) subs.push(args.join(" "));
+  } else if (program === "start-process") {
+    const inner: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const lower = args[i].toLowerCase();
+      if (lower === "-filepath" || lower === "-argumentlist" || lower === "-args") continue;
+      if (lower.startsWith("-") && inner.length === 0) continue;
+      inner.push(args[i]);
+    }
+    if (inner.length > 0) subs.push(inner.join(" "));
   } else if (program === "find") {
     for (let i = 0; i < args.length; i++) {
       const lower = args[i].toLowerCase();
@@ -473,7 +580,7 @@ function extractSubstitutions(command: string): string[] {
 
 function isHighRiskCommand(command: string, depth = 0): boolean {
   if (!command.trim() || depth > 4) return false;
-  if (SQL_DROP_RE.test(command) || SQL_TRUNCATE_RE.test(command)) return true;
+  if (DATABASE_PATTERNS.some(pattern => pattern.test(command))) return true;
 
   const { pipelines, hasSubstitution } = splitPipelines(command);
   for (const pipeline of pipelines) {
@@ -502,59 +609,113 @@ function isHighRiskCommand(command: string, depth = 0): boolean {
   return false;
 }
 
-function extractShellProgram(command: string): string | null {
-  if (!command.trim()) return null;
-  const { pipelines, hasSubstitution } = splitPipelines(command);
-  if (hasSubstitution || pipelines.length === 0) return null;
-  let chosen: string | null = null;
-  for (const pipeline of pipelines) {
-    for (const segment of pipeline) {
-      const tokens = tokenizeSegment(segment);
-      // Skip leading env assignments; do not auto-allow wrapped/meta shells like bash -c / cmd /c / sudo.
-      let idx = 0;
-      while (idx < tokens.length && ENV_ASSIGN_RE.test(tokens[idx])) idx++;
-      const program = normalizeProgramName(tokens[idx]);
-      if (!program) return null;
-      if (chosen === null) chosen = program;
-      else if (chosen !== program) return null;
-    }
+function isSimpleCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (/^[({\[!&]/.test(trimmed)) return false;
+  for (const token of HIGH_RISK_RULES.nonSimpleTokens) {
+    if (trimmed.includes(token)) return false;
   }
-  return chosen;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    const next = trimmed[i + 1];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next === '"') { i++; continue; }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "&") return false;
+  }
+  return quote === null;
+}
+
+function extractShellProgram(command: string): string | null {
+  if (!isSimpleCommand(command)) return null;
+  const trimmed = command.trim();
+  const tokens = tokenizeSegment(trimmed);
+  if (tokens.length === 0) return null;
+  if (ENV_ASSIGN_RE.test(tokens[0])) return null;
+  // Unquoted Windows path without an executable extension followed by spaces is ambiguous (e.g. C:\Program Files\...).
+  if (UNQUOTED_WIN_PATH_PREFIX_RE.test(trimmed) && !EXEC_EXT_RE.test(tokens[0]) && tokens.length > 1) return null;
+  const rawProgram = normalizeProgramName(tokens[0]);
+  if (!rawProgram) return null;
+  const program = resolveCommandAlias(rawProgram);
+  if (isNonAutoAllowCommand(program)) return null;
+  if (DELETE_COMMANDS.has(program) || DISK_SYSTEM_COMMANDS.has(program) || program.startsWith("mkfs.")) return null;
+  return program;
+}
+
+function structuredTargetPath(request: PermissionRequest): string | null {
+  return typeof request.targetPath === "string" && request.targetPath.trim().length > 0
+    ? request.targetPath
+    : null;
+}
+
+function structuredShellCommand(request: PermissionRequest): string | null {
+  if (request.command !== undefined) {
+    return typeof request.command === "string" && request.command.trim().length > 0
+      ? request.command
+      : null;
+  }
+  return typeof request.detail === "string" && request.detail.trim().length > 0
+    ? request.detail
+    : null;
 }
 
 // ---------- Exported pure risk & auto-allow classifiers ----------
 
-export function assessApprovalRisk(request: PermissionRequest, cwd?: string | null): RiskLevel {
+export function assessApprovalRisk(request: PermissionRequest, cwd?: string | null, pathCheck?: ApprovalPathCheck): RiskLevel {
   const detailType = request.detailType ?? null;
   if (detailType === "read" || detailType === "search") return "low";
   if (detailType === "shell") {
-    return isHighRiskCommand(request.detail ?? request.description ?? "") ? "high" : "medium";
+    const candidates = [request.command, request.detail, request.description];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim() && isHighRiskCommand(candidate)) return "high";
+    }
+    return "medium";
   }
-  if (detailType === "edit" || detailType === "write") {
-    const within = isPathWithinCwd(request.detail, cwd);
+  if (detailType !== null && OUTSIDE_CWD_ACTIONS.has(detailType)) {
+    if (pathCheck?.pathWithinCwd === false) return "high";
+    if (pathCheck?.pathWithinCwd === true) return "medium";
+    const targetPath = structuredTargetPath(request);
+    if (targetPath === null) return "high";
+    const within = isPathWithinCwd(targetPath, cwd);
     if (within === false) return "high";
-    if (within === null && request.detail && /(?:^|[\\/])\.\.(?:$|[\\/])/.test(request.detail)) return "high";
+    if (within === null && /(?:^|[\\/])\.\.(?:$|[\\/])/.test(targetPath)) return "high";
     return "medium";
   }
   if (detailType === "fetch") return "medium";
   return "medium";
 }
 
-export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | null): string | null {
+export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | null, pathCheck?: ApprovalPathCheck): string | null {
   if (request.kind !== "tool") return null;
-  if (assessApprovalRisk(request, cwd) === "high") return null;
-  switch (request.detailType) {
-    case "shell": {
-      const program = extractShellProgram(request.detail ?? "");
-      return program !== null ? "shell:" + program : null;
-    }
-    case "edit":
-    case "write": {
-      const cwdKey = normalizedCwdKey(cwd);
-      if (cwdKey === null || isPathWithinCwd(request.detail, cwd) !== true) return null;
-      return request.detailType + ":" + cwdKey;
-    }
-    case "read": return "read";
+  if (assessApprovalRisk(request, cwd, pathCheck) === "high") return null;
+  const detailType = request.detailType ?? null;
+  if (detailType === "shell") {
+    const command = structuredShellCommand(request);
+    if (command === null) return null;
+    const program = extractShellProgram(command);
+    return program !== null ? "shell:" + program : null;
+  }
+  if (detailType !== null && OUTSIDE_CWD_ACTIONS.has(detailType)) {
+    const targetPath = structuredTargetPath(request);
+    if (targetPath === null) return null;
+    if (pathCheck?.pathWithinCwd === false) return null;
+    const effectiveCwd = pathCheck?.resolvedCwd ?? cwd;
+    const cwdKey = normalizedCwdKey(effectiveCwd);
+    if (cwdKey === null) return null;
+    if (pathCheck?.pathWithinCwd === undefined && isPathWithinCwd(targetPath, cwd) !== true) return null;
+    return detailType + ":" + cwdKey;
+  }
+  switch (detailType) {
+    case "read": return structuredTargetPath(request) !== null ? "read" : null;
     case "search": return "search";
     case "fetch": return "fetch";
     default: return null;
@@ -563,16 +724,20 @@ export function approvalAutoAllowKey(request: PermissionRequest, cwd?: string | 
 
 export function approvalAutoAllowTarget(request: PermissionRequest): string {
   if (request.detailType === "shell") {
-    return (extractShellProgram(request.detail ?? "") ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
+    const command = structuredShellCommand(request);
+    return ((command !== null ? extractShellProgram(command) : null) ?? request.toolName ?? request.name ?? "shell").slice(0, 80);
+  }
+  if (request.detailType === "read" || (request.detailType !== null && request.detailType !== undefined && OUTSIDE_CWD_ACTIONS.has(request.detailType))) {
+    return (structuredTargetPath(request) ?? request.toolName ?? request.name ?? request.detailType).slice(0, 80);
   }
   return (request.detail ?? request.toolName ?? request.name ?? request.detailType ?? "").slice(0, 80);
 }
 
-export function approvalViewMeta(request: PermissionRequest, cwd?: string | null): ApprovalViewMeta {
+export function approvalViewMeta(request: PermissionRequest, cwd?: string | null, pathCheck?: ApprovalPathCheck): ApprovalViewMeta {
   const botCwd = cwd ?? null;
   const detailType = request.detailType ?? null;
-  const risk = assessApprovalRisk(request, botCwd);
-  const autoAllowKey = approvalAutoAllowKey(request, botCwd);
+  const risk = assessApprovalRisk(request, botCwd, pathCheck);
+  const autoAllowKey = approvalAutoAllowKey(request, botCwd, pathCheck);
   const displayCwd = detailType === "shell" ? (request.cwd ?? botCwd) : botCwd;
   return {
     detailType,
@@ -597,7 +762,7 @@ function toolChoices(texts: ApprovalTexts, allowTask = false): ApprovalChoice[] 
   return choices;
 }
 
-export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts, opts?: { cwd?: string | null }): ApprovalChoice[] {
+export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts, opts?: { cwd?: string | null; pathCheck?: ApprovalPathCheck }): ApprovalChoice[] {
   if (request.kind === "plan") {
     const actions = request.actions.filter(action => action.id.length <= ACTION_ID_MAX).slice(0, CHOICE_LIMIT);
     if (actions.length === 0) return toolChoices(texts);
@@ -620,7 +785,7 @@ export function approvalChoices(request: PermissionRequest, texts: ApprovalTexts
     }));
   }
   if (request.kind === "tool") {
-    const allowTask = approvalAutoAllowKey(request, opts?.cwd) !== null;
+    const allowTask = approvalAutoAllowKey(request, opts?.cwd, opts?.pathCheck) !== null;
     return toolChoices(texts, allowTask);
   }
   return toolChoices(texts);
@@ -667,7 +832,11 @@ function pickTitle(request: PermissionRequest, texts: ApprovalTexts): { title: s
 
 function questionBody(request: PermissionRequest, titleFromQuestion: boolean, hasChoiceButtons: boolean): string {
   if (request.questions.length === 0) return "";
-  if (hasChoiceButtons) return "";
+  if (hasChoiceButtons) {
+    const first = request.questions[0].question;
+    if (titleFromQuestion || request.title?.trim() === first.trim()) return "";
+    return first;
+  }
   const blocks: string[] = [];
   request.questions.forEach((question, index) => {
     const lines: string[] = [];
@@ -688,7 +857,7 @@ function requestBody(request: PermissionRequest, titleFromQuestion: boolean, has
 }
 
 export function newApproval(job: Job, request: PermissionRequest, texts: ApprovalTexts, now: string,
-  random: () => string, opts?: { cwd?: string | null }): Approval {
+  random: () => string, opts?: { cwd?: string | null; pathCheck?: ApprovalPathCheck }): Approval {
   const first = random();
   const second = random();
   if (!HEX32.test(first) || !HEX32.test(second)) throw new Error("INVALID_RANDOM");
@@ -934,7 +1103,10 @@ export function reconcileApprovals(approvals: Approval[], agentId: string, pendi
     if (approval.agentId !== agentId) return approval;
     if (pending.has(approval.requestId)) return approval;
     if (approval.state === "sending" || approval.state === "open") return { ...approval, state: "elsewhere" };
-    if (approval.state === "answering") return { ...approval, state: "answered" };
+    if (approval.state === "answering") {
+      if (approval.chosen === ALLOW_TASK_CHOICE_ID) return { ...approval, state: "elsewhere" };
+      return { ...approval, state: "answered" };
+    }
     return approval;
   });
 }

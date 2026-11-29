@@ -24,7 +24,7 @@ export { APPROVAL_MAX_FAILURES, APPROVAL_RATE_LIMIT_MIN_MS, APPROVAL_TITLE_MAX, 
   ALLOW_TASK_CHOICE_ID, HIGH_RISK_RULES, isPathWithinCwd, assessApprovalRisk, approvalAutoAllowKey,
   approvalAutoAllowTarget, approvalViewMeta, approvalChoices, newApproval, renderApprovalCard,
   judgeAction, markApprovalSent, markAnswering, applyRespond, reconcileApprovals, openWaiting } from "./approval.ts";
-export type { ApprovalTexts, ActionVerdict, RiskLevel, ApprovalViewMeta } from "./approval.ts";
+export type { ApprovalTexts, ActionVerdict, RiskLevel, ApprovalPathCheck, ApprovalViewMeta } from "./approval.ts";
 export { F6_GROUP_NAME_MAX, F6_HINT_SUPPRESSION_MS, F6_DEDUP_WINDOW_MS, F6_REPLAY_MARGIN_MS,
   F6_OPERATION_LIMIT, F6_RATE_LIMIT_DEFAULT_MS, BINDING_LIMIT, isGroupCreationInFlight,
   inFlightGroupCreationForApp, hasGroupCreationReservation, bindingSlotsUsed, groupCreationName,

@@ -1,8 +1,8 @@
 // P025-C: vertical end-to-end tests for "allow for this task" (F) and confirmation cards (7) across both runtimes.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAgentPort } from "../../server/paseo/agents.ts";
@@ -49,14 +49,14 @@ function editReq(id: string, filePath: string, type: "edit" | "write" = "edit") 
   };
 }
 
-async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?: string } = {}) {
+async function setupLegacy(t: TestContext, opts: { locale?: "zh-CN" | "en"; cwd?: string; isLocal?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "p025c-legacy-"));
   const clock = new FakeClock();
   const paseo = new FakePaseo(clock);
   const botCwd = opts.cwd ?? "D:\\Work\\daily";
   let stopBusy = true;
   let activeTurnId: string | null = null;
-  (paseo as any).agentInfo = async () => ({ archived: false, cwd: botCwd });
+  (paseo as any).agentInfo = async () => ({ archived: false, cwd: botCwd, ...(opts.isLocal === undefined ? {} : { isLocal: opts.isLocal }) });
   (paseo as any).stopSnapshot = async () => ({ archived: false, busy: stopBusy, activeTurnId });
   (paseo as any).turnOf = async (_agentId: string, _after: unknown, key: string) => key;
   (paseo as any).turnOrigin = async (_agentId: string, _after: unknown, key: string) => ({ kind: "ours", turnId: key });
@@ -307,8 +307,14 @@ test("C-12 high-risk command still sends confirmation card even after allow_task
 
 test("C-13 edit inside cwd auto-allows another edit inside cwd; edit outside cwd still asks with high risk", async t => {
   const warn = t.mock.method(console, "warn", () => {});
-  const f = await setupLegacy(t, { cwd: "D:\\Work\\daily" });
-  f.paseo.pendingPermissionsByAgent.set("agent", [editReq("e1", "D:\\Work\\daily\\src\\a.ts", "edit")]);
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "p025c-c13-"));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const cwd = join(fixtureRoot, "daily");
+  const outside = join(fixtureRoot, "other");
+  await mkdir(cwd);
+  await mkdir(outside);
+  const f = await setupLegacy(t, { cwd });
+  f.paseo.pendingPermissionsByAgent.set("agent", [editReq("e1", join(cwd, "src", "a.ts"), "edit")]);
   await f.emit("m-c13");
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "e1 open");
   const ap1 = (await f.savedState()).approvals[0];
@@ -317,16 +323,19 @@ test("C-13 edit inside cwd auto-allows another edit inside cwd; edit outside cwd
   await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "answered", "e1 answered");
 
   // Another edit inside cwd (long path > 80 chars to verify 80-char diagnostic truncation) -> auto-allowed!
-  const longPath = "D:\\Work\\daily\\" + "sub/".repeat(25) + "b.ts";
+  const longPath = join(cwd, ...Array.from({ length: 20 }, (_, i) => "sub" + i), "b.ts");
   f.paseo.pendingPermissionsByAgent.set("agent", [editReq("e2", longPath, "edit")]);
   await f.advanceUntil(() => f.paseo.responds.some(r => r.requestId === "e2"), "e2 auto-allowed");
   assert.equal(f.approvalSent().length, 1);
   const diag = warn.mock.calls.filter(c => (c.arguments[2] as Record<string, unknown>)?.operation === "approval.autoAllow");
   assert.equal(diag.length, 1);
-  assert.ok(String((diag[0].arguments[2] as Record<string, unknown>).target).length <= 80);
+  const loggedTarget = String((diag[0].arguments[2] as Record<string, unknown>).target);
+  assert.equal(loggedTarget.includes("b.ts"), false, "long target path must be truncated in diagnostic log");
+  // Raw target is capped at 80 chars; logDiagnostic redacts the OS username to "[redacted]", which may widen slightly.
+  assert.ok(loggedTarget.replace("[redacted]", "u").length <= 80);
 
   // Edit outside cwd -> sends high-risk confirmation card!
-  f.paseo.pendingPermissionsByAgent.set("agent", [editReq("e3", "D:\\Work\\other\\c.ts", "edit")]);
+  f.paseo.pendingPermissionsByAgent.set("agent", [editReq("e3", join(outside, "c.ts"), "edit")]);
   await f.advanceUntil(() => f.approvalSent().length === 2, "outside edit card sent");
   assert.equal(f.paseo.responds.some(r => r.requestId === "e3"), false);
   const outCard = f.approvalSent()[1].card as CardNode;
@@ -588,4 +597,249 @@ test("C-20 end-to-end English locale approval card and allowed-task result card"
     return st.approvals[0]?.state === "answered" &&
       f.lark.patched.some(p => p.messageId === ap.messageId && (p.card as CardNode).header?.title?.content === "Allowed for this task");
   }, "en allowed-task patched");
+});
+
+async function rwGrant(f: Awaited<ReturnType<typeof setupLegacy>>, request: Record<string, unknown>, jobId: string) {
+  f.paseo.pendingPermissionsByAgent.set("agent", [request]);
+  await f.emit(jobId);
+  await f.advanceUntil(async () => (await f.savedState()).approvals.some(a => a.requestId === request.id && a.state === "open"), "grant card open");
+  const row = (await f.savedState()).approvals.find(a => a.requestId === request.id)!;
+  const card = f.approvalSent().find(s => s.uuid === "ap:" + row.id)?.card as CardNode;
+  const val = callbacks(card).find(v => v.c === "allow_task");
+  assert.ok(val, "grant card must have allow_task");
+  await f.click(val, { openId: "owner", chatId: "chat", messageId: row.messageId! });
+  await f.advanceUntil(async () => (await f.savedState()).approvals.some(a => a.id === row.id && a.state === "answered"), "grant answered");
+  return { row, val };
+}
+
+async function rwObserve(f: Awaited<ReturnType<typeof setupLegacy>>, requestId: string) {
+  await f.advanceUntil(
+    async () => f.paseo.responds.some(r => r.requestId === requestId) ||
+      (await f.savedState()).approvals.some(a => a.requestId === requestId && a.state === "open"),
+    "observe " + requestId,
+  );
+  const row = (await f.savedState()).approvals.find(a => a.requestId === requestId);
+  const card = f.approvalSent().find(s => s.uuid === "ap:" + row?.id)?.card as CardNode | undefined;
+  return {
+    card: !!card,
+    color: card?.body.elements[0].content.match(/color='([a-z]+)'/)?.[1] ?? null,
+    allowTask: callbacks(card).some(v => v.c === "allow_task"),
+    replies: f.paseo.responds.filter(r => r.requestId === requestId).map(r => r.response),
+  };
+}
+
+test("P025-C-R1 vertical: PowerShell alias ri is high-risk with no allow_task and non-simple/runner commands never auto-allow", async t => {
+  await t.test("ri -WhatIf is red high-risk with no allow_task", async st => {
+    const f = await setupLegacy(st);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("ri-whatif", "ri -WhatIf .\\p025-fixture.txt")]);
+    await f.emit("m-rw1-r1-a");
+    const whatIf = await rwObserve(f, "ri-whatif");
+    assert.deepEqual(whatIf, { card: true, color: "red", allowTask: false, replies: [] });
+  });
+
+  await t.test("after granting npm test, ri and compound/redirection/runner commands never auto-allow", async st => {
+    const f2 = await setupLegacy(st);
+    await rwGrant(f2, shellReq("grant-npm", "npm test"), "m-rw1-r1-b");
+    for (const [id, cmd, expectedColor] of [
+      ["ri-del", "ri .\\p025-fixture.txt", "red"],
+      ["npm-redirect", "npm test > out.txt", "orange"],
+      ["npm-semi", "npm test ; npm run build", "orange"],
+      ["runner-cmd", "C:\\Windows\\System32\\cmd.exe /c echo hi", "orange"],
+      ["runner-npx", "npx --version", "orange"],
+      ["runner-node", "node -e \"console.log(1)\"", "orange"],
+    ] as const) {
+      f2.paseo.pendingPermissionsByAgent.set("agent", [shellReq(id, cmd)]);
+      const observed = await rwObserve(f2, id);
+      assert.deepEqual(observed, { card: true, color: expectedColor, allowTask: false, replies: [] }, cmd);
+    }
+  });
+});
+
+test("P025-C-R2 vertical: junction symlink escape, nonexistent cwd, and non-local agent are marked high-risk and never auto-allow", async t => {
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "p025c-r2-fixture-"));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const cwd = join(fixtureRoot, "workspace");
+  const outside = join(fixtureRoot, "outside");
+  await mkdir(cwd);
+  await mkdir(outside);
+  await symlink(outside, join(cwd, "fixture-link"), "junction");
+  assert.equal(relative(cwd, await realpath(join(cwd, "fixture-link"))), join("..", "outside"));
+
+  await t.test("junction escape targets are red high-risk while real inside-cwd new files still auto-allow", async st => {
+    const f = await setupLegacy(st, { cwd });
+    await rwGrant(f, editReq("grant-inside", join(cwd, "file.txt")), "m-rw1-r2");
+
+    f.paseo.pendingPermissionsByAgent.set("agent", [editReq("linked-edit", join(cwd, "fixture-link", "file.txt"))]);
+    assert.deepEqual(await rwObserve(f, "linked-edit"), { card: true, color: "red", allowTask: false, replies: [] });
+
+    f.paseo.pendingPermissionsByAgent.set("agent", [editReq("linked-deep", join(cwd, "fixture-link", "newdir", "nested.txt"))]);
+    assert.deepEqual(await rwObserve(f, "linked-deep"), { card: true, color: "red", allowTask: false, replies: [] });
+
+    f.paseo.pendingPermissionsByAgent.set("agent", [editReq("inside-new", join(cwd, "newdir", "inside.txt"))]);
+    assert.deepEqual(await rwObserve(f, "inside-new"), { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
+  });
+
+  await t.test("non-existent cwd (realpath fails) is treated as outside cwd", async st => {
+    const fBadCwd = await setupLegacy(st, { cwd: join(fixtureRoot, "does-not-exist-cwd") });
+    fBadCwd.paseo.pendingPermissionsByAgent.set("agent", [editReq("bad-cwd-edit", join(fixtureRoot, "does-not-exist-cwd", "a.txt"))]);
+    await fBadCwd.emit("m-rw1-r2-badcwd");
+    assert.deepEqual(await rwObserve(fBadCwd, "bad-cwd-edit"), { card: true, color: "red", allowTask: false, replies: [] });
+  });
+
+  await t.test("remote / non-local agent is treated as outside cwd", async st => {
+    const fRemote = await setupLegacy(st, { cwd, isLocal: false });
+    fRemote.paseo.pendingPermissionsByAgent.set("agent", [editReq("remote-edit", join(cwd, "a.txt"))]);
+    await fRemote.emit("m-rw1-r2-remote");
+    assert.deepEqual(await rwObserve(fRemote, "remote-edit"), { card: true, color: "red", allowTask: false, replies: [] });
+  });
+});
+
+test("P025-C-R3 vertical: edit request without structured filePath is not auto-allowed and omits allow_task", async t => {
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "p025c-r3-fixture-"));
+  t.after(() => rm(fixtureRoot, { recursive: true, force: true }));
+  const cwd = join(fixtureRoot, "daily");
+  await mkdir(cwd);
+
+  const f = await setupLegacy(t, { cwd });
+  await rwGrant(f, editReq("grant", join(cwd, "a.txt")), "m-rw1-r3");
+  const malformed = {
+    id: "missing-path", kind: "tool", name: "Edit", title: "edit", description: "edit",
+    detail: { type: "edit" }, input: { fixtureLabel: "missing-path" },
+  };
+  f.paseo.pendingPermissionsByAgent.set("agent", [malformed]);
+  const actual = await rwObserve(f, "missing-path");
+  assert.equal(actual.card, true);
+  assert.equal(actual.allowTask, false);
+  assert.deepEqual(actual.replies, []);
+});
+
+test("P025-C-R4 vertical: post-restart old card registers allow_task only when job is alive and current, else downgrades to plain allow", async t => {
+  await t.test("alive current job after restart re-verifies metadata, shows allowed-task, and registers auto-allow", async st => {
+    const f = await setupLegacy(st);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("open-before-restart", "npm test")]);
+    await f.emit("m-rw1-r4-alive");
+    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "open before restart");
+    const row = (await f.savedState()).approvals[0];
+    const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
+    assert.ok(value);
+
+    await f.restart();
+    await f.click(value, { openId: "owner", chatId: "chat", messageId: row.messageId! });
+    await f.advanceUntil(
+      async () => (await f.savedState()).approvals[0]?.state === "answered" &&
+        f.lark.patched.some(p => p.messageId === row.messageId && (p.card as CardNode).header?.title?.content === zhCN.approvalAllowedTask),
+      "restarted alive job answered with allowed-task header",
+    );
+
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("after-restart-click", "npm run build")]);
+    const actual = await rwObserve(f, "after-restart-click");
+    assert.deepEqual(actual, { card: false, color: null, allowTask: false, replies: [{ behavior: "allow" }] });
+  });
+
+  await t.test("stale/non-current job card after restart downgrades to plain allow header and registers nothing", async st => {
+    const f = await setupLegacy(st);
+    f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("open-stale-job", "npm test")]);
+    await f.emit("m-rw1-r4-stale");
+    await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "open before stop");
+    const row = (await f.savedState()).approvals[0];
+    const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
+    assert.ok(value);
+
+    // Simulate job already terminated on disk before restart while the old card stayed open.
+    await f.runtime.stop();
+    const stateStore = new StateStore({ root: f.root });
+    await stateStore.load();
+    await stateStore.update(draft => {
+      const job = draft.jobs.find(j => j.id === "m-rw1-r4-stale");
+      if (job) job.stoppedAt = f.clock.now();
+    });
+    await stateStore.close();
+
+    await f.restart();
+    await f.click(value, { openId: "owner", chatId: "chat", messageId: row.messageId! });
+    await f.advanceUntil(
+      async () => (await f.savedState()).approvals[0]?.state === "answered" &&
+        f.lark.patched.some(p => p.messageId === row.messageId && (p.card as CardNode).header?.title?.content === zhCN.approvalAllowed),
+      "non-current job card downgraded to plain 已允许",
+    );
+    const updated = (await f.savedState()).approvals[0];
+    assert.equal(updated.chosen, "allow");
+    assert.equal(
+      f.lark.patched.some(p => p.messageId === row.messageId && (p.card as CardNode).header?.title?.content === zhCN.approvalAllowedTask),
+      false,
+      "must never display 已允许，这次不再问 for non-current job",
+    );
+    assert.deepEqual(f.paseo.responds[0]?.response, { behavior: "allow" });
+  });
+});
+
+test("P025-C-R5 vertical: unconfirmed allow_task removed by provider reconciles to elsewhere, never shows allowed-task, zero auto-allow", async t => {
+  const f = await setupLegacy(t);
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("uncertain", "npm test")]);
+  await f.emit("m-rw1-r5");
+  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "uncertain card open");
+  const row = (await f.savedState()).approvals[0];
+  const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
+  assert.ok(value);
+
+  const gate = Promise.withResolvers<unknown>();
+  f.paseo.respondResults.push(gate.promise);
+  await f.click(value, { openId: "owner", chatId: "chat", messageId: row.messageId! });
+  await f.advanceUntil(() => f.paseo.responds.some(r => r.requestId === "uncertain"), "provider reply sent");
+  gate.reject(Error("simulated dropped confirmation"));
+
+  const next = shellReq("uncertain-after", "npm run build");
+  f.paseo.pendingPermissionsByAgent.set("agent", [next]);
+  const actual = await rwObserve(f, next.id);
+  await f.advanceUntil(async () => (await f.savedState()).approvals.find(a => a.id === row.id)?.state === "elsewhere", "reconciled to elsewhere");
+
+  const headers = f.lark.patched.filter(p => p.messageId === row.messageId).map(p => (p.card as CardNode).header?.title?.content);
+  assert.equal(headers.includes(zhCN.approvalAllowedTask), false, "must never show 已允许，这次不再问");
+  assert.equal(actual.card, true);
+  assert.deepEqual(actual.replies, []);
+});
+
+test("P025-C-R7 vertical: click after provider drops request before poll does zero submit and zero auto-allow while keeping callback fast", async t => {
+  const f = await setupLegacy(t);
+  f.paseo.pendingPermissionsByAgent.set("agent", [shellReq("provider-expired", "npm test")]);
+  await f.emit("m-rw1-r7");
+  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "open", "approval open");
+  const row = (await f.savedState()).approvals[0];
+  const value = callbacks(f.approvalSent()[0].card).find(v => v.c === "allow_task");
+  assert.ok(value);
+
+  // Provider drops request before next poll; hold refresh briefly to also confirm callback does not block on Paseo.
+  f.paseo.pendingPermissionsByAgent.set("agent", []);
+  f.paseo.respondResults.push(Error("No pending permission request"));
+  const permGate = Promise.withResolvers<void>();
+  f.paseo.refreshGate = permGate.promise;
+
+  const t0 = performance.now();
+  const response = await f.click(value, { openId: "owner", chatId: "chat", messageId: row.messageId! }) as CardNode;
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 1000, `callback must stay fast (took ${elapsedMs}ms)`);
+  assert.equal(response.card?.type, "raw");
+
+  // Release refresh -> background pre-submit check sees request gone -> transitions to elsewhere with ZERO respondPermission calls.
+  f.paseo.refreshGate = null;
+  permGate.resolve();
+  await f.advanceUntil(async () => (await f.savedState()).approvals[0]?.state === "elsewhere", "reconciled to elsewhere before submit");
+  assert.equal(f.paseo.responds.filter(r => r.requestId === "provider-expired").length, 0);
+
+  const next = shellReq("after-expired-before-poll", "npm run build");
+  f.paseo.pendingPermissionsByAgent.set("agent", [next]);
+  const actual = await rwObserve(f, next.id);
+  assert.equal(actual.card, true);
+  assert.deepEqual(actual.replies, []);
+});
+
+test("P025-C-R8 vertical: duplicate requestId within a single poll submits at most once while preserving distinct requests", async t => {
+  const f = await setupLegacy(t);
+  await rwGrant(f, shellReq("grant", "npm test"), "m-rw1-r8");
+  const dup = shellReq("b-duplicate", "npm run build");
+  f.paseo.pendingPermissionsByAgent.set("agent", [dup, shellReq("a-after", "npm --version"), dup]);
+  await f.advanceUntil(() => f.paseo.responds.some(r => r.requestId === "a-after"), "second id processed");
+  for (let i = 0; i < 5; i++) { f.clock.advance(1000); await delay(20); }
+  const ids = f.paseo.responds.slice(1).map(r => r.requestId);
+  assert.deepEqual(ids, ["b-duplicate", "a-after"]);
 });

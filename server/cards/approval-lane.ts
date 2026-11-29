@@ -1,9 +1,15 @@
+import { realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { Approval } from "../../shared/state.ts";
 import {
   ALLOW_TASK_CHOICE_ID,
+  HIGH_RISK_RULES,
   approvalAutoAllowKey,
   approvalAutoAllowTarget,
+  approvalViewMeta,
   assessApprovalRisk,
+  isPathWithinCwd,
+  type ApprovalPathCheck,
   type ApprovalViewMeta,
 } from "../core/approval.ts";
 import type { ErrorCode } from "../core/errors.ts";
@@ -11,6 +17,113 @@ import type { CardActionResponse, PermissionReply, PermissionRequest, RespondRes
 import { logDiagnostic } from "../diag/log.ts";
 import type { TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
+
+const DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/;
+const DOT_DOT_SEG_RE = /(?:^|[\\/])\.\.(?:$|[\\/])/;
+
+async function resolveRealPathStepByStep(rawTarget: string, cwdReal: string): Promise<string | null> {
+  if (DRIVE_RELATIVE_RE.test(rawTarget)) return null;
+  let current: string;
+  let rest: string;
+  if (isAbsolute(rawTarget)) {
+    const parsed = parse(rawTarget);
+    if (!parsed.root) return null;
+    try {
+      current = await realpath(parsed.root);
+    } catch {
+      return null;
+    }
+    rest = rawTarget.slice(parsed.root.length);
+  } else {
+    current = cwdReal;
+    rest = rawTarget;
+  }
+  const missingTail: string[] = [];
+  for (const seg of rest.split(/[\\/]+/)) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (missingTail.length > 0) {
+        missingTail.pop();
+      } else {
+        try {
+          current = await realpath(dirname(current));
+        } catch {
+          return null;
+        }
+      }
+      continue;
+    }
+    if (missingTail.length > 0) {
+      missingTail.push(seg);
+      continue;
+    }
+    try {
+      current = await realpath(join(current, seg));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+        missingTail.push(seg);
+      } else {
+        return null;
+      }
+    }
+  }
+  return missingTail.length > 0 ? join(current, ...missingTail) : current;
+}
+
+async function resolveRealPathWithFallback(rawTarget: string, cwdReal: string): Promise<string | null> {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || DRIVE_RELATIVE_RE.test(trimmed)) return null;
+  if (DOT_DOT_SEG_RE.test(trimmed)) return resolveRealPathStepByStep(trimmed, cwdReal);
+  let candidate = resolve(cwdReal, trimmed);
+  const missingTail: string[] = [];
+  for (;;) {
+    try {
+      const real = await realpath(candidate);
+      return missingTail.length > 0 ? join(real, ...missingTail.reverse()) : real;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") return null;
+      const parent = dirname(candidate);
+      if (parent === candidate) return null;
+      missingTail.push(basename(candidate));
+      candidate = parent;
+    }
+  }
+}
+
+/**
+ * Verifies file-action containment against cwd using fs.realpath on both cwd and target
+ * (falling back to the nearest existing ancestor when the target does not yet exist).
+ * Any realpath failure, missing structured path, or non-local agent fails closed (outside cwd).
+ */
+export async function verifyApprovalPath(
+  request: PermissionRequest,
+  cwd: string | null | undefined,
+  opts?: { isLocal?: boolean },
+): Promise<ApprovalPathCheck | undefined> {
+  const detailType = request.detailType ?? null;
+  if (detailType === null || !(HIGH_RISK_RULES.outsideCwdActions as readonly string[]).includes(detailType)) {
+    return undefined;
+  }
+  if (opts?.isLocal === false) return { pathWithinCwd: false, resolvedCwd: null };
+  const targetPath = typeof request.targetPath === "string" && request.targetPath.trim().length > 0
+    ? request.targetPath
+    : null;
+  if (targetPath === null || !cwd?.trim()) return { pathWithinCwd: false, resolvedCwd: null };
+  let cwdReal: string;
+  try {
+    cwdReal = await realpath(cwd);
+  } catch {
+    return { pathWithinCwd: false, resolvedCwd: null };
+  }
+  const targetReal = await resolveRealPathWithFallback(targetPath, cwdReal);
+  if (targetReal === null) return { pathWithinCwd: false, resolvedCwd: cwdReal };
+  return { pathWithinCwd: isPathWithinCwd(targetReal, cwdReal) === true, resolvedCwd: cwdReal };
+}
+
+export type PendingCheckResult =
+  | { kind: "pending"; request: PermissionRequest; cwd: string | null; isLocal?: boolean }
+  | { kind: "gone" }
+  | { kind: "unknown" };
 
 export interface ApprovalChannel {
   sendCard(chatId: string, card: object, uuid: string): Promise<SendResult>;
@@ -20,6 +133,7 @@ export interface ApprovalChannel {
 export interface ApprovalPort {
   respondPermission(agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
   respondAutoAllow?(jobId: string, agentId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<RespondResult>;
+  checkPending?(agentId: string, requestId: string, signal?: AbortSignal): Promise<PendingCheckResult>;
 }
 
 export interface RateGate {
@@ -66,8 +180,8 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   stop(): Promise<void>;
   rememberMeta(approvalId: string, meta: ApprovalViewMeta): void;
   metaOf(approvalId: string): ApprovalViewMeta | undefined;
-  tryAutoAllow(job: { id: string; agentId: string }, request: PermissionRequest, cwd: string | null): Promise<boolean>;
-  filterAutoAllow(job: { id: string; agentId: string }, requests: readonly PermissionRequest[], cwd: string | null): Promise<{ remaining: PermissionRequest[]; autoAllowedIds: string[] }>;
+  tryAutoAllow(job: { id: string; agentId: string }, request: PermissionRequest, cwd: string | null, opts?: { isLocal?: boolean }): Promise<boolean>;
+  filterAutoAllow(job: { id: string; agentId: string }, requests: readonly PermissionRequest[], cwd: string | null, opts?: { isLocal?: boolean }): Promise<{ remaining: PermissionRequest[]; autoAllowedIds: string[] }>;
   clearJob(jobId: string): void;
   clearAllAutoAllow(): void;
 } {
@@ -136,32 +250,44 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     jobAutoAllow.clear();
   }
 
-  function recordAutoAllow(approval: Approval): void {
-    if (!active() || clearedJobs.has(approval.jobId)) return;
-    if (deps.isJobCurrent && !deps.isJobCurrent(approval.jobId)) return;
+  function allowTaskKeyFor(approval: Approval): string | null {
+    if (!active() || clearedJobs.has(approval.jobId)) return null;
+    if (deps.isJobCurrent && !deps.isJobCurrent(approval.jobId)) return null;
     const meta = requestMeta.get(approval.id);
-    if (!meta || meta.risk === "high" || meta.autoAllowKey === null) return;
-    let keys = jobAutoAllow.get(approval.jobId);
+    if (!meta || meta.risk === "high" || meta.autoAllowKey === null) return null;
+    return meta.autoAllowKey;
+  }
+
+  function addJobAutoAllowKey(jobId: string, key: string): void {
+    if (!active() || clearedJobs.has(jobId)) return;
+    if (deps.isJobCurrent && !deps.isJobCurrent(jobId)) return;
+    let keys = jobAutoAllow.get(jobId);
     if (!keys) {
       keys = new Set<string>();
-      jobAutoAllow.set(approval.jobId, keys);
+      jobAutoAllow.set(jobId, keys);
     }
-    keys.add(meta.autoAllowKey);
+    keys.add(key);
   }
 
   async function tryAutoAllow(
     job: { id: string; agentId: string },
     request: PermissionRequest,
     cwd: string | null,
+    opts?: { isLocal?: boolean },
   ): Promise<boolean> {
     if (!active() || clearedJobs.has(job.id)) return false;
     if (deps.isJobCurrent && !deps.isJobCurrent(job.id)) return false;
     const keys = jobAutoAllow.get(job.id);
     if (!keys || keys.size === 0) return false;
     if (request.kind !== "tool") return false;
+    if (typeof request.expiresAt === "string" && Number.isFinite(Date.parse(request.expiresAt)) && Date.parse(request.expiresAt) <= nowMs()) {
+      return false;
+    }
+    const pathCheck = await verifyApprovalPath(request, cwd, opts);
+    if (!active() || clearedJobs.has(job.id)) return false;
     // High-risk actions always require explicit user confirmation even when allow_task was granted.
-    if (assessApprovalRisk(request, cwd) === "high") return false;
-    const key = approvalAutoAllowKey(request, cwd);
+    if (assessApprovalRisk(request, cwd, pathCheck) === "high") return false;
+    const key = approvalAutoAllowKey(request, cwd, pathCheck);
     if (key === null || !keys.has(key)) return false;
     const dedupeKey = job.agentId + ":" + request.requestId;
     if (autoAllowInflight.has(dedupeKey)) return true;
@@ -192,10 +318,14 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     job: { id: string; agentId: string },
     requests: readonly PermissionRequest[],
     cwd: string | null,
+    opts?: { isLocal?: boolean },
   ): Promise<{ remaining: PermissionRequest[]; autoAllowedIds: string[] }> {
     const remaining: PermissionRequest[] = [];
     const autoAllowedIds: string[] = [];
+    const seen = new Set<string>();
     for (const request of requests) {
+      if (seen.has(request.requestId)) continue;
+      seen.add(request.requestId);
       if (!active()) {
         remaining.push(request);
         continue;
@@ -203,7 +333,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       const existing = deps.store.get().approvals.some(
         row => row.agentId === job.agentId && row.requestId === request.requestId,
       );
-      if (!existing && await tryAutoAllow(job, request, cwd)) {
+      if (!existing && await tryAutoAllow(job, request, cwd, opts)) {
         autoAllowedIds.push(request.requestId);
       } else {
         remaining.push(request);
@@ -419,15 +549,50 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       if (!choice) return;
 
       let result: RespondResult;
-      try {
-        result = await deps.port.respondPermission(
-          current.agentId,
-          current.requestId,
-          choice.reply as PermissionReply,
-          laneAbort.signal,
-        );
-      } catch {
-        result = { kind: "uncertain" };
+      if (deps.port.checkPending) {
+        let precheck: PendingCheckResult;
+        try {
+          precheck = await deps.port.checkPending(current.agentId, current.requestId, laneAbort.signal);
+        } catch {
+          precheck = { kind: "unknown" };
+        }
+        if (!active()) return;
+        const expiredByTime = precheck.kind === "pending" && typeof precheck.request.expiresAt === "string" &&
+          Number.isFinite(Date.parse(precheck.request.expiresAt)) && Date.parse(precheck.request.expiresAt) <= nowMs();
+        if (precheck.kind === "gone" || expiredByTime) {
+          result = { kind: "gone" };
+        } else {
+          if (precheck.kind === "pending" && !requestMeta.has(id)) {
+            const pathCheck = await verifyApprovalPath(precheck.request, precheck.cwd, { isLocal: precheck.isLocal });
+            if (!active()) return;
+            rememberMeta(id, approvalViewMeta(precheck.request, precheck.cwd, pathCheck));
+          }
+          const latestBeforeSubmit = findApproval(id);
+          if (!latestBeforeSubmit || latestBeforeSubmit.state !== "answering" || latestBeforeSubmit.chosen !== expectedChosen) {
+            return;
+          }
+          try {
+            result = await deps.port.respondPermission(
+              current.agentId,
+              current.requestId,
+              choice.reply as PermissionReply,
+              laneAbort.signal,
+            );
+          } catch {
+            result = { kind: "uncertain" };
+          }
+        }
+      } else {
+        try {
+          result = await deps.port.respondPermission(
+            current.agentId,
+            current.requestId,
+            choice.reply as PermissionReply,
+            laneAbort.signal,
+          );
+        } catch {
+          result = { kind: "uncertain" };
+        }
       }
       if (!active()) return;
       if (result.kind !== "busy") {
@@ -445,11 +610,22 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       }
 
       const respondedNow = deps.clock.now();
-      const written = await updateApproval(id, item =>
-        item.state === "answering" && item.chosen === expectedChosen
-          ? deps.logic.applyRespond(item, result, respondedNow)
-          : null,
-      );
+      let registeredKey: string | null = null;
+      const written = await updateApproval(id, item => {
+        if (item.state !== "answering" || item.chosen !== expectedChosen) return null;
+        const next = deps.logic.applyRespond(item, result, respondedNow);
+        if (result.kind === "resolved" && next.state === "answered" && next.chosen === ALLOW_TASK_CHOICE_ID) {
+          const key = allowTaskKeyFor(next);
+          if (key !== null) {
+            registeredKey = key;
+            return next;
+          }
+          registeredKey = null;
+          return { ...next, chosen: next.choices.some(c => c.id === "allow") ? "allow" : next.chosen };
+        }
+        registeredKey = null;
+        return next;
+      });
       if (!written || !active()) {
         if (active()) {
           const after = findApproval(id);
@@ -461,8 +637,8 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
         return;
       }
 
-      if (result.kind === "resolved" && written.state === "answered" && written.chosen === ALLOW_TASK_CHOICE_ID) {
-        recordAutoAllow(written);
+      if (result.kind === "resolved" && written.state === "answered" && written.chosen === ALLOW_TASK_CHOICE_ID && registeredKey !== null) {
+        addJobAutoAllowKey(written.jobId, registeredKey);
       }
       kick(id);
       if (written.state === "answering") {
@@ -517,7 +693,11 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       }
       let transitionedToAnswering = false;
       const updated = await updateApproval(approvalId, current => {
-        const next = deps.logic.markAnswering(current, choiceId);
+        const allowTaskDowngraded = choiceId === ALLOW_TASK_CHOICE_ID &&
+          (clearedJobs.has(current.jobId) || (deps.isJobCurrent !== undefined && !deps.isJobCurrent(current.jobId))) &&
+          current.choices.some(item => item.id === "allow");
+        const effectiveChoice = allowTaskDowngraded ? "allow" : choiceId;
+        const next = deps.logic.markAnswering(current, effectiveChoice);
         transitionedToAnswering = current.state !== "answering" && next.state === "answering";
         return next;
       });

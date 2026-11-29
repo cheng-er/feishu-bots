@@ -15,7 +15,7 @@ test("F5c-01 normalizes only the tool permission fields", async () => {
   }];
   assert.deepEqual(await fake.permissions("a"), [{
     requestId: "r1", kind: "tool", name: "Bash", title: "Run", description: "d",
-    detail: "ls", detailType: "shell", toolName: "Bash", planText: null, actions: [], questions: [],
+    detail: "ls", detailType: "shell", command: "ls", toolName: "Bash", planText: null, actions: [], questions: [],
   }]);
 });
 
