@@ -68,6 +68,7 @@ class StopStatusPort implements AgentPort {
   sends: Array<{ agentId: string; text: string; key: string }> = [];
   cancelError?: Error;
   cancelGate?: Promise<void>;
+  sendGate?: Promise<void>;
   replyGate?: { entered: () => void; result: Promise<string> };
   cancelClearsBusy = true;
   snapshotError?: Error;
@@ -83,6 +84,7 @@ class StopStatusPort implements AgentPort {
   async tail() { return { epoch: "e", seq: 1 }; }
   async submitted() { return "found" as const; }
   async send(agentId: string, text: string, key: string) {
+    await this.sendGate;
     this.busy = true;
     this.activeTurnId = "turn-" + key;
     this.turnIdByKey.set(key, this.activeTurnId);
@@ -491,4 +493,27 @@ test("P026-B-05 role priority and Stop overlap with a late result", async t => {
   assert.equal((await f.state()).jobs.find(j => j.id === "b")?.stoppedAt, undefined);
   assert.equal(value(f, b)?.action, "prioritize_job");
   assert.ok(f.lark.sent.every(s => !cardText(s.card).includes("late old answer")));
+});
+
+test("P026-B-05 an idle snapshot during an in-flight submission cannot promote another job", async t => {
+  const f = await setupSingle(t, { chatType: "p2p" });
+  const submit = Promise.withResolvers<void>();
+  f.port.sendGate = submit.promise;
+  t.after(() => submit.resolve());
+  const a = await enqueue(f, "a");
+  await f.until(async () => Boolean((await f.savedJobIfPresent("a"))?.sendStartedAt), "A is submitting", 100);
+  await enqueue(f, "b");
+  const c = await enqueue(f, "c");
+  try {
+    await f.clickStop("c", c, "prioritize_job");
+    await f.until(async () => cardText(f.status(a)).includes("没确认停下") ||
+      (await f.savedJobIfPresent("c"))?.card?.shown?.kind === "thinking", "takeover has been evaluated", 500);
+    assert.deepEqual((await f.state()).jobs.map(job => job.id), ["a", "b", "c"]);
+    assert.match(cardText(f.status(a)), /没确认停下/);
+    assert.deepEqual(f.port.cancelCalls, []);
+  } finally { submit.resolve(); }
+  await f.until(() => keys(f).includes("a"), "A submission settles", 500);
+  f.port.finish("a");
+  await f.until(() => keys(f).length === 2, "B is still first in queue", 500);
+  assert.deepEqual(keys(f), ["a", "b"]);
 });

@@ -1567,6 +1567,11 @@ export function createRuntime(deps: Dependencies) {
           }
         }
         if (!stillCurrent()) return;
+        // An idle host snapshot does not settle a submission still in flight.
+        if (priorityJobId && result === "stopIdle" &&
+            agentQueue(store.get().jobs, binding.agentId).some(job => job.id === targetJobId)) {
+          result = "stopUncertain";
+        }
         const uncertainId = targetJobId ?? intent?.jobId ?? (result === "stopUncertain" ? (readJobs().find(j => j.dispatch === "sending" || j.dispatch === "sent")?.id ?? readJobs()[0]?.id) : undefined);
         if (uncertainId && (result === "stopUncertain" || (targetJobId !== undefined && (result === "stopRecordFailed" || result === "stopUnverified")))) statusLane?.markStopUncertain(uncertainId, targetJobId !== undefined && result === "stopUnverified");
         if (priorityJobId && (result === "stopIdle" || stopOutcome === "alreadyReplied")) {
@@ -3565,7 +3570,7 @@ function createRoleQueue(
         },
       };
       try {
-        const result = await executeStop({ binding, generation, jobs, agent: port, clock, signal, stillCurrent,
+        let result = await executeStop({ binding, generation, jobs, agent: port, clock, signal, stillCurrent,
           ...(pendingTarget ? {
             reloadJobs: readJobs,
             stopPending: async job => {
@@ -3629,6 +3634,10 @@ function createRoleQueue(
           else recoverRoleStop(intent);
         }
         if (stillCurrent()) {
+          if (priorityJobId && result === "stopIdle" &&
+              agentQueue(store.get().jobs, target.agentId).some(job => job.id === targetJobId)) {
+            result = "stopUncertain";
+          }
           const uncertainId = targetJobId ?? intent?.jobId ?? (result === "stopUncertain" ? (readJobs().find(j => j.dispatch === "sending" || j.dispatch === "sent")?.id ?? readJobs()[0]?.id) : undefined);
           if (uncertainId && statusCardsEnabled && (result === "stopUncertain" || (targetJobId !== undefined && (result === "stopRecordFailed" || result === "stopUnverified")))) statusLane.markStopUncertain(uncertainId, targetJobId !== undefined && result === "stopUnverified");
           if (priorityJobId && result === "stopIdle") {
