@@ -36,8 +36,10 @@ test("P024-01 single form has required name input, model, mode and auto-folder n
     const card = setupWizardCard({ locale, formId: "f", revision: 0, step: 1, snapshot, draft: {} });
     const form = nodes(card).find(n => n.tag === "form");
     assert.ok(form, locale + " fields are inside a form");
+    const pmOutside = (card as any).body.elements.find((n: any) => n.tag === "select_static" && n.name === "providerModel");
+    assert.ok(pmOutside, locale + " providerModel select is outside form");
     const fields = nodes(form).filter(n => n.tag === "input" || n.tag === "select_static").map(n => [n.tag, n.name, n.required]);
-    assert.deepEqual(fields, [["input", "role", true], ["select_static", "providerModel", true], ["select_static", "modeId", true]], locale);
+    assert.deepEqual(fields, [["input", "role", true], ["select_static", "modeId", true]], locale);
     const input = nodes(form).find(n => n.tag === "input");
     assert.equal(input.placeholder.content, m.m3RolePlaceholder);
     const json = JSON.stringify(card);

@@ -9,6 +9,7 @@ import {
   type WizardSnapshot,
   type WizardSelection,
 } from "../../shared/provision.ts";
+import { fillTemplate } from "../../shared/card-kit.ts";
 import type { Locale } from "../../shared/settings.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { messages } from "../i18n.ts";
@@ -19,6 +20,7 @@ import { botNameProblem, defaultBotName, isUsableBotName } from "./default-name.
 import {
   isKnownModeProvider,
   modeLabel,
+  providerDisplayName,
   recommendedModeForProvider,
   setupClosedCard,
   setupConfirmationCard,
@@ -956,8 +958,31 @@ export function createManagerMenu(ports: Ports) {
       const candidateMode = typeof raw.modeId === "string" && raw.modeId
         ? raw.modeId
         : (carried.modeId ?? form.draft.modeId ?? recommendedModeForProvider(provider));
-      if (!candidateMode || !provider.modes.some(m => m.id === candidateMode)) return fail();
-      if (isKnownModeProvider(provider.id) && modeLabel(provider.id, candidateMode, ports.locale) === null) return fail();
+      const modeAllowed = !!candidateMode &&
+        provider.modes.some(m => m.id === candidateMode) &&
+        (!isKnownModeProvider(provider.id) || modeLabel(provider.id, candidateMode, ports.locale) !== null);
+      if (!modeAllowed) {
+        const nextMode = recommendedModeForProvider(provider);
+        form.step = 1;
+        form.draft = {
+          role,
+          directoryKey: AUTO_DIRECTORY_KEY,
+          provider: provider.id,
+          model: model.id,
+          ...(nextMode ? { modeId: nextMode } : {}),
+        };
+        form.revision++;
+        await save(id, form);
+        return {
+          toast: {
+            type: "error",
+            content: fillTemplate(texts.m3ModeMismatchToast, {
+              provider: providerDisplayName(provider.id, provider.label, ports.locale),
+            }),
+          },
+          card: { type: "raw", data: card(id, form) },
+        };
+      }
       modeId = candidateMode;
     }
 
