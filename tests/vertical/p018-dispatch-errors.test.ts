@@ -518,7 +518,21 @@ test("P018F-S8-stop-and-interrupt-never-emit-spurious-failure-reply", async t =>
       return origTail(id, signal);
     });
 
-    await f.emit(msgEvent("m2"));
+    const update = StateStore.prototype.update;
+    const inject = st.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0]) {
+      return update.call(this, draft => {
+        const existed = draft.jobs.some(job => job.id === "m2");
+        mutate(draft);
+        const row = draft.jobs.find(job => job.id === "m2");
+        if (!existed && row) row.interruptOf = "m1";
+      });
+    });
+    try {
+      await f.emit(msgEvent("m2"));
+    } finally {
+      inject.mock.restore();
+    }
+    f.clock.advance(2000);
     for (const [i, waitMs] of BACKOFF_SEQUENCE.entries()) {
       // m1 keeps its own progress timer pending, so wait for m2's exact backoff timer.
       await f.until(() => m2TailFails === i + 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + waitMs));

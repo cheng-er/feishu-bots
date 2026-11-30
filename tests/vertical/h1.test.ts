@@ -13,6 +13,7 @@ import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { preferences } from "../../shared/settings.ts";
 import type { Job, PluginState } from "../../shared/state.ts";
+import { readJsonIfPresent } from "../helpers/wait.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { wireEvent } from "../fakes/fake-lark.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
@@ -173,12 +174,33 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
       message_id: id, chat_id: chat, chat_type: "group", message_type: image ? "image" : "text",
       create_time: String(Date.parse(clock.now())), content: JSON.stringify(image ? { image_key: imageKey } : { text }),
     } }));
-    await until(async () => (await state()).seen.includes(id), "event committed");
+    await until(async () => Boolean((await readJsonIfPresent<PluginState>(stateFile))?.seen.includes(id)), "event committed");
+  }
+  async function emitLegacyInterrupt(id: string, text: string, predecessor: string, image = false, restart = false) {
+    const update = StateStore.prototype.update;
+    const inject = t.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0]) {
+      return update.call(this, draft => {
+        const existed = draft.jobs.some(job => job.id === id);
+        mutate(draft);
+        const job = draft.jobs.find(row => row.id === id && row.dispatch === "pending");
+        if (!existed && job) job.interruptOf = predecessor;
+      });
+    });
+    try {
+      await emit(id, text, chatId, image);
+    } finally {
+      inject.mock.restore();
+    }
+    if (restart) {
+      await runtime.stop();
+      runtime = make();
+      await runtime.start();
+    } else clock.advance(2000);
   }
   const replies = () => lark.sent.filter(row => /^(?:j[123]|legacy):\d+$/.test(row.uuid));
   const keys = () => calls.map(call => call.key);
   return {
-    clock, lark, host, state, calls, keys, replies, canceled, until, advanceUntil, emit, finish,
+    clock, lark, host, state, calls, keys, replies, canceled, until, advanceUntil, emit, emitLegacyInterrupt, finish,
     get waits() { return waits; },
     get subscriptions() { return subscriptions; },
     suppressStream: (value: boolean) => { suppressStream = value; },
@@ -186,7 +208,7 @@ async function setup(t: TestContext, options: { legacy?: boolean; approvals?: bo
     stream: (event: Stream["event"]) => stream(agentId, event),
     revokeMedia: () => installDeclaration(root, { ...declaration(agentId, chatId, binding.boundAt), capabilities: [] }),
     setWaitGate: (gate: typeof waitGate) => { waitGate = gate; },
-    job: async (id: string) => (await state()).jobs.find(row => row.id === id),
+    job: async (id: string) => (await readJsonIfPresent<PluginState>(stateFile))?.jobs.find(row => row.id === id),
     partial: () => {
       host.append(agentId, "j1", { type: "assistant_message", text: "unfinished fragment" });
       host.append(agentId, "j1", { type: "reasoning", text: "working" });
@@ -209,8 +231,8 @@ async function replied(f: Fixture, ...keys: string[]) {
   assert.deepEqual(f.replies().map(row => row.uuid), keys.map(key => `${key}:0`));
 }
 async function interrupt(f: Fixture) {
-  await f.emit("j2", "continue with this");
-  await sent(f, "j2");
+  await f.emitLegacyInterrupt("j2", "continue with this", "j1");
+  await f.advanceUntil(() => f.keys().includes("j2"), "legacy successor dispatched");
   assert.equal(f.calls[1].behavior, "interrupt");
   await f.until(() => f.canceled.includes("j1"), "host interrupts the first turn");
 }
@@ -228,7 +250,7 @@ test("H1-01 image turn is replaced by text and its card is closed", async t => {
   await f.until(async () => (await f.job("j1"))?.card?.closed === true, "first card persisted as closed");
 });
 
-test("H1-02 consecutive text interrupts an active turn immediately", async t => {
+test("H1-02 a persisted legacy intent interrupts the active turn", async t => {
   const f = await setup(t);
   await f.emit("j1", "first"); await sent(f, "j1");
   await interrupt(f);
@@ -237,17 +259,22 @@ test("H1-02 consecutive text interrupts an active turn immediately", async t => 
   await f.until(() => f.lark.patched.some(row => JSON.stringify(row.card).includes("Continued in the next message")), "English replacement label");
 });
 
-test("H1-02b an in-flight reply poll does not hold up the new message", async t => {
+test("H1-02b a new message waits while the first reply poll is in flight", async t => {
   const f = await setup(t);
   const gate = Promise.withResolvers<void>();
   t.after(() => gate.resolve());
   f.setWaitGate(gate.promise);
   await f.emit("j1", "first"); await sent(f, "j1");
   await f.until(() => f.waits === 1, "first turn is inside the host reply poll");
-  await interrupt(f);
+  await f.emit("j2", "second");
+  assert.deepEqual(f.keys(), ["j1"]);
+  assert.equal((await f.job("j2"))?.interruptOf, undefined);
+  f.finish("j1", "first answer");
   gate.resolve();
-  f.finish("j2", "one answer");
-  await replied(f, "j2");
+  await f.advanceUntil(() => f.keys().includes("j2"), "second starts after the first completes");
+  f.finish("j2", "second answer");
+  await replied(f, "j1", "j2");
+  assert.deepEqual(f.canceled, []);
 });
 
 test("H1-03 a message after a reply starts a new turn", async t => {
@@ -263,7 +290,7 @@ test("H1-04 completion before interrupt delivery keeps the complete first reply"
   const f = await setup(t);
   await f.emit("j1", "first"); await sent(f, "j1");
   f.setBeforeSend(async key => { if (key === "j2") f.finish("j1", "first completed before delivery"); });
-  await f.emit("j2", "second"); await sent(f, "j2");
+  await f.emitLegacyInterrupt("j2", "second", "j1"); await sent(f, "j2");
   assert.deepEqual(f.canceled, []);
   await replied(f, "j1");
   assert.match(JSON.stringify(f.replies()[0].card), /first completed before delivery/);
@@ -293,11 +320,11 @@ test("H1-05b the replacement card removes an already visible streaming preview",
   assert.doesNotMatch(JSON.stringify(terminal), /unfinished fragment/);
 });
 
-test("H1-06 three consecutive messages produce only the last reply", async t => {
+test("H1-06 consecutive legacy intents leave only the last reply", async t => {
   const f = await setup(t);
   await f.emit("j1", "one"); await sent(f, "j1");
   await interrupt(f);
-  await f.emit("j3", "three"); await sent(f, "j3");
+  await f.emitLegacyInterrupt("j3", "three", "j2"); await sent(f, "j3");
   assert.equal(f.calls[2].behavior, "interrupt");
   f.finish("j3", "third answer"); await replied(f, "j3");
   assert.deepEqual(f.canceled, ["j1", "j2"]);
@@ -329,7 +356,7 @@ for (const phase of ["before send intent", "before host accept", "after host acc
     if (phase === "after raced completion") f.setBeforeSend(async key => {
       if (key === "j2" && blocked) f.finish("j1", "complete first answer");
     });
-    await f.emit("j2", "second");
+    await f.emitLegacyInterrupt("j2", "second", "j1");
     if (beforeIntent) {
       await f.until(async () => (await f.job("j2"))?.interruptOf === "j1", "takeover intent precedes send intent");
       assert.deepEqual(f.keys(), ["j1"]);
@@ -367,38 +394,37 @@ test("H1-08 stop cancels only the replacement turn and dedupes its receipt", asy
   assert.deepEqual(f.replies(), []);
 });
 
-test("H1-09 upload completes before text is submitted as an interrupt", async t => {
+test("H1-09 an uploading job keeps its place ahead of queued text", async t => {
   const f = await setup(t);
   const upload = Promise.withResolvers<void>();
+  t.after(() => upload.resolve());
   f.host.uploadGate = upload.promise;
   await f.emit("j1", "", chatId, true);
   await f.until(() => f.host.uploads.length === 1, "upload started");
   await f.emit("j2", "use the uploaded picture");
   assert.deepEqual(f.keys(), []);
   upload.resolve();
-  await sent(f, "j2");
-  assert.deepEqual(f.keys(), ["j1", "j2"]);
+  await sent(f, "j1");
+  assert.deepEqual(f.keys(), ["j1"]);
   assert.equal(f.calls[0].attachments, 1);
-  assert.equal(f.calls[1].behavior, "interrupt");
-  f.finish("j2", "one answer"); await replied(f, "j2");
+  f.finish("j1", "first answer");
+  await f.advanceUntil(() => f.keys().includes("j2"), "queued text dispatched");
+  assert.deepEqual(f.calls.slice(1).map(call => call.behavior), ["steer"]);
+  f.finish("j2", "second answer");
+  await replied(f, "j1", "j2");
 });
 
-test("H1-10 failed intent write reports a diagnostic and leaves both replies queued in order", async t => {
+test("H1-10 admission never writes an interrupt intent", async t => {
   const f = await setup(t);
   const diagnostic = t.mock.method(console, "warn");
-  const update = StateStore.prototype.update;
-  t.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0]) {
-    return update.call(this, draft => {
-      mutate(draft);
-      if (draft.jobs.some(job => job.interruptOf)) throw Error("fixture journal failed");
-    });
-  });
   await f.emit("j1", "first"); await sent(f, "j1");
   await f.emit("j2", "second");
-  await f.until(() => diagnostic.mock.calls.some(call => call.arguments[2]?.operation === "interrupt.intent"), "intent failure logged");
+  assert.equal((await f.job("j2"))?.interruptOf, undefined);
   assert.deepEqual(f.keys(), ["j1"]);
+  assert.equal(diagnostic.mock.calls.some(call => call.arguments[2]?.operation === "interrupt.intent"), false);
   f.finish("j1", "first full answer"); await replied(f, "j1");
-  await sent(f, "j2"); assert.notEqual(f.calls[1].behavior, "interrupt");
+  await f.advanceUntil(() => f.keys().includes("j2"), "second dispatched in arrival order");
+  assert.notEqual(f.calls[1].behavior, "interrupt");
   f.finish("j2", "second full answer"); await replied(f, "j1", "j2");
 });
 
@@ -409,7 +435,7 @@ test("H1-11 legacy state has no interrupt fields and still delivers its reply", 
   f.finish("legacy", "legacy answer"); await replied(f, "legacy");
 });
 
-test("H1-12 a new message interrupts a turn waiting for approval", async t => {
+test("H1-12 a legacy interrupt retires an approval for the old turn", async t => {
   const f = await setup(t, { approvals: true });
   f.setPermissions([{ id: "perm1", kind: "tool", name: "Run tests" }]);
   await f.emit("j1", "first"); await sent(f, "j1");
@@ -439,7 +465,7 @@ test("H1-R1-C1 absent successor preserves the turn that completed offline after 
     throw Error("fixture request never reached the host");
   });
   await f.emit("j1", "first"); await sent(f, "j1");
-  await f.emit("j2", "second"); await sent(f, "j2");
+  await f.emitLegacyInterrupt("j2", "second", "j1"); await sent(f, "j2");
   assert.ok((await f.job("j2"))?.sendStartedAt, "successor send intent is durable");
   await f.stop();
   gate.resolve();
@@ -460,7 +486,7 @@ for (const condition of ["expired", "revoked"] as const) {
     const gate = Promise.withResolvers<void>();
     f.setAfterSend(async key => { if (key === "j2") await gate.promise; });
     await f.emit("j1", "first"); await sent(f, "j1"); f.partial();
-    await f.emit("j2", "", chatId, true);
+    await f.emitLegacyInterrupt("j2", "", "j1", true);
     await f.until(async () => f.canceled.includes("j1") && (await f.job("j1"))?.turnEnded === "canceled", "host canceled J1 and accepted the image");
     await f.stop();
     gate.resolve();
@@ -491,7 +517,7 @@ for (const reason of ["sendAgentMessage rejected", "agent_request_key_conflict"]
     const f = await setup(t);
     f.setBeforeSend(async key => { if (key === "j2") throw Error(reason); });
     await f.emit("j1", "first"); await sent(f, "j1");
-    await f.emit("j2", "second"); await sent(f, "j2");
+    await f.emitLegacyInterrupt("j2", "second", "j1"); await sent(f, "j2");
     await f.advanceUntil(async () => (await f.job("j2"))?.dispatch === "failed", "absent successor settles within the retry budget", 120);
     assert.equal(f.calls.filter(call => call.key === "j2").length, 3);
     f.finish("j1", "complete first reply");
@@ -516,7 +542,7 @@ for (const eventType of ["initial failure", "error", "replacement"] as const) {
     }
     await f.advanceUntil(() => f.subscriptions >= 2, "active job establishes a new timeline subscription");
     f.setBeforeSend(async key => { if (key === "j2") f.finish("j1", "complete after re-subscribe"); });
-    await f.emit("j2", "second"); await sent(f, "j2");
+    await f.emitLegacyInterrupt("j2", "second", "j1"); await sent(f, "j2");
     await replied(f, "j1");
     assert.match(JSON.stringify(f.replies()[0].card), /complete after re-subscribe/);
     f.finish("j2", "second answer"); await replied(f, "j1", "j2");
@@ -531,7 +557,7 @@ test("H1-R1-I1 reconnect correlates a buffered end event with the missed timelin
   f.suppressStream(false);
   f.stream({ type: "subscription_restored" });
   f.setBeforeSend(async key => { if (key === "j2") f.finish("j1", "complete after reconnect"); });
-  await f.emit("j2", "second"); await sent(f, "j2");
+  await f.emitLegacyInterrupt("j2", "second", "j1"); await sent(f, "j2");
   await replied(f, "j1");
   assert.match(JSON.stringify(f.replies()[0].card), /complete after reconnect/);
   f.finish("j2", "second answer"); await replied(f, "j1", "j2");
@@ -542,9 +568,14 @@ test("H1-R1-M2 receipt order survives a backwards wall clock", async t => {
   await f.emit("j1", "first"); await sent(f, "j1");
   await f.until(async () => (await f.job("j1"))?.dispatch === "sent", "first job dispatched");
   f.clock.advance(-60000);
-  await f.emit("j2", "second"); await sent(f, "j2");
-  assert.equal(f.calls[1].behavior, "interrupt");
-  f.finish("j2", "second answer"); await replied(f, "j2");
+  await f.emit("j2", "second");
+  assert.deepEqual(f.keys(), ["j1"]);
+  assert.deepEqual((await f.state()).jobs.map(row => row.id), ["j1", "j2"]);
+  f.clock.advance(60000);
+  f.finish("j1", "first answer"); await replied(f, "j1");
+  await f.advanceUntil(() => f.keys().includes("j2"), "second starts in ingress order");
+  assert.equal(f.calls[1].behavior, "steer");
+  f.finish("j2", "second answer"); await replied(f, "j1", "j2");
 });
 
 test("H1-R1-M2 settling an interruption leaves both input jobs unchanged", () => {
@@ -648,7 +679,8 @@ for (const stop of [false, true]) {
       await f.until(() => f.lark.sent.some(row => row.uuid === "stop:stop:0"), "stop receipt");
       assert.ok((await f.job("j1"))?.stoppedAt);
     } else {
-      await interrupt(f);
+      await f.emitLegacyInterrupt("j2", "continue with this", "j1", false, true);
+      await sent(f, "j2");
       await f.until(async () => (await f.job("j1"))?.supersededBy?.id === "j2", "supersession committed");
     }
     await f.advanceUntil(async () => (await f.job("j1"))?.card?.closed === true, "pending card abandoned");

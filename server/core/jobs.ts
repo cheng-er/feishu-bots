@@ -117,16 +117,14 @@ export function withoutReply(job: Job): boolean {
   return job.supersededBy !== undefined || job.turnEnded === "canceled";
 }
 
-export function resumable(state: PluginState): Job[] {
-  return state.jobs.filter(job => !withoutReply(job) && (
+export function isResumableJob(job: Job): boolean {
+  return !withoutReply(job) && (
     job.dispatch === "pending" || job.dispatch === "sending" ||
-    (job.dispatch === "sent" && job.reply === null) || job.reply?.state === "pending"));
+    (job.dispatch === "sent" && job.reply === null) || job.reply?.state === "pending");
 }
 
-export function canInterrupt(previous: Job, next: Job): boolean {
-  return previous.dispatch === "sent" && previous.reply === null && previous.turnEnded === undefined &&
-    next.dispatch === "pending" && previous.chatId === next.chatId && previous.agentId === next.agentId &&
-    previous.boundAt === next.boundAt && previous.appId === next.appId && previous.ownerOpenId === next.ownerOpenId;
+export function resumable(state: PluginState): Job[] {
+  return state.jobs.filter(isResumableJob);
 }
 
 export function clearInterrupt(job: Job): Job {

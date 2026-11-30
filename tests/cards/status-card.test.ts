@@ -154,7 +154,8 @@ test("F3-B02 queued second job has no spinner then switches to thinking", async 
   await f.until(() => f.statusSent().length === 2 && f.paseo.waits === 1);
 
   const secondCreate = f.statusSent().find(c => c.uuid === statusCardUuid("m2"))!;
-  assert.deepEqual(secondCreate.card, renderStatusCard({ kind: "queued", endedAt: null }, { texts: en, timeZone: tz, jobId: "m2", updatedAt: f.clock.now() }));
+  assert.match(JSON.stringify(secondCreate.card), /1 ahead/);
+  assert.match(JSON.stringify(secondCreate.card), /"action":"prioritize_job","jobId":"m2"/);
   assert.ok(!JSON.stringify(secondCreate.card).includes("img_"));
 
   // Gate m2 before its first worker update() so thinking can only come from m1 completion kick.
@@ -981,7 +982,7 @@ test("F3-B16 switching locale to zh-CN uses Chinese on the next patch", async t 
 test("F3-B17 diagnostic throttling 5 minutes per operation without card content", async t => {
   await t.test("rejected-5min-throttle", async st => {
     const warn = st.mock.method(console, "warn", () => {});
-    const f = await setup(st);
+    const f = await setup(st, { bindings: [["chat", "agent"], ["timing-chat", "timing-agent"]] });
     f.paseo.finish = "timeout";
     // Keep the host submission in flight while exercising only the card lane.
     const send = Promise.withResolvers<void>();
@@ -1018,12 +1019,12 @@ test("F3-B17 diagnostic throttling 5 minutes per operation without card content"
 
     // Diagnostic was logged at t=0; now at t=5000 advance 294_999ms to t=299_999 (< 5 min).
     f.clock.advance(294_999);
-    await f.emit("m-early");
+    await f.emit("m-early", "timing-chat");
     await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-early")));
     assert.equal(createCalls().length, 1);
 
     f.clock.advance(1);
-    await f.emit("m-after5m");
+    await f.emit("m-after5m", "timing-chat");
     await f.until(() => f.statusSent().some(c => c.uuid === statusCardUuid("m-after5m")));
     assert.equal(createCalls().length, 2);
 

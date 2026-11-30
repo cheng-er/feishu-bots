@@ -1,3 +1,4 @@
+import { StateStore } from "../../server/store/state-store.ts";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -207,8 +208,12 @@ async function fixture(t, { compatibility = false, missingBot = false, hold = fa
           if (host.permissionMode) return { kind: "attention", reason: "permission" };
           host.finalWaiting = true;
           if (hold && ignoreAbort) await host.gate.promise;
-          else if (hold) await Promise.race([host.gate.promise, new Promise(resolve =>
-            signal.addEventListener("abort", resolve, { once: true }))]);
+          else if (hold) {
+            const pulse = Promise.withResolvers();
+            host.poll = pulse;
+            if (await Promise.race([host.gate.promise, pulse.promise.then(() => true), new Promise(resolve =>
+              signal.addEventListener("abort", resolve, { once: true }))])) return { kind: "pending" };
+          }
           if (signal.aborted) return { kind: "pending" };
           if (host.activeTurn === key) host.activeTurn = null;
           return { kind: "reply", text: "reply:" + key };
@@ -758,22 +763,23 @@ test("M5a-09 removing a bot retires the old media grant", async t => {
 });
 
 
-test("M5a-10 a later message interrupts only the same role conversation", async t => {
+test("M5a-10 a later private message waits for the role conversation", async t => {
   const { larks, hosts, persisted } = await fixture(t, { hold: true });
   hosts[0].interruptEnabled = true;
   await larks[0].emit(event(0, "h1-first", { type: "p2p", chatId: "private-0" }));
   await until(() => hosts[0].sends.length === 1);
   await larks[0].emit(event(0, "h1-next", { type: "p2p", chatId: "private-0" }));
-  await until(() => hosts[0].sends.length === 2);
-  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "interrupt"]);
-  await until(async () => !!(await persisted(0)).jobs[0].supersededBy);
+  await until(async () => (await persisted(0)).jobs.length === 2);
+  assert.equal((await persisted(0)).jobs[1].interruptOf, undefined);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue"]);
   hosts[0].gate.resolve();
-  await until(() => replies(larks[0]).length === 1);
-  assert.deepEqual(sentKeys(replies(larks[0])), [["h1-next:0", "private-0"]]);
+  await until(() => replies(larks[0]).length === 2);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "queue"]);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["h1-first:0", "private-0"], ["h1-next:0", "private-0"]]);
 });
 
 
-test("M5a-11 text supersedes media only in the same authorized group", async t => {
+test("M5a-11 text waits behind media in the same authorized group", async t => {
   const { larks, hosts, persisted } = await fixture(t, { media: true, hold: true });
   hosts[0].interruptEnabled = true;
   const raw = wireEvent({ sender: { sender_type: "user", sender_id: { open_id: "owner0" } },
@@ -783,13 +789,14 @@ test("M5a-11 text supersedes media only in the same authorized group", async t =
   await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
   await until(() => hosts[0].sends.length === 1);
   await larks[0].emit(event(0, "h1-text", { mentions: [mention(ids[0], "@_t")] }));
-  await until(() => hosts[0].sends.length === 2);
-  await until(async () => !!(await persisted(0)).jobs[0].supersededBy);
-  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "interrupt"]);
   assert.equal(hosts[0].uploads.length, 1);
+  await until(async () => (await persisted(0)).jobs.length === 2);
+  assert.equal((await persisted(0)).jobs[1].interruptOf, undefined);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue"]);
   hosts[0].gate.resolve();
-  await until(() => replies(larks[0]).length === 1);
-  assert.deepEqual(sentKeys(replies(larks[0])), [["h1-text:0", "group"]]);
+  await until(() => replies(larks[0]).length === 2);
+  assert.deepEqual(hosts[0].sends.map(row => row.behavior), ["queue", "queue"]);
+  assert.deepEqual(sentKeys(replies(larks[0])), [["h1-file:0", "group"], ["h1-text:0", "group"]]);
 });
 
 
@@ -878,6 +885,24 @@ test("M5a-16 another conversation queues without interrupting the active turn", 
   assert.deepEqual(sentKeys(replies(larks[0])), [["cross-first:0", "private-0"], ["cross-next:0", "group"]]);
 });
 
+async function legacyInterrupt(t, host, id, predecessor, deliver) {
+  const update = StateStore.prototype.update;
+  const inject = t.mock.method(StateStore.prototype, "update", function (mutate, beforePublish) {
+    return update.call(this, draft => {
+      const existed = draft.jobs.some(row => row.id === id);
+      mutate(draft);
+      const job = draft.jobs.find(row => row.id === id && row.dispatch === "pending");
+      if (!existed && job) job.interruptOf = predecessor;
+    }, beforePublish);
+  });
+  try {
+    await deliver();
+  } finally {
+    inject.mock.restore();
+  }
+  host.poll?.resolve();
+}
+
 test("M5a-17 a lost interrupt receipt is reconciled by its app key after restart", async t => {
   const { coordinator, larks, hosts, persisted } = await fixture(t, { hold: true });
   hosts[0].interruptEnabled = true;
@@ -885,7 +910,7 @@ test("M5a-17 a lost interrupt receipt is reconciled by its app key after restart
   await until(() => hosts[0].sends.length === 1);
   await until(async () => (await persisted(0)).jobs[0]?.dispatch === "sent");
   hosts[0].dropReceipt = true;
-  await larks[0].emit(event(0, "resume-next", { type: "p2p", chatId: "private-0" }));
+  await legacyInterrupt(t, hosts[0], "resume-next", "resume-first", () => larks[0].emit(event(0, "resume-next", { type: "p2p", chatId: "private-0" })));
   await until(() => hosts[0].sends.length === 2);
   await until(async () => !!(await persisted(0)).jobs[1]?.sendStartedAt);
   await coordinator.setEnabled(apps[0], false);
@@ -910,7 +935,7 @@ test("M5a-18 superseded media never emits a late queue acknowledgement", async t
       mentions: [mention(ids[0], "@_bot")], create_time: String(Date.now()) } });
   await larks[0].emit({ ...raw, header: { ...raw.header, app_id: apps[0] } });
   await until(() => hosts[0].sends.length === 1 && statusCards(larks[0]).some(row => row.uuid === "st:abandoned-file"));
-  await larks[0].emit(event(0, "replacement", { mentions: [mention(ids[0], "@_t")] }));
+  await legacyInterrupt(t, hosts[0], "replacement", "abandoned-file", () => larks[0].emit(event(0, "replacement", { mentions: [mention(ids[0], "@_t")] })));
   await until(async () => !!(await persisted(0)).jobs[0]?.supersededBy);
   await until(async () => !!(await persisted(0)).jobs[0]?.card?.closed, 10000);
   assert.equal(larks[0].sent.filter(row => row.uuid === "media:abandoned-file:0").length, 0);
@@ -996,7 +1021,7 @@ test("M5a-24 interrupting a waiting turn retires the old approval", async t => {
   await larks[0].emit(event(0, "interrupt-approval", { type: "p2p", chatId: "private-0" }));
   await until(async () => (await persisted(0)).approvals.some(row => row.state === "open"));
   const approval = (await persisted(0)).approvals[0];
-  await larks[0].emit(event(0, "interrupt-after-approval", { type: "p2p", chatId: "private-0" }));
+  await legacyInterrupt(t, hosts[0], "interrupt-after-approval", "interrupt-approval", () => larks[0].emit(event(0, "interrupt-after-approval", { type: "p2p", chatId: "private-0" })));
   await until(() => hosts[0].sends.length === 2);
   await until(async () => !!(await persisted(0)).jobs[0]?.supersededBy);
   await until(async () => (await persisted(0)).approvals[0]?.state === "elsewhere");

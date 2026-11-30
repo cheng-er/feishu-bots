@@ -1,5 +1,5 @@
 import type { Binding, Job, StopRequestRecord } from "../../shared/state.ts";
-import type { NoticeTone } from "../../shared/card-kit.ts";
+import { fillTemplate, type NoticeTone } from "../../shared/card-kit.ts";
 import { stopCommand } from "../../shared/i18n/zh-CN.ts";
 import { backoff } from "../core/backoff.ts";
 import { cardUuid } from "../core/jobs.ts";
@@ -21,6 +21,13 @@ export const STOP_REQUEST_LIMIT = 200;
 export const STOP_REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type StopResult = "stopIdle" | "stopChanged" | "stopDone" | "stopUncertain" | "stopUnverified" | "stopRecordFailed";
+
+export function stopReceipt(result: StopResult, texts: Record<StopResult | "stopDoneQueue" | "stopQueueOnly", string>, count: number): string {
+  if (!count) return texts[result];
+  if (result === "stopDone") return fillTemplate(texts.stopDoneQueue, { count });
+  const cancelled = fillTemplate(texts.stopQueueOnly, { count });
+  return result === "stopIdle" ? cancelled : texts[result] + "\n" + cancelled;
+}
 
 export type StopSnapshot = {
   archived: boolean;
