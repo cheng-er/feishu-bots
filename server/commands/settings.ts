@@ -1,5 +1,8 @@
+import { markdown, plain } from "../../shared/card-kit.ts";
+import { sessionConfigVersion, sessionProviderLabel } from "./new-session.ts";
+import { z } from "zod";
 import { settingsCommand } from "../../shared/i18n/zh-CN.ts";
-import { createWizardSnapshot } from "../../shared/provision.ts";
+import { createWizardSnapshot, recommendedModeId } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import {
   botSettingsCancelledCard,
@@ -13,6 +16,7 @@ import {
 } from "../bots/management-cards.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { messages } from "../i18n.ts";
+import { logDiagnostic } from "../diag/log.ts";
 import type { AgentConfigUpdate, AgentLiveConfig, BotSettingsDaemonPort } from "../paseo/daemon.ts";
 
 export const SETTINGS_COMMAND = settingsCommand;
@@ -38,13 +42,13 @@ export function isBusySettingsError(error: unknown): boolean {
   return BUSY_ERROR_CODES.some(code => haystack.includes(code));
 }
 
+function providersInCatalog(rawCatalog: unknown): BotSettingsProvider[] {
+  try { return createWizardSnapshot(rawCatalog, { version: 1, directories: [] }).providers; }
+  catch { return []; }
+}
+
 export function findProviderInCatalog(rawCatalog: unknown, providerId: string): BotSettingsProvider | null {
-  try {
-    const snapshot = createWizardSnapshot(rawCatalog, { version: 1, directories: [] });
-    return snapshot.providers.find(p => p.id === providerId) ?? null;
-  } catch {
-    return null;
-  }
+  return providersInCatalog(rawCatalog).find(provider => provider.id === providerId) ?? null;
 }
 
 export type ResolvedSettingsSubmission = {
@@ -194,12 +198,40 @@ export type BotSettingsSession = {
   listMessageId?: string;
 };
 
+
+const SettingsRevisionSchema = z.object({
+  version: z.literal(1),
+  agentId: z.string().min(1),
+  generation: z.string(),
+  name: z.string(),
+  ownerOpenId: z.string().min(1),
+  chatId: z.string().min(1),
+  verifiedAt: z.string().min(1),
+  configVersion: z.string().length(64),
+  selectedProvider: z.string().optional(),
+});
+
+type SettingsCardContext = Pick<z.infer<typeof SettingsRevisionSchema>, "ownerOpenId" | "chatId" | "verifiedAt">;
+
+function settingsRevision(encoded: unknown) {
+  if (typeof encoded !== "string" || encoded.length > 2048) return;
+  try {
+    const parsed = SettingsRevisionSchema.safeParse(JSON.parse(encoded));
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Previously issued settings cards carried an opaque generation here.
+  }
+}
+
 export interface BotSettingsControllerPorts {
   locale(): Locale;
   now?: () => number;
   isAuthorized(ownerOpenId: string, verifiedAt?: string): boolean;
   deniedToast(): string;
-  validateTarget(session: BotSettingsSession): boolean;
+  validateTarget(session: Pick<BotSettingsSession, "appId" | "agentId" | "generation">): boolean;
+  readCatalog?(): Promise<unknown>;
+  switchUnavailable?(): string | undefined;
+  switchProvider?(session: BotSettingsSession, resolved: ResolvedSettingsSubmission, provider: string): CardActionResponse;
   applyPort: Omit<BotSettingsDaemonPort, "readCatalog">;
   onUpdated?(session: BotSettingsSession, resolved: ResolvedSettingsSubmission): Promise<void> | void;
 }
@@ -223,22 +255,104 @@ export function createBotSettingsController(ports: BotSettingsControllerPorts) {
 
   const owns = (messageId: string) => sessions.has(messageId);
 
-  const buildCard = (inspected: BotSettingsInspectResult) =>
-    botSettingsCard({
-      locale: ports.locale(),
-      appId: inspected.appId,
-      generation: inspected.generation,
-      name: inspected.name,
-      provider: inspected.provider,
-      current: inspected.current,
+  const buildCard = (inspected: BotSettingsInspectResult, context?: SettingsCardContext, catalog?: unknown, selected = inspected.provider) => {
+    const locale = ports.locale();
+    const current = inspected.current;
+    const generation = context ? JSON.stringify({
+      version: 1, agentId: inspected.agentId, generation: inspected.generation, name: inspected.name,
+      configVersion: sessionConfigVersion(current), selectedProvider: selected.id, ...context,
+    }) : inspected.generation;
+    const displayProvider = { ...selected, label: sessionProviderLabel(selected.id, locale) };
+    const crossing = selected.id !== current.provider;
+    const data = botSettingsCard({
+      locale, appId: inspected.appId, generation, name: inspected.name,
+      provider: context && ports.switchProvider ? displayProvider : selected,
+      current,
     });
+    if (!context || !ports.switchProvider || !catalog) return data;
+    const providers = providersInCatalog(catalog).filter(entry => entry.models.length > 0);
+    if (!providers.length) return data;
+    const m = messages(locale);
+    const form = data.body.elements[0] as { elements: Record<string, unknown>[] };
+    if (crossing) {
+      const mode = form.elements.findIndex(node => node.name === "modeId");
+      if (mode > 0) form.elements.splice(mode - 1, 2);
+      const model = form.elements.find(node => node.name === "model");
+      const preferred = selected.models.find(item => item.isDefault) ?? selected.models[0];
+      if (model && preferred) model.initial_option = preferred.id;
+    }
+    data.body.elements.unshift(markdown(`**${m.newSessionProvider}**`), {
+      tag: "select_static", name: "provider", width: "fill", placeholder: plain(m.newSessionProvider),
+      initial_option: selected.id,
+      options: providers.map(entry => ({ value: entry.id, text: plain(sessionProviderLabel(entry.id, locale)) })),
+      behaviors: [{ type: "callback", value: { action: "bot_settings", appId: inspected.appId, generation, op: "provider" } }],
+    });
+    return data;
+  };
 
-  async function handleAction(input: CardAction): Promise<CardActionResponse | null> {
+  async function handleAction(input: CardAction, active = () => true): Promise<CardActionResponse | null> {
     if (!isBotSettingsAction(input.value)) return null;
     const locale = ports.locale();
     const m = messages(locale);
     const denied = (): CardActionResponse => ({ toast: { type: "error", content: ports.deniedToast() } });
-    const session = sessions.get(input.messageId);
+    const readCatalog = ports.readCatalog;
+    const revision = readCatalog ? settingsRevision(input.value.generation) : undefined;
+    let session = sessions.get(input.messageId);
+    if (revision && readCatalog) {
+      if (revision.ownerOpenId !== input.operatorOpenId || revision.chatId !== input.chatId ||
+          !ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt)) return denied();
+      const target = { ...revision, appId: input.value.appId };
+      const expired = (): CardActionResponse => ({
+        card: { type: "raw", data: botSettingsExpiredCard({ locale, name: revision.name }) },
+        toast: { type: "error", content: m.botSettingsCommandExpired },
+      });
+      if (!ports.validateTarget(target)) return expired();
+      if (input.value.op === "cancel") return {
+        card: { type: "raw", data: botSettingsCancelledCard({ locale, name: revision.name }) },
+        toast: { type: "info", content: m.botSettingsCancelled },
+      };
+      if (input.value.op !== "save" && input.value.op !== "provider") return denied();
+      let current: AgentLiveConfig | null;
+      let catalog: unknown;
+      try {
+        [current, catalog] = await Promise.all([ports.applyPort.readConfig(target.agentId), readCatalog()]);
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "bot.settingsReadback" });
+        return active() && ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt) && ports.validateTarget(target)
+          ? { toast: { type: "error", content: m.botSettingsReadFailed } } : denied();
+      }
+      if (!active()) return {};
+      if (!ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt)) return denied();
+      if (!current || sessionConfigVersion(current) !== revision.configVersion || !ports.validateTarget(target)) return expired();
+      const providers = providersInCatalog(catalog);
+      const provider = providers.find(p => p.id === current.provider);
+      if (!provider) return expired();
+      const selectedId = input.value.op === "provider" ? input.option : revision.selectedProvider ?? current.provider;
+      const selected = providers.find(p => p.id === selectedId && p.models.length > 0);
+      if (!selected) return expired();
+      const crossing = selected.id !== current.provider;
+      const unavailable = crossing ? ports.switchUnavailable?.() : undefined;
+      if (unavailable) return { toast: { type: "error", content: unavailable } };
+      if (input.value.op === "provider") {
+        if (!ports.switchProvider) return denied();
+        return { card: { type: "raw", data: buildCard(
+          { ...target, provider, current },
+          { ownerOpenId: revision.ownerOpenId, chatId: revision.chatId, verifiedAt: revision.verifiedAt },
+          catalog, selected,
+        ) } };
+      }
+      session = { ...target, current, provider, expiresAt: Infinity };
+      if (crossing) {
+        if (!ports.switchProvider) return denied();
+        const raw = input.formValue;
+        if (!raw || typeof raw !== "object" || !("model" in raw) || typeof raw.model !== "string") return denied();
+        const resolved = resolveSettingsSubmission({
+          provider: selected, current: { model: raw.model, thinkingOptionId: null, modeId: recommendedModeId(selected) ?? selected.modes[0]?.id ?? null },
+          formValue: { model: raw.model, thinkingOptionId: "thinkingOptionId" in raw ? raw.thinkingOptionId : undefined },
+        });
+        return resolved ? ports.switchProvider(session, resolved, selected.id) : denied();
+      }
+    }
     if (!session) {
       // After plugin restart (in-memory session lost): verified owner sees expired card; non-owner is denied.
       if (!ports.isAuthorized(input.operatorOpenId)) return denied();
@@ -282,11 +396,14 @@ export function createBotSettingsController(ports: BotSettingsControllerPorts) {
     });
     if (!resolved) return denied();
 
+    if (!active()) return {};
     const outcome = await applySettingsUpdate(ports.applyPort, session.agentId, resolved);
+    if (!active()) return {};
     sessions.delete(input.messageId);
 
     // L-AUTH-AFTER-AWAIT: re-check authorization before returning card.
     if (!ports.isAuthorized(session.ownerOpenId, session.verifiedAt)) return denied();
+    if (revision && !ports.validateTarget(session)) return { toast: { type: "error", content: m.botSettingsCommandExpired } };
 
     if (!outcome.ok) {
       return {
@@ -325,5 +442,13 @@ export function createBotSettingsController(ports: BotSettingsControllerPorts) {
     };
   }
 
-  return { remember, owns, isBotSettingsAction, buildCard, handleAction };
+  const sessionCurrent = (input: CardAction) => {
+    if (!isBotSettingsAction(input.value)) return false;
+    const revision = settingsRevision(input.value.generation);
+    return !!revision && revision.chatId === input.chatId && revision.ownerOpenId === input.operatorOpenId &&
+      ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt) &&
+      ports.validateTarget({ appId: input.value.appId, agentId: revision.agentId, generation: revision.generation });
+  };
+
+  return { remember, owns, isBotSettingsAction, buildCard, handleAction, sessionCurrent };
 }

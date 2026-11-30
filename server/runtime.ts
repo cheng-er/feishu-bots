@@ -1,9 +1,10 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { closedSessionReplyCard, createGroupSessionActions, createRoleSessionActions, groupNewSessionCommand, hasRoleSessionWork, hasSessionWork, isNewSessionAction, isNewSessionCommand, matchesSessionBinding, newSessionCommandCard, respondWithLatePatch, roleSessionCommandCard, sessionConfigVersion, switchSessionCard, type RoleSessionScope } from "./commands/new-session.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
 import type { ManagementSettingsPort } from "./bots/management-handler.ts";
-import { createBotSettingsController, findProviderInCatalog, isSettingsCommand } from "./commands/settings.ts";
+import { createBotSettingsController, findProviderInCatalog, isSettingsCommand, type BotSettingsSession, type ResolvedSettingsSubmission } from "./commands/settings.ts";
 import { roleBindingGeneration, roleInFlightTasks, stopRoleTasks } from "./bots/role-stop.ts";
 import type { ManagementService } from "./bots/management.ts";
 import { ACTIVE_APPROVAL_STATES, operationsForLegacy } from "./store/bot-catalog.ts";
@@ -22,6 +23,7 @@ import { canSendReplyFile, createFeishuDeps, FeishuChannel, sendReplyWithLongFil
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
 import { connectLocalDaemon, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
+import { createDaemonNewSessionPort, summarizeSession, type NewSessionPort, type SessionConfig } from "./paseo/new-session.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import { clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
@@ -507,11 +509,31 @@ export function createRuntime(deps: Dependencies) {
     }
   }
 
+  const handleGroupSessionAction = createGroupSessionActions();
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
     try {
       if (!live || generation !== token) {
         return { toast: isStopCardAction(action) ? { type: "info", content: texts().cardStopEnded } : { type: "error", content: texts().approvalStale } };
       }
+      const newSession = channel && channelAppId && isNewSessionAction(action.value) ? await handleGroupSessionAction(action, {
+        appId: channelAppId, locale: prefs.locale(), active: () => live && generation === token,
+        state: () => store.get(),
+        daemon: deps.newSessionPort ?? createDaemonNewSessionPort(deps.home, session.signal),
+        patch: (messageId, data, current) => channel?.patchGuardedCard(messageId, data, current) ?? Promise.resolve(),
+        rebind: async (scope, agentId) => {
+          await store.update(draft => {
+            const binding = draft.bindings.find(row => row.chatId === scope.chatId);
+            if (!live || generation !== token || !binding || !matchesSessionBinding(binding, scope) || hasSessionWork(draft, scope.chatId)) {
+              throw new UserFacingError("STOPPED");
+            }
+            binding.agentId = agentId;
+            binding.boundAt = nextBindingGeneration(binding.boundAt, clock.now());
+            if (followScoped(binding.chatId, draft)) rememberFollowBinding(draft, binding);
+            if (binding.groupStatusAuthorization?.appId === scope.appId) authorizeBindingStatus(draft, scope.appId, binding.chatId);
+          }, () => { if (!live || generation !== token) throw new UserFacingError("STOPPED"); });
+        },
+      }) : null;
+      if (newSession) return newSession;
       const extension = extensions ? await extensions.action(action, channelAppId ?? null) : null;
       if (extension !== null) return extension;
       const stopResponse = handleStopCardAction(action, token);
@@ -922,7 +944,17 @@ export function createRuntime(deps: Dependencies) {
         const cur = store.get().jobs.find(j => j.id === job.id);
         if (cur && !isTerminal(cur)) await update(next);
       };
-      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
+      const binding = store.get().bindings.find(row =>
+        row.chatId === job.chatId && row.agentId === job.agentId && row.ownerOpenId === job.ownerOpenId && row.boundAt === job.boundAt);
+      const closed = binding && channelAppId ? closedSessionReplyCard(job.reply, prefs.locale(), { ...binding, appId: channelAppId }) : undefined;
+      const { totalCards, result, settled: preSettled } = closed ? {
+        totalCards: 1,
+        result: await channel!.sendCard(job.chatId, closed, core.cardUuid(job.id, 0), {
+          guard: "reply", replyTo: threadDestinations.get(job.id),
+          beforePost: () => beforePost() && matchesSessionBinding(store.get().bindings.find(row => row.chatId === job.chatId), binding!),
+        }),
+        settled: undefined,
+      } : await sendReplyWithLongFileSupport({
         channel: channel!, job, texts: texts(), now: () => clock.now(), timeZone: deps.timeZone, signal, beforePost, replyTo: () => threadDestinations.get(job.id), canSendFile, persist,
       });
       if (generation !== token || !live) return 0;
@@ -1275,6 +1307,7 @@ export function createRuntime(deps: Dependencies) {
     let statusLimited = false;
     let queuedMedia = false, mediaDenied = false, queueFull = false;
     let stopRequest: StopRequest | null = null;
+    let newSessionRequest: { scope: Binding; data: object } | undefined;
     let evictedStop: string | undefined; let createdPrivateJobId: string | undefined; let createdGroupJobId: string | undefined; let evictedJobId: string | undefined;
     let pendingUnion: OwnerUnionRecord | undefined;
     const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
@@ -1329,6 +1362,14 @@ export function createRuntime(deps: Dependencies) {
         return;
       }
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
+      const sessionBinding = draft.bindings.find(row => row.chatId === message.chatId);
+      if (sessionBinding) {
+        const scope = groupNewSessionCommand(message, source.botOpenId(), sessionBinding, appId);
+        if (scope !== undefined) {
+          if (scope) newSessionRequest = { scope, data: newSessionCommandCard(prefs.locale(), draft, scope) };
+          return;
+        }
+      }
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
       if (isGroupStatusCommand(message.text)) {
@@ -1400,6 +1441,13 @@ export function createRuntime(deps: Dependencies) {
     }); if (evictedJobId) { replyFollowUps.forget(evictedJobId); threadDestinations.forget(evictedJobId); } if (accepting && generation === token) { if (createdPrivateJobId) replyFollowUps.rememberPrivate(createdPrivateJobId); if (createdGroupJobId) threadDestinations.remember(createdGroupJobId, m); } await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
+    if (newSessionRequest) {
+      const request = newSessionRequest as { scope: Binding; data: object };
+      const beforePost = () => accepting && generation === token &&
+        matchesSessionBinding(store.get().bindings.find(row => row.chatId === message.chatId), request.scope);
+      if (beforePost()) await source.sendCard(message.chatId, request.data, core.cardUuid("new-session:" + message.messageId, 0), { beforePost });
+      return;
+    }
     if (stopRequest !== null) {
       if (!live) {
         if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
@@ -1929,12 +1977,13 @@ export function createRuntime(deps: Dependencies) {
           m => receive(m, token, source, cred.appId),
           event => membership(event, token, cred.appId),
           connectionChanged,
-          deps.approvals === true || deps.statusCards !== false || activeSetup ? (action: CardAction) => {
+          (action: CardAction) => {
             const value = action.value;
             if (activeSetup && (activeSetup.ownsManagementCard(action.messageId, value) || value && typeof value === "object" && "action" in value &&
                 (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt" || value.action === "bot_settings"))) return activeSetup.action(action);
-            return cardAction(action, token);
-          } : undefined,
+            if (isNewSessionAction(value) || deps.approvals === true || deps.statusCards !== false || activeSetup) return cardAction(action, token);
+            return Promise.resolve({});
+          },
           undefined,
           activeSetup ? event => activeSetup.menu(event) : undefined,
           activeSetup || deps.withIdentityLock ? cred.appId : undefined,
@@ -2538,6 +2587,7 @@ function createRoleQueue(
   initiallyPaused: boolean, cardLimiter: RateLimiter | undefined, canDispatch: () => boolean,
   extensions?: ReturnType<typeof createExtensions>, injectedClock?: Clock, onDispatchCode?: (next: ErrorCode | null) => void,
   initiallyHeld = false, onOwnerPrivateChat?: (chatId: string) => void, cardBudget?: SharedCardBudget, hostConnected?: () => boolean | undefined,
+  closedSessionCard?: (job: Job) => object | undefined,
 ) {
   let worker: Promise<void> | undefined;
   let replyPoll: AbortController | undefined;
@@ -2995,7 +3045,13 @@ function createRoleQueue(
           : { chatId: job.chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt: target.boundAt };
         return canSendReplyFile(mediaCapabilities, binding, appId);
       };
-      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
+      const closed = closedSessionCard?.(job);
+      const { totalCards, result, settled: preSettled } = closed ? {
+        totalCards: 1, settled: undefined,
+        result: await source.sendCard(job.chatId, closed, core.cardUuid(job.id, 0), {
+          guard: "reply", beforePost: () => working(job), replyTo: threadDestinations.get(job.id),
+        }),
+      } : await sendReplyWithLongFileSupport({
         channel: source,
         job,
         texts: texts(),
@@ -3883,6 +3939,11 @@ const WELCOME_HOLD_TIMEOUT_MS = 15_000;
 type RoleHost = Pick<Awaited<ReturnType<typeof connectLocalDaemon>>, "close" | "connected"> & { agent?: RoleAgent; uploadFile?: Port["uploadFile"] };
 export type RoleRuntimeDependencies = {
   home: string;
+  newSessionPort?: NewSessionPort;
+  sessionSwitch?: {
+    saved(scope: RoleSessionScope): SessionConfig | undefined;
+    rebind(scope: RoleSessionScope, agentId: string, cwd: string): Promise<string>;
+  };
   claimApplication: (appId: string) => Promise<Release>;
   feishuForApp?: (appId: string) => Promise<FeishuDeps>;
   connectRole?: (home: string, options: { clientId: string; signal: AbortSignal }) => Promise<RoleHost>;
@@ -3962,17 +4023,104 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   const roleSettings = deps.botSettings ? createBotSettingsController({
     locale: roleLocale,
     now: deps.clock ? () => Date.parse(deps.clock!.now()) : undefined,
-    isAuthorized: ownerOpenId => {
+    isAuthorized: (ownerOpenId, verifiedAt) => {
       const id = storage.state.get().verifiedFeishuIdentity;
-      return !!role.target && id?.appId === appId && id.openId === role.target.ownerOpenId && ownerOpenId === role.target.ownerOpenId;
+      return !!role.target && id?.appId === appId && id.openId === role.target.ownerOpenId &&
+        ownerOpenId === role.target.ownerOpenId && (verifiedAt === undefined || id.verifiedAt === verifiedAt);
     },
     deniedToast: () => messages(roleLocale()).approvalForbidden,
-    validateTarget: session => !!role.target && role.target.agentId === session.agentId && deps.botSettings!.validateTarget(appId, session.agentId),
+    validateTarget: session => !!role.target && session.appId === appId && role.target.agentId === session.agentId &&
+      deps.botSettings!.roleGeneration(appId) === session.generation && deps.botSettings!.validateTarget(appId, session.agentId),
     applyPort: deps.botSettings.port,
+    readCatalog: () => deps.botSettings!.port.readCatalog(),
+    ...(deps.sessionSwitch ? { switchProvider: confirmRoleProviderSwitch, switchUnavailable: () =>
+      roleSessionImported() ? messages(roleLocale()).newSessionImported : undefined } : {}),
   }) : undefined;
   let roleExtensions: ReturnType<typeof createExtensions> | undefined;
   let resumeRoleFeatures: (() => Promise<void>) | undefined;
   const canDispatch = () => !deps.importPolicy || deps.importPolicy() === "active";
+
+  // P026-N 接线开始
+  const roleSessionAction = createRoleSessionActions();
+
+  function roleSessionScope(chatId: string): RoleSessionScope | undefined {
+    if (!deps.sessionSwitch || !deps.botSettings || !role.target || !verified || !canDispatch()) return;
+    const data = storage.state.get();
+    const identity = data.verifiedFeishuIdentity;
+    const target = role.target;
+    if (identity?.appId !== appId || identity.openId !== target.ownerOpenId || !identity.verifiedAt ||
+        !deps.botSettings.validateTarget(appId, target.agentId)) return;
+    const boundAt = roleBindingGeneration(data, target.boundAt, chatId);
+    if (!boundAt) return;
+    return { appId, chatId, agentId: target.agentId, ownerOpenId: target.ownerOpenId, boundAt,
+      generation: deps.botSettings.roleGeneration(appId), verifiedAt: identity.verifiedAt };
+  }
+
+  const roleSessionBusy = () => hasRoleSessionWork(storage.state.get(), appId);
+  const roleSessionImported = () => role.origin !== "register";
+
+  async function handleRoleSessionMessage(message: NormalizedMessage, active: () => boolean) {
+    if (!deps.sessionSwitch || message.postImages?.length || !role.target || !channel) return false;
+    const scope = roleSessionScope(message.chatId);
+    if (!scope || (message.chatType === "p2p" && isRoleGroupChat(storage.state.get(), message.chatId))) return false;
+    const text = roleText(message, scope.ownerOpenId, channel.botOpenId());
+    if (!text || !isNewSessionCommand({ ...message, text })) return false;
+    const source = channel;
+    const current = () => {
+      const latest = roleSessionScope(message.chatId);
+      return active() && channel === source && latest?.generation === scope.generation &&
+        latest.verifiedAt === scope.verifiedAt && matchesSessionBinding(latest, scope);
+    };
+    let accepted = false;
+    await storage.state.update(draft => {
+      if (!current() || core.isSeen(draft.seen, message.messageId)) return;
+      draft.seen = core.remember(draft.seen, message.messageId);
+      accepted = true;
+    }, () => { if (!current()) throw new UserFacingError("STOPPED"); });
+    if (accepted && current()) {
+      const data = roleSessionCommandCard(roleLocale(), scope, roleSessionImported(), roleSessionBusy());
+      await source.sendCard(message.chatId, data, core.cardUuid("new-role:" + message.messageId, 0), { beforePost: current });
+    }
+    return true;
+  }
+
+  function handleRoleSessionCallback(action: CardAction, active: () => boolean, signal: AbortSignal) {
+    const services = deps.sessionSwitch;
+    const oldAgent = host?.agent;
+    const readCatalog = deps.botSettings?.port.readCatalog;
+    if (!services || !oldAgent || !readCatalog) return {};
+    return roleSessionAction(action, {
+      locale: roleLocale(), active, scope: roleSessionScope, imported: roleSessionImported,
+      busy: roleSessionBusy, daemon: deps.newSessionPort ?? createDaemonNewSessionPort(deps.home, signal),
+      saved: services.saved, catalog: () => deps.botSettings!.port.readCatalog(), rebind: services.rebind,
+      summarize: id => summarizeSession(oldAgent, id, signal),
+      patch: (messageId, data, current) => channel?.patchGuardedCard(messageId, data, () =>
+        state === "ready" && current()) ?? Promise.resolve(),
+    });
+  }
+
+  function roleClosedSessionCard(job: Job) {
+    const scope = roleSessionScope(job.chatId);
+    return scope && job.agentId === scope.agentId && job.reply
+      ? closedSessionReplyCard(job.reply, roleLocale(), scope) : undefined;
+  }
+
+  function confirmRoleProviderSwitch(session: BotSettingsSession, resolved: ResolvedSettingsSubmission, provider: string) {
+    const scope = roleSessionScope(session.chatId);
+    if (!scope || scope.agentId !== session.agentId || scope.generation !== session.generation) {
+      return { toast: { type: "error" as const, content: messages(roleLocale()).botSettingsCommandExpired } };
+    }
+    const m = messages(roleLocale());
+    if (roleSessionImported() || roleSessionBusy()) {
+      return { toast: { type: "error" as const, content: roleSessionImported() ? m.newSessionImported : m.newSessionBusy } };
+    }
+    return { card: { type: "raw" as const, data: switchSessionCard(roleLocale(), {
+      scope, configVersion: sessionConfigVersion(session.current), provider, model: resolved.modelId,
+      thinkingOptionId: resolved.thinkingOptionId,
+    }) } };
+  }
+  // P026-N 接线结束
+
   const roleF6 = createF6Controller({
     fenceWrites: true,
     clock: { ...systemClock, now: () => new Date().toISOString() },
@@ -4125,7 +4273,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         checkCurrent();
         const snapshot = await host.agent.snapshot(target.agentId, signal);
         checkCurrent();
-        if (!snapshot || snapshot.archived) throw new UserFacingError("AGENT_GONE");
+        if ((!snapshot || snapshot.archived) && !deps.sessionSwitch) throw new UserFacingError("AGENT_GONE");
       }
       failure = "FEISHU_UNAVAILABLE";
       channel = new FeishuChannel(credentials, adapter, true);
@@ -4183,7 +4331,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           next => {
             if (next === "AGENT_UNAVAILABLE") { if (code === null || code === "AGENT_UNAVAILABLE") code = "AGENT_UNAVAILABLE"; }
             else if (code === "AGENT_UNAVAILABLE") code = null;
-          }, welcomeHeld, chatId => { ownerPrivateChatId = chatId; }, deps.cardBudget, () => host?.connected());
+          }, welcomeHeld, chatId => { ownerPrivateChatId = chatId; }, deps.cardBudget, () => host?.connected(), roleClosedSessionCard);
       }
       const markF6Live = () => {
         if (f6Prepared && state === "ready" && channel && host?.agent) roleF6.onSessionLive(generationNumber, storage.state, channel,
@@ -4218,6 +4366,7 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
           }, checkActive);
           return;
         }
+        if (await handleRoleSessionMessage(message, roleActive)) return;
         if (queue && roleSettings && deps.botSettings && role.target && !message.media &&
             message.chatType === "p2p" && message.senderType === "user" &&
             message.senderOpenId === role.target.ownerOpenId && isSettingsCommand(message.text)) {
@@ -4272,19 +4421,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
                 provider,
                 current: currentConfig,
               };
-              const sent = await channel.sendCard(message.chatId, roleSettings.buildCard(inspected), "settings:" + message.messageId, { beforePost });
-              if (sent.kind === "sent" && beforePost()) {
-                roleSettings.remember(sent.messageId, {
-                  appId,
-                  agentId: inspected.agentId,
-                  name: inspected.name,
-                  ownerOpenId: role.target.ownerOpenId,
-                  chatId: message.chatId,
-                  generation: inspected.generation,
-                  provider,
-                  current: currentConfig,
-                });
-              }
+              await channel.sendCard(message.chatId, roleSettings.buildCard(inspected, {
+                ownerOpenId: target.ownerOpenId, chatId: message.chatId, verifiedAt: id.verifiedAt,
+              }, rawCatalog), "settings:" + message.messageId, { beforePost });
             } catch {
               logDiagnostic("INTERNAL", { operation: "bot.dmSettings" });
               await notify("botSettingsReadFailed");
@@ -4325,8 +4464,12 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
         code = next === "lost" || next === "failed" ? "FEISHU_UNAVAILABLE" : (code === "AGENT_UNAVAILABLE" ? code : null);
       }, async action => {
         if (!roleActive() || state !== "ready") return {};
+        if (isNewSessionAction(action.value)) return handleRoleSessionCallback(action, roleActive, signal);
         if (roleSettings?.isBotSettingsAction(action.value)) {
-          return await roleSettings.handleAction(action) ?? {};
+          const active = () => roleActive() && state === "ready";
+          const pending = roleSettings.handleAction(action, active).then(response => response ?? {});
+          return respondWithLatePatch(pending, data => channel?.patchGuardedCard(action.messageId, data, () =>
+            active() && roleSettings.sessionCurrent(action)) ?? Promise.resolve());
         }
         const result = await roleExtensions?.action(action, appId);
         if (result) return result;
@@ -4639,6 +4782,7 @@ interface Dependencies {
   provisionSecrets?: (appId: string) => ReturnType<typeof assembleStorage>["secrets"];
   claimApplication?: (appId: string) => Promise<() => Promise<void>>;
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
+  newSessionPort?: NewSessionPort;
   channel?: (cred: Credentials) => FeishuChannel;
   clock?: Clock;
   monotonic?: () => number;

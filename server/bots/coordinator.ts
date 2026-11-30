@@ -21,6 +21,8 @@ import { formatWelcomeMode, setupResultCard, setupUncertainCard, setupWelcomeCar
 import { ManagementService, roleGeneration, type ManagementContext, type ManagementRuntime } from "./management.ts"; import { summarizeBotStatuses, type BotDashboardInput } from "./management-dashboard.ts";
 import type { ManagementSettingsPort } from "./management-handler.ts";
 import { findProviderInCatalog } from "../commands/settings.ts";
+import { hasRoleSessionWork } from "../commands/new-session.ts";
+import { roleBindingGeneration } from "./role-stop.ts";
 import { directoryLabel, modelLabel } from "./management-cards.ts";
 import { managementEn } from "../../shared/i18n/en.ts";
 import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
@@ -293,6 +295,105 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     return ownerUnion.attach(legacyStorage.state.get().verifiedFeishuIdentity, legacy.connectionStatus()?.appId);
   }
 
+  // P026-N 接线开始
+  function roleSessionPorts(): Pick<RoleRuntimeDependencies, "sessionSwitch"> {
+    return {
+      sessionSwitch: {
+        saved(scope) {
+          const role = catalog.get().apps[scope.appId];
+          if (role?.origin !== "register" || role.target?.ownerOpenId !== scope.ownerOpenId) return;
+          const op = Object.values(operations.get().operations).find(row =>
+            row.appId === scope.appId && row.phase === "complete" && row.creatorOpenId === scope.ownerOpenId &&
+            row.agentOwnerOpenId === scope.ownerOpenId && row.managerAppId === role.managedBy.appId &&
+            row.managerOwnerOpenId === role.managedBy.openId);
+          if (!op) return;
+          return { provider: op.provider, model: op.model, cwd: op.cwd,
+            modeId: op.modeId ?? null, thinkingOptionId: op.thinkingOptionId ?? null, archived: true };
+        },
+        rebind: rebindRole,
+      },
+    };
+  }
+
+  async function rebindRole(expected: Parameters<NonNullable<RoleRuntimeDependencies["sessionSwitch"]>["rebind"]>[0], agentId: string, cwd: string) {
+    const { appId } = expected;
+    const app = roles.get(appId);
+    if (!app) throw new UserFacingError("STOPPED");
+    return app.actions.run(async () => {
+      const previous = catalog.get().apps[appId];
+      const assertExpected = () => {
+        const current = catalog.get().apps[appId];
+        const state = app.storage.state.get();
+        const identity = state.verifiedFeishuIdentity;
+        if (!startupResult?.managementAvailable || !enabledNow(appId) || current?.origin !== "register" || current.target?.agentId !== expected.agentId ||
+            roleGeneration(current) !== expected.generation || identity?.appId !== appId ||
+            identity.openId !== expected.ownerOpenId || identity.verifiedAt !== expected.verifiedAt ||
+            roleBindingGeneration(state, current.target.boundAt, expected.chatId) !== expected.boundAt) {
+          throw new UserFacingError("STOPPED");
+        }
+      };
+      assertExpected();
+      const oldTarget = previous.target!;
+      const oldTime = Date.parse(oldTarget.boundAt);
+      const boundAt = new Date(Math.max(now(), Number.isFinite(oldTime) ? oldTime + 1 : 0)).toISOString();
+      const nextTarget = { ...oldTarget, agentId, cwd, boundAt };
+      return app.connection.withQuiesced(async () => {
+        assertExpected();
+        if (hasRoleSessionWork(app.storage.state.get(), appId)) throw new UserFacingError("STOPPED");
+        await app.connection.stopAndConfirm();
+        const before = app.storage.state.get().bindings.filter(binding =>
+          binding.agentId === oldTarget.agentId && binding.ownerOpenId === oldTarget.ownerOpenId);
+        let published: Role | undefined;
+        let movedBindings = false;
+        try {
+          const assigned = await withIdentityLock(() => ownership.assignRole(appId, nextTarget, previous, assertExpected));
+          published = assigned.apps[appId];
+          if (before.length) {
+            await app.storage.state.update(draft => {
+              for (const binding of draft.bindings) {
+                if (!before.some(old => old.chatId === binding.chatId && old.boundAt === binding.boundAt &&
+                    old.agentId === binding.agentId && old.ownerOpenId === binding.ownerOpenId)) continue;
+                binding.agentId = agentId;
+                binding.boundAt = boundAt;
+              }
+            });
+            movedBindings = true;
+          }
+          app.connection.setProvisionTarget(published);
+          app.record = published;
+          const committed = roleGeneration(published);
+          await startReady(app.connection, () => {
+            const current = catalog.get().apps[appId];
+            return enabledNow(appId) && !!current && roleGeneration(current) === committed;
+          });
+          return committed;
+        } catch (error) {
+          const stopping = Promise.allSettled([app.connection.stopAndConfirm()]);
+          if (published) {
+            await withIdentityLock(() => ownership.assignRole(appId, oldTarget, published));
+            if (movedBindings) await app.storage.state.update(draft => {
+              for (const binding of draft.bindings) {
+                const old = before.find(row => row.chatId === binding.chatId);
+                if (old && binding.agentId === agentId && binding.boundAt === boundAt) Object.assign(binding, old);
+              }
+            });
+          }
+          const [stopped] = await stopping;
+          if (stopped.status === "rejected") throw new AggregateError([error, stopped.reason], "Role rollback could not close the new connection");
+          const current = catalog.get().apps[appId];
+          if (current) {
+            app.connection.setProvisionTarget(current);
+            app.record = current;
+            if (mayStartExistingRole(appId)) await startReady(app.connection, () => mayStartExistingRole(appId));
+          }
+          throw error;
+        }
+      });
+    });
+  }
+
+  // P026-N 接线结束
+
   function roleConnection(role: Role, storage: Storage) {
     const importHooks = isImport(role.appId, role) ? {
       importPolicy: () => {
@@ -307,6 +408,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       },
     } : {};
     return createRoleRuntime(role, storage, { ...deps, ...importHooks, claimApplication, cardLimiter, mediaLocale: () => legacy.locale(),
+      ...roleSessionPorts(),
       botSettings: {
         port: botSettingsPort,
         validateTarget: (id, agentId) => {
