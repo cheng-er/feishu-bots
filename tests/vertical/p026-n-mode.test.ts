@@ -35,4 +35,6 @@ test("P026-N-20 换模型卡上的权限名用 G5 的中文名表，不带（推
   assert.equal(sessions.displayModeLabel("codex", "auto-review", "zh-CN"), "自动审核 · 有风险才问我");
   assert.equal(sessions.displayModeLabel("terminal-claude", "bypassPermissions", "zh-CN"), "直接执行 · 不用问我");
   assert.equal(sessions.displayModeLabel("codex", "full-access", "zh-CN").includes("推荐"), false);
+  assert.equal(sessions.displayModeLabel("antigravity", "auto", "zh-CN"), "自动判断 · 有风险才问我");
+  assert.equal(sessions.displayModeLabel("codex", "auto", "zh-CN"), "需要时问我 · 会发确认卡");
 });
