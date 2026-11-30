@@ -518,7 +518,21 @@ test("P018F-S8-stop-and-interrupt-never-emit-spurious-failure-reply", async t =>
       return origTail(id, signal);
     });
 
-    await f.emit(msgEvent("m2"));
+    const update = StateStore.prototype.update;
+    const inject = st.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0]) {
+      return update.call(this, draft => {
+        const existed = draft.jobs.some(job => job.id === "m2");
+        mutate(draft);
+        const row = draft.jobs.find(job => job.id === "m2");
+        if (!existed && row) row.interruptOf = "m1";
+      });
+    });
+    try {
+      await f.emit(msgEvent("m2"));
+    } finally {
+      inject.mock.restore();
+    }
+    f.clock.advance(2000);
     for (const [i, waitMs] of BACKOFF_SEQUENCE.entries()) {
       // m1 keeps its own progress timer pending, so wait for m2's exact backoff timer.
       await f.until(() => m2TailFails === i + 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + waitMs));
@@ -888,13 +902,13 @@ test("P018F-RV1-Major2-role-queue-repro-b2-c2-status-and-clock", async t => {
     await storage.state.update(s => { s.f6AppId = appId; s.verifiedFeishuIdentity = { appId, openId: ownerOpenId, verifiedAt: boundAt }; });
     await runtime.start();
 
-    const ev = (id: string) => wireEvent({
+    const ev = (id: string, chatId: string) => wireEvent({
       sender: { sender_id: { open_id: ownerOpenId }, sender_type: "user" },
-      message: { message_id: id, chat_id: "private", chat_type: "p2p", create_time: "1767225600000", message_type: "text", content: JSON.stringify({ text: "hi" }) },
+      message: { message_id: id, chat_id: chatId, chat_type: "p2p", create_time: "1767225600000", message_type: "text", content: JSON.stringify({ text: "hi" }) },
     });
 
     for (let i = 1; i <= 9; i++) {
-      assert.deepEqual(await lark.emit(ev(`b2-${i}`)), { acked: true });
+      assert.deepEqual(await lark.emit(ev(`b2-${i}`, i <= 6 ? "private" : "other-private")), { acked: true });
       await tick();
     }
     await delay(30);
@@ -1061,7 +1075,7 @@ test("P018F-RV1-Major3-M4-same-job-recovery-resets-count-and-clears-reserve-leak
     assert.equal(f.replies().length, 1);
   });
 
-  await t.test("M4/REPRO-D/Minor-1: reserveInterrupt backs off, resets on recovery, and clears after reply", async st => {
+  await t.test("M4/REPRO-D/Minor-1: ordinary queueing leaves head polling alone and starts fresh dispatch backoff", async st => {
     const f = await fixture(st);
     const warnings = st.mock.method(console, "warn", () => {});
     f.paseo.finish = "timeout";
@@ -1071,39 +1085,29 @@ test("P018F-RV1-Major3-M4-same-job-recovery-resets-count-and-clears-reserve-leak
     let snapCalls = 0;
     const origSnap = f.paseo.snapshot;
     st.mock.method(f.paseo, "snapshot", async (id: string, signal?: AbortSignal) => {
-      snapCalls++;
-      // Fail 4 times in reserveInterrupt (backoffs: 1s, 3s, 5s, 10s), then recover (busy: true) on 5th,
-      // then fail on 6th (d2 pending) and verify attempt resets to 1!
-      if (snapCalls <= 4) throw new Error("reserve snapshot unavailable");
-      if (snapCalls === 5) return { archived: false, busy: true };
-      if (snapCalls === 6) throw new Error("reserve snapshot unavailable again");
+      if (++snapCalls <= 2) throw Error("dispatch snapshot unavailable");
       return origSnap(id, signal);
     });
 
     await f.emit(msgEvent("d2"));
-    await f.until(() => snapCalls === 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 4000));
-    // d1's finalReply poll is 4000ms (>= 1000ms reserve backoff), so advancing 4000ms hits snapCalls=2.
-    f.clock.advance(4000);
-    await f.until(() => snapCalls === 2 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
-    // Next d1 finalReply poll is 5000ms (>= 3000ms reserve backoff), hits snapCalls=3.
-    f.clock.advance(5000);
-    await f.until(() => snapCalls === 3 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
-    // Next d1 finalReply poll is 5000ms (>= 5000ms reserve backoff), hits snapCalls=4 (10000ms backoff!).
-    f.clock.advance(5000);
-    await f.until(() => snapCalls === 4 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
-    // Minor-1: at +5000ms, d1 finalReply polls again, but reserveInterrupt MUST skip because 10000ms backoff hasn't elapsed!
-    f.clock.advance(5000);
-    await f.until(() => f.paseo.waits >= 5 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 5000));
-    assert.equal(snapCalls, 4, "Minor-1: reserveInterrupt must honor 10000ms backoff across finalReply polls");
-    f.clock.advance(5000);
-    // At +10000ms, snapCalls=5 succeeds (busy: true -> clears count), then d2 runs pending step -> snapCalls=6!
-    await f.until(() => snapCalls >= 6 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 1000));
-    const diag = dispatchWarnings(warnings);
-    assert.deepEqual(diag.map(d => d.attempt), [1, 2, 3, 4, 1]);
+    f.clock.advance(2000);
+    await f.until(() => f.paseo.waits === 2 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 4000));
+    assert.equal(snapCalls, 0, "a queued message never probes for an interrupt");
+    assert.deepEqual(dispatchWarnings(warnings), []);
+    assert.deepEqual(f.paseo.calls.map(call => call.messageId), ["d1"]);
 
     f.paseo.finish = "idle";
-    f.clock.advance(5000);
+    f.clock.advance(4000);
+    await f.until(() => snapCalls === 1 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 1000));
+    f.clock.advance(999);
+    await tick();
+    assert.equal(snapCalls, 1);
+    f.clock.advance(1);
+    await f.until(() => snapCalls === 2 && f.clock.hasTimerAt(Date.parse(f.clock.now()) + 3000));
+    assert.deepEqual(dispatchWarnings(warnings).map(d => d.attempt), [1, 2]);
+    f.clock.advance(3000);
     await f.done();
+    assert.deepEqual(f.replies().map(reply => reply.uuid), ["d1:0", "d2:0"]);
     assert.equal(f.runtime.status().code, null);
   });
 });

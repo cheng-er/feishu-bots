@@ -1,3 +1,5 @@
+import { fillTemplate, note } from "../../shared/card-kit.ts";
+import { agentQueue, PRIORITIZE_JOB, queueAhead } from "../core/queue.ts";
 import * as core from "../core/index.ts";
 import { UserFacingError, type ErrorCode } from "../core/errors.ts";
 import {
@@ -23,7 +25,8 @@ export interface StatusLaneDeps {
   store: StateStore;
   channel: StatusChannel;
   clock: TimerClock & { now(): string };
-  texts: () => core.StatusCardTexts & { cardSuperseded?: string };
+  texts: () => core.StatusCardTexts & Partial<Record<
+    "cardSuperseded" | "cardQueueAhead" | "cardQueueOtherChat" | "cardQueueFirst" | "cardQueueCancelled" | "cardStopQueueCount" | "cardStopUnverified", string>>;
   progressOf: (jobId: string) => AgentProgress | null;
   isActive: () => boolean;
   limiter?: RateLimiter;
@@ -35,10 +38,15 @@ export interface StatusLaneDeps {
   onCreateFailed?: (job: Job) => void; onCardCreated?: (jobId: string, messageId: string) => void; onCardClosed?: (jobId: string) => void;
 }
 
-interface JobContext {
+interface QueueView {
+  ahead: number;
+  headInOtherChat: boolean;
+}
+
+interface JobContext extends QueueView {
   job: Job;
   now: string;
-  view: CardView; steps?: readonly ProgressStep[]; uncertainAt?: string;
+  view: CardView; steps?: readonly ProgressStep[]; warning?: { unverified: boolean };
 }
 
 type CollapseFailure = { cardId: string; nextCard: StatusCard; unknown: boolean };
@@ -55,7 +63,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const collapseFailures = new Map<string, CollapseFailure>();
   const jobSteps = new Map<string, readonly ProgressStep[]>();
   const shownStepCounts = new Map<string, number>();
-  const stopUncertainAt = new Map<string, string>();
+  const stopWarnings = new Map<string, NonNullable<JobContext["warning"]>>();
+  const stoppedQueueCounts = new Map<string, number>();
+  const shownQueue = new Map<string, QueueView>();
   const shownStopUncertain = new Set<string>();
   const pendingFallbackBudget = new Set<string>();
   const BUDGET_BUSY_WAIT_MS = 250;
@@ -148,10 +158,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const snapshot = deps.store.get();
     const job = snapshot.jobs.find(j => j.id === jobId);
     if (!job) return null;
-    const forAgent = core.resumable(snapshot)
-      .filter(j => j.agentId === job.agentId && j.stoppedAt === undefined && !deps.isStopped?.(j));
-    const idx = forAgent.findIndex(j => j.id === job.id);
-    const ahead = idx > 0;
+    const queue = agentQueue(snapshot.jobs, job.agentId).filter(j => !deps.isStopped?.(j));
+    const ahead = queueAhead(queue, job);
+    const headInOtherChat = ahead > 0 && queue[0].chatId !== job.chatId;
     const progress = deps.progressOf(jobId);
     const now = deps.clock.now();
     const cancellationPending = deps.isStopInFlight?.(job.id) ||
@@ -161,7 +170,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       ? { kind: "done", endedAt: job.supersededBy.at }
       : job.turnEnded === "canceled" && !cancellationPending && job.stoppedAt === undefined && !deps.isStopped?.(job)
         ? { kind: "stopped", endedAt: job.card?.shown?.endedAt ?? now }
-        : core.desiredView(job, { ahead, progress, now });
+        : core.desiredView(job, { ahead: ahead > 0 || (job.dispatch !== "pending" && queue.findIndex(row => row.id === job.id) > 0), progress, now });
     let steps: readonly ProgressStep[] | undefined;
     if (!entity && !processPanelsDisabled) {
       if (!FINAL_KINDS.has(view.kind)) {
@@ -172,13 +181,44 @@ export function createStatusLane(deps: StatusLaneDeps) {
       const cached = jobSteps.get(jobId);
       if (cached && cached.length > 0) steps = cached;
     }
-    const uncertainAt = !FINAL_KINDS.has(view.kind) ? stopUncertainAt.get(jobId) : undefined;
-    return { job, now, view, steps, ...(uncertainAt ? { uncertainAt } : {}) };
+    const warning = !FINAL_KINDS.has(view.kind) && !shownStopUncertain.has(jobId) ? stopWarnings.get(jobId) : undefined;
+    return { job, now, view, ahead, headInOtherChat, steps, warning };
   }
 
   function cardTexts(job: Job): core.StatusCardTexts {
     const texts = deps.texts();
     return job.supersededBy && texts.cardSuperseded ? { ...texts, cardDone: texts.cardSuperseded } : texts;
+  }
+
+  function renderCard(ctx: JobContext, options: Parameters<typeof core.renderStatusCard>[1]): object {
+    const texts = deps.texts();
+    const labels = { ...options.texts };
+    const cancelledInQueue = ctx.job.stoppedAt !== undefined && ctx.job.dispatch === "failed" && ctx.job.after === null;
+    if (cancelledInQueue && texts.cardQueueCancelled) labels.cardCancelled = texts.cardQueueCancelled;
+    const queueLabel = ctx.headInOtherChat ? texts.cardQueueOtherChat : texts.cardQueueAhead;
+    if (ctx.ahead && queueLabel) labels.cardQueuedDetail = fillTemplate(queueLabel, { count: ctx.ahead });
+    const jobId = ctx.view.kind === "queued" && ctx.headInOtherChat ? null : options.jobId;
+    const card = core.renderStatusCard(ctx.view, { ...options, jobId, texts: labels }) as {
+      body: { elements: object[] };
+    };
+    if (ctx.view.kind === "queued" && texts.cardQueueFirst && jobId) {
+      const row = card.body.elements[0] as { columns: Array<{ elements: object[] }> };
+      row.columns[1].elements = [{
+        tag: "button", type: "default", size: "small", text: { tag: "plain_text", content: texts.cardQueueFirst },
+        behaviors: [{ type: "callback", value: { action: PRIORITIZE_JOB, jobId } }],
+      }];
+    }
+    if (ctx.warning) {
+      const warning = ctx.warning.unverified && texts.cardStopUnverified
+        ? texts.cardStopUnverified
+        : texts.cardStopUncertain + " · " + texts.cardStopUncertainDetail;
+      card.body.elements.push(note(warning));
+    }
+    const count = stoppedQueueCounts.get(ctx.job.id);
+    if (ctx.view.kind === "cancelled" && count && texts.cardStopQueueCount) {
+      card.body.elements.push(note(fillTemplate(texts.cardStopQueueCount, { count })));
+    }
+    return card;
   }
 
   async function writeCard(jobId: string, card: StatusCard, collapsed = false): Promise<boolean> {
@@ -220,14 +260,19 @@ export function createStatusLane(deps: StatusLaneDeps) {
     waitTimers.set(jobId, timer);
   }
 
+  function queueChanged(ctx: JobContext): boolean {
+    const shown = shownQueue.get(ctx.job.id);
+    return ctx.view.kind === "queued" &&
+      (ctx.ahead !== shown?.ahead || ctx.headInOtherChat !== shown.headInOtherChat);
+  }
+
   function decideStep(ctx: JobContext): core.CardStep {
     const rawStep = core.nextCardStep(ctx.job, ctx.view, ctx.now);
     const uncreated = ctx.job.card === null || ctx.job.card.messageId === null;
     if (FINAL_KINDS.has(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))) {
       return { kind: "abandon" as const };
     }
-    if (ctx.uncertainAt !== undefined && ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null) {
-      if (shownStopUncertain.has(ctx.job.id)) return { kind: "none" as const };
+    if ((ctx.warning || queueChanged(ctx)) && ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null) {
       return Date.parse(ctx.now) < Date.parse(ctx.job.card.nextAt)
         ? { kind: "wait" as const, at: ctx.job.card.nextAt }
         : { kind: "patch" as const };
@@ -291,20 +336,26 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (result?.kind === "sent") {
       shownStepCounts.set(jobId, ctx.steps?.length ?? 0);
-      if (ctx.uncertainAt !== undefined) shownStopUncertain.add(jobId);
-      else shownStopUncertain.delete(jobId);
+      if (ctx.view.kind === "queued") {
+        shownQueue.set(jobId, { ahead: ctx.ahead, headInOtherChat: ctx.headInOtherChat });
+      } else shownQueue.delete(jobId);
+      if (ctx.warning && stopWarnings.get(jobId) === ctx.warning) shownStopUncertain.add(jobId);
+      else if (!ctx.warning && shownStopUncertain.delete(jobId)) stopWarnings.delete(jobId);
       pendingFallbackBudget.delete(jobId);
     }
     if (nextCard.closed || (result?.kind === "rejected" && result.code === "STOPPED")) {
       pendingFallbackBudget.delete(jobId);
     }
-    if (step === "create" && result?.kind === "sent" && !nextCard.closed && nextCard.messageId !== null) {
+    const activatedQueueCard = ctx.job.card?.shown?.kind === "queued" && ctx.view.kind !== "queued";
+    if ((step === "create" || activatedQueueCard) && result?.kind === "sent" && !nextCard.closed && nextCard.messageId !== null) {
       deps.onCardCreated?.(jobId, nextCard.messageId);
     }
     if (nextCard.closed) {
       shownStepCounts.delete(jobId);
       jobSteps.delete(jobId);
-      stopUncertainAt.delete(jobId);
+      stopWarnings.delete(jobId);
+      stoppedQueueCounts.delete(jobId);
+      shownQueue.delete(jobId);
       shownStopUncertain.delete(jobId);
       deps.onCardClosed?.(jobId);
       if (nextCard.cardId !== null) {
@@ -315,15 +366,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     const post = readContext(jobId);
-    const postUncertainPending = post !== null && post.uncertainAt !== undefined && !shownStopUncertain.has(jobId);
-    const postUncertainShown = post !== null && post.uncertainAt !== undefined && shownStopUncertain.has(jobId);
     const stepsChanged = !entity && !processPanelsDisabled && post !== null &&
       !FINAL_KINDS.has(post.view.kind) &&
       (post.steps?.length ?? 0) > 0 &&
       (post.steps?.length ?? 0) !== (shownStepCounts.get(jobId) ?? 0);
     const fallbackPending = !entity && pendingFallbackBudget.has(jobId);
     const previewReady = entity && deps.previewOf && nextCard.cardId !== null && result?.kind === "sent";
-    if (post && !postUncertainShown && (postUncertainPending || !sameView(nextCard.shown, post.view) || stepsChanged || fallbackPending || previewReady)) kick(jobId);
+    if (post && (post.warning || queueChanged(post) || !sameView(nextCard.shown, post.view) || stepsChanged || fallbackPending || previewReady)) kick(jobId);
   }
 
   async function runEntitySend(jobId: string) {
@@ -386,9 +435,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
     if (entity && (streamOffUntil === null || Date.parse(check.ctx.now) >= streamOffUntil)) {
       const { job, view } = check.ctx;
-      const payload = core.renderStatusCard(view, {
+      const payload = renderCard(check.ctx, {
         texts: deps.texts(), timeZone: deps.timeZone, spinnerKey: view.kind === "queued" ? null : spinnerKey, entity: true, jobId,
-        updatedAt: check.ctx.now, ...(check.ctx.uncertainAt ? { stopUncertainAt: check.ctx.uncertainAt } : {}),
+        updatedAt: check.ctx.now,
       });
       recordCall();
       const created = await entity.createCardEntity(payload);
@@ -435,13 +484,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
       }
       releaseBudget = admission.release;
     }
-    const payload = core.renderStatusCard(latest.view, {
+    const payload = renderCard(latest, {
       texts: deps.texts(),
       timeZone: deps.timeZone,
       spinnerKey: latest.view.kind === "queued" ? null : spinnerKey,
       jobId,
       updatedAt: latest.now,
-      ...(latest.uncertainAt ? { stopUncertainAt: latest.uncertainAt } : {}),
+
       ...(withPanel ? { steps: latest.steps } : {}),
     });
     recordCall();
@@ -469,13 +518,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
         return;
       }
       latest = { ...retry.ctx, steps: undefined };
-      const fallback = core.renderStatusCard(latest.view, {
+      const fallback = renderCard(latest, {
         texts: deps.texts(),
         timeZone: deps.timeZone,
         spinnerKey: latest.view.kind === "queued" ? null : spinnerKey,
         jobId,
         updatedAt: latest.now,
-        ...(latest.uncertainAt ? { stopUncertainAt: latest.uncertainAt } : {}),
+
       });
       recordCall();
       try {
@@ -515,7 +564,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     recordCall();
     let result: CardkitResult;
     if (op.kind === "put") {
-      const card = core.renderStatusCard(ctx.view, { ...options, entity: true, body: op.body });
+      const card = renderCard(ctx, { ...options, entity: true, body: op.body });
       result = await kit.updateCardEntity(cardId, card, seq);
     } else if (op.kind === "content") {
       result = await kit.streamCardContent(cardId, op.element, op.content, seq);
@@ -714,12 +763,14 @@ export function createStatusLane(deps: StatusLaneDeps) {
       keepBody: core.keepsPreview(latest.job, latest.view),
       jobId,
       updatedAt: latest.now,
-      ...(latest.uncertainAt ? { stopUncertainAt: latest.uncertainAt } : {}),
+
     };
     const card = latest.job.card!;
     if (entity && card.cardId !== null) {
       const mem = streamMemory(card.cardId);
-      const rawOp = latest.uncertainAt !== undefined
+      const fullUpdate = latest.warning || shownStopUncertain.has(jobId) ||
+        latest.view.kind === "queued" || card.shown?.kind === "queued";
+      const rawOp = fullUpdate
         ? (mem.mode !== "off" ? ({ kind: "settings_off" } as const) : ({ kind: "put", body: mem.hasBody ? mem.body : null } as const))
         : statusOpFor(mem, latest.view, options.texts, core.keepsPreview(latest.job, latest.view));
       if (rawOp.kind === "none" || rawOp.kind === "wait") return;
@@ -748,7 +799,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       }
       releaseBudget = admission.release;
     }
-    const payload = core.renderStatusCard(latest.view, withPanel ? { ...options, steps: latest.steps } : options);
+    const payload = renderCard(latest, withPanel ? { ...options, steps: latest.steps } : options);
     recordCall();
     let result: SendResult;
     try {
@@ -774,14 +825,14 @@ export function createStatusLane(deps: StatusLaneDeps) {
         return;
       }
       const freshBadge = core.badgeFor(fresh.view.kind);
-      const fallback = core.renderStatusCard(fresh.view, {
+      const fallback = renderCard(fresh, {
         texts: cardTexts(fresh.job),
         timeZone: deps.timeZone,
         spinnerKey: freshBadge || fresh.view.kind === "queued" ? null : spinnerKey,
         keepBody: core.keepsPreview(fresh.job, fresh.view),
         jobId,
         updatedAt: fresh.now,
-        ...(fresh.uncertainAt ? { stopUncertainAt: fresh.uncertainAt } : {}),
+
       });
       settledCtx = { ...fresh, steps: undefined };
       recordCall();
@@ -917,11 +968,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }, 0);
   }
 
-  function markStopUncertain(jobId: string) {
+  function markStopUncertain(jobId: string, unverified = false) {
     if (!active()) return;
     const job = deps.store.get().jobs.find(j => j.id === jobId);
     if (!job || job.card?.closed) return;
-    stopUncertainAt.set(jobId, deps.clock.now());
+    stopWarnings.set(jobId, { unverified });
     shownStopUncertain.delete(jobId);
     kick(jobId);
   }
@@ -943,7 +994,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
     collapseFailures.clear();
     jobSteps.clear();
     shownStepCounts.clear();
-    stopUncertainAt.clear();
+    stopWarnings.clear();
+    shownQueue.clear();
+    stoppedQueueCounts.clear();
     shownStopUncertain.clear();
     pendingFallbackBudget.clear();
     streamOffUntil = null;
@@ -951,7 +1004,11 @@ export function createStatusLane(deps: StatusLaneDeps) {
     return running ?? Promise.resolve();
   }
 
-  return { kick, markStopUncertain, stop };
+  function recordQueueCancellation(jobId: string, count: number) {
+    if (count && active()) stoppedQueueCounts.set(jobId, count);
+  }
+
+  return { kick, markStopUncertain, recordQueueCancellation, stop };
 }
 
 export interface StatusChannel {
