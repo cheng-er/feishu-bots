@@ -3,18 +3,44 @@ import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
 import { buttonRow, callbackButton, card, escapeMarkdown, field, fillTemplate, header, hr, inlineButtons, markdown, note, plain, standardIcon, text } from "../../shared/card-kit.ts";
 import type { WizardSnapshot } from "../../shared/provision.ts";
 import { messages } from "../i18n.ts";
+import { resolveDashboardStatus, sortDashboardRows, type DashboardStatus } from "./management-dashboard.ts";
 import { botChatButton, fieldHeader, translateMode, translateThinking } from "./setup-cards.ts";
 
 export type ManagementLocale = "en" | "zh-CN";
 export type ManagementStatus = "online" | "disabled" | "error" | "repair";
-export type ManagementRow = { appId: string; name: string; status: ManagementStatus; model: string; cwd: string; generation: string };
+export type ManagementRow = {
+  appId: string;
+  name: string;
+  status: ManagementStatus;
+  model: string;
+  cwd: string;
+  generation: string;
+  managementRevision?: string;
+  dashboardStatus?: DashboardStatus;
+  pendingApprovals?: number;
+  provider?: string;
+  modeId?: string;
+};
+export type ManagementInlineConfirm = {
+  appId: string;
+  action: "disable" | "delete";
+  token: string;
+  inFlightCount?: number;
+};
 /** 列表显示用的模型目录和工作目录预设（与新建表单同一份）；读不到时为 undefined。 */
 export type ManagementDisplay = Pick<WizardSnapshot, "providers" | "directories">;
 const bounded = (value: string, limit: number) => [...value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ")].slice(0, limit).join("");
 const strings = (locale?: ManagementLocale) => locale === "en" ? managementEn : managementZhCN;
 /** 显示用的名字：去掉控制字符、限长、去首尾空白；空白时显示「未命名」。 */
 const nameOf = (name: string, t: { unnamed: string }) => bounded(name, 120).trim() || t.unnamed;
-const STATUS_COLOR: Record<ManagementStatus, string> = { online: "green", disabled: "neutral", error: "red", repair: "orange" };
+const DASHBOARD_STATUS_COLOR: Record<DashboardStatus, string> = {
+  waiting: "orange",
+  busy: "blue",
+  session_closed: "orange",
+  error: "red",
+  idle: "green",
+  disabled: "neutral",
+};
 const AUTO_SUFFIX = /-[0-9a-f]{32}$/;
 
 // display 来自守护进程，形状不可信：任何一层缺失或类型不对都退回原值，不抛错。
@@ -49,26 +75,92 @@ export function managementLoadingCard(locale?: ManagementLocale) {
 }
 
 // The service supplies only authorized, bounded rows and server-issued page tokens.
-export function managementListCard(rows: readonly ManagementRow[], options: { locale?: ManagementLocale; previousToken?: string; nextToken?: string; display?: ManagementDisplay } = {}) {
+export function managementListCard(
+  rows: readonly ManagementRow[],
+  options: {
+    locale?: ManagementLocale;
+    previousToken?: string;
+    nextToken?: string;
+    display?: ManagementDisplay;
+    totalPendingApprovals?: number;
+    offset?: number;
+    listRevision?: string;
+    chatId?: string;
+    verifiedAt?: string;
+    confirming?: ManagementInlineConfirm;
+  } = {},
+) {
   const t = strings(options.locale);
+  const sorted = sortDashboardRows(rows);
   const elements: object[] = [];
-  if (!rows.length) elements.push(markdown(t.empty, { icon: standardIcon("robot-add_outlined", "grey") }));
-  rows.forEach((row, index) => {
-    if (index > 0) elements.push(hr());
+  const totalPending = options.totalPendingApprovals ?? sorted.reduce(
+    (sum, row) => sum + (resolveDashboardStatus(row) === "waiting" ? Math.max(1, row.pendingApprovals ?? 0) : 0),
+    0,
+  );
+  if (totalPending > 0) {
+    elements.push(markdown(fillTemplate(t.pendingBanner, { count: totalPending }), {
+      icon: standardIcon("approval_outlined", "orange"),
+    }));
+  }
+  const cardMeta: Record<string, string | number> = {
+    ...(options.chatId ? { chatId: options.chatId } : {}),
+    ...(options.verifiedAt ? { verifiedAt: options.verifiedAt } : {}),
+    ...(options.offset !== undefined ? { offset: options.offset } : {}),
+  };
+  if (!sorted.length) elements.push(markdown(t.empty, { icon: standardIcon("robot-add_outlined", "grey") }));
+  sorted.forEach((row, index) => {
+    if (index > 0 || totalPending > 0) elements.push(hr());
+    const dashStatus = resolveDashboardStatus(row);
+    const revMeta = row.managementRevision ? { managementRevision: row.managementRevision } : {};
+    const value = (action: string, extra: Record<string, unknown> = {}) => ({
+      action,
+      appId: row.appId,
+      generation: row.generation,
+      ...revMeta,
+      ...cardMeta,
+      ...extra,
+    });
+    if (options.confirming && options.confirming.appId === row.appId) {
+      const isDelete = options.confirming.action === "delete";
+      const displayName = nameOf(row.name, t);
+      elements.push(text(fillTemplate(isDelete ? t.inlineDeletePrompt : t.inlineDisablePrompt, { name: displayName })));
+      if (options.confirming.inFlightCount && options.confirming.inFlightCount > 0) {
+        elements.push(note(fillTemplate(t.tasksImpact, { count: options.confirming.inFlightCount })));
+      }
+      if (isDelete && row.cwd && row.cwd !== "-") {
+        elements.push(note(fillTemplate(t.pathLabel, { path: bounded(row.cwd, 300) })));
+      }
+      elements.push(inlineButtons(
+        callbackButton(
+          t.inlineConfirm,
+          isDelete ? "danger_filled" : "primary_filled",
+          value("confirm", { op: options.confirming.action, token: options.confirming.token }),
+        ),
+        callbackButton(
+          t.cancel,
+          "default",
+          value("cancel", { op: options.confirming.action, token: options.confirming.token }),
+        ),
+      ));
+      return;
+    }
+    const statusLabel = dashStatus === "waiting"
+      ? fillTemplate(t.waiting, { count: Math.max(1, row.pendingApprovals ?? 1) })
+      : t[dashStatus];
     elements.push({ tag: "column_set", flex_mode: "none", horizontal_spacing: "8px", columns: [
       { tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [markdown(`**${escapeMarkdown(bounded(row.name, 120), t.unnamed)}**`)] },
-      { tag: "column", width: "auto", vertical_align: "center", elements: [markdown(`<text_tag color='${STATUS_COLOR[row.status]}'>${t[row.status]}</text_tag>`)] },
+      { tag: "column", width: "auto", vertical_align: "center", elements: [markdown(`<text_tag color='${DASHBOARD_STATUS_COLOR[dashStatus]}'>${statusLabel}</text_tag>`)] },
     ] });
     elements.push(field(t.modelLabel, bounded(modelLabel(row.model, options.display), 100)));
     elements.push(field(t.dirLabel, bounded(directoryLabel(row.cwd, t, options.display), 300)));
-    const value = (action: string) => ({ action, appId: row.appId, generation: row.generation });
+    const isInteractiveOnline = row.status === "online" && dashStatus !== "session_closed" && dashStatus !== "error" && dashStatus !== "disabled";
     const moreOptions: { text: object; value: string }[] = [];
-    if (row.status === "online") moreOptions.push({ text: plain(t.settings), value: "settings" });
+    if (isInteractiveOnline) moreOptions.push({ text: plain(t.settings), value: "settings" });
     if (row.status === "online" || row.status === "error") moreOptions.push({ text: plain(t.disable), value: "disable" });
     moreOptions.push({ text: plain(t.delete), value: "delete" });
     const more = { tag: "overflow", options: moreOptions, value: value("more") };
     const actions: object[] = [];
-    if (row.status === "online") {
+    if (isInteractiveOnline) {
       const chat = botChatButton(t.chat, row.appId, { size: "small" });
       if (chat) actions.push(chat);
     } else if (row.status === "disabled") {
@@ -80,10 +172,31 @@ export function managementListCard(rows: readonly ManagementRow[], options: { lo
       columns: actions.map(item => ({ tag: "column", width: "auto", vertical_align: "center", elements: [item] })),
     });
   });
-  const pager: object[] = [];
-  if (options.previousToken) pager.push(callbackButton(t.previous, "default", { action: "page", token: options.previousToken }));
-  if (options.nextToken) pager.push(callbackButton(t.next, "default", { action: "page", token: options.nextToken }));
-  if (pager.length) elements.push(hr(), inlineButtons(...pager));
+  const footer: object[] = [];
+  const currentOffset = options.offset ?? 0;
+  if (options.previousToken) {
+    footer.push(callbackButton(t.previous, "default", {
+      action: "page",
+      token: options.previousToken,
+      ...(options.offset !== undefined ? { offset: Math.max(0, currentOffset - 5) } : {}),
+      ...(options.listRevision ? { listRevision: options.listRevision } : {}),
+      ...cardMeta,
+    }));
+  }
+  if (options.nextToken) {
+    footer.push(callbackButton(t.next, "default", {
+      action: "page",
+      token: options.nextToken,
+      ...(options.offset !== undefined ? { offset: currentOffset + 5 } : {}),
+      ...(options.listRevision ? { listRevision: options.listRevision } : {}),
+      ...cardMeta,
+    }));
+  }
+  footer.push(callbackButton(t.refresh, "default", {
+    action: "refresh",
+    ...cardMeta,
+  }));
+  elements.push(hr(), inlineButtons(...footer));
   return card(header("list", t.title), elements);
 }
 

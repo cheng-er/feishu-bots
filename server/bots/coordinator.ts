@@ -18,7 +18,7 @@ import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
 import { provisionAgent } from "../paseo/provision-agent.ts";
 import { formatWelcomeMode, setupResultCard, setupWelcomeCard, setupWelcomeFailureCard, type SetupWelcomeDetails } from "./setup-cards.ts";
-import { ManagementService, roleGeneration, type ManagementContext, type ManagementRuntime } from "./management.ts";
+import { ManagementService, roleGeneration, type ManagementContext, type ManagementRuntime } from "./management.ts"; import { summarizeBotStatuses, type BotDashboardInput } from "./management-dashboard.ts";
 import type { ManagementSettingsPort } from "./management-handler.ts";
 import { findProviderInCatalog } from "../commands/settings.ts";
 import { directoryLabel, modelLabel } from "./management-cards.ts";
@@ -192,7 +192,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
           if (connection?.connection === "ready" && "mode" in connection && connection.mode !== "verified") return "repair";
           return connection?.connection === "ready" ? "online" : "error";
         },
-        modelName: agentId => legacy.modelName(agentId),
+        modelName: agentId => legacy.modelName(agentId), dashboardStatus: appId => readRoleDashboardStatus(appId),
         inFlightTasks: appId => role(appId).connection.inFlightTasks(),
         stopInFlight: (appId, tasks) => role(appId).connection.stopInFlight(tasks),
         validateEnable: async appId => {
@@ -1017,6 +1017,54 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     return roles.get(appId)?.connection.status();
   }
 
+  async function readRoleDashboardStatus(appId: string): Promise<{
+    pendingApprovals: number;
+    inFlightTasks: number;
+    sessionClosed: boolean;
+    provider?: string;
+    modeId?: string;
+  }> {
+    const item = catalog.get().apps[appId];
+    if (!item || !item.enabled) return { pendingApprovals: 0, inFlightTasks: 0, sessionClosed: false };
+    const entry = roles.get(appId);
+    const activity = entry
+      ? await entry.connection.readDashboardStatus()
+      : { pendingApprovals: 0, inFlightTasks: 0, sessionClosed: false };
+    const op = Object.values(operations.get().operations).find(row => row.appId === appId && row.phase === "complete");
+    return {
+      ...activity,
+      ...(op?.provider ? { provider: op.provider } : {}),
+      ...(op?.modeId ? { modeId: op.modeId } : {}),
+    };
+  }
+
+  /** P026-G1: read-only summary of all managed role bots' dashboard statuses (no mutations). */
+  async function readBotStatuses() {
+    await prepare();
+    const apps = Object.values(startupResult?.managementAvailable ? catalog.get().apps : startupResult?.ready ?? {});
+    const inputs: BotDashboardInput[] = await Promise.all(apps.map(async roleItem => {
+      const conn = status(roleItem.appId);
+      const connectionStatus = conn && "repair" in conn && conn.repair
+        ? "repair" as const
+        : conn?.connection === "ready" && "mode" in conn && conn.mode !== "verified"
+        ? "repair" as const
+        : conn?.connection === "ready" ? "online" as const : "error" as const;
+      const activity = roleItem.enabled
+        ? await readRoleDashboardStatus(roleItem.appId)
+        : { pendingApprovals: 0, inFlightTasks: 0, sessionClosed: false };
+      return {
+        appId: roleItem.appId,
+        name: roleItem.name,
+        enabled: roleItem.enabled,
+        connectionStatus,
+        pendingApprovals: activity.pendingApprovals,
+        inFlightTasks: activity.inFlightTasks,
+        sessionClosed: activity.sessionClosed,
+      };
+    }));
+    return summarizeBotStatuses(inputs);
+  }
+
   async function setEnabled(appId: string, enabled: boolean) {
     if (disposed) throw new UserFacingError("STOPPED");
     const startup = await prepare();
@@ -1133,7 +1181,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
     });
   }
 
-  return { legacy, roleOwned, start: () => starting ??= startAll(), status, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor,
+  return { legacy, roleOwned, start: () => starting ??= startAll(), status, readBotStatuses, setEnabled, dispose, mediaToolsFor, f7ToolsFor, noticeToolsFor,
     f6For: (appId: string) => { const role = roles.get(appId); if (!role) throw new UserFacingError("NOT_CONFIGURED"); return role.connection.f6; }, refreshProvisioning, imports,
     async management() { await prepare(); if (!managementService || disposed || !startupResult?.managementAvailable) throw new UserFacingError("STOPPED"); return managementService; },
     managementAvailable: () => startupResult?.managementAvailable === true };

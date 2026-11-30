@@ -135,7 +135,7 @@ test("C1-10 改名只改本地，换绑在途和已占用目标被拒绝", async
   assert.equal(f.catalog.get().apps.cli_0!.name, "New name");
   assert.equal(f.catalog.get().apps.cli_0!.target!.agentId, "agent0");
   await assert.rejects(f.service.rename(ctx, "cli_0", generation, "stale"));
-  generation = (await f.service.list(ctx)).rows[0]!.generation;
+  generation = (await f.service.list(ctx)).rows.find(row => row.appId === "cli_0")!.generation;
   const target = { agentId: "agent1", cwd: "/new", ownerOpenId: "owner" };
   f.runtime.hasInFlight = async () => true;
   await assert.rejects(f.service.rebind(ctx, "cli_0", generation, target), /in.flight/i);

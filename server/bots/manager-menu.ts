@@ -31,7 +31,8 @@ import { dirname } from "node:path";
 import { within } from "../paseo/deadline.ts";
 import type { LarkModule } from "../channel/feishu/runtime-loader.ts";
 import { isPendingRegistration, ProvisionRegistration, type RegisterApp, type RegistrationPorts } from "../channel/feishu/register-app.ts";
-import { createManagementHandler, type ManagementSettingsPort } from "./management-handler.ts";
+import { createManagementHandler, isManagementCardAction, type ManagementSettingsPort } from "./management-handler.ts";
+import { patchIfSlow } from "./management-dashboard.ts";
 import type { ManagementService } from "./management.ts";
 
 export function createRegistrationAdapter(sdk: Pick<LarkModule, "registerApp">, signal: AbortSignal): RegisterApp {
@@ -804,11 +805,28 @@ export function createManagerMenu(ports: Ports) {
     return { ...checking(), card: { type: "raw", data: setupSubmittedCard({ locale: ports.locale, snapshot: form.snapshot, selection }) } };
   }
   function action(input: CardAction): Promise<CardActionResponse> {
-    if (object(input.value) && input.value.action === "new_bot_prompt") {
-      return inOwnerLane(input.operatorOpenId, () => handlePromptAction(input));
-    }
-    const key = object(input.value) && typeof input.value.formId === "string" ? input.value.formId : "";
-    return inFormLane(key, () => handleAction(input));
+    const startedAt = now();
+    const formId = object(input.value) && typeof input.value.formId === "string" ? input.value.formId : "";
+    const run = object(input.value) && input.value.action === "new_bot_prompt"
+      ? inOwnerLane(input.operatorOpenId, () => handlePromptAction(input))
+      : inFormLane(formId, () => handleAction(input));
+    return run.then(response => {
+      const expectedRevision = formId ? forms.get(formId)?.revision : undefined;
+      return patchIfSlow({
+        startedAt,
+        now,
+        messageId: input.messageId,
+        response,
+        canPatch: () => {
+          if (isStopped() || !authorized(input.operatorOpenId)) return false;
+          if (!formId) return true;
+          const latest = forms.get(formId);
+          return !!latest && latest.messageId === input.messageId && latest.revision === expectedRevision;
+        },
+        update: ports.update,
+        onError: () => logDiagnostic("INTERNAL", { operation: "bot.setupSlowPatch" }),
+      });
+    });
   }
   async function sweepExpiredForms() {
     let failure: { error: unknown } | undefined;
@@ -940,12 +958,12 @@ export async function createSetupService(ports: SetupServicePorts) {
   return {
     menu: (event: Parameters<typeof manager.menu>[0]) => stopped ? Promise.resolve() : track(event.eventKey === "list_bots" && management ? management.menu(event) : manager.menu(event)),
     action: (action: CardAction) => stopped ? Promise.resolve({}) : track(
-      management && (management.owns(action.messageId) || (object(action.value) && action.value.action === "bot_settings"))
+      management && (management.owns(action.messageId, action.value) || isManagementCardAction(action.value))
         ? management.action(action)
         : manager.action(action),
     ),
     registrationPending: (id: string) => registration.pending(id),
-    ownsManagementCard: (messageId: string) => management?.owns(messageId) === true,
+    ownsManagementCard: (messageId: string, value?: unknown) => management?.owns(messageId, value) === true,
     async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size) await Promise.allSettled([...tasks]); },
   };
 }

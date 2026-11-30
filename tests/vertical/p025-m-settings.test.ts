@@ -244,12 +244,13 @@ test("P025-M-E01 在线行的「…」有设置/停用/移除；已停用、出�
   ], { locale: "zh-CN" }) as Node;
   const overflows = nodes(card).filter(n => n.tag === "overflow");
   assert.equal(overflows.length, 4);
-  assert.deepEqual(overflows[0].options.map((o: Node) => [o.text.content, o.value]), [
+  const byApp = (id: string) => overflows.find(o => o.value?.appId === id)!;
+  assert.deepEqual(byApp(APP_ID).options.map((o: Node) => [o.text.content, o.value]), [
     ["设置", "settings"], ["停用", "disable"], ["移除", "delete"],
   ]);
-  assert.deepEqual(overflows[1].options.map((o: Node) => o.value), ["delete"]);
-  assert.deepEqual(overflows[2].options.map((o: Node) => o.value), ["disable", "delete"]);
-  assert.deepEqual(overflows[3].options.map((o: Node) => o.value), ["delete"]);
+  assert.deepEqual(byApp(APP_ID_2).options.map((o: Node) => o.value), ["delete"]);
+  assert.deepEqual(byApp("cli_a1b2c3d4e5f60003").options.map((o: Node) => o.value), ["disable", "delete"]);
+  assert.deepEqual(byApp("cli_a1b2c3d4e5f60004").options.map((o: Node) => o.value), ["delete"]);
 });
 
 // ---------- P025-M-E02: settings card structure & same-provider models ----------
@@ -759,17 +760,17 @@ test("P025-M-E12 回归：第 1 段「…」选「停用」「移除」仍走原
   const f = makeSettingsHandlerFixture();
   await f.handler.menu({ eventKey: "list_bots", operatorOpenId: "owner" });
 
-  // Overflow disable & delete still work identically.
+  // Overflow disable & delete enter in-place confirmation on the list card (P026-G3).
   const dis = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
     value: { action: "more", appId: APP_ID, generation: "g7" }, option: "disable",
   } as any);
-  assert.equal(dis.toast?.type, "info");
+  assert.equal(dis.card?.type, "raw");
   const del = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
     value: { action: "more", appId: APP_ID, generation: "g7" }, option: "delete",
   } as any);
-  assert.equal(del.toast?.type, "info");
+  assert.equal(del.card?.type, "raw");
   assert.deepEqual(f.serviceCalls.map(c => c.args.slice(1)), [
     ["disable", APP_ID, "g7"],
     ["delete", APP_ID, "g7"],

@@ -188,16 +188,17 @@ const rows = [
   { appId: "cli_1", name: "测试bot", status: "online", model: "gemini-4-hydrogen", cwd: "D:\\Assistant\\bots\\测试bot-3ef3145f3f10ca0e9ee499ce7ba68ca1", generation: "g1" },
   { appId: "cli_2", name: "日报*助手", status: "disabled", model: "gpt-x", cwd: "D:\\Work\\daily", generation: "g2" },
 ] as const;
-test("P022-D1 列表：友好模型名、目录短名、彩色状态标签、小号按钮；value 不变", () => {
+test("P022-D1 列表：友好模型名、目录短名、彩色状态标签、小号按钮；value 保留动作与身份", () => {
   const card = mgmtCards.managementListCard(rows as any, { locale: "zh-CN", nextToken: "tok", display: snapshot } as any) as any;
   assert.deepEqual(headerOf(card), { title: "我的机器人", subtitle: undefined, template: "blue", icon: "robot_outlined" });
   const all = texts(card);
-  for (const v of ["Antigravity · Gemini 4 Hydrogen", "测试bot（自动新建）", "日常助手工作区", "<text_tag color='green'>在线</text_tag>", "<text_tag color='neutral'>已停用</text_tag>", "**日报&#42;助手**"]) assert.ok(all.includes(v), v);
+  for (const v of ["Antigravity · Gemini 4 Hydrogen", "测试bot（自动新建）", "日常助手工作区", "<text_tag color='green'>空闲</text_tag>", "<text_tag color='neutral'>已停用</text_tag>", "**日报&#42;助手**"]) assert.ok(all.includes(v), v);
   assert.equal(JSON.stringify(card).includes("3ef3145f"), false);
   assert.equal(JSON.stringify(card).includes("删除本地记录"), false);
   assert.deepEqual(callbackValues(card), [
     { action: "enable", appId: "cli_2", generation: "g2" },
-    { action: "page", token: "tok" }]);
+    { action: "page", token: "tok" },
+    { action: "refresh" }]);
   assert.deepEqual(nodes(card).filter(n => n.tag === "overflow").map(n => ({ value: n.value, options: n.options.map((o: Node) => o.value) })), [
     { value: { action: "more", appId: "cli_1", generation: "g1" }, options: ["settings", "disable", "delete"] },
     { value: { action: "more", appId: "cli_2", generation: "g2" }, options: ["delete"] }]);
@@ -242,19 +243,24 @@ function managementFixture(opts: { confirmFails?: boolean } = {}) {
   return { handler, sent, click };
 }
 for (const action of ["disable", "delete"] as const) {
-  test(`P022-E1 ${action} 确认后：回调响应带结果卡，toast 写明动作和名字`, async () => {
+  test(`P022-E1 ${action} 确认后：列表卡原地确认并原地刷新，toast 写明动作和名字`, async () => {
     const f = managementFixture();
     await f.handler.menu({ eventKey: "list_bots", operatorOpenId: "owner" });
-    await f.click("list", { action, appId: "cli_1", generation: "g1" });
-    const confirmCard = f.sent.at(-1);
-    assert.equal(confirmCard.header.title.content, action === "disable" ? "停用「测试bot」？" : "移除「测试bot」？");
+    const entered: any = await f.click("list", { action, appId: "cli_1", generation: "g1" });
+    assert.equal(f.sent.length, 1, "P026-G3: in-place confirmation sends no extra card");
+    const confirmCard = entered.card.data;
+    assert.ok(texts(confirmCard).includes(action === "disable" ? "确定停用 测试bot？" : "确定移除 测试bot？移除后这个机器人不再回复。"));
     if (action === "delete") assert.ok(texts(confirmCard).includes("工作目录：" + rows[0].cwd));
-    const res: any = await f.click("confirm-2", { action: "confirm", token: "tok" });
+    const okBtn = nodes(confirmCard).find(n => n.tag === "button" && n.text?.content === "确定")!;
+    const res: any = await f.click("list", okBtn.behaviors[0].value);
     const expected = action === "disable" ? "已停用「测试bot」" : "已移除「测试bot」";
     assert.equal(res.toast.content, expected);
-    assert.deepEqual(headerOf(res.card.data), { title: expected, subtitle: undefined, template: "green", icon: "succeed_filled" });
-    assert.ok(texts(res.card.data).includes(action === "disable" ? "可以在「我的机器人」里随时启用。" : "工作目录和飞书里的应用都已保留。"));
-    assert.equal(callbackValues(res.card.data).length, 0);
+    assert.deepEqual(headerOf(res.card.data), { title: "我的机器人", subtitle: undefined, template: "blue", icon: "robot_outlined" });
+    // Legacy managementResultCard remains intact for separate confirmation cards.
+    const legacyResult = mgmtCards.managementResultCard({ action, name: "测试bot", locale: "zh-CN" }) as any;
+    assert.deepEqual(headerOf(legacyResult), { title: expected, subtitle: undefined, template: "green", icon: "succeed_filled" });
+    assert.ok(texts(legacyResult).includes(action === "disable" ? "可以在「我的机器人」里随时启用。" : "工作目录和飞书里的应用都已保留。"));
+    assert.equal(callbackValues(legacyResult).length, 0);
   });
 }
 test("P022-E2 点取消：确认卡照渲染稿 m05c 变成灰色「取消」卡，toast 说明没做改动；确认失败：只有 error toast，不换卡", async () => {

@@ -1859,7 +1859,7 @@ export function createRuntime(deps: Dependencies) {
           const registerApp = deps.setupRegisterApp ?? createRegistrationAdapter(await loadLark(), controller.signal);
           if (!current()) return;
           const service = await createSetupService({ appId: cred.appId, locale: prefs.locale(), store: operations,
-            signal: controller.signal,
+            signal: controller.signal, now: () => Date.parse(clock.now()),
             management: deps.managementService?.(),
             managementSettings: deps.managementSettings,
             identity: () => deps.managementAvailable?.() && live && generation === token ? store.get().verifiedFeishuIdentity : null,
@@ -1914,7 +1914,7 @@ export function createRuntime(deps: Dependencies) {
           connectionChanged,
           deps.approvals === true || deps.statusCards !== false || activeSetup ? (action: CardAction) => {
             const value = action.value;
-            if (activeSetup && (activeSetup.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
+            if (activeSetup && (activeSetup.ownsManagementCard(action.messageId, value) || value && typeof value === "object" && "action" in value &&
                 (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt" || value.action === "bot_settings"))) return activeSetup.action(action);
             return cardAction(action, token);
           } : undefined,
@@ -4534,6 +4534,21 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
     },
     status: () => ({ appId, connection: state, code, clientId, hostConnected: host?.connected() === true,
       mode: verified ? "verified" : "verification" }),
+    /** Read-only snapshot of local jobs, pending approvals, and session availability for the G1 dashboard. */
+    async readDashboardStatus(): Promise<{ pendingApprovals: number; inFlightTasks: number; sessionClosed: boolean }> {
+      if (!stateLoaded) { await storage.state.load(); stateLoaded = true; }
+      const local = readRoleLocalStatus(storage.state.get(), appId);
+      let sessionClosed = code === "AGENT_GONE";
+      if (!sessionClosed && role.target && host?.agent) {
+        try {
+          const snap = await within(host.agent.snapshot(role.target.agentId, generation?.signal), 1500, generation?.signal);
+          if (!snap || snap.archived) sessionClosed = true;
+        } catch {
+          // Transient timeout or transport error does not prove the session is closed.
+        }
+      }
+      return { ...local, sessionClosed };
+    },
   };
 }
 
@@ -4579,4 +4594,18 @@ export type RuntimeStatus = {
 // 停止命令的提示卡图标：已停下是绿色完成，没在做事或已换任务是蓝色信息，结果拿不准是橙色提醒。
 function stopTone(result: StopResult): "ok" | "info" | "warn" {
   return result === "stopDone" ? "ok" : result === "stopIdle" || result === "stopChanged" ? "info" : "warn";
+}
+
+export type RoleLocalStatus = {
+  pendingApprovals: number;
+  inFlightTasks: number;
+};
+
+/** P026-G1: read-only summary of one role bot's persisted local jobs and active approval cards. */
+export function readRoleLocalStatus(state: PluginState, appId: string): RoleLocalStatus {
+  const pendingApprovals = state.approvals.filter(
+    approval => approval.appId === appId && ACTIVE_APPROVAL_STATES.has(approval.state),
+  ).length;
+  const inFlightTasks = roleInFlightTasks(state, appId).length;
+  return { pendingApprovals, inFlightTasks };
 }

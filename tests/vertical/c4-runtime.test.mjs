@@ -60,19 +60,22 @@ test('C4-09 管家菜单到管理卡停用、启用、删除隔离记录', async
   assert.equal(sent.length,1); assert.equal(managerLark.patched.length,1);
   const click=async (value,id,option)=>{const action=wireCardAction(value,{chatId:'private',messageId:id}); if(option!==undefined){action.event.action.tag='overflow';action.event.action.option=option;} action.header.app_id=managerId; return managerLark.invoke(action);};
   const disOverflow=findOverflow(managerLark.patched.at(-1).card,'disable');
-  assert.equal((await click(disOverflow.value,'msg1',disOverflow.option)).toast.type,'info');
-  assert.equal((await click(findButton(sent[1],'confirm'),'msg2')).toast.type,'info');
+  const disConfirm=await click(disOverflow.value,'msg1',disOverflow.option);
+  assert.equal(disConfirm.card.type,'raw'); assert.equal(sent.length,1);
+  const disabled=await click(findButton(disConfirm.card.data,'confirm'),'msg1');
+  assert.equal(disabled.toast.type,'info');
   assert.equal(coordinator.status(roleId).connection,'stopped');
   roleLark.autoReady=false;
-  const enabling=click(findButton(managerLark.patched.at(-1).card,'enable'),'msg1');
+  const enabling=click(findButton(disabled.card.data,'enable'),'msg1');
   for (let i=0;i<100 && roleLark.sockets.length<2;i++) await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(coordinator.status(roleId).connection,'connecting');
   roleLark.sockets.at(-1).onReady();
   const enabled=await enabling;
   assert.equal(enabled.toast.type,'info'); assert.equal(coordinator.status(roleId).connection,'ready');
   const delOverflow=findOverflow(enabled.card.data,'delete');
-  assert.equal((await click(delOverflow.value,'msg1',delOverflow.option)).toast.type,'info');
-  assert.equal((await click(findButton(sent[2],'confirm'),'msg3')).toast.type,'info');
+  const delConfirm=await click(delOverflow.value,'msg1',delOverflow.option);
+  assert.equal(delConfirm.card.type,'raw'); assert.equal(sent.length,1);
+  assert.equal((await click(findButton(delConfirm.card.data,'confirm'),'msg1')).toast.type,'info');
   assert.equal((await (await coordinator.management()).listLocal()).length,0);
   assert.equal(roleLark.closed,2);
   // Simulate a crash after catalog removal but before the terminal journal write.

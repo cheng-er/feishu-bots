@@ -21,11 +21,11 @@ test('C4-02 菜单发列表，确认卡绑定来源与主人，回调执行服�
   assert.deepEqual(calls, ['list:list']);
   await handler.action({ operatorOpenId:'intruder', chatId:'chat', messageId:'list', value:{action:'disable',appId:'role',generation:'gen'} });
   assert.equal(calls.length, 1);
-  await handler.action({ operatorOpenId:'owner', chatId:'chat', messageId:'list', value:{action:'disable',appId:'role',generation:'gen'} });
-  assert.deepEqual(calls.slice(1), ['list:list','prepare:disable:role:gen','bind:tok:confirmation']);
-  assert.match(JSON.stringify(deliveries), /还有 3 个任务在进行/);
-  await handler.action({ operatorOpenId:'owner', chatId:'chat', messageId:'confirmation', value:{action:'confirm', token:'tok'} });
-  assert.ok(calls.includes('confirm:confirmation:tok'));
+  const entered = await handler.action({ operatorOpenId:'owner', chatId:'chat', messageId:'list', value:{action:'disable',appId:'role',generation:'gen'} });
+  assert.deepEqual(calls.slice(1), ['list:list','prepare:disable:role:gen','bind:tok:list']);
+  assert.match(JSON.stringify(entered.card?.data), /还有 3 个任务在进行/);
+  await handler.action({ operatorOpenId:'owner', chatId:'chat', messageId:'list', value:{action:'confirm', op:'disable', appId:'role', generation:'gen', token:'tok'} });
+  assert.ok(calls.includes('confirm:list:tok'));
   assert.equal(calls.at(-1), 'list:list');
 });
 

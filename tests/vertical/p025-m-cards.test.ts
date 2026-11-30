@@ -138,17 +138,30 @@ test("M-03 欢迎消息失败卡带合法应用 ID 时按钮在正文与错误�
 
 // ---------- M-04 ~ M-06: management list card rows ----------
 
-test("M-04 列表在线行与 3-list.json 结构一致（含 E 段「设置」选项）；非法 appId 在线行与 error 行不放去聊天", () => {
+test("M-04 列表在线行与 3-list.json 结构一致（含 E 段「设置」选项与 P026-G 看板状态及刷新按钮）；非法 appId 在线行与 error 行不放去聊天", () => {
   const card = managementListCard(sampleRows, {
     locale: "zh-CN",
     nextToken: "pg_sample_token_0002",
     display: sampleSnapshot,
   }) as Node;
   const expected = readAfter("3-list.json") as Node;
+  // P026-G1: online idle status is now "空闲" and footer includes "刷新".
+  expected.body.elements[0].columns[1].elements[0].content = "<text_tag color='green'>空闲</text_tag>";
   // Phase 2 (E01) prepends "settings" to online rows' overflow menu.
   expected.body.elements[3].columns[1].elements[0].options.unshift({
     text: { tag: "plain_text", content: "设置" },
     value: "settings",
+  });
+  expected.body.elements.at(-1).columns.push({
+    tag: "column",
+    width: "auto",
+    elements: [{
+      tag: "button",
+      text: { tag: "plain_text", content: "刷新" },
+      type: "default",
+      behaviors: [{ type: "callback", value: { action: "refresh" } }],
+      size: "small",
+    }],
   });
   assert.deepEqual(card, expected);
 
@@ -206,7 +219,7 @@ test("M-06 列表待修复行只有「…（移除）」，无其他按钮或选
   assert.equal(overflow.tag, "overflow");
   assert.deepEqual(overflow.value, { action: "more", appId: APP_ID, generation: "g9" });
   assert.deepEqual(overflow.options, [{ text: { tag: "plain_text", content: "移除" }, value: "delete" }]);
-  assert.equal(nodes(card).filter(n => n.tag === "button").length, 0);
+  assert.deepEqual(nodes(card).filter(n => n.tag === "button").map(b => b.text.content), ["刷新"]);
 });
 
 // ---------- M-07 ~ M-11, M-13: management handler callbacks ----------
@@ -290,11 +303,12 @@ test("M-07 「…」选「停用」与点旧「停用」按钮调用 prepare 参
   assert.deepEqual(moreRes, oldRes);
   assert.deepEqual(viaMore.calls.filter(c => c.op === "prepare"), viaOld.calls.filter(c => c.op === "prepare"));
   assert.equal(viaMore.calls.filter(c => c.op === "prepare").length, 1);
-  assert.deepEqual(viaMore.sent[1], viaOld.sent[1]);
-  assert.equal((viaMore.sent[1] as Node).header.title.content, "停用「测试bot」？");
+  assert.equal(viaMore.sent.length, 1, "P026-G3: in-place confirmation sends no extra card");
+  assert.equal(moreRes.card?.type, "raw");
+  assert.ok(JSON.stringify(moreRes.card?.data).includes("确定停用 测试bot？"));
 });
 
-test("M-08 「…」选「移除」与点旧「移除」按钮调用 prepare 参数和确认卡完全一致", async () => {
+test("M-08 「…」选「移除」与点旧「移除」按钮调用 prepare 参数和原地确认一致", async () => {
   const viaMore = makeHandlerFixture();
   await viaMore.handler.menu({ eventKey: "list_bots", operatorOpenId: "owner" });
   const normalized = normalizeCardAction({
@@ -319,8 +333,9 @@ test("M-08 「…」选「移除」与点旧「移除」按钮调用 prepare 参
   assert.deepEqual(moreRes, oldRes);
   assert.deepEqual(viaMore.calls.filter(c => c.op === "prepare"), viaOld.calls.filter(c => c.op === "prepare"));
   assert.equal(viaMore.calls.filter(c => c.op === "prepare").length, 1);
-  assert.deepEqual(viaMore.sent[1], viaOld.sent[1]);
-  assert.equal((viaMore.sent[1] as Node).header.title.content, "移除「测试bot」？");
+  assert.equal(viaMore.sent.length, 1, "P026-G3: in-place confirmation sends no extra card");
+  assert.equal(moreRes.card?.type, "raw");
+  assert.ok(JSON.stringify(moreRes.card?.data).includes("确定移除 测试bot？移除后这个机器人不再回复。"));
 });
 
 test("M-09 「…」选项未知、缺 appId、代次过期均拒绝且不调 prepare、零写盘", async t => {
@@ -345,7 +360,12 @@ test("M-09 「…」选项未知、缺 appId、代次过期均拒绝且不调 pr
     const res = await f.handler.action({
       operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg", ...bad,
     });
-    assert.deepEqual(res, { toast: { type: "error", content: managementZhCN.unavailable } }, JSON.stringify(bad));
+    const isStaleGen = (bad.value as Record<string, unknown>).generation === "stale-gen";
+    assert.deepEqual(
+      res,
+      { toast: { type: "error", content: isStaleGen ? managementZhCN.expired : managementZhCN.unavailable } },
+      JSON.stringify(bad),
+    );
   }
   assert.equal(f.calls.filter(c => c.op === "prepare").length, 0);
   assert.equal(f.sent.length, 1, "no confirmation card sent");
@@ -413,15 +433,15 @@ test("M-10 旧列表卡的停用、移除、启用回调按钮照旧可用（回
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
     value: { action: "disable", appId: APP_ID, generation: "g7" },
   });
-  assert.equal(dis.toast?.type, "info");
-  assert.equal((f.sent.at(-1) as Node).header.title.content, "停用「测试bot」？");
+  assert.equal(dis.card?.type, "raw");
+  assert.ok(JSON.stringify(dis.card?.data).includes("确定停用 测试bot？"));
 
   const del = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
     value: { action: "delete", appId: APP_ID_2, generation: "g3" },
   });
-  assert.equal(del.toast?.type, "info");
-  assert.equal((f.sent.at(-1) as Node).header.title.content, "移除「日报助手」？");
+  assert.equal(del.card?.type, "raw");
+  assert.ok(JSON.stringify(del.card?.data).includes("确定移除 日报助手？移除后这个机器人不再回复。"));
 
   const enRes = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
@@ -440,25 +460,26 @@ test("M-11 非主人点「…」或身份已换代被拒绝，不调 prepare，�
   const f = makeHandlerFixture();
   await f.handler.menu({ eventKey: "list_bots", operatorOpenId: "owner" });
   const callsAfterMenu = f.calls.length;
+  const renderedOverflow = nodes(f.updated[0]!.card).find(n => n.tag === "overflow" && n.value?.appId === APP_ID)!;
 
   const intruder = await f.handler.action({
     operatorOpenId: "intruder", chatId: "chat-1", messageId: "list-msg",
-    value: { action: "more", appId: APP_ID, generation: "g7" }, option: "disable",
+    value: renderedOverflow.value, option: "disable",
   });
   assert.deepEqual(intruder, { toast: { type: "error", content: managementZhCN.unavailable } });
   assert.equal(f.calls.length, callsAfterMenu, "intruder must not trigger list or prepare");
   assert.equal(f.sent.length, 1);
 
-  // Also test wrong chatId and changed verifiedAt generation.
+  // Also test wrong chatId and changed verifiedAt generation (stateless via card button value).
   const wrongChat = await f.handler.action({
     operatorOpenId: "owner", chatId: "other-chat", messageId: "list-msg",
-    value: { action: "more", appId: APP_ID, generation: "g7" }, option: "delete",
+    value: renderedOverflow.value, option: "delete",
   });
   assert.equal(wrongChat.toast?.type, "error");
   f.setIdentity({ appId: "cli_manager", openId: "owner", verifiedAt: "v2" });
   const staleIdentity = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
-    value: { action: "more", appId: APP_ID, generation: "g7" }, option: "disable",
+    value: renderedOverflow.value, option: "disable",
   });
   assert.equal(staleIdentity.toast?.type, "error");
   assert.equal(f.calls.filter(c => c.op === "prepare").length, 0);
@@ -487,11 +508,12 @@ test("M-12 英文界面：就绪卡、欢迎失败卡与列表卡按钮及选项
   ) as Node;
   const overflows = nodes(list).filter(n => n.tag === "overflow");
   assert.equal(overflows.length, 3);
-  assert.deepEqual(overflows[0].options.map((o: Node) => [o.text.content, o.value]), [["Settings", "settings"], ["Disable", "disable"], ["Remove", "delete"]]);
-  assert.deepEqual(overflows[1].options.map((o: Node) => [o.text.content, o.value]), [["Remove", "delete"]]);
+  // P026-G1 sorts error/repair before idle before disabled.
+  assert.deepEqual(overflows[0].options.map((o: Node) => [o.text.content, o.value]), [["Remove", "delete"]]);
+  assert.deepEqual(overflows[1].options.map((o: Node) => [o.text.content, o.value]), [["Settings", "settings"], ["Disable", "disable"], ["Remove", "delete"]]);
   assert.deepEqual(overflows[2].options.map((o: Node) => [o.text.content, o.value]), [["Remove", "delete"]]);
   const buttons = nodes(list).filter(n => n.tag === "button").map(b => b.text.content);
-  assert.deepEqual(buttons, ["Chat", "Enable", managementEn.previous, managementEn.next]);
+  assert.deepEqual(buttons, ["Chat", "Enable", managementEn.previous, managementEn.next, managementEn.refresh]);
 });
 
 // ---------- M-13: Pagination ----------
@@ -503,19 +525,19 @@ test("M-13 列表翻页：上一页、下一页按钮与回调行为不变", asy
   await f.handler.menu({ eventKey: "list_bots", operatorOpenId: "owner" });
   const firstCard = f.updated[0].card as Node;
   const nextBtn = nodes(firstCard).find(n => n.tag === "button" && n.behaviors?.[0]?.value?.action === "page");
-  assert.deepEqual(nextBtn?.behaviors[0].value, { action: "page", token: "tok-2" });
+  assert.deepEqual(nextBtn?.behaviors[0].value, { action: "page", token: "tok-2", chatId: "chat-1", verifiedAt: "v1" });
 
   const nextRes = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
-    value: { action: "page", token: "tok-2" },
+    value: nextBtn?.behaviors[0].value,
   });
   assert.equal(nextRes.card?.type, "raw");
   const prevBtn = nodes(nextRes.card?.data).find(n => n.tag === "button" && n.behaviors?.[0]?.value?.action === "page");
-  assert.deepEqual(prevBtn?.behaviors[0].value, { action: "page", token: "tok-1" });
+  assert.deepEqual(prevBtn?.behaviors[0].value, { action: "page", token: "tok-1", chatId: "chat-1", verifiedAt: "v1" });
 
   const prevRes = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
-    value: { action: "page", token: "tok-1" },
+    value: prevBtn?.behaviors[0].value,
   });
   assert.equal(prevRes.card?.type, "raw");
   assert.equal(nodes(prevRes.card?.data).some(n => n.tag === "button" && n.text?.content === "去聊天"), true);

@@ -9,7 +9,7 @@ import { ensureDir } from "../store/paths.ts";
 import { appDataRoot } from "../store/paths.ts";
 import { deleteAppSecret } from "../store/secret-store.ts";
 import { WriteChain } from "../store/chain.ts";
-import type { ManagementRow, ManagementStatus } from "./management-cards.ts";
+import type { ManagementRow, ManagementStatus } from "./management-cards.ts"; import { classifyBotDashboardStatus, sortDashboardRows } from "./management-dashboard.ts";
 
 type Role = BotCatalog["apps"][string];
 export type ManagementContext = { managerAppId: string; ownerOpenId: string; chatId: string; messageId: string; privateChat: boolean; verifiedAt?: string };
@@ -19,7 +19,7 @@ export interface ManagementRuntime {
   canEnable?(appId: string, context: ManagementContext): boolean;
   assertAction?(appId: string, action: "delete" | "rebind"): void;
   removeCredentials?(appId: string): Promise<unknown>;
-  status(appId: string): Promise<ManagementStatus>;
+  status(appId: string): Promise<ManagementStatus>; dashboardStatus?(appId: string): Promise<{ pendingApprovals: number; inFlightTasks: number; sessionClosed: boolean; provider?: string; modeId?: string }>;
   modelName(agentId: string): Promise<string>;
   inFlightTasks(appId: string): Promise<string[]>;
   stopInFlight(appId: string, tasks: string[]): Promise<void>;
@@ -355,7 +355,27 @@ export class ManagementService {
     this.pages.set(key, { context: { ...context }, version, offset, expires: now + 15 * 60_000 });
     return key;
   }
-  async list(context: ManagementContext, token?: string): Promise<{ rows: ManagementRow[]; previousToken?: string; nextToken?: string }> {
+  /** P026-G2/G6: read-only snapshot of current managementRevision per owned appId. */
+  revisions(context: Pick<ManagementContext, "managerAppId" | "ownerOpenId">): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = Object.create(null);
+    for (const role of Object.values(this.options.catalog.get().apps)) {
+      if (role.managedBy.appId === context.managerAppId && role.managedBy.openId === context.ownerOpenId) {
+        out[role.appId] = role.managementRevision;
+      }
+    }
+    return out;
+  }
+  async list(
+    context: ManagementContext,
+    tokenOrOptions?: string | { offset?: number; listRevision?: string },
+  ): Promise<{
+    rows: ManagementRow[];
+    previousToken?: string;
+    nextToken?: string;
+    totalPendingApprovals?: number;
+    listRevision?: string;
+    offset?: number;
+  }> {
     await this.authorize(context);
     let catalog = this.options.catalog.get();
     if (Object.values(catalog.apps).some(role => role.managedBy.appId === context.managerAppId && role.managedBy.openId === context.ownerOpenId && !role.managementRevision)) {
@@ -367,20 +387,72 @@ export class ManagementService {
     }
     const version = fingerprint(catalog);
     let offset = 0;
-    if (token) {
-      const page = this.pages.get(token);
+    if (typeof tokenOrOptions === "string" && tokenOrOptions) {
+      const page = this.pages.get(tokenOrOptions);
       if (!page || page.expires <= Date.now() || page.version !== version || !sameContext(page.context, context)) throw new Error("Invalid or stale page");
       offset = page.offset;
+    } else if (tokenOrOptions && typeof tokenOrOptions === "object") {
+      if (tokenOrOptions.listRevision !== undefined && tokenOrOptions.listRevision !== version) {
+        throw new Error("Invalid or stale page");
+      }
+      if (typeof tokenOrOptions.offset === "number" && Number.isInteger(tokenOrOptions.offset) && tokenOrOptions.offset >= 0) {
+        offset = tokenOrOptions.offset;
+      }
     }
-    const roles = Object.values(catalog.apps).filter(role => role.managedBy.appId === context.managerAppId && role.managedBy.openId === context.ownerOpenId).sort((a, b) => a.appId.localeCompare(b.appId));
-    const rows = await Promise.all(roles.slice(offset, offset + 5).map(async role => {
-      const status = await this.options.runtime.status(role.appId);
-      return { appId: role.appId, name: role.name, status: status === "repair" ? status : role.enabled ? status : "disabled" as const,
-        model: await this.modelName(role), cwd: role.target?.cwd ?? "-", generation: roleGeneration(role) };
+    const ownedRoles = Object.values(catalog.apps).filter(role => role.managedBy.appId === context.managerAppId && role.managedBy.openId === context.ownerOpenId);
+    const enriched = await Promise.all(ownedRoles.map(async role => {
+      const rawStatus = await this.options.runtime.status(role.appId);
+      const effectiveStatus: ManagementStatus = rawStatus === "repair" ? rawStatus : role.enabled ? rawStatus : "disabled";
+      const dash = role.enabled && this.options.runtime.dashboardStatus
+        ? await this.options.runtime.dashboardStatus(role.appId)
+        : { pendingApprovals: 0, inFlightTasks: 0, sessionClosed: false };
+      const dashboardStatus = classifyBotDashboardStatus({
+        enabled: role.enabled,
+        connectionStatus: effectiveStatus,
+        pendingApprovals: dash.pendingApprovals,
+        inFlightTasks: dash.inFlightTasks,
+        sessionClosed: dash.sessionClosed,
+      });
+      const pendingApprovals = dashboardStatus === "waiting" ? dash.pendingApprovals : 0;
+      return {
+        role,
+        appId: role.appId,
+        name: role.name,
+        status: effectiveStatus,
+        dashboardStatus,
+        pendingApprovals,
+        provider: dash.provider,
+        modeId: dash.modeId,
+        managementRevision: role.managementRevision,
+        generation: roleGeneration(role),
+      };
     }));
+    const sorted = sortDashboardRows(enriched);
+    const totalPendingApprovals = sorted.reduce((sum, item) => sum + item.pendingApprovals, 0);
+    const maxOffset = sorted.length > 0 ? Math.floor((sorted.length - 1) / 5) * 5 : 0;
+    const clampedOffset = Math.min(offset, maxOffset);
+    const rows: ManagementRow[] = await Promise.all(sorted.slice(clampedOffset, clampedOffset + 5).map(async item => ({
+      appId: item.appId,
+      name: item.name,
+      status: item.status,
+      dashboardStatus: item.dashboardStatus,
+      pendingApprovals: item.pendingApprovals,
+      model: await this.modelName(item.role),
+      cwd: item.role.target?.cwd ?? "-",
+      generation: item.generation,
+      ...(item.managementRevision ? { managementRevision: item.managementRevision } : {}),
+      ...(item.provider ? { provider: item.provider } : {}),
+      ...(item.modeId ? { modeId: item.modeId } : {}),
+    })));
     await this.authorize(context);
     if (fingerprint(this.options.catalog.get()) !== version) throw new Error("Stale page");
-    return { rows, ...(offset > 0 ? { previousToken: this.page(context, version, Math.max(0, offset - 5)) } : {}),
-      ...(offset + 5 < roles.length ? { nextToken: this.page(context, version, offset + 5) } : {}) };
+    return {
+      rows,
+      totalPendingApprovals,
+      listRevision: version,
+      offset: clampedOffset,
+      ...(clampedOffset > 0 ? { previousToken: this.page(context, version, Math.max(0, clampedOffset - 5)) } : {}),
+      ...(clampedOffset + 5 < sorted.length ? { nextToken: this.page(context, version, clampedOffset + 5) } : {}),
+    };
   }
 }

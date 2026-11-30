@@ -1,54 +1,163 @@
-﻿import type { Locale } from '../../shared/settings.ts';
-import type { CardAction, CardActionResponse } from '../core/types.ts';
-import { logDiagnostic } from '../diag/log.ts';
-import { messages } from '../i18n.ts';
-import { managementEn } from '../../shared/i18n/en.ts';
-import { managementZhCN } from '../../shared/i18n/zh-CN.ts';
-import { createBotSettingsController, type BotSettingsInspectResult, type BotSettingsSession } from '../commands/settings.ts';
-import type { BotSettingsDaemonPort } from '../paseo/daemon.ts';
-import { managementConfirmCard, managementDoneToast, managementListCard, managementLoadingCard, managementResultCard, type ManagementDisplay } from './management-cards.ts';
-import type { ManagementContext, ManagementService } from './management.ts';
+﻿import type { Locale } from "../../shared/settings.ts";
+import type { CardAction, CardActionResponse } from "../core/types.ts";
+import { logDiagnostic } from "../diag/log.ts";
+import { messages } from "../i18n.ts";
+import { managementEn } from "../../shared/i18n/en.ts";
+import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
+import { createBotSettingsController, type BotSettingsInspectResult, type BotSettingsSession } from "../commands/settings.ts";
+import type { BotSettingsDaemonPort } from "../paseo/daemon.ts";
+import {
+  managementDoneToast,
+  managementListCard,
+  managementLoadingCard,
+  managementResultCard,
+  type ManagementDisplay,
+  type ManagementInlineConfirm,
+  type ManagementRow,
+} from "./management-cards.ts";
+import { patchIfSlow } from "./management-dashboard.ts";
+import type { ManagementContext, ManagementService } from "./management.ts";
 
-type Service = Pick<ManagementService, 'list' | 'prepare' | 'bindConfirmation' | 'confirm' | 'cancel' | 'enable'>;
-type Identity = { appId: string; openId: string; verifiedAt: string } | null;
-export type ManagementSettingsPort = Omit<BotSettingsDaemonPort, 'readCatalog'> & {
-  inspect(appId: string, generation: string): Promise<BotSettingsInspectResult | null>;
-  validateTarget(session: Pick<BotSettingsSession, 'appId' | 'agentId' | 'generation'>): boolean;
+type ListResult = {
+  rows: ManagementRow[];
+  previousToken?: string;
+  nextToken?: string;
+  totalPendingApprovals?: number;
+  listRevision?: string;
+  offset?: number;
 };
-type Ports = { appId: string; locale: Locale; identity(): Identity; service: Service;
+
+type Service = Pick<ManagementService, "prepare" | "bindConfirmation" | "confirm" | "cancel" | "enable"> & {
+  list(
+    context: ManagementContext,
+    tokenOrOptions?: string | { offset?: number; listRevision?: string },
+  ): Promise<ListResult>;
+  revisions?(context: Pick<ManagementContext, "managerAppId" | "ownerOpenId">): Record<string, string | undefined>;
+};
+
+type Identity = { appId: string; openId: string; verifiedAt: string } | null;
+
+export type ManagementSettingsPort = Omit<BotSettingsDaemonPort, "readCatalog"> & {
+  inspect(appId: string, generation: string): Promise<BotSettingsInspectResult | null>;
+  validateTarget(session: Pick<BotSettingsSession, "appId" | "agentId" | "generation">): boolean;
+};
+
+type Ports = {
+  appId: string;
+  locale: Locale;
+  identity(): Identity;
+  service: Service;
   send(owner: string, card: object): Promise<{ messageId: string; chatId: string }>;
   update(messageId: string, card: object): Promise<void>;
   /** 模型目录和目录预设，只用于显示；失败时列表退回原始值。 */
   display?(): Promise<ManagementDisplay>;
   settings?: ManagementSettingsPort;
   now?: () => number;
+  cardActionBudgetMs?: number;
 };
 
-type Card = { owner: string; verifiedAt: string; chatId: string; kind: 'list' | 'confirmation'; token?: string; listId?: string;
-  action?: 'disable' | 'delete'; name?: string };
+const MANAGEMENT_CARD_ACTIONS = new Set([
+  "refresh",
+  "page",
+  "enable",
+  "more",
+  "disable",
+  "delete",
+  "settings",
+  "confirm",
+  "cancel",
+  "bot_settings",
+]);
+
+/** Stateless predicate identifying management card callbacks across plugin restarts (G2). */
+export function isManagementCardAction(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const action = (value as Record<string, unknown>).action;
+  return typeof action === "string" && MANAGEMENT_CARD_ACTIONS.has(action);
+}
+
+function sameRevisions(
+  expected: Record<string, string | undefined> | undefined,
+  actual: Record<string, string | undefined> | undefined,
+): boolean {
+  if (!expected || !actual) return true;
+  const keys = new Set([...Object.keys(expected), ...Object.keys(actual)]);
+  for (const key of keys) {
+    if (expected[key] !== actual[key]) return false;
+  }
+  return true;
+}
+
+function rowRevisions(rows: readonly ManagementRow[]): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = Object.create(null);
+  for (const row of rows) out[row.appId] = row.managementRevision;
+  return out;
+}
+
 export function createManagementHandler(ports: Ports) {
-  const cards = new Map<string, Card>();
-  const remember = (messageId: string, card: Card) => {
-    while (cards.size >= 1000) cards.delete(cards.keys().next().value!);
-    cards.set(messageId, card);
+  const t = ports.locale === "en" ? managementEn : managementZhCN;
+  const now = ports.now ?? Date.now;
+  // Deduplicate concurrent double-clicks on confirm/enable (L-ONE-OPERATION).
+  const inFlightConfirms = new Map<string, Promise<CardActionResponse>>();
+  const settledTokens = new Set<string>();
+  const inFlightEnables = new Map<string, Promise<CardActionResponse>>();
+  const markSettled = (token: string) => {
+    while (settledTokens.size >= 500) settledTokens.delete(settledTokens.values().next().value!);
+    settledTokens.add(token);
   };
-  const t = ports.locale === 'en' ? managementEn : managementZhCN;
+
   // 打开菜单时读一次显示用的模型目录；按钮回调里只用缓存，不在 3 秒的回调时限里等守护进程。
   let display: ManagementDisplay | undefined;
   const loadDisplay = async () => {
     if (!ports.display) return;
-    try { display = await ports.display(); } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementDisplay' }); }
+    try { display = await ports.display(); } catch { logDiagnostic("INTERNAL", { operation: "bot.managementDisplay" }); }
   };
-  const listCard = (page: Parameters<typeof managementListCard>[1] & { rows: Parameters<typeof managementListCard>[0] }) =>
-    managementListCard(page.rows, { ...page, locale: ports.locale, display });
-  const denied = (): CardActionResponse => ({ toast: { type: 'error', content: t.unavailable } });
+
+  const renderListCard = (
+    page: ListResult,
+    meta: { chatId: string; verifiedAt: string; confirming?: ManagementInlineConfirm },
+  ) =>
+    managementListCard(page.rows, {
+      ...page,
+      locale: ports.locale,
+      display,
+      chatId: meta.chatId,
+      verifiedAt: meta.verifiedAt,
+      ...(meta.confirming ? { confirming: meta.confirming } : {}),
+    });
+
+  const denied = (): CardActionResponse => ({ toast: { type: "error", content: t.unavailable } });
+  const expired = (): CardActionResponse => ({ toast: { type: "error", content: t.expired } });
+
   const identityValid = (owner: string, verifiedAt?: string) => {
     const identity = ports.identity();
     return !!identity && identity.appId === ports.appId && identity.openId === owner && !!identity.verifiedAt &&
       (verifiedAt === undefined || identity.verifiedAt === verifiedAt);
   };
+
   const context = (ownerOpenId: string, chatId: string, messageId: string, verifiedAt: string): ManagementContext =>
     ({ managerAppId: ports.appId, ownerOpenId, chatId, messageId, privateChat: true, verifiedAt });
+
+  const readRevisions = (ctx: Pick<ManagementContext, "managerAppId" | "ownerOpenId">) =>
+    ports.service.revisions ? ports.service.revisions(ctx) : undefined;
+
+  async function findRowAndPage(ctx: ManagementContext, appId: string): Promise<{ row: ManagementRow; page: ListResult } | null> {
+    let page = await ports.service.list(ctx);
+    let row = page.rows.find(item => item.appId === appId);
+    while (!row && page.nextToken) {
+      page = await ports.service.list(ctx, page.nextToken);
+      row = page.rows.find(item => item.appId === appId);
+    }
+    return row ? { row, page } : null;
+  }
+
+  function versionMatches(row: ManagementRow, value: Record<string, unknown>): boolean {
+    if (typeof value.managementRevision === "string") {
+      if (row.managementRevision !== value.managementRevision) return false;
+    }
+    return row.generation === value.generation;
+  }
+
   const settingsController = ports.settings ? createBotSettingsController({
     locale: () => ports.locale,
     now: ports.now,
@@ -61,121 +170,278 @@ export function createManagementHandler(ports: Ports) {
       try {
         const page = await ports.service.list(context(session.ownerOpenId, session.chatId, session.listMessageId, session.verifiedAt));
         if (!identityValid(session.ownerOpenId, session.verifiedAt)) return;
-        await ports.update(session.listMessageId, listCard(page));
+        await ports.update(session.listMessageId, renderListCard(page, { chatId: session.chatId, verifiedAt: session.verifiedAt }));
       } catch {
-        logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' });
+        logDiagnostic("INTERNAL", { operation: "bot.managementRefresh" });
       }
     },
   }) : undefined;
+
   async function menu(event: { eventKey: string; operatorOpenId: string }) {
-    if (event.eventKey !== 'list_bots' || !identityValid(event.operatorOpenId)) return;
+    if (event.eventKey !== "list_bots" || !identityValid(event.operatorOpenId)) return;
     const verifiedAt = ports.identity()!.verifiedAt;
     const delivery = await ports.send(event.operatorOpenId, managementLoadingCard(ports.locale));
-    if (!delivery.messageId || !delivery.chatId || !identityValid(event.operatorOpenId, verifiedAt)) throw new Error('List delivery unavailable');
+    if (!delivery.messageId || !delivery.chatId || !identityValid(event.operatorOpenId, verifiedAt)) throw new Error("List delivery unavailable");
     const ctx = context(event.operatorOpenId, delivery.chatId, delivery.messageId, verifiedAt);
     const [page] = await Promise.all([ports.service.list(ctx), loadDisplay()]);
-    if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error('Identity changed');
-    await ports.update(delivery.messageId, listCard(page));
-    if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error('Identity changed');
-    remember(delivery.messageId, { owner: event.operatorOpenId, verifiedAt, chatId: delivery.chatId, kind: 'list' });
+    if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error("Identity changed");
+    await ports.update(delivery.messageId, renderListCard(page, { chatId: delivery.chatId, verifiedAt }));
   }
+
   async function action(input: CardAction): Promise<CardActionResponse> {
     if (settingsController?.isBotSettingsAction(input.value)) {
       try {
         return await settingsController.handleAction(input) ?? denied();
       } catch {
-        logDiagnostic('INTERNAL', { operation: 'bot.managementSettings' });
+        logDiagnostic("INTERNAL", { operation: "bot.managementSettings" });
         return denied();
       }
     }
-    const card = cards.get(input.messageId);
-    if (!card || card.owner !== input.operatorOpenId || card.chatId !== input.chatId || !identityValid(card.owner, card.verifiedAt) ||
-        !input.value || typeof input.value !== 'object' || Array.isArray(input.value)) return denied();
+    if (!isManagementCardAction(input.value)) return denied();
     const value = input.value as Record<string, unknown>;
-    const ctx = context(card.owner, card.chatId, input.messageId, card.verifiedAt);
+    const currentIdentity = ports.identity();
+    if (!currentIdentity || currentIdentity.appId !== ports.appId || currentIdentity.openId !== input.operatorOpenId || !currentIdentity.verifiedAt) {
+      return denied();
+    }
+    if (typeof value.chatId === "string" && value.chatId !== input.chatId) return denied();
+    if (typeof value.verifiedAt === "string" && value.verifiedAt !== currentIdentity.verifiedAt) return denied();
+
+    const verifiedAt = currentIdentity.verifiedAt;
+    const owner = input.operatorOpenId;
+    const ctx = context(owner, input.chatId, input.messageId, verifiedAt);
+    const startedAt = now();
+    const initialRevisions = readRevisions(ctx);
+
+    const finalize = (
+      response: CardActionResponse,
+      expectedRevisions: Record<string, string | undefined> | undefined = initialRevisions,
+    ) =>
+      patchIfSlow({
+        startedAt,
+        now,
+        budgetMs: ports.cardActionBudgetMs,
+        messageId: input.messageId,
+        response,
+        canPatch: () => {
+          if (!identityValid(owner, verifiedAt)) return false;
+          const live = readRevisions(ctx);
+          return sameRevisions(expectedRevisions, live);
+        },
+        update: ports.update,
+        onError: () => logDiagnostic("INTERNAL", { operation: "bot.managementSlowPatch" }),
+      });
+
     try {
-      if (card.kind === 'confirmation' && (value.action === 'confirm' || value.action === 'cancel') && value.token === card.token) {
-        if (value.action === 'confirm') await ports.service.confirm(ctx, card.token!);
-        else await ports.service.cancel(ctx, card.token!);
-        // 等待 confirm / cancel 期间主人身份可能已变（和刷新列表时同一条规则）：不再给结果卡。
-        if (!identityValid(card.owner, card.verifiedAt)) return denied();
-        if (value.action === 'cancel') {
-          return { card: { type: 'raw', data: managementResultCard({ action: 'cancel', name: card.name ?? '', locale: ports.locale }) },
-            toast: { type: 'info', content: t.doneCancel } };
-        }
-        const done = card.action ? { card: { type: 'raw' as const, data: managementResultCard({ action: card.action, name: card.name ?? '', locale: ports.locale }) } } : {};
-        const doneToast = card.action ? managementDoneToast(card.action, card.name ?? '', ports.locale) : t.done;
-        if (card.listId) {
-          try {
-            const page = await ports.service.list(context(card.owner, card.chatId, card.listId, card.verifiedAt));
-            if (!identityValid(card.owner, card.verifiedAt)) return denied();
-            await ports.update(card.listId, listCard(page));
-          } catch {
-            logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' });
-            return { ...done, toast: { type: 'info', content: t.doneRefresh } };
+      // G1: Refresh button (updates card in place with latest statuses)
+      if (value.action === "refresh") {
+        const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : 0;
+        const page = offset > 0
+          ? await ports.service.list(ctx, { offset })
+          : await ports.service.list(ctx);
+        if (!identityValid(owner, verifiedAt)) return denied();
+        const data = renderListCard(page, { chatId: input.chatId, verifiedAt });
+        return await finalize({ card: { type: "raw", data } }, initialRevisions);
+      }
+
+      // G2: Pagination (supports both opaque token and stateless offset+listRevision across restarts)
+      if (value.action === "page") {
+        const token = typeof value.token === "string" ? value.token : undefined;
+        const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : undefined;
+        const listRevision = typeof value.listRevision === "string" ? value.listRevision : undefined;
+        if (!token && offset === undefined) return denied();
+        let page: ListResult;
+        try {
+          page = token ? await ports.service.list(ctx, token) : await ports.service.list(ctx, { offset, listRevision });
+        } catch {
+          if (token && offset !== undefined && listRevision !== undefined) {
+            try {
+              page = await ports.service.list(ctx, { offset, listRevision });
+            } catch {
+              return expired();
+            }
+          } else {
+            return expired();
           }
         }
-        return { ...done, toast: { type: 'info', content: doneToast } };
+        if (!identityValid(owner, verifiedAt)) return denied();
+        const data = renderListCard(page, { chatId: input.chatId, verifiedAt });
+        return await finalize({ card: { type: "raw", data } }, initialRevisions);
       }
-      if (card.kind !== 'list') return denied();
-      if (value.action === 'page' && typeof value.token === 'string') {
-        const page = await ports.service.list(ctx, value.token);
-        if (!identityValid(card.owner, card.verifiedAt)) return denied();
-        return { card: { type: 'raw', data: listCard(page) } };
-      }
-      if (typeof value.appId !== 'string' || !value.appId || typeof value.generation !== 'string' || !value.generation) return denied();
-      if (value.action === 'enable') {
-        await ports.service.enable(ctx, value.appId, value.generation);
+
+      // G3 + L-PUBLISHED-FORMAT: Confirm or cancel (inline on list card OR legacy separate confirmation card)
+      if ((value.action === "confirm" || value.action === "cancel") && typeof value.token === "string" && value.token) {
+        const token = value.token;
+        const isInline = typeof value.appId === "string" && value.appId.length > 0;
+        const opKind = value.op === "disable" || value.op === "delete" ? value.op : undefined;
+
+        if (value.action === "cancel") {
+          if (isInline) {
+            if (typeof value.generation !== "string" || !value.generation) return denied();
+            const found = await findRowAndPage(ctx, value.appId as string);
+            if (!identityValid(owner, verifiedAt)) return denied();
+            if (!found || !versionMatches(found.row, value)) return expired();
+            await ports.service.cancel(ctx, token);
+            if (!identityValid(owner, verifiedAt)) return denied();
+            const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : 0;
+            const refreshed = offset > 0 ? await ports.service.list(ctx, { offset }) : await ports.service.list(ctx);
+            if (!identityValid(owner, verifiedAt)) return denied();
+            const data = renderListCard(refreshed, { chatId: input.chatId, verifiedAt });
+            return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: t.doneCancel } }, initialRevisions);
+          }
+          // Legacy separate confirmation card
+          await ports.service.cancel(ctx, token);
+          if (!identityValid(owner, verifiedAt)) return denied();
+          return await finalize(
+            {
+              card: { type: "raw", data: managementResultCard({ action: "cancel", name: "", locale: ports.locale }) },
+              toast: { type: "info", content: t.doneCancel },
+            },
+            initialRevisions,
+          );
+        }
+
+        // action === "confirm" (L-ONE-OPERATION: coalesce rapid duplicate clicks per token)
+        const existingRun = inFlightConfirms.get(token);
+        if (existingRun) return await existingRun;
+        if (settledTokens.has(token)) return expired();
+
+        const runConfirm = (async (): Promise<CardActionResponse> => {
+          let confirmedName = "";
+          if (isInline) {
+            if (typeof value.generation !== "string" || !value.generation) return denied();
+            const found = await findRowAndPage(ctx, value.appId as string);
+            if (!identityValid(owner, verifiedAt)) return denied();
+            if (!found || !versionMatches(found.row, value)) return expired();
+            confirmedName = found.row.name;
+          }
+          await ports.service.confirm(ctx, token);
+          markSettled(token);
+          if (!identityValid(owner, verifiedAt)) return denied();
+          if (isInline) {
+            const doneToast = opKind ? managementDoneToast(opKind, confirmedName, ports.locale) : t.done;
+            const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : 0;
+            try {
+              const refreshed = offset > 0 ? await ports.service.list(ctx, { offset }) : await ports.service.list(ctx);
+              if (!identityValid(owner, verifiedAt)) return denied();
+              const postRevisions = readRevisions(ctx) ?? rowRevisions(refreshed.rows);
+              const data = renderListCard(refreshed, { chatId: input.chatId, verifiedAt });
+              return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: doneToast } }, postRevisions);
+            } catch {
+              logDiagnostic("INTERNAL", { operation: "bot.managementRefresh" });
+              return { toast: { type: "info", content: t.doneRefresh } };
+            }
+          }
+          // Legacy separate confirmation card
+          const postRevisions = readRevisions(ctx);
+          const doneAction = opKind ?? "disable";
+          return await finalize(
+            {
+              card: { type: "raw", data: managementResultCard({ action: doneAction, name: confirmedName, locale: ports.locale }) },
+              toast: { type: "info", content: t.done },
+            },
+            postRevisions,
+          );
+        })();
+        inFlightConfirms.set(token, runConfirm);
         try {
-          const page = await ports.service.list(ctx);
-          if (!identityValid(card.owner, card.verifiedAt)) return denied();
-          const data = listCard(page);
-          await ports.update(input.messageId, data);
-          if (!identityValid(card.owner, card.verifiedAt)) return denied();
-          return { card: { type: 'raw', data }, toast: { type: 'info', content: t.enabled } };
-        } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementRefresh' }); return { toast: { type: 'info', content: t.enabledRefresh } }; }
+          return await runConfirm;
+        } finally {
+          if (inFlightConfirms.get(token) === runConfirm) inFlightConfirms.delete(token);
+        }
       }
-      const selected = value.action === 'more' ? input.option : value.action;
-      if (selected === 'settings') {
+
+      // Bot-specific row actions
+      if (typeof value.appId !== "string" || !value.appId || typeof value.generation !== "string" || !value.generation) {
+        return denied();
+      }
+      const appId = value.appId;
+      const generation = value.generation;
+
+      if (value.action === "enable") {
+        const enableKey = `${appId}:${generation}`;
+        const existingEnable = inFlightEnables.get(enableKey);
+        if (existingEnable) return await existingEnable;
+        const runEnable = (async (): Promise<CardActionResponse> => {
+          const found = await findRowAndPage(ctx, appId);
+          if (!identityValid(owner, verifiedAt)) return denied();
+          if (!found || !versionMatches(found.row, value)) return expired();
+          await ports.service.enable(ctx, appId, generation);
+          try {
+            const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : 0;
+            const page = offset > 0 ? await ports.service.list(ctx, { offset }) : await ports.service.list(ctx);
+            if (!identityValid(owner, verifiedAt)) return denied();
+            const postRevisions = readRevisions(ctx) ?? rowRevisions(page.rows);
+            const data = renderListCard(page, { chatId: input.chatId, verifiedAt });
+            return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: t.enabled } }, postRevisions);
+          } catch {
+            logDiagnostic("INTERNAL", { operation: "bot.managementRefresh" });
+            return { toast: { type: "info", content: t.enabledRefresh } };
+          }
+        })();
+        inFlightEnables.set(enableKey, runEnable);
+        try {
+          return await runEnable;
+        } finally {
+          if (inFlightEnables.get(enableKey) === runEnable) inFlightEnables.delete(enableKey);
+        }
+      }
+
+      const selected = value.action === "more" ? input.option : value.action;
+      if (selected === "settings") {
         if (!ports.settings || !settingsController) return denied();
-        let page = await ports.service.list(ctx);
-        let row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation);
-        while (!row && page.nextToken) { page = await ports.service.list(ctx, page.nextToken); row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation); }
-        if (!row || row.status !== 'online') return denied();
-        const inspected = await ports.settings.inspect(value.appId, value.generation);
-        if (!inspected || !identityValid(card.owner, card.verifiedAt)) return denied();
-        const sent = await ports.send(card.owner, settingsController.buildCard(inspected));
-        if (!identityValid(card.owner, card.verifiedAt) || sent.chatId !== card.chatId || !sent.messageId) throw new Error('Settings delivery unavailable');
+        const found = await findRowAndPage(ctx, appId);
+        if (!identityValid(owner, verifiedAt)) return denied();
+        if (!found || !versionMatches(found.row, value)) return expired();
+        if (found.row.status !== "online" || found.row.dashboardStatus === "session_closed") return denied();
+        const inspected = await ports.settings.inspect(appId, generation);
+        if (!inspected || !identityValid(owner, verifiedAt)) return denied();
+        const sent = await ports.send(owner, settingsController.buildCard(inspected));
+        if (!identityValid(owner, verifiedAt) || sent.chatId !== input.chatId || !sent.messageId) throw new Error("Settings delivery unavailable");
         settingsController.remember(sent.messageId, {
           appId: inspected.appId,
           agentId: inspected.agentId,
           name: inspected.name,
-          ownerOpenId: card.owner,
-          chatId: card.chatId,
-          verifiedAt: card.verifiedAt,
+          ownerOpenId: owner,
+          chatId: input.chatId,
+          verifiedAt,
           generation: inspected.generation,
           provider: inspected.provider,
           current: inspected.current,
           listMessageId: input.messageId,
         });
-        return { toast: { type: 'info', content: messages(ports.locale).botSettingsOpened } };
+        return { toast: { type: "info", content: messages(ports.locale).botSettingsOpened } };
       }
-      if (selected !== 'disable' && selected !== 'delete') return denied();
-      // Resolve the name from an authorized page, never from button data.
-      let page = await ports.service.list(ctx);
-      let row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation);
-      while (!row && page.nextToken) { page = await ports.service.list(ctx, page.nextToken); row = page.rows.find(item => item.appId === value.appId && item.generation === value.generation); }
-      if (!row) return denied();
-      const prepared = await ports.service.prepare(ctx, selected, value.appId, value.generation);
-      if (!identityValid(card.owner, card.verifiedAt)) return denied();
-      const confirmation = await ports.send(card.owner, managementConfirmCard({ action: selected, token: prepared.token, name: row.name, locale: ports.locale,
-        inFlightCount: prepared.inFlightCount, cwd: row.cwd }));
-      if (!identityValid(card.owner, card.verifiedAt) || confirmation.chatId !== card.chatId || !confirmation.messageId) throw new Error('Confirmation delivery unavailable');
-      await ports.service.bindConfirmation(ctx, prepared.token, confirmation.messageId);
-      if (!identityValid(card.owner, card.verifiedAt)) return denied();
-      remember(confirmation.messageId, { ...card, kind: 'confirmation', token: prepared.token, listId: input.messageId, action: selected, name: row.name });
-      return { toast: { type: 'info', content: t.confirmNewCard } };
-    } catch { logDiagnostic('INTERNAL', { operation: 'bot.managementAction' }); return denied(); }
+
+      if (selected !== "disable" && selected !== "delete") return denied();
+
+      // G3: Enter in-place confirmation on the list card (no separate confirmation card sent)
+      const found = await findRowAndPage(ctx, appId);
+      if (!identityValid(owner, verifiedAt)) return denied();
+      if (!found || !versionMatches(found.row, value)) return expired();
+      const prepared = await ports.service.prepare(ctx, selected, appId, generation);
+      if (!identityValid(owner, verifiedAt)) return denied();
+      await ports.service.bindConfirmation(ctx, prepared.token, input.messageId);
+      if (!identityValid(owner, verifiedAt)) return denied();
+      const data = renderListCard(found.page, {
+        chatId: input.chatId,
+        verifiedAt,
+        confirming: {
+          appId,
+          action: selected,
+          token: prepared.token,
+          inFlightCount: prepared.inFlightCount,
+        },
+      });
+      return await finalize({ card: { type: "raw", data } }, initialRevisions);
+    } catch {
+      logDiagnostic("INTERNAL", { operation: "bot.managementAction" });
+      return denied();
+    }
   }
-  return { menu, action, owns: (id: string) => cards.has(id) || settingsController?.owns(id) === true };
+
+  return {
+    menu,
+    action,
+    owns: (id: string, value?: unknown) => isManagementCardAction(value) || settingsController?.owns(id) === true,
+  };
 }

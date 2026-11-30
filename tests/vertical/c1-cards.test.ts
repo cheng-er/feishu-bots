@@ -19,7 +19,7 @@ test("C1-02 列表卡显示每个角色状态、档位、目录及适用操作",
     { appId: "cli_d", name: "Delta", status: "repair", model: "-", cwd: "-", generation: "g4" },
   ]);
   const json = JSON.stringify(card);
-  for (const text of ["Alpha", "在线", "已停用", "出错", "需要处理", "Pro", "disable", "enable", "delete"]) assert.ok(json.includes(text), text);
+  for (const text of ["Alpha", "空闲", "已停用", "出错", "Pro", "disable", "enable", "delete", "刷新"]) assert.ok(json.includes(text), text);
   // 目录显示文件夹名（不再整段路径）
   assert.ok(json.includes('"content":"a"'), "directory short name");
   assert.equal(card.schema, "2.0");
