@@ -14,7 +14,23 @@ import {
   type ApprovalViewMeta,
 } from "../core/approval.ts";
 import type { ErrorCode } from "../core/errors.ts";
-import type { CardActionResponse, PermissionReply, PermissionRequest, RespondResult, SendResult } from "../core/types.ts";
+import {
+  QUESTION_SUBMIT_CHOICE_ID,
+  advanceQuestionFlow,
+  advanceQuestionNonce,
+  isOpenAnswerTooLong,
+  isRichQuestionApproval,
+  matchesOpenQuestionMessage,
+  planQuestionStep,
+  usesQuestionCardRequest,
+  type EncodedAnswer,
+  type OpenQuestionWaiter,
+  type QuestionActionPayload,
+  type QuestionItem,
+  type QuestionThreadAnchor,
+} from "../core/question-flow.ts";
+import type { CardActionResponse, NormalizedMessage, PermissionReply, PermissionRequest, ReplyThreadTarget, RespondResult, SendResult } from "../core/types.ts";
+import type { OpenQuestionApplyResult, OpenQuestionMatch, QuestionCardOutcome } from "./question-card.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
@@ -152,14 +168,24 @@ export interface RateGate {
   wait(signal: AbortSignal): Promise<void>;
 }
 
+export type QuestionRenderState = {
+  questions?: readonly QuestionItem[];
+  answers?: readonly EncodedAnswer[];
+  thread?: QuestionThreadAnchor;
+};
+
 // F5a functions, injected so this lane stays decoupled from i18n selection.
 export interface ApprovalLogic {
-  render(approval: Approval, meta?: ApprovalViewMeta): object; // = renderApprovalCard(approval, texts, meta)
+  render(approval: Approval, meta?: ApprovalViewMeta, question?: QuestionRenderState): object; // = renderApprovalCard(approval, texts, meta)
+  renderQuestion?(approval: Approval, question: QuestionRenderState): QuestionCardOutcome;
   markSent(approval: Approval, result: SendResult, now: string): Approval;
   markAnswering(approval: Approval, choiceId: string): Approval;
   applyRespond(approval: Approval, result: RespondResult, now: string): Approval;
   reconcile(approvals: Approval[], agentId: string, pendingIds: string[]): Approval[];
   staleText(): string; // = texts.approvalStale
+  expiredText?(): string; // = texts.questionExpired
+  selectAtLeastOneText?(): string; // = texts.questionSelectAtLeastOne
+  tooLongText?(): string; // = texts.questionAnswerTooLong
 }
 
 export interface ApprovalLaneDeps {
@@ -171,6 +197,8 @@ export interface ApprovalLaneDeps {
   gate: RateGate;
   isActive(): boolean;
   isJobCurrent?(jobId: string): boolean;
+  threadOf?(jobId: string): ReplyThreadTarget | undefined;
+  ownerOf?(chatId: string): string | null;
   taskUploads?(jobId: string): readonly UploadedFileRef[] | undefined;
   onDropped?(approval: Approval): void;
 }
@@ -193,6 +221,19 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   stop(): Promise<void>;
   rememberMeta(approvalId: string, meta: ApprovalViewMeta): void;
   metaOf(approvalId: string): ApprovalViewMeta | undefined;
+  rememberQuestions(approvalId: string, questions: readonly QuestionItem[]): void;
+  questionsOf(approvalId: string): readonly QuestionItem[] | undefined;
+  renderCard(approval: Approval): object;
+  clearOpenWaiter(approvalId: string): void;
+  handleQuestionAction(approvalId: string, payload: QuestionActionPayload, isStillCurrent: () => boolean): Promise<CardActionResponse>;
+  matchOpenQuestion(input: {
+    message: NormalizedMessage;
+    text: string;
+    botOpenId: string | null;
+    hasInlineMedia?: boolean;
+    isCurrent: (approval: Approval) => boolean;
+  }): OpenQuestionMatch | null;
+  applyOpenQuestionAnswer(match: OpenQuestionMatch): OpenQuestionApplyResult;
   tryAutoAllow(job: { id: string; agentId: string }, request: PermissionRequest, cwd: string | null, opts?: { isLocal?: boolean }): Promise<boolean>;
   filterAutoAllow(job: { id: string; agentId: string }, requests: readonly PermissionRequest[], cwd: string | null, opts?: { isLocal?: boolean }): Promise<{ remaining: PermissionRequest[]; autoAllowedIds: string[] }>;
   clearJob(jobId: string): void;
@@ -208,6 +249,10 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   const busyRetries = new Map<string, number>();
   const busyExhausted = new Set<string>();
   const requestMeta = new Map<string, ApprovalViewMeta>();
+  const questionDefs = new Map<string, readonly QuestionItem[]>();
+  const questionDrafts = new Map<string, EncodedAnswer[]>();
+  const questionThreads = new Map<string, QuestionThreadAnchor>();
+  const openWaiters = new Map<string, OpenQuestionWaiter>();
   const jobAutoAllow = new Map<string, Set<string>>();
   const clearedJobs = new Set<string>();
   const autoAllowInflight = new Set<string>();
@@ -229,8 +274,81 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     return deps.store.get().approvals.find(item => item.id === id);
   }
 
+  function rememberThreadAnchor(approvalId: string, thread: QuestionThreadAnchor): void {
+    if (questionThreads.size >= REQUEST_META_MAX) {
+      const oldest = questionThreads.keys().next().value;
+      if (oldest !== undefined) questionThreads.delete(oldest);
+    }
+    questionThreads.set(approvalId, thread);
+  }
+
+  function resolveThreadAnchor(approval: Approval): QuestionThreadAnchor | undefined {
+    const liveThread = deps.threadOf?.(approval.jobId);
+    if (liveThread) {
+      return {
+        ...(liveThread.threadId ? { threadId: liveThread.threadId } : {}),
+        ...(liveThread.rootId ? { rootId: liveThread.rootId } : {}),
+        replyToMessageId: liveThread.replyToMessageId,
+        cardMessageId: approval.messageId,
+      };
+    }
+    const stored = questionThreads.get(approval.id);
+    if (stored) {
+      return { ...stored, cardMessageId: approval.messageId ?? stored.cardMessageId };
+    }
+    return undefined;
+  }
+
+  function questionStateFor(approval: Approval): QuestionRenderState | undefined {
+    const questions = questionDefs.get(approval.id);
+    const answers = questionDrafts.get(approval.id);
+    const thread = resolveThreadAnchor(approval);
+    if (!questions && !answers && !thread) return undefined;
+    return {
+      ...(questions ? { questions } : {}),
+      ...(answers ? { answers } : {}),
+      ...(thread ? { thread } : {}),
+    };
+  }
+
+  function renderApprovalOutcome(approval: Approval, overrideQuestion?: QuestionRenderState): QuestionCardOutcome {
+    const q = overrideQuestion ?? questionStateFor(approval);
+    if (deps.logic.renderQuestion && isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0)) {
+      return deps.logic.renderQuestion(approval, q ?? {});
+    }
+    const card = deps.logic.render(approval, requestMeta.get(approval.id), q);
+    return { card, isDesktopFallback: false, awaitsOpenText: false, overflowed: false, bytes: 0 };
+  }
+
   function renderItem(approval: Approval): object {
-    return deps.logic.render(approval, requestMeta.get(approval.id));
+    return renderApprovalOutcome(approval).card;
+  }
+
+  function fitsCardSize(
+    approval: Approval,
+    questions: readonly QuestionItem[],
+    answers: readonly EncodedAnswer[],
+  ): { fits: boolean; card: object } {
+    const thread = resolveThreadAnchor(approval);
+    const actual = renderApprovalOutcome(approval, {
+      questions,
+      answers,
+      ...(thread ? { thread } : {}),
+    });
+    if (actual.overflowed || actual.isDesktopFallback) {
+      return { fits: false, card: actual.card };
+    }
+    if (answers.length > 0 && answers.length < questions.length) {
+      const projectedConfirm = renderApprovalOutcome(approval, {
+        questions: questions.slice(0, answers.length),
+        answers,
+        ...(thread ? { thread } : {}),
+      });
+      if (projectedConfirm.overflowed || projectedConfirm.isDesktopFallback) {
+        return { fits: false, card: actual.card };
+      }
+    }
+    return { fits: true, card: actual.card };
   }
 
   function rememberMeta(approvalId: string, meta: ApprovalViewMeta): void {
@@ -245,6 +363,65 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     return requestMeta.get(approvalId);
   }
 
+  function rememberQuestions(approvalId: string, questions: readonly QuestionItem[]): void {
+    if (questionDefs.size >= REQUEST_META_MAX) {
+      const oldest = questionDefs.keys().next().value;
+      if (oldest !== undefined) questionDefs.delete(oldest);
+    }
+    questionDefs.set(approvalId, questions);
+  }
+
+  function questionsOf(approvalId: string): readonly QuestionItem[] | undefined {
+    return questionDefs.get(approvalId);
+  }
+
+  function clearOpenWaiter(approvalId: string): void {
+    openWaiters.delete(approvalId);
+  }
+
+  function syncOpenWaiter(approval: Approval, questions: readonly QuestionItem[], answers: readonly EncodedAnswer[]): void {
+    if (!active() || approval.state !== "open" || approval.messageId === null) {
+      openWaiters.delete(approval.id);
+      return;
+    }
+    const threadAnchor = resolveThreadAnchor(approval);
+    const outcome = renderApprovalOutcome(approval, {
+      questions,
+      answers,
+      ...(threadAnchor ? { thread: threadAnchor } : {}),
+    });
+    if (outcome.isDesktopFallback || !outcome.awaitsOpenText) {
+      openWaiters.delete(approval.id);
+      return;
+    }
+    const plan = planQuestionStep(questions, answers);
+    if (plan.phase !== "question" || plan.control !== "open_text") {
+      openWaiters.delete(approval.id);
+      return;
+    }
+    const ownerOpenId = approval.ownerOpenId ?? deps.ownerOf?.(approval.chatId) ?? null;
+    if (!ownerOpenId) {
+      openWaiters.delete(approval.id);
+      return;
+    }
+    const thread = threadAnchor ?? { replyToMessageId: approval.jobId, cardMessageId: approval.messageId };
+    if (openWaiters.size >= REQUEST_META_MAX) {
+      const oldest = openWaiters.keys().next().value;
+      if (oldest !== undefined) openWaiters.delete(oldest);
+    }
+    openWaiters.set(approval.id, {
+      approvalId: approval.id,
+      jobId: approval.jobId,
+      chatId: approval.chatId,
+      messageId: approval.messageId,
+      ownerOpenId,
+      nonce: approval.nonce,
+      stepIndex: plan.stepIndex,
+      answers: [...answers],
+      thread,
+    });
+  }
+
   function markJobCleared(jobId: string): void {
     if (clearedJobs.size >= CLEARED_JOBS_MAX) {
       const oldest = clearedJobs.values().next().value;
@@ -255,12 +432,16 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
 
   function clearJob(jobId: string): void {
     jobAutoAllow.delete(jobId);
+    for (const [id, waiter] of openWaiters) {
+      if (waiter.jobId === jobId) openWaiters.delete(id);
+    }
     markJobCleared(jobId);
   }
 
   function clearAllAutoAllow(): void {
     for (const jobId of jobAutoAllow.keys()) markJobCleared(jobId);
     jobAutoAllow.clear();
+    openWaiters.clear();
   }
 
   function allowTaskKeyFor(approval: Approval): string | null {
@@ -455,6 +636,23 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       return;
     }
 
+    if (initial.kind === "question" && initial.choices.length === 0 && !questionDefs.has(id) && deps.port.checkPending) {
+      let precheck: PendingCheckResult;
+      try {
+        precheck = await deps.port.checkPending(initial.agentId, initial.requestId, laneAbort.signal);
+      } catch {
+        precheck = { kind: "unknown" };
+      }
+      if (!active()) return;
+      if (precheck.kind === "gone") {
+        await updateApproval(id, current => (current.state === "sending" ? { ...current, state: "elsewhere" } : null));
+        return;
+      }
+      if (precheck.kind === "pending" && usesQuestionCardRequest(precheck.request)) {
+        rememberQuestions(id, precheck.request.questions);
+      }
+    }
+
     await deps.gate.wait(laneAbort.signal);
 
     // Stay synchronous from the final snapshot read into sendCard.
@@ -482,6 +680,8 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (written.state === "open") {
       shown.set(id, JSON.stringify(renderItem(written)));
       patchFailures.delete(id);
+      const questions = questionDefs.get(id);
+      if (questions) syncOpenWaiter(written, questions, questionDrafts.get(id) ?? []);
     } else if (written.state === "sending") {
       if (result.kind !== "sent") reportFailure(result, "approvalCard.create");
       scheduleKickAt(id, written.nextAt, deps.clock.now());
@@ -494,6 +694,9 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   }
 
   async function processPatch(id: string, initial: Approval): Promise<void> {
+    if (initial.state === "open" && initial.kind === "question" && initial.choices.length === 0 && !questionDrafts.has(id)) {
+      return;
+    }
     const initialWant = JSON.stringify(renderItem(initial));
     if (shown.get(id) === initialWant) return;
 
@@ -503,7 +706,14 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (!active()) return;
     const latest = findApproval(id);
     if (!latest || latest.state === "sending" || latest.messageId === null) return;
-    const card = renderItem(latest);
+    if (latest.state === "open" && latest.kind === "question" && latest.choices.length === 0 && !questionDrafts.has(id)) {
+      return;
+    }
+    const outcome = renderApprovalOutcome(latest);
+    if (outcome.isDesktopFallback || !outcome.awaitsOpenText) {
+      openWaiters.delete(id);
+    }
+    const card = outcome.card;
     const want = JSON.stringify(card);
     if (shown.get(id) === want) return;
     const result = await deps.channel.patchCard(latest.messageId, card);
@@ -601,6 +811,9 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
             const pathCheck = await verifyApprovalPath(precheck.request, precheck.cwd, { isLocal: precheck.isLocal });
             if (!active()) return;
             rememberMeta(id, approvalViewMeta(precheck.request, precheck.cwd, pathCheck));
+          }
+          if (precheck.kind === "pending" && !questionDefs.has(id) && usesQuestionCardRequest(precheck.request)) {
+            rememberQuestions(id, precheck.request.questions);
           }
           const latestBeforeSubmit = findApproval(id);
           if (!latestBeforeSubmit || latestBeforeSubmit.state !== "answering" || latestBeforeSubmit.chosen !== expectedChosen) {
@@ -756,10 +969,219 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     }
   }
 
+  function expiredToast(): CardActionResponse {
+    return { toast: { type: "error", content: deps.logic.expiredText ? deps.logic.expiredText() : deps.logic.staleText() } };
+  }
+
+  function tooLongToast(): CardActionResponse {
+    return { toast: { type: "error", content: deps.logic.tooLongText ? deps.logic.tooLongText() : zhCN.questionAnswerTooLong } };
+  }
+
+  async function handleQuestionAction(
+    approvalId: string,
+    payload: QuestionActionPayload,
+    isStillCurrent: () => boolean,
+  ): Promise<CardActionResponse> {
+    if (!active()) return expiredToast();
+    try {
+      const initial = findApproval(approvalId);
+      if (!initial || initial.state !== "open" || initial.nonce !== payload.nonce || !isStillCurrent()) {
+        openWaiters.delete(approvalId);
+        return expiredToast();
+      }
+      if (deps.port.checkPending) {
+        let precheck: PendingCheckResult;
+        try {
+          precheck = await deps.port.checkPending(initial.agentId, initial.requestId, laneAbort.signal);
+        } catch {
+          precheck = { kind: "unknown" };
+        }
+        if (!active()) return expiredToast();
+        const afterCheck = findApproval(approvalId);
+        if (!afterCheck || !isStillCurrent()) {
+          openWaiters.delete(approvalId);
+          return expiredToast();
+        }
+        if (afterCheck.state === "answering" || afterCheck.state === "answered") {
+          return { card: { type: "raw", data: renderItem(afterCheck) } };
+        }
+        if (afterCheck.state !== "open" || afterCheck.nonce !== payload.nonce) {
+          if (afterCheck.state !== "open") openWaiters.delete(approvalId);
+          return afterCheck.state === "elsewhere"
+            ? { ...expiredToast(), card: { type: "raw", data: renderItem(afterCheck) } }
+            : expiredToast();
+        }
+        const expiredByTime = precheck.kind === "pending" && typeof precheck.request.expiresAt === "string" &&
+          Number.isFinite(Date.parse(precheck.request.expiresAt)) && Date.parse(precheck.request.expiresAt) <= nowMs();
+        if (precheck.kind === "gone" || expiredByTime) {
+          openWaiters.delete(approvalId);
+          questionDrafts.delete(approvalId);
+          const marked = await updateApproval(approvalId, current =>
+            current.state === "open" ? { ...current, state: "elsewhere", note: null } : null,
+          );
+          const view = marked ?? findApproval(approvalId);
+          if (view && active()) {
+            const card = renderItem(view);
+            shown.set(approvalId, JSON.stringify(card));
+            return { ...expiredToast(), card: { type: "raw", data: card } };
+          }
+          return expiredToast();
+        }
+        if (precheck.kind === "pending" && usesQuestionCardRequest(precheck.request)) {
+          rememberQuestions(approvalId, precheck.request.questions);
+        }
+      }
+
+      const latest = findApproval(approvalId);
+      if (!latest || !isStillCurrent()) {
+        openWaiters.delete(approvalId);
+        return expiredToast();
+      }
+      if (latest.state === "answering" || latest.state === "answered") {
+        return { card: { type: "raw", data: renderItem(latest) } };
+      }
+      if (latest.state !== "open" || latest.nonce !== payload.nonce) {
+        if (latest.state !== "open") openWaiters.delete(approvalId);
+        return expiredToast();
+      }
+
+      const questions = questionDefs.get(approvalId);
+      if (!questions) return expiredToast();
+
+      // Restore original group thread anchor carried in callback value after plugin restart.
+      if (!deps.threadOf?.(latest.jobId) && payload.thread) {
+        rememberThreadAnchor(approvalId, { ...payload.thread, cardMessageId: latest.messageId });
+      }
+
+      const transition = advanceQuestionFlow(questions, payload);
+      if (transition.kind === "invalid") return expiredToast();
+      if (transition.kind === "empty_multi") {
+        return { toast: { type: "error", content: deps.logic.selectAtLeastOneText ? deps.logic.selectAtLeastOneText() : zhCN.questionSelectAtLeastOne } };
+      }
+      if (transition.kind === "update") {
+        if (payload.op === "restart") {
+          let rotated = false;
+          const rotatedApproval = await updateApproval(approvalId, current => {
+            if (!isStillCurrent() || current.state !== "open" || current.nonce !== payload.nonce) return null;
+            rotated = true;
+            return { ...current, nonce: advanceQuestionNonce(current.nonce), note: null };
+          });
+          if (!active()) return expiredToast();
+          if (!rotatedApproval || !rotated) {
+            const after = findApproval(approvalId);
+            if (after && (after.state === "answering" || after.state === "answered")) {
+              return { card: { type: "raw", data: renderItem(after) } };
+            }
+            return expiredToast();
+          }
+          questionDrafts.set(approvalId, []);
+          syncOpenWaiter(rotatedApproval, questions, []);
+          const card = renderItem(rotatedApproval);
+          shown.set(approvalId, JSON.stringify(card));
+          patchFailures.delete(approvalId);
+          return { card: { type: "raw", data: card } };
+        }
+        const sized = fitsCardSize(latest, questions, transition.answers);
+        if (!sized.fits) return tooLongToast();
+        questionDrafts.set(approvalId, transition.answers);
+        syncOpenWaiter(latest, questions, transition.answers);
+        shown.set(approvalId, JSON.stringify(sized.card));
+        patchFailures.delete(approvalId);
+        return { card: { type: "raw", data: sized.card } };
+      }
+
+      // transition.kind === "submit": atomically verify nonce + claim open -> answering inside WriteChain.
+      let transitioned = false;
+      const updated = await updateApproval(approvalId, current => {
+        if (!isStillCurrent() || current.state !== "open" || current.nonce !== payload.nonce) return null;
+        transitioned = true;
+        return {
+          ...current,
+          choices: [{
+            id: QUESTION_SUBMIT_CHOICE_ID,
+            label: transition.summaryLabel,
+            reply: transition.reply as Record<string, unknown>,
+          }],
+          chosen: QUESTION_SUBMIT_CHOICE_ID,
+          state: "answering",
+          note: null,
+          attempts: 0,
+        };
+      });
+      if (!active()) return expiredToast();
+      if (!updated || !transitioned) {
+        const after = findApproval(approvalId);
+        if (after && (after.state === "answering" || after.state === "answered")) {
+          return { card: { type: "raw", data: renderItem(after) } };
+        }
+        return expiredToast();
+      }
+      openWaiters.delete(approvalId);
+      questionDrafts.set(approvalId, transition.answers);
+      const card = renderItem(updated);
+      shown.set(approvalId, JSON.stringify(card));
+      patchFailures.delete(approvalId);
+      busyRetries.delete(approvalId);
+      busyExhausted.delete(approvalId);
+      startRespond(approvalId, true);
+      return { card: { type: "raw", data: card } };
+    } catch {
+      if (active()) reportDiag("INTERNAL", "approvalCard.questionAction");
+      return expiredToast();
+    }
+  }
+
+  function matchOpenQuestion(input: {
+    message: NormalizedMessage;
+    text: string;
+    botOpenId: string | null;
+    hasInlineMedia?: boolean;
+    isCurrent: (approval: Approval) => boolean;
+  }): OpenQuestionMatch | null {
+    if (!active() || openWaiters.size === 0) return null;
+    for (const [id, waiter] of openWaiters) {
+      const approval = findApproval(id);
+      if (!approval || approval.state !== "open" || approval.nonce !== waiter.nonce || !input.isCurrent(approval)) {
+        openWaiters.delete(id);
+        continue;
+      }
+      const answer = matchesOpenQuestionMessage(waiter, input.message, input.text, input.botOpenId, input.hasInlineMedia);
+      if (answer !== null) {
+        return { approvalId: id, stepIndex: waiter.stepIndex, answer };
+      }
+    }
+    return null;
+  }
+
+  function applyOpenQuestionAnswer(match: OpenQuestionMatch): OpenQuestionApplyResult {
+    if (!active()) return "missed";
+    const waiter = openWaiters.get(match.approvalId);
+    if (!waiter || waiter.stepIndex !== match.stepIndex) return "missed";
+    const approval = findApproval(match.approvalId);
+    const questions = questionDefs.get(match.approvalId);
+    if (!approval || approval.state !== "open" || approval.nonce !== waiter.nonce || !questions) {
+      openWaiters.delete(match.approvalId);
+      return "missed";
+    }
+    if (isOpenAnswerTooLong(match.answer)) {
+      return "too_long";
+    }
+    const nextAnswers: EncodedAnswer[] = [...waiter.answers, match.answer];
+    const sized = fitsCardSize(approval, questions, nextAnswers);
+    if (!sized.fits) {
+      return "too_long";
+    }
+    questionDrafts.set(match.approvalId, nextAnswers);
+    syncOpenWaiter(approval, questions, nextAnswers);
+    kick(match.approvalId);
+    return "applied";
+  }
+
   async function reconcile(agentId: string, pendingIds: string[]): Promise<void> {
     if (!active()) return;
     const changed: string[] = [];
     const leftAnswering: string[] = [];
+    const leftOpen: string[] = [];
     await deps.store.update(draft => {
       if (!active()) return;
       const before = new Map(draft.approvals.map(item => [item.id, item.state]));
@@ -767,6 +1189,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       draft.approvals = next;
       changed.length = 0;
       leftAnswering.length = 0;
+      leftOpen.length = 0;
       const nextById = new Map(next.map(item => [item.id, item.state]));
       for (const item of next) {
         if (before.get(item.id) !== item.state) changed.push(item.id);
@@ -775,9 +1198,13 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
         if (prevState === "answering" && nextById.get(id) !== "answering") {
           leftAnswering.push(id);
         }
+        if (prevState === "open" && nextById.get(id) !== "open") {
+          leftOpen.push(id);
+        }
       }
     });
     if (!active()) return;
+    for (const id of leftOpen) openWaiters.delete(id);
     for (const id of leftAnswering) {
       clearRespondTimer(id);
       busyRetries.delete(id);
@@ -814,6 +1241,10 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     jobAutoAllow.clear();
     clearedJobs.clear();
     requestMeta.clear();
+    questionDefs.clear();
+    questionDrafts.clear();
+    questionThreads.clear();
+    openWaiters.clear();
     autoAllowInflight.clear();
     laneAbort.abort();
     const inflight: Promise<unknown>[] = [...responding.values()];
@@ -830,6 +1261,13 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     stop,
     rememberMeta,
     metaOf,
+    rememberQuestions,
+    questionsOf,
+    renderCard: renderItem,
+    clearOpenWaiter,
+    handleQuestionAction,
+    matchOpenQuestion,
+    applyOpenQuestionAnswer,
     tryAutoAllow,
     filterAutoAllow,
     clearJob,
