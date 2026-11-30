@@ -84,6 +84,16 @@ export function isKnownModeProvider(provider: string): boolean {
   return typeof provider === "string" && Object.hasOwn(G5_MODE_KEYS, provider);
 }
 
+/** P026-G6: provider name as displayed on cards (GPT, Gemini, 终端 Claude / Terminal Claude). */
+export function providerDisplayName(providerId: string, fallback: string, locale: Locale): string {
+  switch (providerId) {
+    case "codex": return "GPT";
+    case "antigravity": return "Gemini";
+    case "terminal-claude": return messages(locale).newSessionTerminalClaude;
+    default: return fallback || providerId;
+  }
+}
+
 export type ModeLabelOptions = {
   /** Whether to append the "（推荐）" / "(recommended)" suffix on recommended direct-execution modes. Defaults to true (create form). */
   recommended?: boolean;
@@ -301,10 +311,11 @@ export function setupWizardCard({ locale, formId, revision, snapshot, draft }: {
     items: { id: string; label: string }[],
     initial?: string,
     behaviors?: object[],
+    required = true,
   ) => ({
     tag: "select_static",
     name,
-    required: true,
+    ...(required ? { required: true } : {}),
     width: "fill",
     placeholder: plain(label),
     options: items.map(o => option(o.label, o.id)),
@@ -357,7 +368,7 @@ export function setupWizardCard({ locale, formId, revision, snapshot, draft }: {
   };
   const validFormId = id(formId);
 
-  const elements: object[] = [
+  const formElements: object[] = [
     fieldHeader(m.m3Role, m.m3RoleDesc),
     {
       tag: "input",
@@ -368,24 +379,16 @@ export function setupWizardCard({ locale, formId, revision, snapshot, draft }: {
       placeholder: plain(m.m3RolePlaceholder),
       ...(draft.role ? { default_value: draft.role } : {}),
     },
-    fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
-    select(
-      "providerModel",
-      m.b6ProviderModelPlaceholder,
-      providerModels,
-      initialPm,
-      [{ type: "callback", value: { action: "new_bot_submit", formId: validFormId, revision, direction: "provider", draft: carriedDraft } }],
-    ),
   ];
 
   if (modeItems.length) {
-    elements.push(
+    formElements.push(
       fieldHeader(m.b6Mode, m.b6ModeDesc),
       select("modeId", m.b6ModePlaceholder, modeItems, initialMode),
     );
   }
 
-  elements.push(
+  formElements.push(
     note(m.m3AutoDirNote),
     buttonRow({
       tag: "button",
@@ -398,7 +401,19 @@ export function setupWizardCard({ locale, formId, revision, snapshot, draft }: {
     }),
   );
 
-  return card(header("form", m.m3Title), [{ tag: "form", name: "new_bot_form", elements }]);
+  // P026-G6: Feishu form containers suppress standalone component callbacks; keep providerModel outside form for live mode updates.
+  return card(header("form", m.m3Title), [
+    fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
+    select(
+      "providerModel",
+      m.b6ProviderModelPlaceholder,
+      providerModels,
+      initialPm,
+      [{ type: "callback", value: { action: "new_bot_submit", formId: validFormId, revision, direction: "provider", draft: carriedDraft } }],
+      false,
+    ),
+    { tag: "form", name: "new_bot_form", elements: formElements },
+  ]);
 }
 
 /** 第 2 步提交后，表单原地换成这张摘要卡；之后不再更新。 */

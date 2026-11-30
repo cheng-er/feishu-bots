@@ -41,10 +41,10 @@ async function fixture(t) {
 
 test("AUD-02 model default is isDefault and Grok does not require thinking or permissions",async t=>{
   const f=await fixture(t);
-  const pm=f.sent[0].body.elements[0].elements.find(item=>item.name==="providerModel");
+  const pm=f.sent[0].body.elements.find(item=>item.name==="providerModel");
   assert.equal(pm.initial_option,JSON.stringify(["codex","custom2"]));
   const second=await f.act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["grok","grok1"])});
-  const elements=second.card.data.body.elements[0].elements;
+  const elements=second.card.data.body.elements.find(item=>item.tag==="form").elements;
   assert.equal(elements.some(item=>item.tag==="select_static"&&item.name==="modeId"),false);
   assert.equal(elements.some(item=>item.tag==="select_static"&&item.name==="thinkingOptionId"),false);
   const fields=elements.filter(item=>item.tag==="column_set").at(-1).columns.flatMap(c=>c.elements).map(item=>item.name);

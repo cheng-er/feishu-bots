@@ -5,11 +5,13 @@ import { createWizardSnapshot } from "../../shared/provision.ts";
 const api = cards as Record<string, any>;
 const snapshot = createWizardSnapshot([{provider:"codex",label:"Codex",enabled:true,status:"ready",modes:[],models:[{id:"m",label:"Model",thinkingOptions:[]}]}], {version:1,directories:[{key:"work",name:"Work",path:"C:\\secret-path"}],autoCreateRoot:"C:\\root"});
 test("B1-05 form card uses JSON 2.0, required fields and server-issued form identity",()=>{
- const card=api.setupWizardCard({locale:"zh-CN",formId:"form-1",revision:0,step:1,snapshot,draft:{}});assert.equal(card.schema,"2.0");const form=card.body.elements[0];assert.equal(form.tag,"form");
+ const card=api.setupWizardCard({locale:"zh-CN",formId:"form-1",revision:0,step:1,snapshot,draft:{}});assert.equal(card.schema,"2.0");const form=card.body.elements.find((e:any)=>e.tag==="form");assert.equal(form?.tag,"form");
+ const pm=card.body.elements.find((e:any)=>e.tag==="select_static"&&e.name==="providerModel");
  const inputs=form.elements.filter((e:any)=>e.tag==="input"||e.tag==="select_static");
- // P024：第 1 步是名字输入框和模型，没有目录（一律建在自动新建目录下）。
- assert.deepEqual(inputs.map((e:any)=>[e.name,e.required]),[["role",true],["providerModel",true]]);
- assert.deepEqual(inputs[1].options.map((o:any)=>o.value),[JSON.stringify(["codex","m"])]);
+ // P026-G6：厂商·模型下拉在表单外带 callback，表单内是必填的名字输入框，没有目录。
+ assert.deepEqual(inputs.map((e:any)=>[e.name,e.required]),[["role",true]]);
+ assert.ok(pm);
+ assert.deepEqual(pm.options.map((o:any)=>o.value),[JSON.stringify(["codex","m"])]);
  const submitBtn=form.elements.find((e:any)=>e.tag==="column_set").columns[0].elements[0];
  assert.equal(submitBtn.form_action_type,"submit");assert.equal(submitBtn.behaviors[0].type,"callback");assert.deepEqual(submitBtn.behaviors[0].value,{action:"new_bot_submit",formId:"form-1",revision:0,direction:"create",draft:{provider:"codex",model:"m"}});
  assert.ok(!JSON.stringify(card).includes("secret-path"));assert.ok(!JSON.stringify(card).includes("C:\\\\root"));assert.notEqual(JSON.stringify(card),JSON.stringify(api.setupWizardCard({locale:"en",formId:"form-1",revision:0,step:1,snapshot,draft:{}})));

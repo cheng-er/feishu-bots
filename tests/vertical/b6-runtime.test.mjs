@@ -40,8 +40,9 @@ test("B6-16 runtime accepts new setup even if obsolete profiles fail", async t =
   const menu = wireEvent({ event_key: "new_bot", operator: { operator_id: { open_id: "owner" } } }, "application.bot.menu_v6");
   await fake.invoke({ ...menu, header: { ...menu.header, app_id: appId } });
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].body.elements[0].tag, "form");
-  const formId = sent[0].body.elements[0].elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
+  const form = sent[0].body.elements.find(e => e.tag === "form");
+  assert.equal(form?.tag, "form");
+  const formId = form.elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
   const invoke = async (revision,formValue) => {const action=wireCardAction({action:"new_bot_submit",formId,revision,direction:"next"},{chatId:"private",messageId:"msg1"});action.header.app_id=appId;action.event.action.form_value=formValue;return fake.invoke(action);};
   assert.equal((await invoke(0,{role:"B4",directoryKey:"w",providerModel:JSON.stringify(["codex","model"])})).card.type,"raw");
   assert.equal((await invoke(1,{modeId:"auto"})).toast.type,"info");

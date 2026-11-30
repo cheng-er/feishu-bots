@@ -174,7 +174,7 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
       }>;
     };
   };
-  const submitColumnSet = formCard.body.elements[0]?.elements?.find((el) => el.tag === "column_set");
+  const submitColumnSet = formCard.body.elements.find(el => el.tag === "form")?.elements?.find((el) => el.tag === "column_set");
   const formId = submitColumnSet?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value?.formId ?? "";
   assert.ok(formId.length > 0, "wizard formId should be present in submit column_set");
   const submit = async (revision: number, formValue: Record<string, string>) => {
@@ -623,7 +623,7 @@ test("P020+P019 cross-check: abandon aborts pending confirmation without phantom
   const pollTicks = await startWithout5sPoll(coordinator);
   const readOps = async () => JSON.parse(await readFile(join(root, "bot-operations.v1.json"), "utf8")).operations as Record<string, { id: string; phase: string; appId?: string }>;
   const getFormId = (card: Record<string, unknown>) => {
-    const elements = ((card as { body?: { elements?: Array<{ tag?: string; elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }> }> }> } }).body?.elements?.[0]?.elements ?? []);
+    const elements = ((card as { body?: { elements?: Array<{ tag?: string; elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }> }> }> } }).body?.elements?.find(el => el.tag === "form")?.elements ?? []);
     const colSet = elements.find(el => el.tag === "column_set");
     const formId = colSet?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value?.formId ?? "";
     assert.ok(formId.length > 0, "formId must exist in column_set");
@@ -845,9 +845,9 @@ test("P020+P019 regression: transient refreshProvisioning failure after registra
   await waitUntil(() => managerOpenIdSent.length === 1, 1500, "wizard form sent");
 
   const formCard = managerOpenIdSent[0].card as {
-    body: { elements: Array<{ elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }> }> }> };
+    body: { elements: Array<{ tag?: string; elements?: Array<{ tag?: string; columns?: Array<{ elements?: Array<{ behaviors?: Array<{ value?: { formId?: string } }> }> }> }> }> };
   };
-  const submitColumnSet = formCard.body.elements[0]?.elements?.find(el => el.tag === "column_set");
+  const submitColumnSet = formCard.body.elements.find(el => el.tag === "form")?.elements?.find(el => el.tag === "column_set");
   const formId = submitColumnSet?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value?.formId ?? "";
   assert.ok(formId.length > 0);
   const submit = async (revision: number, formValue: Record<string, string>) => {

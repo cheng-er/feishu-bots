@@ -365,14 +365,39 @@ test("P026-G-09 新建表单填好点「创建」：同一张卡依次变成「�
   assert.equal(reconciled.target.agentId, "agent-existing-g09");
 });
 
-test("P026-G-10 表单里把厂商从 GPT 换成 Gemini：权限下拉换成 antigravity 的 5 项，名字没丢", async t => {
+function findSelectWithFormFlag(
+  root: unknown,
+  name: string,
+  insideForm = false,
+): { node: Node; insideForm: boolean } | undefined {
+  if (Array.isArray(root)) {
+    for (const item of root) {
+      const hit = findSelectWithFormFlag(item, name, insideForm);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (!root || typeof root !== "object") return undefined;
+  const rec = root as Node;
+  if (rec.tag === "select_static" && rec.name === name) return { node: rec, insideForm };
+  const nextInsideForm = insideForm || rec.tag === "form";
+  for (const value of Object.values(rec)) {
+    const hit = findSelectWithFormFlag(value, name, nextInsideForm);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+test("P026-G-10 表单外把厂商从 GPT 换成 Gemini：权限下拉换成 antigravity 的 5 项，名字没丢", async t => {
   const f = await createMenuFixture(t);
   await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
   const initialCard = f.sent[0]!.card;
   const msgId = f.sent[0]!.messageId;
 
-  const pmSelect0 = findSelect(initialCard, "providerModel")!;
-  assert.ok(pmSelect0, "providerModel select must exist");
+  const pmHit0 = findSelectWithFormFlag(initialCard, "providerModel");
+  assert.ok(pmHit0, "providerModel select must exist");
+  assert.equal(pmHit0.insideForm, false, "P026-G6: providerModel select must be outside any form container so Feishu fires its callback");
+  const pmSelect0 = pmHit0.node;
   const pmCallback0 = pmSelect0.behaviors?.find((b: Node) => b.type === "callback");
   assert.ok(pmCallback0, "providerModel select must carry a callback behavior to switch modes in place");
 
