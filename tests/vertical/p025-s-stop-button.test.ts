@@ -487,7 +487,7 @@ test("P025-S-A02-01 owner click returns stopping toast immediately, runs existin
   assert.deepEqual(f.port.turnOfCalls, [{ agentId: AGENT, after: { epoch: "e", seq: 1 }, requestId: "m_a02_text" }]);
 });
 
-test("P025-S-A02-02 clicking Stop on a queued (pending) status card cancels the queued job without cancelling Paseo", async t => {
+test("P025-S-A02-02 prioritizing a queued task stops the pending head without cancelling Paseo", async t => {
   const f = await setupSingleApp(t, { locale: "zh-CN", streaming: false });
   const gate = deferred<void>();
   t.after(() => gate.resolve());
@@ -501,22 +501,20 @@ test("P025-S-A02-02 clicking Stop on a queued (pending) status card cancels the 
   const messageId = queuedJob.card!.messageId!;
   const sent = f.lark.sent.find(s => s.uuid === statusCardUuid("m_queued"))!;
   assert.ok(JSON.stringify(sent.card).includes(zhCN.cardQueued), "must render queued label");
-  assert.deepEqual(callbackValuesOf(sent.card), [{ action: "stop_job", jobId: "m_queued" }]);
+  assert.deepEqual(callbackValuesOf(sent.card), [{ action: "prioritize_job", jobId: "m_queued" }]);
 
-  const resp = await f.clickStop({ action: "stop_job", jobId: "m_queued" }, { messageId });
+  const resp = await f.clickStop({ action: "prioritize_job", jobId: "m_queued" }, { messageId });
   assert.deepEqual(resp, { toast: { type: "info", content: "正在停止…" } });
-  await f.until(async () => (await f.savedJobIfPresent("m_queued"))?.card?.closed === true, "queued card patched closed", 1000);
-  assert.ok((await f.savedJob("m_queued"))?.stoppedAt, "queued job marked stopped");
-  assert.equal((await f.savedJob("m_first"))?.stoppedAt, undefined, "earlier job must remain unaffected");
+  await f.until(async () => Boolean((await f.savedJobIfPresent("m_first"))?.stoppedAt), "the pending head stops", 100);
+  assert.equal((await f.savedJob("m_queued"))?.stoppedAt, undefined);
   assert.equal(f.port.cancelCalls.length, 0);
-  const patch = f.lark.patched.findLast(p => p.messageId === messageId)!;
-  assert.match(JSON.stringify(patch.card), /\*\*已停止\*\*/);
-  assert.deepEqual(buttonsOf(patch.card), []);
 
-  // Releasing dispatch runs m_first only; the stopped queued job must never be dispatched.
   gate.resolve();
-  await f.until(() => f.port.sends.length === 1, "only first job dispatched", 100);
-  assert.deepEqual(f.port.sends.map(s => s.key), ["m_first"]);
+  await f.until(() => f.port.sends.length === 1, "only the promoted job is dispatched", 100);
+  assert.deepEqual(f.port.sends.map(s => s.key), ["m_queued"]);
+  await f.until(() => f.lark.patched.some(p => p.messageId === messageId &&
+    callbackValuesOf(p.card).some(value => value !== null && typeof value === "object" &&
+      "action" in value && value.action === "stop_job")), "promoted card shows Stop", 500);
 });
 
 // ---------- A03: 非主人在群里点 → 无权限 toast，停止流程未调用，零副作用 ----------

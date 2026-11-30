@@ -22,23 +22,23 @@ export function chatQueueFull(queue: readonly Job[], chatId: string): boolean {
   return queue.slice(1).filter(job => job.chatId === chatId && waiting(job)).length >= QUEUE_LIMIT;
 }
 
-export function promoteQueuedJob(jobs: Job[], agentId: string, jobId: string): void {
+export function promoteQueuedJob(jobs: Job[], agentId: string, jobId: string): Job[] {
   const queue = agentQueue(jobs, agentId);
   const job = queue.find(row => row.id === jobId);
-  if (!job || !waiting(job) || queue[0] === job) return;
-  const headIndex = jobs.indexOf(queue[0]);
-  jobs.splice(jobs.indexOf(job), 1);
-  jobs.splice(headIndex, 0, job);
+  if (!job || !waiting(job) || queue[0] === job) return jobs;
+  const next = [...jobs];
+  next.splice(next.indexOf(job), 1);
+  next.splice(jobs.indexOf(queue[0]), 0, job);
+  return next;
 }
 
-export function cancelQueuedJobs(queue: readonly Job[], matches: (job: Job) => boolean, at: string): Job[] {
-  const cancelled = queue.slice(1).filter(job => waiting(job) && matches(job));
-  for (const job of cancelled) {
+export function cancelQueuedJobs(jobs: readonly Job[], queue: readonly Job[], matches: (job: Job) => boolean, at: string) {
+  const cancelled = new Set(queue.slice(1).filter(job => waiting(job) && matches(job)).map(job => job.id));
+  return {
+    cancelled: [...cancelled],
     // Both fields already exist in the published format. stoppedAt fences dispatch and replies.
-    job.dispatch = "failed";
-    job.stoppedAt = at;
-  }
-  return cancelled;
+    jobs: jobs.map(job => cancelled.has(job.id) ? { ...job, dispatch: "failed" as const, stoppedAt: at } : job),
+  };
 }
 
 export type PriorityAction =

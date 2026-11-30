@@ -168,7 +168,7 @@ export function createRuntime(deps: Dependencies) {
   const workers = new Map<string, Promise<void>>();
   const replyPolls = new Map<string, AbortController>();
   const turnObservers = new Map<string, TurnObserver>();
-  const queueStops = new Set<string>(), liveStopCards = new Map<string, string>(), cardStopInFlight = new Set<string>(); let cardStopSeq = 0;
+  const queueStops = new Map<string, string | undefined>(), liveStopCards = new Map<string, string>(), cardStopInFlight = new Set<string>(); let cardStopSeq = 0;
   function clearAgentCode(onlyPaseo = false) {
     if (code === "PASEO_UNAVAILABLE" || (!onlyPaseo && code === "AGENT_UNAVAILABLE")) code = null;
   }
@@ -659,7 +659,7 @@ export function createRuntime(deps: Dependencies) {
         if (target.stoppedAt === undefined) target.stoppedAt = clock.now();
         // Stop attribution independently confirms the successor reached the host.
         replacedId = settleSuccessor(draft, target);
-        if (priorityJobId) promoteQueuedJob(draft.jobs, target.agentId, priorityJobId);
+        if (priorityJobId) draft.jobs = promoteQueuedJob(draft.jobs, target.agentId, priorityJobId);
         outcome = "marked";
       });
     } catch {
@@ -786,14 +786,14 @@ export function createRuntime(deps: Dependencies) {
   async function run(agent: string, token: number) {
     let delay = 0;
     try {
-      while (live && generation === token && !queueStops.has(agent)) {
+      while (live && generation === token) {
         const data = store.get();
         // State order is durable ingress order. Wall time may move backwards.
         const jobs = resumableJobs(data).filter(j => j.agentId === agent);
         const [head] = jobs;
         const planned = data.jobs.find(job => job.agentId === agent && plannedInterrupt(job));
         const job = planned ?? head;
-        if (!job || !live || generation !== token) break;
+        if (!job || !live || generation !== token || (queueStops.has(agent) && queueStops.get(agent) !== job.id)) break;
         if (stopLatches.get(job.id) === "inFlight") {
           delay = core.backoff(0);
           break;
@@ -1430,8 +1430,17 @@ export function createRuntime(deps: Dependencies) {
     if (evictedStop !== undefined) await releaseStopIntent(evictedStop, token);
   }
   async function runStop(message: NormalizedMessage, request: StopRequest, token: number, targetJobId?: string, priorityJobId?: string): Promise<void> {
-    if (queueStops.has(request.agentId)) return;
-    queueStops.add(request.agentId);
+    if (queueStops.has(request.agentId)) {
+      if (targetJobId === undefined) {
+        const signal = session.signal;
+        const stillCurrent = () => live && generation === token &&
+          matchesStopBinding(store.get().bindings.find(row => row.chatId === message.chatId), { chatId: message.chatId, ...request });
+        await deliverStopNotice({ source: channel, chatId: message.chatId, text: texts().stopChanged, key: "stop:" + message.messageId,
+          tone: "info", message, clock, signal, stillCurrent });
+      }
+      return;
+    }
+    queueStops.set(request.agentId, resumableJobs().find(job => job.agentId === request.agentId)?.id);
     try {
       await stopChat(message, request, token, targetJobId, priorityJobId);
     } catch {
@@ -1462,14 +1471,16 @@ export function createRuntime(deps: Dependencies) {
     const matches = (job: Job) => job.chatId === binding.chatId && !isTerminal(job) &&
       jobBindingCurrent(job) && core.jobMatchesBinding(job, binding);
     const queue = agentQueue(store.get().jobs, binding.agentId).filter(job => !isTerminal(job));
-    let cancelled: Job[] = [];
+    let cancelled: string[] = [];
     if (!priorityJobId && queue.slice(1).some(matches)) {
       await store.update(draft => {
         if (!stillCurrent()) return;
-        cancelled = cancelQueuedJobs(agentQueue(draft.jobs, binding.agentId).filter(job => !isTerminal(job)),
+        const result = cancelQueuedJobs(draft.jobs, agentQueue(draft.jobs, binding.agentId).filter(job => !isTerminal(job)),
           job => job.id !== targetJobId && matches(job), clock.now());
+        draft.jobs = result.jobs;
+        cancelled = result.cancelled;
       });
-      for (const job of cancelled) statusLane?.kick(job.id);
+      for (const id of cancelled) statusLane?.kick(id);
       if (queue[0] && matches(queue[0])) statusLane?.recordQueueCancellation(targetJobId ?? queue[0].id, cancelled.length);
     }
     const pendingTarget = targetJobId ?? (cancelled.length && queue[0] && matches(queue[0]) ? queue[0].id : undefined);
@@ -1560,7 +1571,7 @@ export function createRuntime(deps: Dependencies) {
         if (uncertainId && (result === "stopUncertain" || (targetJobId !== undefined && (result === "stopRecordFailed" || result === "stopUnverified")))) statusLane?.markStopUncertain(uncertainId, targetJobId !== undefined && result === "stopUnverified");
         if (priorityJobId && (result === "stopIdle" || stopOutcome === "alreadyReplied")) {
           await store.update(draft => {
-            if (stillCurrent()) promoteQueuedJob(draft.jobs, binding.agentId, priorityJobId);
+            if (stillCurrent()) draft.jobs = promoteQueuedJob(draft.jobs, binding.agentId, priorityJobId);
           });
           kickAgentCards(binding.agentId, priorityJobId);
         }
@@ -2242,7 +2253,7 @@ export function createRuntime(deps: Dependencies) {
           return;
         }
         current.stoppedAt = clock.now();
-        if (priorityJobId) promoteQueuedJob(draft.jobs, current.agentId, priorityJobId);
+        if (priorityJobId) draft.jobs = promoteQueuedJob(draft.jobs, current.agentId, priorityJobId);
         stoppedPending = true;
       });
     } catch {
@@ -2567,7 +2578,7 @@ function createRoleQueue(
   const working = (job: Job) => !paused && ownsRunnableJob(job);
   const dispatchAttempts = new Map<string, number>();
   const sendingBackoffAttempts = new Map<string, number>();
-  const queueStops = new Set<string>();
+  const queueStops = new Map<string, string | undefined>();
   const liveStopCards = new Map<string, string>();
   const cardStopInFlight = new Set<string>();
   let cardStopSeq = 0;
@@ -2801,11 +2812,12 @@ function createRoleQueue(
   };
   const resumableRoleJobs = () => core.resumable(store.get()).filter(job => job.requestKey && !job.legacyResult && !job.stoppedAt);
   const nextJob = () => {
-    if (!canDispatch() || queueStops.size) return undefined;
+    if (!canDispatch()) return undefined;
     const jobs = resumableRoleJobs();
     const runnable = stopIntents.size ? jobs.filter(job => !stopIntents.has(job.id) &&
       !hasStopInGeneration(job.chatId, job.boundAt)) : jobs;
-    return runnable.find(job => job.interruptOf) ?? runnable[0];
+    const next = runnable.find(job => job.interruptOf) ?? runnable[0];
+    return queueStops.has(target.agentId) && queueStops.get(target.agentId) !== next?.id ? undefined : next;
   };
   function retireJobApprovals(draft: PluginState, job: Job, changed: string[]) {
     approvalLane.clearJob(job.id);
@@ -3503,21 +3515,31 @@ function createRoleQueue(
       const data = store.get();
       return authorized(data) && bindingGeneration(data, chatId) === generation;
     };
-    if (!stillCurrent() || queueStops.has(target.agentId)) {
+    if (!stillCurrent()) {
       onDone?.();
       return Promise.resolve();
     }
-    queueStops.add(target.agentId);
+    if (queueStops.has(target.agentId)) {
+      onDone?.();
+      return targetJobId === undefined
+        ? deliverStopNotice({ source, chatId, text: texts().stopChanged, key: noticeKey, tone: "info",
+          message: sourceMessage, clock, signal, stillCurrent })
+        : Promise.resolve();
+    }
+    queueStops.set(target.agentId, nextJob()?.id);
     const run = async () => {
       const queue = agentQueue(store.get().jobs, target.agentId);
       const matches = (job: Job) => job.chatId === chatId && allowed(job) && core.jobMatchesBinding(job, binding, generation);
-      let cancelled: Job[] = [];
+      let cancelled: string[] = [];
       if (!priorityJobId && queue.slice(1).some(matches)) {
         await store.update(draft => {
           if (!stillCurrent()) return;
-          cancelled = cancelQueuedJobs(agentQueue(draft.jobs, target.agentId), job => job.id !== targetJobId && matches(job), now());
+          const result = cancelQueuedJobs(draft.jobs, agentQueue(draft.jobs, target.agentId),
+            job => job.id !== targetJobId && matches(job), now());
+          draft.jobs = result.jobs;
+          cancelled = result.cancelled;
         });
-        for (const job of cancelled) kickStatus(job.id);
+        for (const id of cancelled) kickStatus(id);
         if (queue[0] && matches(queue[0])) statusLane.recordQueueCancellation(targetJobId ?? queue[0].id, cancelled.length);
       }
       const readJobs = () => store.get().jobs.filter(job => matches(job) && !job.stoppedAt && (!targetJobId || job.id === targetJobId));
@@ -3562,7 +3584,7 @@ function createRoleQueue(
                   }
                   current.stoppedAt = now();
                   retireJobApprovals(draft, current, changedApprovals);
-                  if (priorityJobId) promoteQueuedJob(draft.jobs, current.agentId, priorityJobId);
+                  if (priorityJobId) draft.jobs = promoteQueuedJob(draft.jobs, current.agentId, priorityJobId);
                   stoppedPending = true;
                 });
               } catch {
@@ -3611,7 +3633,7 @@ function createRoleQueue(
           if (uncertainId && statusCardsEnabled && (result === "stopUncertain" || (targetJobId !== undefined && (result === "stopRecordFailed" || result === "stopUnverified")))) statusLane.markStopUncertain(uncertainId, targetJobId !== undefined && result === "stopUnverified");
           if (priorityJobId && result === "stopIdle") {
             await store.update(draft => {
-              if (stillCurrent()) promoteQueuedJob(draft.jobs, target.agentId, priorityJobId);
+              if (stillCurrent()) draft.jobs = promoteQueuedJob(draft.jobs, target.agentId, priorityJobId);
             });
             kickQueueStatus(priorityJobId);
           }
@@ -3661,7 +3683,7 @@ function createRoleQueue(
       if (!job || !stopEntryMatches(entry, job) || !ownsJob(job)) return;
       if (job.reply?.state !== "sent") job.stoppedAt ??= now();
       retireJobApprovals(draft, job, changedApprovals);
-      if (priorityJobId) promoteQueuedJob(draft.jobs, job.agentId, priorityJobId);
+      if (priorityJobId) draft.jobs = promoteQueuedJob(draft.jobs, job.agentId, priorityJobId);
       settled = true;
     });
     if (!settled) return false;

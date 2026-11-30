@@ -324,7 +324,8 @@ test("H1-06 consecutive legacy intents leave only the last reply", async t => {
   const f = await setup(t);
   await f.emit("j1", "one"); await sent(f, "j1");
   await interrupt(f);
-  await f.emitLegacyInterrupt("j3", "three", "j2"); await sent(f, "j3");
+  await f.emitLegacyInterrupt("j3", "three", "j2");
+  await f.advanceUntil(() => f.keys().includes("j3"), "second legacy successor dispatched");
   assert.equal(f.calls[2].behavior, "interrupt");
   f.finish("j3", "third answer"); await replied(f, "j3");
   assert.deepEqual(f.canceled, ["j1", "j2"]);

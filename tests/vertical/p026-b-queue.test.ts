@@ -301,8 +301,8 @@ const enqueue = async (f: Fixture, id: string, extra: Parameters<Fixture["sendMe
 };
 const keys = (f: Fixture) => f.port.sends.map(s => s.key);
 const value = (f: Fixture, id: string) => buttonsOf(f.status(id))[0]?.behaviors[0].value;
-async function queuedPair(t: TestContext) {
-  const f = await setupSingle(t, { chatType: "p2p" });
+async function queuedPair(t: TestContext, role = false) {
+  const f = await setupSingle(t, { chatType: "p2p", role });
   const a = (await f.startJob("a")).messageId;
   const b = await enqueue(f, "b");
   const c = await enqueue(f, "c");
@@ -380,9 +380,10 @@ test("P026-B-07 an old queue button cannot stop a started job", async t => {
 });
 
 test("P026-B-08 text and card stop cancel the whole chat queue", async t => {
-  for (const mode of ["text", "card"]) await t.test(mode, async st => {
-    const { f, a, b, c } = await queuedPair(st);
-    if (mode === "text") await f.sendMessage("stop", "停止");
+  for (const mode of ["text", "card", "role text", "role card"]) await t.test(mode, async st => {
+    const { f, a, b, c } = await queuedPair(st, mode.startsWith("role"));
+    const originalKeys = keys(f);
+    if (mode.endsWith("text")) await f.sendMessage("stop", "停止");
     else await f.clickStop("a", a);
     await f.until(async () => (await f.savedJobIfPresent("a"))?.card?.closed === true, "current card stopped", 500);
     const saved = await f.state();
@@ -391,9 +392,9 @@ test("P026-B-08 text and card stop cancel the whole chat queue", async t => {
     await f.until(() => [b, c].every(mid => cardText(f.status(mid)).includes("已取消")), "queued cards cancelled", 500);
     assert.deepEqual([value(f, b), value(f, c)], [undefined, undefined]);
     const receipt = "已停止，排队的 2 条也已取消。之前已经做完的操作不会撤销。";
-    if (mode === "text") await f.until(() => f.lark.sent.some(s => s.uuid.startsWith("stop:") && cardText(s.card).includes(receipt)), "text receipt", 500);
+    if (mode.endsWith("text")) await f.until(() => f.lark.sent.some(s => s.uuid.startsWith("stop:") && cardText(s.card).includes(receipt)), "text receipt", 500);
     else assert.ok(cardText(f.status(a)).includes("排队的 2 条也已取消"));
-    assert.deepEqual(keys(f), ["a"]);
+    assert.deepEqual(keys(f), originalKeys);
     assert.deepEqual(f.port.cancelCalls, [AGENT]);
     assert.equal((await f.clickStop("b", b, "prioritize_job"))?.toast?.content, "这条已经不在排队了");
   });

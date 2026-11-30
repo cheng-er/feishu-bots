@@ -857,8 +857,21 @@ test("P025-S-T13 stale async progress resolving after stop or supersede does not
     await f.until(() => blockedFirst && f.lark.sent.some(s => s.uuid === statusCardUuid("m_old")),
       "old job progress in flight", 100);
 
-    // Supersede m_old with m_new while m_old progress read is hanging.
-    await f.sendText("m_new", "@_bot new job");
+    // Replay a published-format supersession while the first progress read is hanging.
+    const update = StateStore.prototype.update;
+    const inject = st.mock.method(StateStore.prototype, "update", function (this: StateStore, mutate: Parameters<StateStore["update"]>[0], beforePublish?: () => void) {
+      return update.call(this, draft => {
+        const existed = draft.jobs.some(job => job.id === "m_new");
+        mutate(draft);
+        const successor = draft.jobs.find(job => job.id === "m_new");
+        if (!existed && successor) successor.interruptOf = "m_old";
+      }, beforePublish);
+    });
+    try {
+      await f.sendText("m_new", "@_bot new job");
+    } finally {
+      inject.mock.restore();
+    }
     await f.until(async () => {
       const next = await f.savedJobIfPresent("m_new");
       return Boolean(next?.card?.messageId) && next?.dispatch === "sent" &&
