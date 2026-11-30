@@ -1,3 +1,5 @@
+import { antigravityOpenQuestionLabels } from "../../shared/i18n/zh-CN.ts";
+
 export const QUESTION_FALLBACK_GRACE_MS = 3000;
 
 export type RunningQuestion = { callId: string; input: unknown; text: string };
@@ -46,8 +48,9 @@ function textQuestions(text: string): Question[] {
       else options[options.length - 1] += "\n" + line;
     }
     const labels = options.map(option => option.replace(/^\(Recommended\) /, ""));
-    // Gemini 0.18's open-question workaround prints these two labels.
-    const open = labels.length === 2 && labels[0] === "自定义输入" && labels[1] === "暂不命名";
+    // The open-question workaround observed in Paseo 0.18 prints these two labels.
+    const open = labels.length === antigravityOpenQuestionLabels.length &&
+      labels.every((label, index) => label === antigravityOpenQuestionLabels[index]);
     return { question: lines.slice(0, optionStart).join("\n"), options: open ? [] : options, multiple: false };
   });
   return questions.every(item => item.question.trim()) ? questions : [{ question: text.trim(), options: [], multiple: false }];

@@ -3,6 +3,8 @@ import type { en } from "./en.ts";
 // Fixed command vocabulary, independent of the host interface language.
 export const roleAcknowledgements = ["谢谢", "谢了", "谢谢你", "多谢", "感谢", "收到", "好的", "好", "ok", "OK", "👍", "辛苦了"];
 export const cardActionProcessing = "正在处理，请稍候…";
+// Fixed labels observed in the ACP text for the Chinese open-question workaround.
+export const antigravityOpenQuestionLabels = ["自定义输入", "暂不命名"] as const;
 
 export const zhCN = { title: "飞书机器人", status: "未连接",
   toolInjectionLabel: "agent 工具", toolInjectionUnknown: "未知", toolInjectionDisabled: "agent 工具不可用：请在 Paseo 设置里打开 MCP 注入",
