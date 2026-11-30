@@ -3,6 +3,7 @@ import { UserFacingError } from "../core/errors.ts";
 import type { AgentProgress, PermissionDetailType, PermissionReply, PermissionRequest, ProgressStep, RespondResult, ToolStepAction, TurnCursor, TurnEnd, TurnItem, TurnRead } from "../core/types.ts";
 import type { UploadedFileRef } from "../../shared/state.ts";
 import { within, wait, type TimerClock } from "./deadline.ts";
+import type { QuestionObservation, RunningQuestion } from "../core/question-fallback.ts";
 
 type Cursor = { epoch: string; seq: number };
 type TimelineEntry = Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["refetch"]>>["entries"][number];
@@ -143,6 +144,7 @@ export interface AgentPort {
   turnOf?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<string | null>;
   turnOrigin?(agentId: string, after: Cursor, requestKey: string, signal?: AbortSignal): Promise<StopTurnOrigin>;
   cancelAgent?(agentId: string, signal?: AbortSignal): Promise<void>;
+  questionFallback?(agentId: string, after: Cursor, requestKey: string, confirm: boolean, signal: AbortSignal): Promise<QuestionObservation>;
 }
 
 export function createAgentPort(conn: {
@@ -637,6 +639,26 @@ export function createAgentPort(conn: {
         activeTurnId: agent.activeTurn?.turnId ?? null,
       } : null;
     },
+    async questionFallback(id, after, key, confirm, signal) {
+      const agent = ref(id);
+      const refresh = async () => (await within(agent.refresh(), timeout, signal))?.agent;
+      let snapshot = await refresh();
+      if (!snapshot) return null;
+      if (snapshot.provider !== "antigravity") return "unsupported";
+      if (snapshot.archivedAt || !snapshot.activeTurn) return null;
+      const tracker = createQuestionTracker(createFormalReplyScanner());
+      let turnId: string | undefined;
+      const found = await walkTurn(agent, after, key, signal, {
+        maxPages: PROGRESS_MAX_PAGES,
+        onTurnId: id => { turnId = id; },
+        onTurnEntry: tracker.onEntry,
+      });
+      const question = found ? tracker.question() : null;
+      if (!question) return null;
+      if (confirm) snapshot = await refresh();
+      if (snapshot?.pendingPermissions?.length) return "permission";
+      return snapshot?.activeTurn?.turnId === turnId && !snapshot?.archivedAt ? question : null;
+    },
     turnOf,
     turnOrigin,
     ...(cancelAgent ? {
@@ -724,6 +746,24 @@ type FormalReplyScanner = {
   onEntry(item: TimelineEntry["item"]): void;
   candidate(): { text: string; messageIds: ReadonlySet<string> };
 };
+
+function createQuestionTracker(reply: FormalReplyScanner) {
+  const calls = new Map<string, { status: string; input: unknown }>();
+  return {
+    onEntry(item: TimelineEntry["item"]) {
+      reply.onEntry(item);
+      if (item.type !== "tool_call" || item.name !== "ask_question" || !item.callId) return;
+      const input = item.input ?? record(item.detail)?.input ?? calls.get(item.callId)?.input;
+      calls.set(item.callId, { status: item.status, input });
+    },
+    question(): RunningQuestion | null {
+      for (const [callId, call] of calls) {
+        if (call.status === "running") return { callId, input: call.input, text: reply.candidate().text };
+      }
+      return null;
+    },
+  };
+}
 
 type TrackedEntry =
   | { kind: "tool"; step: ProgressStep }

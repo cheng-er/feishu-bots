@@ -3,6 +3,8 @@ import type { en } from "./en.ts";
 // Fixed command vocabulary, independent of the host interface language.
 export const roleAcknowledgements = ["谢谢", "谢了", "谢谢你", "多谢", "感谢", "收到", "好的", "好", "ok", "OK", "👍", "辛苦了"];
 export const cardActionProcessing = "正在处理，请稍候…";
+// Fixed labels observed in the ACP text for the Chinese open-question workaround.
+export const antigravityOpenQuestionLabels = ["自定义输入", "暂不命名"] as const;
 
 export const zhCN = { title: "飞书机器人", status: "未连接",
   toolInjectionLabel: "agent 工具", toolInjectionUnknown: "未知", toolInjectionDisabled: "agent 工具不可用：请在 Paseo 设置里打开 MCP 注入",
@@ -221,6 +223,9 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   cardWriting: "正在写回复",
   cardWaiting: "等你确认",
   cardWaitingDetail: "确认后继续",
+  cardQuestionFallback: "等你回答",
+  cardQuestionFallbackPrivate: "直接回一条消息作答",
+  cardQuestionFallbackGroup: "在这个话题里 @我 回答",
   cardDone: "已回复",
   cardStopped: "已中断",
   cardCancelled: "已停止",
@@ -298,6 +303,13 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
   questionOpenHint: "直接回复一条消息作为答案",
   questionOpenAnswered: "已回答：{{answer}}",
   questionExpired: "这张卡已过期",
+  questionFallbackIntro: "它想问你：",
+  questionFallbackNoText: "它想问你问题，但题目没传过来。直接告诉它你的想法就行。",
+  questionFallbackNoDetails: "它想问你问题，但题目没传过来。",
+  questionFallbackPrivate: "直接回一条消息作答就行。",
+  questionFallbackGroup: "在这个话题里 @我 回答就行。",
+  questionFallbackRecommended: "（推荐）",
+  questionFallbackMultiple: "（可多选）",
   questionOptionFallback: "选项 {{index}}",
   questionCommandNewChat: "新对话",
   questionMultiCommaFallback: "这道题的选项里带逗号，手机上没法准确交回，请到电脑上的 Paseo 里答",

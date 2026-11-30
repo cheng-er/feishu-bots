@@ -28,6 +28,7 @@ export interface StatusLaneDeps {
   texts: () => core.StatusCardTexts & Partial<Record<
     "cardSuperseded" | "cardQueueAhead" | "cardQueueOtherChat" | "cardQueueFirst" | "cardQueueCancelled" | "cardStopQueueCount" | "cardStopUnverified", string>>;
   progressOf: (jobId: string) => AgentProgress | null;
+  questionFallbackOf?: (jobId: string) => { title: string; detail: string } | undefined;
   isActive: () => boolean;
   limiter?: RateLimiter;
   timeZone?: string;
@@ -187,6 +188,8 @@ export function createStatusLane(deps: StatusLaneDeps) {
 
   function cardTexts(job: Job): core.StatusCardTexts {
     const texts = deps.texts();
+    const question = deps.questionFallbackOf?.(job.id);
+    if (question) return { ...texts, cardDone: question.title, cardDoneDetail: question.detail };
     return job.supersededBy && texts.cardSuperseded ? { ...texts, cardDone: texts.cardSuperseded } : texts;
   }
 
@@ -592,7 +595,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const seq = cardSequence(latest.job.createdAt, latest.now, mem.seq, mem.bump);
     if (seq === null) return;
     recordCall();
-    const result = await entity!.streamCardContent(card.cardId, "st", core.finalStatusText(latest.view, deps.texts(), deps.timeZone), seq);
+    const result = await entity!.streamCardContent(card.cardId, "st", core.finalStatusText(latest.view, cardTexts(latest.job), deps.timeZone), seq);
     if (!active()) return;
     streams.set(card.cardId, { ...mem, seq: Math.max(mem.seq, seq) });
     if (result.kind === "ok") {
