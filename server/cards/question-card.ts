@@ -34,9 +34,30 @@ export type QuestionCardTexts = ApprovalTexts & Record<
   | "questionExpired"
   | "questionOptionFallback"
   | "questionMultiCommaFallback"
-  | "questionAnswerTooLong",
+  | "questionAnswerTooLong"
+  | "questionRetryTooLongFallback",
   string
 >;
+
+export type QuestionCardRenderInput = {
+  approval: Approval;
+  questions?: readonly QuestionItem[] | null;
+  answers?: readonly EncodedAnswer[];
+  thread?: QuestionThreadAnchor;
+  texts: QuestionCardTexts;
+};
+
+export type QuestionCardOutcome = {
+  card: object;
+  /** True when the rendered card fell back to desktop Paseo (no interactive controls). */
+  isDesktopFallback: boolean;
+  /** True when the rendered card is actively awaiting an open-text message reply. */
+  awaitsOpenText: boolean;
+  /** True when the initial card exceeded the 28 KB budget and had to fall back. */
+  overflowed: boolean;
+  /** UTF-8 byte length of JSON.stringify(card), guaranteed <= QUESTION_CARD_MAX_BYTES. */
+  bytes: number;
+};
 
 export type OpenQuestionMatch = {
   approvalId: string;
@@ -55,6 +76,17 @@ export interface OpenQuestionLane {
     isCurrent: (approval: Approval) => boolean;
   }): OpenQuestionMatch | null;
   applyOpenQuestionAnswer(match: OpenQuestionMatch): OpenQuestionApplyResult;
+}
+
+const SHRINK_PREVIEW_CAPS = [20, 10, 4, 1] as const;
+
+function wrapCard(head: object, elements: object[]): object {
+  return {
+    schema: "2.0",
+    config: { update_multi: true, width_mode: "fill" },
+    header: head,
+    body: { elements },
+  };
 }
 
 function optionDisplayLabel(option: string, index: number, texts: QuestionCardTexts): string {
@@ -78,109 +110,195 @@ function renderSummaryLines(
   questions: readonly QuestionItem[] | null | undefined,
   answers: readonly EncodedAnswer[] | undefined,
   texts: QuestionCardTexts,
+  previewMax?: number,
 ): object[] {
+  const clipDisplay = (raw: string) =>
+    previewMax !== undefined ? formatOpenAnswerPreview(raw, previewMax) : raw;
   if (questions && questions.length > 0 && answers && answers.length === questions.length) {
     const plan = planQuestionStep(questions, answers);
     if (plan.total === 1) {
       const item = plan.answered[0];
+      const shown = clipDisplay(item.display);
       return [
-        markdown("**" + escapeMarkdown(item.question.question, texts.approvalTitleQuestion) + "**"),
-        text(fillTemplate(texts.questionOpenAnswered, { answer: item.display })),
+        markdown("**" + escapeMarkdown(clipQuestionText(item.question.question, QUESTION_CHOICE_LABEL_MAX), texts.approvalTitleQuestion) + "**"),
+        text(fillTemplate(texts.questionOpenAnswered, { answer: shown })),
       ];
     }
     return plan.answered.map(item => {
+      const shown = clipDisplay(item.display);
       const display = item.isOpen
-        ? fillTemplate(texts.questionOpenAnswered, { answer: item.display })
-        : item.display;
+        ? fillTemplate(texts.questionOpenAnswered, { answer: shown })
+        : shown;
       return text(fillTemplate(texts.questionAnsweredItem, { index: item.index + 1, answer: display }));
     });
   }
   const submitted = extractSubmittedAnswerLines(approval);
   if (submitted && submitted.length > 0) {
+    const maxChars = previewMax ?? QUESTION_CHOICE_LABEL_MAX;
     if (submitted.length === 1) {
-      const preview = formatOpenAnswerPreview(submitted[0].value, QUESTION_CHOICE_LABEL_MAX);
+      const preview = formatOpenAnswerPreview(submitted[0].value, maxChars);
       return [
-        markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**"),
+        markdown("**" + escapeMarkdown(clipQuestionText(approval.title, QUESTION_CHOICE_LABEL_MAX), texts.approvalTitleQuestion) + "**"),
         text(fillTemplate(texts.questionOpenAnswered, { answer: preview })),
       ];
     }
     return submitted.map((entry, idx) =>
       text(fillTemplate(texts.questionAnsweredItem, {
         index: idx + 1,
-        answer: formatOpenAnswerPreview(entry.value, QUESTION_CHOICE_LABEL_MAX),
+        answer: formatOpenAnswerPreview(entry.value, maxChars),
       })),
     );
   }
-  return [markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**")];
+  return [markdown("**" + escapeMarkdown(clipQuestionText(approval.title, QUESTION_CHOICE_LABEL_MAX), texts.approvalTitleQuestion) + "**")];
 }
 
-function renderDesktopFallback(approval: Approval, title: string, notice: string, texts: QuestionCardTexts): object {
+function renderDesktopFallback(title: string, notice: string, texts: QuestionCardTexts): object {
+  const safeTitle = clipQuestionText(title, QUESTION_CHOICE_LABEL_MAX);
+  return wrapCard(header("approval", texts.approvalTitleQuestion), [
+    markdown("**" + escapeMarkdown(safeTitle, texts.approvalTitleQuestion) + "**"),
+    note(notice),
+  ]);
+}
+
+/**
+ * Single unified 28 KB size-cap exit for every outgoing question card (initial, step, confirm, retry, terminal).
+ * Shrinks previews when supported (retry / terminal); otherwise falls back to a bounded desktop/terminal card.
+ */
+function enforceQuestionCardBudget(options: {
+  initialCard: object;
+  isDesktopFallback: boolean;
+  awaitsOpenText: boolean;
+  fallbackMarksDesktop?: boolean;
+  buildShrunk?: (previewMax: number) => object;
+  buildOverflowFallback: () => object;
+}): QuestionCardOutcome {
+  const initialBytes = cardJsonByteLength(options.initialCard);
+  if (initialBytes <= QUESTION_CARD_MAX_BYTES) {
+    return {
+      card: options.initialCard,
+      isDesktopFallback: options.isDesktopFallback,
+      awaitsOpenText: options.isDesktopFallback ? false : options.awaitsOpenText,
+      overflowed: false,
+      bytes: initialBytes,
+    };
+  }
+  if (options.buildShrunk) {
+    for (const previewMax of SHRINK_PREVIEW_CAPS) {
+      const shrunk = options.buildShrunk(previewMax);
+      const shrunkBytes = cardJsonByteLength(shrunk);
+      if (shrunkBytes <= QUESTION_CARD_MAX_BYTES) {
+        return {
+          card: shrunk,
+          isDesktopFallback: options.isDesktopFallback,
+          awaitsOpenText: options.isDesktopFallback ? false : options.awaitsOpenText,
+          overflowed: false,
+          bytes: shrunkBytes,
+        };
+      }
+    }
+  }
+  const fallbackCard = options.buildOverflowFallback();
   return {
-    schema: "2.0",
-    config: { update_multi: true, width_mode: "fill" },
-    header: header("approval", texts.approvalTitleQuestion),
-    body: {
-      elements: [
-        markdown("**" + escapeMarkdown(title, texts.approvalTitleQuestion) + "**"),
-        note(notice),
-      ],
-    },
+    card: fallbackCard,
+    isDesktopFallback: options.fallbackMarksDesktop ?? true,
+    awaitsOpenText: false,
+    overflowed: true,
+    bytes: cardJsonByteLength(fallbackCard),
   };
 }
 
-export function renderQuestionCard(input: {
-  approval: Approval;
-  questions?: readonly QuestionItem[] | null;
-  answers?: readonly EncodedAnswer[];
-  thread?: QuestionThreadAnchor;
-  texts: QuestionCardTexts;
-}): object {
+export function renderQuestionCardOutcome(input: QuestionCardRenderInput): QuestionCardOutcome {
   const { approval, questions, answers = [], thread, texts } = input;
-  const wrap = (head: object, elements: object[]) => ({
-    schema: "2.0",
-    config: { update_multi: true, width_mode: "fill" },
-    header: head,
-    body: { elements },
-  });
+  const safeTitle = clipQuestionText(approval.title, QUESTION_CHOICE_LABEL_MAX);
 
   if (approval.state === "answering") {
-    return wrap(
+    const build = (previewMax?: number) => wrapCard(
       header("progress", texts.approvalAnswering, { icon: "loading_outlined" }),
-      renderSummaryLines(approval, questions, answers, texts),
+      renderSummaryLines(approval, questions, answers, texts, previewMax),
     );
+    return enforceQuestionCardBudget({
+      initialCard: build(),
+      isDesktopFallback: false,
+      awaitsOpenText: false,
+      fallbackMarksDesktop: false,
+      buildShrunk: build,
+      buildOverflowFallback: () => wrapCard(
+        header("progress", texts.approvalAnswering, { icon: "loading_outlined" }),
+        [markdown("**" + escapeMarkdown(safeTitle, texts.approvalTitleQuestion) + "**")],
+      ),
+    });
   }
   if (approval.state === "answered") {
-    return wrap(
+    const build = (previewMax?: number) => wrapCard(
       header("success", texts.questionAnsweredTitle),
-      renderSummaryLines(approval, questions, answers, texts),
+      renderSummaryLines(approval, questions, answers, texts, previewMax),
     );
+    return enforceQuestionCardBudget({
+      initialCard: build(),
+      isDesktopFallback: false,
+      awaitsOpenText: false,
+      fallbackMarksDesktop: false,
+      buildShrunk: build,
+      buildOverflowFallback: () => wrapCard(
+        header("success", texts.questionAnsweredTitle),
+        [markdown("**" + escapeMarkdown(safeTitle, texts.approvalTitleQuestion) + "**")],
+      ),
+    });
   }
   if (approval.state === "elsewhere") {
-    return wrap(
-      header("ended", texts.approvalElsewhere),
-      [markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**")],
-    );
+    return enforceQuestionCardBudget({
+      initialCard: wrapCard(
+        header("ended", texts.approvalElsewhere),
+        [markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**")],
+      ),
+      isDesktopFallback: false,
+      awaitsOpenText: false,
+      fallbackMarksDesktop: false,
+      buildOverflowFallback: () => wrapCard(
+        header("ended", texts.approvalElsewhere),
+        [markdown("**" + escapeMarkdown(safeTitle, texts.approvalTitleQuestion) + "**")],
+      ),
+    });
   }
   if (approval.state === "failed" || approval.state === "dropped") {
-    return wrap(
-      header("ended", texts.approvalTitleQuestion),
-      [
-        markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**"),
-        note(texts.approvalAnswerInPaseo),
-      ],
-    );
+    return enforceQuestionCardBudget({
+      initialCard: wrapCard(
+        header("ended", texts.approvalTitleQuestion),
+        [
+          markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**"),
+          note(texts.approvalAnswerInPaseo),
+        ],
+      ),
+      isDesktopFallback: true,
+      awaitsOpenText: false,
+      fallbackMarksDesktop: true,
+      buildOverflowFallback: () => wrapCard(
+        header("ended", texts.approvalTitleQuestion),
+        [
+          markdown("**" + escapeMarkdown(safeTitle, texts.approvalTitleQuestion) + "**"),
+          note(texts.approvalAnswerInPaseo),
+        ],
+      ),
+    });
   }
 
   if (!questions || questions.length === 0) {
-    return renderDesktopFallback(approval, approval.title, texts.approvalAnswerInPaseo, texts);
+    const fb = renderDesktopFallback(approval.title, texts.approvalAnswerInPaseo, texts);
+    return enforceQuestionCardBudget({
+      initialCard: fb,
+      isDesktopFallback: true,
+      awaitsOpenText: false,
+      buildOverflowFallback: () => fb,
+    });
   }
   if (hasMultiSelectCommaOption(questions)) {
-    return renderDesktopFallback(
-      approval,
-      approval.title || questions[0].question,
-      texts.questionMultiCommaFallback,
-      texts,
-    );
+    const fb = renderDesktopFallback(approval.title || questions[0].question, texts.questionMultiCommaFallback, texts);
+    return enforceQuestionCardBudget({
+      initialCard: fb,
+      isDesktopFallback: true,
+      awaitsOpenText: false,
+      buildOverflowFallback: () => fb,
+    });
   }
 
   const plan = planQuestionStep(questions, answers);
@@ -189,29 +307,43 @@ export function renderQuestionCard(input: {
   const restartValue = { fb: 2, a: approval.id, n: approval.nonce, op: "restart", ...threadFields };
 
   if (plan.phase === "confirm") {
-    const elements = renderSummaryLines(approval, questions, answers, texts);
-    if (approval.note === "retry") {
-      elements.push({
-        tag: "markdown",
-        text_size: "notation",
-        icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
-        content: texts.approvalRetry,
-      });
-    }
-    elements.push(
-      buttonRow(
-        callbackButton(texts.questionSubmit, "primary_filled", {
-          fb: 2,
-          a: approval.id,
-          n: approval.nonce,
-          op: "submit",
-          ans: encodedAns,
-          ...threadFields,
-        }),
-        callbackButton(texts.questionRestart, "default", restartValue),
+    const buildConfirm = (previewMax?: number) => {
+      const elements = renderSummaryLines(approval, questions, answers, texts, previewMax);
+      if (approval.note === "retry") {
+        elements.push({
+          tag: "markdown",
+          text_size: "notation",
+          icon: { tag: "standard_icon", token: "warning_filled", color: "orange" },
+          content: texts.approvalRetry,
+        });
+      }
+      elements.push(
+        buttonRow(
+          callbackButton(texts.questionSubmit, "primary_filled", {
+            fb: 2,
+            a: approval.id,
+            n: approval.nonce,
+            op: "submit",
+            ans: encodedAns,
+            ...threadFields,
+          }),
+          callbackButton(texts.questionRestart, "default", restartValue),
+        ),
+      );
+      return wrapCard(header("approval", texts.questionConfirmTitle), elements);
+    };
+    const isRetry = approval.note === "retry";
+    return enforceQuestionCardBudget({
+      initialCard: buildConfirm(),
+      isDesktopFallback: false,
+      awaitsOpenText: false,
+      ...(isRetry ? { buildShrunk: buildConfirm } : {}),
+      buildOverflowFallback: () => renderDesktopFallback(
+        approval.title,
+        isRetry ? texts.questionRetryTooLongFallback : texts.approvalAnswerInPaseo,
+        texts,
       ),
-    );
-    return wrap(header("approval", texts.questionConfirmTitle), elements);
+    });
   }
 
   const title = plan.total > 1
@@ -310,11 +442,16 @@ export function renderQuestionCard(input: {
     elements.push(callbackButton(texts.questionRestart, "default", restartValue, { width: "fill" }));
   }
 
-  const card = wrap(header("approval", title), elements);
-  if (answers.length === 0 && cardJsonByteLength(card) > QUESTION_CARD_MAX_BYTES) {
-    return renderDesktopFallback(approval, approval.title, texts.approvalAnswerInPaseo, texts);
-  }
-  return card;
+  return enforceQuestionCardBudget({
+    initialCard: wrapCard(header("approval", title), elements),
+    isDesktopFallback: false,
+    awaitsOpenText: plan.control === "open_text",
+    buildOverflowFallback: () => renderDesktopFallback(approval.title, texts.approvalAnswerInPaseo, texts),
+  });
+}
+
+export function renderQuestionCard(input: QuestionCardRenderInput): object {
+  return renderQuestionCardOutcome(input).card;
 }
 
 export interface QuestionActionLane {

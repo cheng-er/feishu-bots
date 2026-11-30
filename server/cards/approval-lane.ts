@@ -15,13 +15,11 @@ import {
 } from "../core/approval.ts";
 import type { ErrorCode } from "../core/errors.ts";
 import {
-  QUESTION_CARD_MAX_BYTES,
   QUESTION_SUBMIT_CHOICE_ID,
   advanceQuestionFlow,
   advanceQuestionNonce,
-  cardJsonByteLength,
-  hasMultiSelectCommaOption,
   isOpenAnswerTooLong,
+  isRichQuestionApproval,
   matchesOpenQuestionMessage,
   planQuestionStep,
   usesQuestionCardRequest,
@@ -32,7 +30,7 @@ import {
   type QuestionThreadAnchor,
 } from "../core/question-flow.ts";
 import type { CardActionResponse, NormalizedMessage, PermissionReply, PermissionRequest, ReplyThreadTarget, RespondResult, SendResult } from "../core/types.ts";
-import type { OpenQuestionApplyResult, OpenQuestionMatch } from "./question-card.ts";
+import type { OpenQuestionApplyResult, OpenQuestionMatch, QuestionCardOutcome } from "./question-card.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import type { TimerClock } from "../paseo/deadline.ts";
 import type { StateStore } from "../store/state-store.ts";
@@ -179,6 +177,7 @@ export type QuestionRenderState = {
 // F5a functions, injected so this lane stays decoupled from i18n selection.
 export interface ApprovalLogic {
   render(approval: Approval, meta?: ApprovalViewMeta, question?: QuestionRenderState): object; // = renderApprovalCard(approval, texts, meta)
+  renderQuestion?(approval: Approval, question: QuestionRenderState): QuestionCardOutcome;
   markSent(approval: Approval, result: SendResult, now: string): Approval;
   markAnswering(approval: Approval, choiceId: string): Approval;
   applyRespond(approval: Approval, result: RespondResult, now: string): Approval;
@@ -312,21 +311,17 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     };
   }
 
-  function renderItem(approval: Approval): object {
-    return deps.logic.render(approval, requestMeta.get(approval.id), questionStateFor(approval));
+  function renderApprovalOutcome(approval: Approval, overrideQuestion?: QuestionRenderState): QuestionCardOutcome {
+    const q = overrideQuestion ?? questionStateFor(approval);
+    if (deps.logic.renderQuestion && isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0)) {
+      return deps.logic.renderQuestion(approval, q ?? {});
+    }
+    const card = deps.logic.render(approval, requestMeta.get(approval.id), q);
+    return { card, isDesktopFallback: false, awaitsOpenText: false, overflowed: false, bytes: 0 };
   }
 
-  function renderCandidateCard(
-    approval: Approval,
-    questions: readonly QuestionItem[],
-    answers: readonly EncodedAnswer[],
-  ): object {
-    const thread = resolveThreadAnchor(approval);
-    return deps.logic.render(approval, requestMeta.get(approval.id), {
-      questions,
-      answers,
-      ...(thread ? { thread } : {}),
-    });
+  function renderItem(approval: Approval): object {
+    return renderApprovalOutcome(approval).card;
   }
 
   function fitsCardSize(
@@ -334,17 +329,26 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     questions: readonly QuestionItem[],
     answers: readonly EncodedAnswer[],
   ): { fits: boolean; card: object } {
-    const card = renderCandidateCard(approval, questions, answers);
-    if (cardJsonByteLength(card) > QUESTION_CARD_MAX_BYTES) {
-      return { fits: false, card };
+    const thread = resolveThreadAnchor(approval);
+    const actual = renderApprovalOutcome(approval, {
+      questions,
+      answers,
+      ...(thread ? { thread } : {}),
+    });
+    if (actual.overflowed || actual.isDesktopFallback) {
+      return { fits: false, card: actual.card };
     }
     if (answers.length > 0 && answers.length < questions.length) {
-      const projectedConfirm = renderCandidateCard(approval, questions.slice(0, answers.length), answers);
-      if (cardJsonByteLength(projectedConfirm) > QUESTION_CARD_MAX_BYTES) {
-        return { fits: false, card };
+      const projectedConfirm = renderApprovalOutcome(approval, {
+        questions: questions.slice(0, answers.length),
+        answers,
+        ...(thread ? { thread } : {}),
+      });
+      if (projectedConfirm.overflowed || projectedConfirm.isDesktopFallback) {
+        return { fits: false, card: actual.card };
       }
     }
-    return { fits: true, card };
+    return { fits: true, card: actual.card };
   }
 
   function rememberMeta(approvalId: string, meta: ApprovalViewMeta): void {
@@ -376,7 +380,17 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
   }
 
   function syncOpenWaiter(approval: Approval, questions: readonly QuestionItem[], answers: readonly EncodedAnswer[]): void {
-    if (!active() || approval.state !== "open" || approval.messageId === null || hasMultiSelectCommaOption(questions)) {
+    if (!active() || approval.state !== "open" || approval.messageId === null) {
+      openWaiters.delete(approval.id);
+      return;
+    }
+    const threadAnchor = resolveThreadAnchor(approval);
+    const outcome = renderApprovalOutcome(approval, {
+      questions,
+      answers,
+      ...(threadAnchor ? { thread: threadAnchor } : {}),
+    });
+    if (outcome.isDesktopFallback || !outcome.awaitsOpenText) {
       openWaiters.delete(approval.id);
       return;
     }
@@ -390,7 +404,7 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
       openWaiters.delete(approval.id);
       return;
     }
-    const thread = resolveThreadAnchor(approval) ?? { replyToMessageId: approval.jobId, cardMessageId: approval.messageId };
+    const thread = threadAnchor ?? { replyToMessageId: approval.jobId, cardMessageId: approval.messageId };
     if (openWaiters.size >= REQUEST_META_MAX) {
       const oldest = openWaiters.keys().next().value;
       if (oldest !== undefined) openWaiters.delete(oldest);
@@ -695,7 +709,11 @@ export function createApprovalLane(deps: ApprovalLaneDeps): {
     if (latest.state === "open" && latest.kind === "question" && latest.choices.length === 0 && !questionDrafts.has(id)) {
       return;
     }
-    const card = renderItem(latest);
+    const outcome = renderApprovalOutcome(latest);
+    if (outcome.isDesktopFallback || !outcome.awaitsOpenText) {
+      openWaiters.delete(id);
+    }
+    const card = outcome.card;
     const want = JSON.stringify(card);
     if (shown.get(id) === want) return;
     const result = await deps.channel.patchCard(latest.messageId, card);

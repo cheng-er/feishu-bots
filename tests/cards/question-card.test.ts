@@ -1,7 +1,7 @@
 // Unit tests for question-card rendering (zh-CN & en) and tryAnswerOpenQuestion helper.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderQuestionCard, tryAnswerOpenQuestion } from "../../server/cards/question-card.ts";
+import { renderQuestionCard, renderQuestionCardOutcome, tryAnswerOpenQuestion } from "../../server/cards/question-card.ts";
 import { QUESTION_SUBMIT_CHOICE_ID, type QuestionItem } from "../../server/core/question-flow.ts";
 import { en } from "../../shared/i18n/en.ts";
 import { zhCN } from "../../shared/i18n/zh-CN.ts";
@@ -164,4 +164,81 @@ test("Q-CARD-02 tryAnswerOpenQuestion short-circuits when unmatched and only app
   });
   assert.equal(tooLong, true);
   assert.equal(tooLongNotified, 1);
+});
+
+test("Q-CARD-03 unified 28 KB budget caps initial, step, confirm, retry (shrink then desktop fallback), and terminal cards", () => {
+  const MAX = 28 * 1024;
+  // 1) Initial oversized open-text prompt -> desktop fallback, awaitsOpenText=false
+  const hugePrompt = renderQuestionCardOutcome({
+    approval: approvalOf(),
+    questions: [{ header: "Huge", question: "长".repeat(10000), options: [] }],
+    texts: zhCN,
+  });
+  assert.equal(hugePrompt.isDesktopFallback, true);
+  assert.equal(hugePrompt.awaitsOpenText, false);
+  assert.equal(hugePrompt.overflowed, true);
+  assert.ok(hugePrompt.bytes <= MAX);
+  assert.ok(JSON.stringify(hugePrompt.card).includes(zhCN.approvalAnswerInPaseo));
+
+  // 2) Step card overflow (5 buttons each carrying long answers) -> desktop fallback, overflowed=true
+  const stepOverflow = renderQuestionCardOutcome({
+    approval: approvalOf(),
+    questions: [
+      { header: "Q1", question: "Open", options: [] },
+      { header: "Q2", question: "Pick", options: ["A", "B", "C", "D", "E"] },
+    ],
+    answers: ["🦊".repeat(2000)],
+    texts: zhCN,
+  });
+  assert.equal(stepOverflow.isDesktopFallback, true);
+  assert.equal(stepOverflow.overflowed, true);
+  assert.ok(stepOverflow.bytes <= MAX);
+
+  // 3) Retry card Step 1 (shrinks previews to fit 28 KB while preserving submit button and retry note)
+  const retry5Qs = Array.from({ length: 5 }, (_, i) => ({ header: "Q" + i, question: "题目" + i, options: [] as string[], multiSelect: false }));
+  const first4 = ["🦊".repeat(2000), "🦊".repeat(2000), "🦊".repeat(2000), "🦊".repeat(500)];
+  const trial = renderQuestionCardOutcome({ approval: approvalOf(), questions: retry5Qs, answers: [...first4, "a".repeat(100)], texts: zhCN });
+  const exact = 100 + (MAX - trial.bytes);
+  const retryShrunk = renderQuestionCardOutcome({
+    approval: approvalOf({ note: "retry" }),
+    questions: retry5Qs,
+    answers: [...first4, "a".repeat(exact)],
+    texts: zhCN,
+  });
+  assert.equal(retryShrunk.isDesktopFallback, false);
+  assert.equal(retryShrunk.overflowed, false);
+  assert.ok(retryShrunk.bytes <= MAX, `shrunk retry bytes=${retryShrunk.bytes}`);
+  assert.ok(JSON.stringify(retryShrunk.card).includes(zhCN.approvalRetry));
+  assert.ok(JSON.stringify(retryShrunk.card).includes(zhCN.questionSubmit));
+
+  // 4) Retry card Step 2 (even 1-char preview cannot fit -> desktop fallback with retry-too-long notice)
+  const retry4Qs = Array.from({ length: 4 }, (_, i) => ({ header: "Q" + i, question: "题目" + i, options: [] as string[], multiSelect: false }));
+  const prefix3 = ["a".repeat(40) + "🦊".repeat(1960), "a".repeat(40) + "🦊".repeat(1960), "a".repeat(40) + "🦊".repeat(1960)];
+  const base4 = "a".repeat(40) + "🦊".repeat(850);
+  const trial4 = renderQuestionCardOutcome({ approval: approvalOf(), questions: retry4Qs, answers: [...prefix3, base4], texts: zhCN });
+  const extra4 = MAX - trial4.bytes;
+  const retryFallback = renderQuestionCardOutcome({
+    approval: approvalOf({ note: "retry" }),
+    questions: retry4Qs,
+    answers: [...prefix3, base4 + "b".repeat(extra4)],
+    texts: zhCN,
+  });
+  assert.equal(retryFallback.isDesktopFallback, true);
+  assert.equal(retryFallback.awaitsOpenText, false);
+  assert.equal(retryFallback.overflowed, true);
+  assert.ok(retryFallback.bytes <= MAX);
+  assert.ok(JSON.stringify(retryFallback.card).includes(zhCN.questionRetryTooLongFallback));
+  assert.equal(JSON.stringify(retryFallback.card).includes("callback"), false);
+
+  // 5) Terminal answered card with 300 answers -> capped <= 28 KB by the same unified exit
+  const manyQs = Array.from({ length: 300 }, (_, i) => ({ header: "Q" + i, question: "Q" + i, options: [] as string[], multiSelect: false }));
+  const manyAnswers = Array.from({ length: 300 }, () => "🦊".repeat(40));
+  const terminal = renderQuestionCardOutcome({
+    approval: approvalOf({ state: "answered" }),
+    questions: manyQs,
+    answers: manyAnswers,
+    texts: zhCN,
+  });
+  assert.ok(terminal.bytes <= MAX, `terminal card bytes=${terminal.bytes}`);
+  assert.equal((terminal.card as any).header.title.content, zhCN.questionAnsweredTitle);
 });

@@ -43,7 +43,7 @@ import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, pushWelcomeFollowUps, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts"; import { createThreadDestinationMap, createThreadedNoticeChannel, createThreadedStatusChannel } from "./channel/feishu/thread-reply.ts";
-import { createApprovalLane, verifyApprovalPath, type PendingCheckResult } from "./cards/approval-lane.ts"; import { isRichQuestionApproval, usesQuestionCardRequest } from "./core/question-flow.ts"; import { dispatchQuestionCardAction, renderQuestionCard, tryAnswerOpenQuestion } from "./cards/question-card.ts";
+import { createApprovalLane, verifyApprovalPath, type PendingCheckResult } from "./cards/approval-lane.ts"; import { isRichQuestionApproval, usesQuestionCardRequest } from "./core/question-flow.ts"; import { dispatchQuestionCardAction, renderQuestionCard, renderQuestionCardOutcome, tryAnswerOpenQuestion } from "./cards/question-card.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
@@ -2021,10 +2021,10 @@ export function createRuntime(deps: Dependencies) {
           clock,
           logic: {
             render: (approval, meta, q) => isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0) ? renderQuestionCard({ approval, questions: q?.questions, answers: q?.answers, thread: q?.thread, texts: texts() }) : core.renderApprovalCard(approval, texts(), meta),
-            markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED"
-              ? { ...approval, state: "dropped", nextAt: now }
-              : core.markApprovalSent(approval, result, now),
-            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale, expiredText: () => texts().questionExpired, selectAtLeastOneText: () => texts().questionSelectAtLeastOne, tooLongText: () => texts().questionAnswerTooLong,
+            renderQuestion: (approval, q) => renderQuestionCardOutcome({ approval, questions: q.questions, answers: q.answers, thread: q.thread, texts: texts() }),
+            markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED" ? { ...approval, state: "dropped", nextAt: now } : core.markApprovalSent(approval, result, now),
+            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals,
+            staleText: () => texts().approvalStale, expiredText: () => texts().questionExpired, selectAtLeastOneText: () => texts().questionSelectAtLeastOne, tooLongText: () => texts().questionAnswerTooLong,
           },
           gate: { wait: signal => rawGate.wait(signal).catch(() => {}) },
           isActive: () => live && generation === token,
@@ -2716,6 +2716,7 @@ function createRoleQueue(
       render: (approval, meta, q) => isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0)
         ? renderQuestionCard({ approval, questions: q?.questions, answers: q?.answers, thread: q?.thread, texts: texts() })
         : core.renderApprovalCard(approval, texts(), meta),
+      renderQuestion: (approval, q) => renderQuestionCardOutcome({ approval, questions: q.questions, answers: q.answers, thread: q.thread, texts: texts() }),
       markSent: core.markApprovalSent, markAnswering: core.markAnswering, applyRespond: core.applyRespond,
       reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale,
       expiredText: () => texts().questionExpired, selectAtLeastOneText: () => texts().questionSelectAtLeastOne,

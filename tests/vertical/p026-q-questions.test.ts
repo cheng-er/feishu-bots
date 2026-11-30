@@ -1537,3 +1537,158 @@ test("P026-Q-R04 「重新选」后晚到的旧提交和旧单题选择均被拒
     assert.equal(f.paseo.responds.length, 0, "racing submit after restart must not reply to Paseo");
   });
 });
+
+const RETRY_TOO_LONG_FALLBACK_TEXT = "答案太长，手机上没法重试，请到电脑上的 Paseo 里答";
+
+test("P026-Q-R03-RETRY1 28,672 字节确认卡提交失败后，重试卡缩短预览仍 <= 28 KB 且可重试提交", async t => {
+  const f = await setupLegacy(t, { chatType: "p2p" });
+  const qItems = Array.from({ length: 5 }, (_, i) => ({
+    header: "Q" + i, question: "题目" + i, options: [] as string[], multiSelect: false,
+  }));
+  const { approval } = await f.triggerQuestion("m-r03-retry1", makeQuestionPerm("qr03-retry1", qItems));
+  let patches = f.lark.patched.length;
+  const first = ["🦊".repeat(2000), "🦊".repeat(2000), "🦊".repeat(2000), "🦊".repeat(500)];
+  for (const [i, answer] of first.entries()) {
+    await f.emitMsg({ id: "m-r03-retry1-" + i, chatType: "p2p", text: answer });
+    await f.advanceUntil(() => f.lark.patched.length > patches, "reached next question " + i);
+    patches = f.lark.patched.length;
+  }
+  const trial = renderQuestionCard({ approval, questions: qItems, answers: [...first, "a".repeat(100)], texts: zhCN });
+  const exact = 100 + (CARD_MAX_BYTES - Buffer.byteLength(JSON.stringify(trial), "utf8"));
+  assert.ok(exact >= 41 && exact <= 2000, `exact=${exact}`);
+  const finalAnswer = "a".repeat(exact);
+  await f.emitMsg({ id: "m-r03-retry1-exact", chatType: "p2p", text: finalAnswer });
+  await f.advanceUntil(() => f.lark.patched.slice(patches).some(p => buttonByText(p.card, "提交") !== undefined), "confirm rendered");
+  const confirmCard = f.lark.patched.at(-1)!.card;
+  assert.equal(Buffer.byteLength(JSON.stringify(confirmCard), "utf8"), CARD_MAX_BYTES);
+
+  // First submission rejected with invalid -> must produce a <= 28 KB retry card with shrunk previews
+  const origRespond = f.paseo.respondPermission.bind(f.paseo);
+  let attempts = 0;
+  (f.paseo as any).respondPermission = async (...args: Parameters<typeof origRespond>) => {
+    attempts++;
+    if (attempts === 1) return { kind: "invalid" as const };
+    return origRespond(...args);
+  };
+
+  const patchesBeforeSubmit = f.lark.patched.length;
+  await f.cardAction(callbackValue(buttonByText(confirmCard, "提交")), { messageId: approval.messageId! });
+  await f.advanceUntil(
+    () => f.lark.patched.slice(patchesBeforeSubmit).some(p => p.messageId === approval.messageId && JSON.stringify(p.card).includes(zhCN.approvalRetry)),
+    "retry card patched after invalid respond",
+  );
+  const retryCard = f.lark.patched.slice(patchesBeforeSubmit).find(p => JSON.stringify(p.card).includes(zhCN.approvalRetry))!.card;
+  const retryBytes = Buffer.byteLength(JSON.stringify(retryCard), "utf8");
+  assert.ok(retryBytes <= CARD_MAX_BYTES, `retry card must fit 28 KiB, got ${retryBytes}`);
+  assert.ok(buttonByText(retryCard, "提交"), "shrunk retry card keeps submit button");
+
+  // Second submission from the shrunk retry card delivers all 5 verbatim answers
+  await f.cardAction(callbackValue(buttonByText(retryCard, "提交")), { messageId: approval.messageId! });
+  await f.advanceUntil(() => f.paseo.responds.length === 1, "retry submission succeeded");
+  assert.deepEqual(f.paseo.responds[0].response, {
+    behavior: "allow",
+    updatedInput: {
+      answers: { Q0: first[0], Q1: first[1], Q2: first[2], Q3: first[3], Q4: finalAnswer },
+    },
+  });
+});
+
+test("P026-Q-R03-RETRY2 缩短预览仍放不下重试卡时，回退桌面卡提示且不再等答案", async t => {
+  const f = await setupLegacy(t, { chatType: "p2p" });
+  const qItems = Array.from({ length: 4 }, (_, i) => ({
+    header: "Q" + i, question: "题目" + i, options: [] as string[], multiSelect: false,
+  }));
+  const { approval } = await f.triggerQuestion("m-r03-retry2", makeQuestionPerm("qr03-retry2", qItems));
+  let patches = f.lark.patched.length;
+  // 40-char ASCII prefix on every answer means shrinking all 4 previews from 40->1 saves at most ~156 B (< 186 B retry notice).
+  const first3 = [
+    "a".repeat(40) + "🦊".repeat(1960),
+    "a".repeat(40) + "🦊".repeat(1960),
+    "a".repeat(40) + "🦊".repeat(1960),
+  ];
+  for (const [i, answer] of first3.entries()) {
+    await f.emitMsg({ id: "m-r03-retry2-" + i, chatType: "p2p", text: answer });
+    await f.advanceUntil(() => f.lark.patched.length > patches, "reached next question " + i);
+    patches = f.lark.patched.length;
+  }
+  const baseQ4 = "a".repeat(40) + "🦊".repeat(850);
+  const trial = renderQuestionCard({ approval, questions: qItems, answers: [...first3, baseQ4], texts: zhCN });
+  const extraAscii = CARD_MAX_BYTES - Buffer.byteLength(JSON.stringify(trial), "utf8");
+  assert.ok(extraAscii >= 0 && 890 + extraAscii <= 2000, `extraAscii=${extraAscii}`);
+  const exactQ4 = baseQ4 + "b".repeat(extraAscii);
+  await f.emitMsg({ id: "m-r03-retry2-exact", chatType: "p2p", text: exactQ4 });
+  await f.advanceUntil(() => f.lark.patched.slice(patches).some(p => buttonByText(p.card, "提交") !== undefined), "confirm rendered");
+  const confirmCard = f.lark.patched.at(-1)!.card;
+  assert.equal(Buffer.byteLength(JSON.stringify(confirmCard), "utf8"), CARD_MAX_BYTES);
+
+  (f.paseo as any).respondPermission = async () => ({ kind: "invalid" as const });
+  const patchesBeforeSubmit = f.lark.patched.length;
+  await f.cardAction(callbackValue(buttonByText(confirmCard, "提交")), { messageId: approval.messageId! });
+  await f.advanceUntil(
+    () => f.lark.patched.slice(patchesBeforeSubmit).some(p => p.messageId === approval.messageId && plainTexts(p.card).includes(RETRY_TOO_LONG_FALLBACK_TEXT)),
+    "retry fallback card patched",
+  );
+  const fallbackCard = f.lark.patched.slice(patchesBeforeSubmit).find(p => plainTexts(p.card).includes(RETRY_TOO_LONG_FALLBACK_TEXT))!.card;
+  assert.ok(Buffer.byteLength(JSON.stringify(fallbackCard), "utf8") <= CARD_MAX_BYTES, "retry fallback card <= 28 KiB");
+  assert.equal(buttonsOf(fallbackCard).length, 0, "retry fallback card has no interactive buttons");
+
+  // Subsequent normal owner message must create a normal job (no open waiter left armed)
+  await f.emitMsg({ id: "m-r03-retry2-normal", chatType: "p2p", text: "回退后的普通消息" });
+  await f.until(async () => (await f.savedStateIfPresent())?.jobs.some(j => j.id === "m-r03-retry2-normal") === true, "normal job created after retry fallback");
+  assert.equal(f.paseo.responds.length, 0);
+});
+
+test("P026-Q-R03-FALLBACK 任意桌面回退后（超长题干、含逗号多选、卡片放不下），主人普通消息均照常建任务且 Paseo 收到 0 次回复", async t => {
+  await t.test("huge open-text prompt falls back to desktop and does not intercept normal messages", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr03-huge-prompt", [{ header: "Huge", question: "长".repeat(10000), options: [] }]);
+    const { approval, card } = await f.triggerQuestion("m-r03-huge", perm);
+    assert.ok(plainTexts(card).includes(zhCN.approvalAnswerInPaseo), "huge prompt rendered desktop fallback");
+    assert.equal(buttonsOf(card).length, 0);
+    assert.ok(Buffer.byteLength(JSON.stringify(card), "utf8") <= CARD_MAX_BYTES);
+
+    const sentBefore = f.lark.sent.length;
+    await f.emitMsg({ id: "m-r03-huge-normal", chatType: "p2p", text: "下一条普通消息" });
+    await f.advanceUntil(
+      async () => (await f.savedStateIfPresent())?.jobs.some(j => j.id === "m-r03-huge-normal") === true,
+      "normal message creates job after huge-prompt desktop fallback",
+    );
+    assert.equal(f.lark.sent.slice(sentBefore).some(s => cardTextAll(s.card).includes(TOO_LONG_TEXT)), false, "must not send too-long notice");
+    assert.equal(f.lark.patched.some(p => p.messageId === approval.messageId && JSON.stringify(p.card).includes("下一条普通消息")), false);
+    assert.equal(f.paseo.responds.length, 0);
+  });
+
+  await t.test("open question paired with comma multi-select falls back to desktop and does not intercept normal messages", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr03-comma-open", [
+      { header: "Open", question: "输入备注？", options: [] },
+      { header: "Loc", question: "选城市？", options: ["Portland, OR", "Seattle"], multiSelect: true },
+    ]);
+    const { card } = await f.triggerQuestion("m-r03-comma-open", perm);
+    assert.ok(plainTexts(card).includes(COMMA_FALLBACK_TEXT));
+    assert.equal(buttonsOf(card).length, 0);
+
+    await f.emitMsg({ id: "m-r03-comma-normal", chatType: "p2p", text: "逗号回退后的普通消息" });
+    await f.advanceUntil(
+      async () => (await f.savedStateIfPresent())?.jobs.some(j => j.id === "m-r03-comma-normal") === true,
+      "normal message creates job after comma desktop fallback",
+    );
+    assert.equal(f.paseo.responds.length, 0);
+  });
+
+  await t.test("role bot huge open-text prompt falls back to desktop and does not intercept normal messages", async st => {
+    const f = await setupRole(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr03-role-huge", [{ header: "Huge", question: "长".repeat(10000), options: [] }]);
+    const { card } = await f.triggerQuestion("m-r03-role-huge", perm);
+    assert.ok(plainTexts(card).includes(zhCN.approvalAnswerInPaseo));
+    assert.equal(buttonsOf(card).length, 0);
+    assert.ok(Buffer.byteLength(JSON.stringify(card), "utf8") <= CARD_MAX_BYTES);
+
+    await f.emitMsg({ id: "m-r03-role-normal", chatType: "p2p", text: "角色路径普通消息" });
+    await f.advanceUntil(
+      async () => (await f.savedStateIfPresent())?.jobs.some(j => j.id === "m-r03-role-normal") === true,
+      "role normal message creates job after desktop fallback",
+    );
+    assert.equal(f.paseo.responds.length, 0);
+  });
+});
