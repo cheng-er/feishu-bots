@@ -388,6 +388,7 @@ export const zhCN = { title: "飞书机器人", status: "未连接",
 
 // G2: the exact stop command is not localized.
 export const stopCommand = "停止";
+export const rollbackDataDirectoryMissing = "找不到插件数据目录：";
 export const settingsCommand = "设置";
 
 // M4 管理

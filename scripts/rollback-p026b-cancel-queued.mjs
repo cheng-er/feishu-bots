@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Stop the plugin first and run this before installing 9913bce6.
+// Stop the plugin first and use the data directory containing state.json.
 // Usage: node scripts/rollback-p026b-cancel-queued.mjs [--dry-run] <plugin data directory>
 import { constants, copyFile, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { rollbackDataDirectoryMissing } from "../shared/i18n/zh-CN.ts";
 
 const FILE = "state.json";
 
@@ -12,7 +13,7 @@ function isQueued(job) {
     job.supersededBy === undefined && job.legacyResult === undefined && job.interruptOf === undefined;
 }
 
-async function statePaths(root) {
+async function appStatePaths(root) {
   const apps = join(root, "apps");
   let children;
   try { children = await readdir(apps, { withFileTypes: true }); }
@@ -20,13 +21,16 @@ async function statePaths(root) {
     if (error.code !== "ENOENT") throw error;
     children = [];
   }
-  return [join(root, FILE), ...children.filter(entry => entry.isDirectory()).map(entry => join(apps, entry.name, FILE))];
+  return children.filter(entry => entry.isDirectory()).map(entry => join(apps, entry.name, FILE));
 }
 
-async function plan(path, now) {
+async function plan(path, now, requiredRoot) {
   let text;
   try { text = await readFile(path, "utf8"); }
   catch (error) {
+    if (requiredRoot && ["ENOENT", "ENOTDIR"].includes(error.code)) {
+      throw new Error(rollbackDataDirectoryMissing + requiredRoot);
+    }
     if (error.code === "ENOENT") return null;
     throw error;
   }
@@ -74,8 +78,10 @@ async function main(args) {
     return 1;
   }
   const now = new Date().toISOString();
-  const changes = [];
-  for (const path of await statePaths(resolve(roots[0]))) {
+  const root = resolve(roots[0]);
+  const rootChange = await plan(join(root, FILE), now, root);
+  const changes = rootChange ? [rootChange] : [];
+  for (const path of await appStatePaths(root)) {
     const change = await plan(path, now);
     if (change) changes.push(change);
   }

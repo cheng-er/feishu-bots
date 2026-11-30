@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test, { afterEach, beforeEach, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { scheduler, setTimeout as delay } from "node:timers/promises";
 import { resetPanelFallbackForTest } from "../../server/cards/status-lane.ts";
 import type { StopSnapshot } from "../../server/commands/stop.ts";
 import type { AgentProgress, RespondResult, TurnRead } from "../../server/core/types.ts";
@@ -16,12 +16,12 @@ import { assembleStorage } from "../../server/store/paths.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
 import { StateStore } from "../../server/store/state-store.ts";
 import { preferences } from "../../shared/settings.ts";
-import type { Binding, Job, PluginState } from "../../shared/state.ts";
+import { emptyState, type Binding, type Job, type PluginState } from "../../shared/state.ts";
 import { FakeClock } from "../fakes/fake-clock.ts";
 import { FakeLark, wireCardAction, wireEvent } from "../fakes/fake-lark.ts";
 import { FakeLarkHttp } from "../fakes/fake-lark-http.ts";
 import { FakeSettings } from "../fakes/fake-settings.ts";
-import { readJsonIfPresent } from "../helpers/wait.ts";
+import { readJsonIfPresent, waitUntil } from "../helpers/wait.ts";
 
 const APP_ID = "cli_0000000000000262";
 const ROLE_APP_ID = "cli_0000000000000263";
@@ -289,6 +289,14 @@ async function setupSingle(
     statusJobs,
     status: (mid: string) => lark.patched.findLast(p => p.messageId === mid)?.card ?? lark.sent.find(s => s.uuid === "st:" + statusJobs.get(mid))?.card,
     stopRuntime: () => runtime.stop(),
+    async waitForRoleStopCard(jobId: string, messageId: string) {
+      await waitUntil(() => {
+        const card = storage?.state.get().jobs.find(job => job.id === jobId)?.card;
+        return card?.messageId === messageId && card.shown?.kind === "thinking" && !card.closed;
+      }, "activated role card is published");
+      // Let the status lane finish its post-write onCardCreated continuation.
+      await scheduler.yield();
+    },
     async restart(runtimes?: Parameters<typeof make>[0], OldLark?: typeof FakeLarkHttp) {
       await runtime.stop();
       if (storage) {
@@ -476,8 +484,9 @@ test("P026-B-02 role group queues in the incoming thread and restores its card",
   f.port.finish(aKey);
   await f.until(() => keys(f).length === 2 && value(f, b)?.action === "stop_job", "role queue advances in place", 500);
   assert.match(f.port.sends[1].text, /task b$/);
-  await f.clickStop("b", b);
-  await f.until(() => (f.port.cancelCalls.length === 1), "activated card can stop after restart", 500);
+  await f.waitForRoleStopCard("b", b);
+  assert.equal((await f.clickStop("b", b))?.toast?.content, "正在停止…");
+  await f.until(() => f.port.cancelCalls.length === 1, "activated card can stop after restart", 500);
 });
 
 test("P026-B-05 role priority and Stop overlap with a late result", async t => {
@@ -625,14 +634,34 @@ function runRollback(root: string, ...options: string[]) {
 async function publishedKit(t: TestContext) {
   const temp = await mkdtemp(join(tmpdir(), "p026b-9913-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
-  const archive = join(temp, "published.tar");
   const repo = fileURLToPath(new URL("../../../", import.meta.url));
-  for (const [program, args] of [
-    ["git", ["-C", repo, "archive", "--format=tar", "-o", archive, "9913bce6", "feishu-bots/server", "feishu-bots/shared", "feishu-bots/assets", "feishu-bots/package.json", "feishu-bots/tests/fakes"]],
-    ["tar", ["-xf", archive, "-C", temp]],
-  ] as const) {
-    const result = spawnSync(program, args, { encoding: "utf8", timeout: 30_000 });
-    assert.equal(result.status, 0, result.stderr || String(result.error));
+  const git = (args: string[], input?: string): Buffer => {
+    const result = spawnSync("git", ["-C", repo, ...args], { input, maxBuffer: 20 * 1024 * 1024, timeout: 30_000 });
+    assert.equal(result.status, 0, result.stderr?.toString("utf8") || String(result.error));
+    return result.stdout;
+  };
+  const files = git(["ls-tree", "-rz", "9913bce6", "--",
+    "feishu-bots/server", "feishu-bots/shared", "feishu-bots/assets",
+    "feishu-bots/package.json", "feishu-bots/tests/fakes",
+  ]).toString("utf8").split("\0").filter(Boolean).map(entry => {
+    const tab = entry.indexOf("\t");
+    const [, type, hash] = entry.slice(0, tab).split(" ");
+    assert.equal(type, "blob");
+    return { path: entry.slice(tab + 1), hash };
+  });
+  const blobs = git(["cat-file", "--batch"], files.map(file => file.hash + "\n").join(""));
+  let offset = 0;
+  for (const file of files) {
+    const newline = blobs.indexOf(10, offset);
+    const [hash, type, size] = blobs.toString("ascii", offset, newline).split(" ");
+    assert.equal(hash, file.hash);
+    assert.equal(type, "blob");
+    const end = newline + 1 + Number(size);
+    assert.equal(blobs[end], 10, "Git batch blob has a trailing newline");
+    const path = join(temp, file.path);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, blobs.subarray(newline + 1, end));
+    offset = end + 1;
   }
   const plugin = join(temp, "feishu-bots");
   await symlink(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(plugin, "node_modules"), "junction");
@@ -651,6 +680,7 @@ test("P026-B-R1-04 sanitized queues are cancelled by the published 9913 runtime"
     const c = await enqueue(f, "c");
     const aKey = keys(f)[0];
     await f.stopRuntime();
+    if (role) await writeFile(join(f.root, "state.json"), JSON.stringify(emptyState()));
 
     const original = await readFile(f.statePath, "utf8");
     const before = JSON.parse(original) as PluginState;
@@ -696,6 +726,7 @@ test("P026-B-R1-05 rollback dry run lists pending cancellations without touching
     await f.startJob("a");
     await enqueue(f, "b");
     await f.stopRuntime();
+    if (role) await writeFile(join(f.root, "state.json"), JSON.stringify(emptyState()));
     const before = await readFile(f.statePath);
     const directory = dirname(f.statePath);
     const entries = await readdir(directory);
@@ -732,4 +763,23 @@ test("P026-B-R1-06 rollback validates all app states before changing any and pre
     assert.equal(jobs[1].dispatch, "failed");
     assert.ok(jobs[1].stoppedAt);
   }
+});
+
+test("P026-B-R1-07 rollback rejects a missing root state file in apply and dry-run modes", async t => {
+  const root = await mkdtemp(join(tmpdir(), "p026b-wrong-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const appState = join(root, "apps", ROLE_APP_ID, "state.json");
+  await mkdir(dirname(appState), { recursive: true });
+  const original = JSON.stringify({ version: 1, jobs: [{ id: "queued", dispatch: "pending", after: null, reply: null }] });
+  await writeFile(appState, original);
+
+  for (const dir of [join(root, "missing"), root]) {
+    for (const flags of [[], ["--dry-run"]]) {
+      const result = spawnSync(process.execPath, [rollbackScript, ...flags, dir], { encoding: "utf8", timeout: 15_000 });
+      assert.equal(result.status, 2, result.stdout + result.stderr);
+      assert.equal(result.stderr.trim(), "找不到插件数据目录：" + dir);
+    }
+  }
+  assert.equal(await readFile(appState, "utf8"), original);
+  assert.deepEqual(await readdir(dirname(appState)), ["state.json"]);
 });
