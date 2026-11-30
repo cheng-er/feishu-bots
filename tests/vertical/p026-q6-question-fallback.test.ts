@@ -34,7 +34,13 @@ const permission = {
 };
 let appSerial = 0;
 
-async function setup(t: TestContext, opts: { group?: boolean; provider?: string; legacy?: boolean } = {}) {
+type AgentHandle = ReturnType<Parameters<typeof createAgentPort>[0]["api"]["agents"]["ref"]>;
+type TimelineListener = Parameters<AgentHandle["timeline"]["subscribe"]>[0];
+
+async function setup(t: TestContext, opts: {
+  group?: boolean; provider?: string; legacy?: boolean;
+  cancelEvent?: "before" | "after"; returnDelayMs?: number;
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), "p026-q6-"));
   const appId = "cli_026600000000" + String(++appSerial).padStart(4, "0");
   const clock = new FakeClock(START);
@@ -46,7 +52,15 @@ async function setup(t: TestContext, opts: { group?: boolean; provider?: string;
   let activeTurnId: string | null = null;
   let timelines = 0;
   const cancelCalls: string[] = [];
+  const listeners = new Set<TimelineListener>();
+  const emittedCancels: { turnId: string; listeners: number }[] = [];
+  let emitLateCancel: (() => void) | undefined;
   let cancelGate: Promise<void> | undefined;
+  let stopSnapshotGate: Promise<void> | undefined;
+  let stopSnapshotStarted: (() => void) | undefined;
+  const emit = (event: Parameters<TimelineListener>[0]["event"]) => {
+    for (const listener of listeners) listener({ agentId: AGENT, event });
+  };
   const port = createAgentPort({
     receiptsSupported: () => true,
     api: { ...paseo.api, agents: { ...paseo.api.agents, ref: id => {
@@ -63,24 +77,50 @@ async function setup(t: TestContext, opts: { group?: boolean; provider?: string;
         send: async (text, options) => {
           await ref.send(text, options);
           activeTurnId = options.messageId;
+          emit({ type: "timeline", provider: "antigravity", turnId: options.messageId,
+            item: { type: "user_message", text, clientMessageId: options.messageId } });
           paseo.finish = "timeout";
         },
         waitForFinish: async ms => Array.isArray(paseo.pendingPermissions) && paseo.pendingPermissions.length
           ? { status: "permission" } : ref.waitForFinish(ms),
-        timeline: { ...ref.timeline, refetch: async params => {
-          if (params.direction === "after") timelines++;
-          return ref.timeline.refetch(params);
-        } },
+        timeline: {
+          ...ref.timeline,
+          ...(opts.cancelEvent ? { subscribe(listener: TimelineListener) {
+            listeners.add(listener);
+            return Object.assign(() => listeners.delete(listener), { ready: Promise.resolve() });
+          } } : {}),
+          refetch: async params => {
+            if (params.direction === "after") timelines++;
+            return ref.timeline.refetch(params);
+          },
+        },
       } as typeof ref;
     } } },
     cancelAgent: async id => {
       cancelCalls.push(id);
-      await cancelGate;
+      const gate = cancelGate;
+      cancelGate = undefined;
+      const turnId = activeTurnId;
+      const notify = () => {
+        if (!turnId) return;
+        emittedCancels.push({ turnId, listeners: listeners.size });
+        emit({ type: "turn_canceled", reason: "interrupted", provider: "antigravity", turnId });
+      };
+      if (opts.cancelEvent === "before") notify();
+      if (opts.returnDelayMs) await new Promise<void>(resolve => clock.setTimeout(resolve, opts.returnDelayMs!));
+      await gate;
       activeTurnId = null;
       paseo.finish = "idle";
       paseo.pendingPermissions = [];
+      if (opts.cancelEvent === "after") emitLateCancel = notify;
     },
   }, { clock });
+  const stopSnapshot = port.stopSnapshot!;
+  port.stopSnapshot = async (id, signal) => {
+    stopSnapshotStarted?.();
+    await stopSnapshotGate;
+    return stopSnapshot(id, signal);
+  };
 
   let storage = assembleStorage(root, appId);
   await storage.secrets.write({ appId, appSecret: "fixture" });
@@ -137,10 +177,11 @@ async function setup(t: TestContext, opts: { group?: boolean; provider?: string;
     paseo.append(AGENT, paseo.calls[0].messageId, item as Parameters<FakePaseo["append"]>[2]);
   }
   const text = (value: string) => paseo.append(AGENT, paseo.calls[0].messageId, { type: "assistant_message", text: value });
-  async function advance(ms: number) {
+  async function advance(ms: number, check?: () => void) {
     for (let left = ms; left > 0; left -= 100) {
       clock.advance(Math.min(left, 100));
       await delay(5);
+      check?.();
     }
   }
   async function until(check: () => boolean | Promise<boolean>, message: string) {
@@ -165,7 +206,17 @@ async function setup(t: TestContext, opts: { group?: boolean; provider?: string;
     assert.equal(approvals().length, 0);
   }
   return { clock, paseo, lark, saved, maybeSaved, replies, approvals, send, tool, text, advance, until, start, fallback, cancelCalls,
+    emittedCancels,
+    emitLateCancel() {
+      assert.ok(emitLateCancel, "late turn_canceled is emitted only after cancel returns");
+      emitLateCancel();
+      emitLateCancel = undefined;
+    },
     holdCancel(gate: Promise<void>) { cancelGate = gate; },
+    holdStopSnapshot(gate: Promise<void>, started: () => void) {
+      stopSnapshotGate = gate;
+      stopSnapshotStarted = started;
+    },
     replaceActiveTurn() { activeTurnId = "other-turn"; },
     async clickStop() {
       const job = (await saved()).jobs.find(j => j.id === FIRST);
@@ -390,7 +441,7 @@ test("P026-Q6-01 取消返回不确定时同一任务仍只尝试一次", async 
   await f.start();
   await f.until(() => f.cancelCalls.length > 0, "cancel requested");
   cancel.reject(Error("DAEMON_CONNECTION_LOST"));
-  await f.advance(5100);
+  await f.advance(5100, () => assert.ok(f.cancelCalls.length <= 1, "fallback sends at most one cancel"));
   assert.deepEqual(f.cancelCalls, [AGENT]);
   assert.equal(f.replies().length, 0);
 });
@@ -402,4 +453,103 @@ test("P026-Q6-03 宽限期内切到别的回合，不取消当前 agent", async 
   await f.advance(4100);
   assert.deepEqual(f.cancelCalls, []);
   assert.equal(f.replies().length, 0);
+});
+
+for (const legacy of [true, false]) {
+  for (const group of [true, false]) {
+    for (const cancelEvent of ["before", "after"] as const) {
+      for (const returnDelayMs of [0, 50]) {
+        const chat = (legacy ? "管家" : "角色") + (group ? "群" : "私聊");
+        const timing = (cancelEvent === "before" ? "取消返回前" : "取消返回后") + "推送事件，RPC 延迟 " + returnDelayMs + " ms";
+        test(`P026-Q6-R1-C1 ${chat} ${timing}`, async t => {
+          const f = await setup(t, { legacy, group, cancelEvent, returnDelayMs });
+          const delivery = Promise.withResolvers<void>();
+          f.lark.send = async req => {
+            const messageId = "out_" + f.lark.sent.length;
+            if (cancelEvent === "after" && req.data.uuid === cardUuid(FIRST, 0)) await delivery.promise;
+            return { body: { code: 0, data: { message_id: messageId } } };
+          };
+          await f.start();
+          try {
+            if (cancelEvent === "after") {
+              await f.until(() => f.replies().length === 1, "reply in flight after the cancel RPC returns");
+              f.emitLateCancel();
+              await f.advance(400);
+            }
+          } finally {
+            delivery.resolve();
+          }
+          const expected = group ? COLOR_REPLY.replace(PRIVATE_HINT, GROUP_HINT) : COLOR_REPLY;
+          await f.fallback(expected);
+          const turnId = f.paseo.calls[0].messageId;
+          assert.deepEqual(f.emittedCancels, [{ turnId, listeners: legacy ? 1 : 0 }]);
+          await f.until(async () => {
+            const job = (await f.maybeSaved())?.jobs.find(j => j.id === FIRST);
+            return job?.reply?.state === "sent" && !!job.card?.closed;
+          }, "fallback delivered and the original status card closed");
+          const job = (await f.saved()).jobs.find(j => j.id === FIRST)!;
+          const finalPatch = f.lark.patched.filter(p => p.messageId === job.card?.messageId).at(-1);
+          assert.match(JSON.stringify(finalPatch?.card ?? null), /等你回答/);
+          assert.match(JSON.stringify(finalPatch?.card ?? null), group ? /在这个话题里 @我 回答/ : /直接回一条消息作答/);
+          assert.doesNotMatch(JSON.stringify(f.lark.sent), /已停止。/);
+          await f.restart();
+          await f.advance(3500);
+          assert.equal(f.replies().length, 1);
+          assert.deepEqual(f.cancelCalls, [AGENT]);
+          assert.equal((await f.saved()).jobs.find(j => j.id === FIRST)?.reply?.state, "sent");
+        });
+      }
+    }
+  }
+}
+
+test("P026-Q6-R1-C1 管家群主人停止，未认领的 turn_canceled 仍写入停止终态", async t => {
+  const f = await setup(t, { legacy: true, group: true, cancelEvent: "before" });
+  const cancel = Promise.withResolvers<void>();
+  f.holdCancel(cancel.promise);
+  await f.start();
+  try {
+    await f.send("停止", "om_q6_stop");
+    await f.until(async () => {
+      const job = (await f.maybeSaved())?.jobs.find(j => j.id === FIRST);
+      return job?.turnEnded === "canceled";
+    }, "observer records user stop before cancel returns");
+  } finally {
+    cancel.resolve();
+  }
+  await f.until(() => f.lark.sent.some(s => JSON.stringify(s.card).includes("已停止。")), "normal stop receipt");
+  await f.advance(3600);
+  assert.deepEqual(f.cancelCalls, [AGENT]);
+  assert.deepEqual(f.emittedCancels, [{ turnId: f.paseo.calls[0].messageId, listeners: 1 }]);
+  assert.equal(f.replies().length, 0);
+});
+
+test("P026-Q6-R1-M1 兜底取消还未返回时收到主人停止，只有停止回执", async t => {
+  const f = await setup(t);
+  const cancel = Promise.withResolvers<void>();
+  const stopSnapshot = Promise.withResolvers<void>();
+  let stopStarted = false;
+  f.holdCancel(cancel.promise);
+  f.holdStopSnapshot(stopSnapshot.promise, () => { stopStarted = true; });
+  await f.start();
+  try {
+    await f.until(() => f.cancelCalls.length === 1, "fallback cancel is in flight");
+    await f.send("停止", "om_q6_stop");
+    await f.until(() => stopStarted, "Stop owns the task, its first snapshot is held");
+    const nextPollAt = Date.parse(f.clock.now()) + 1000;
+    assert.equal(f.clock.hasTimerAt(nextPollAt), false);
+    cancel.resolve();
+    await waitUntil(async () => f.clock.hasTimerAt(nextPollAt) ||
+      (await f.maybeSaved())?.jobs.some(j => j.id === FIRST && j.reply !== null) === true, "worker defers to the in-flight Stop");
+    assert.equal((await f.saved()).jobs.find(j => j.id === FIRST)?.reply, null, "fallback must not queue a question while Stop owns the task");
+  } finally {
+    cancel.resolve();
+    stopSnapshot.resolve();
+  }
+  const receipts = () => f.lark.sent.filter(s => JSON.stringify(s.card).includes("已停止。"));
+  await f.until(() => receipts().length === 1, "one normal stop receipt");
+  await f.advance(3600);
+  assert.equal(receipts().length, 1);
+  assert.equal(f.replies().length, 0);
+  assert.deepEqual(f.cancelCalls, [AGENT]);
 });

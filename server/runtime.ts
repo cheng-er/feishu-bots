@@ -489,6 +489,10 @@ export function createRuntime(deps: Dependencies) {
       const watch = await port.observeTurn(job.agentId, job.after, job.id, alreadySent,
         outcome => {
           if (!active()) return;
+          if (outcome === "canceled" && questionFallback.ownsCancellation(job.id)) {
+            unwatchTurn(job.id);
+            return;
+          }
           void currentStore.update(draft => {
             const current = draft.jobs.find(entry => entry.id === job.id);
             // A cancellation also fences a pending formal reply, if already composed.
@@ -1152,6 +1156,7 @@ export function createRuntime(deps: Dependencies) {
           !stopLatches.has(job.id) && !cardStopInFlight.has(job.id);
       })) return 0;
     if (!live || generation !== token || signal.aborted) return 0;
+    if (queueStops.has(job.agentId) && questionFallback.hasClaim(job.id)) return 1000;
     const poll = new AbortController();
     replyPolls.set(job.agentId, poll);
     const pollSignal = AbortSignal.any([signal, poll.signal]);
@@ -3194,6 +3199,7 @@ function createRoleQueue(
           !queueStops.has(job.agentId) && !cardStopInFlight.has(job.id);
       })) return 0;
     if (workSignal.aborted) return 0;
+    if (queueStops.has(job.agentId) && questionFallback.hasClaim(job.id)) return 1000;
     const poll = new AbortController();
     replyPoll = poll;
     let result: Awaited<ReturnType<RoleAgent["finalReply"]>>;
@@ -4897,6 +4903,8 @@ function createQuestionFallbackRunner(clock: Clock, jobs: () => readonly Job[]) 
       attempts.set(id, { grace: null, claimed: false });
     },
     clear() { attempts.clear(); },
+    hasClaim(id: string) { return attempts.get(id)?.claimed === true; },
+    ownsCancellation(id: string) { return attempts.get(id)?.answerIn !== undefined; },
     delay(id: string, normal: number) {
       const attempt = attempts.get(id);
       if (!attempt?.grace || attempt.claimed) return normal;

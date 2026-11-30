@@ -169,8 +169,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     // The existing completed layout also clears an interrupted streaming preview.
     const view: CardView = job.supersededBy
       ? { kind: "done", endedAt: job.supersededBy.at }
-      : job.turnEnded === "canceled" && !cancellationPending && !deps.questionFallbackOf?.(job.id) &&
-          job.stoppedAt === undefined && !deps.isStopped?.(job)
+      : job.turnEnded === "canceled" && !cancellationPending && job.stoppedAt === undefined && !deps.isStopped?.(job)
         ? { kind: "stopped", endedAt: job.card?.shown?.endedAt ?? now }
         : core.desiredView(job, { ahead: ahead > 0 || (job.dispatch !== "pending" && queue.findIndex(row => row.id === job.id) > 0), progress, now });
     let steps: readonly ProgressStep[] | undefined;
