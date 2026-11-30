@@ -4,7 +4,7 @@ import { buttonRow, callbackButton, card, escapeMarkdown, field, fillTemplate, h
 import type { WizardSnapshot } from "../../shared/provision.ts";
 import { messages } from "../i18n.ts";
 import { resolveDashboardStatus, sortDashboardRows, type DashboardStatus } from "./management-dashboard.ts";
-import { botChatButton, fieldHeader, translateMode, translateThinking } from "./setup-cards.ts";
+import { botChatButton, fieldHeader, isKnownModeProvider, modeLabel, providerModeOptions, translateMode, translateThinking } from "./setup-cards.ts";
 
 export type ManagementLocale = "en" | "zh-CN";
 export type ManagementStatus = "online" | "disabled" | "error" | "repair";
@@ -153,6 +153,12 @@ export function managementListCard(
     ] });
     elements.push(field(t.modelLabel, bounded(modelLabel(row.model, options.display), 100)));
     elements.push(field(t.dirLabel, bounded(directoryLabel(row.cwd, t, options.display), 300)));
+    if (row.provider && row.modeId) {
+      const resolvedMode = modeLabel(row.provider, row.modeId, options.locale ?? "zh-CN");
+      if (resolvedMode) {
+        elements.push(field(t.modeLabel, bounded(shortModeLabel(resolvedMode), 80)));
+      }
+    }
     const isInteractiveOnline = row.status === "online" && dashStatus !== "session_closed" && dashStatus !== "error" && dashStatus !== "disabled";
     const moreOptions: { text: object; value: string }[] = [];
     if (isInteractiveOnline) moreOptions.push({ text: plain(t.settings), value: "settings" });
@@ -258,8 +264,9 @@ function formatSettingsSummary(
     ? translateThinking(values.thinkingOptionId, thinkingEntry?.label ?? values.thinkingOptionId, m)
     : m.botSettingsNone;
   const modeEntry = values.modeId ? provider.modes.find(item => item.id === values.modeId) : undefined;
+  const resolvedMode = values.modeId ? modeLabel(provider.id, values.modeId, locale) : null;
   const modeText = values.modeId
-    ? shortModeLabel(translateMode(values.modeId, modeEntry?.label ?? values.modeId, m))
+    ? shortModeLabel(resolvedMode ?? translateMode(values.modeId, modeEntry?.label ?? values.modeId, m))
     : m.botSettingsNone;
   return { modelText, thinkingText, modeText, modelEntry };
 }
@@ -317,13 +324,16 @@ export function botSettingsCard(input: {
     );
   }
 
-  if (input.provider.modes.length) {
+  const modeItems = isKnownModeProvider(input.provider.id)
+    ? providerModeOptions(input.provider, locale)
+    : input.provider.modes.map(item => ({ id: item.id, label: translateMode(item.id, item.label, m) }));
+  if (modeItems.length) {
     elements.push(
       fieldHeader(m.b6Mode, m.b6ModeDesc),
       select(
         "modeId",
         m.b6ModePlaceholder,
-        input.provider.modes.map(item => ({ id: item.id, label: translateMode(item.id, item.label, m) })),
+        modeItems,
         input.current.modeId,
       ),
     );

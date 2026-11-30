@@ -59,11 +59,11 @@ test("P022-A1 确认创建卡：副标题是名字，有效期按分钟，两按
   assert.ok(texts(noName).includes("链接 1 分钟内有效"));
 });
 
-test("P022-A2 成功卡带名字，没名字退回「机器人已就绪」；失败卡为红色", () => {
+test("P022-A2 成功卡带名字，没名字退回「机器人已创建」；失败卡为红色", () => {
   assert.deepEqual(headerOf(setup.setupResultCard({ locale: "zh-CN", state: "created", name: "测试bot" } as any)),
-    { title: "「测试bot」已就绪", subtitle: undefined, template: "green", icon: "succeed_filled" });
+    { title: "「测试bot」已创建", subtitle: undefined, template: "green", icon: "succeed_filled" });
   const plain = setup.setupResultCard({ locale: "zh-CN", state: "created" });
-  assert.equal((plain as any).header.title.content, "机器人已就绪");
+  assert.equal((plain as any).header.title.content, "机器人已创建");
   assert.ok(texts(plain).includes("它已经给你发了一条欢迎消息。"));
   assert.deepEqual(headerOf(setup.setupResultCard({ locale: "zh-CN", state: "failed" })),
     { title: "没能建好机器人", subtitle: undefined, template: "red", icon: "error_filled" });
@@ -137,17 +137,15 @@ async function menuFixture(t: { after(fn: () => Promise<void>): void }, locale: 
   return { store, sent, act };
 }
 
-test("P022-B1 提交后表单原地换成「已提交」摘要卡，写明名字、模型、思考、权限（P024 起没有目录）", async t => {
+test("P022-B1 提交后表单原地换成「正在创建…」卡并写入应用描述", async t => {
   const f = await menuFixture(t);
   await f.act(0, { role: "测试bot", directoryKey: "__auto__", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) });
   const res: any = await f.act(1, { thinkingOptionId: "high", modeId: "full-access" });
-  assert.equal(res.toast.content, "正在检查你的选择");
+  assert.equal(res.toast.content, "正在创建…");
   const card = res.card.data;
-  assert.deepEqual(headerOf(card), { title: "已提交", subtitle: "新建机器人 · 测试bot", template: "green", icon: "succeed_filled" });
+  assert.deepEqual(headerOf(card), { title: "正在创建…", subtitle: "测试bot", template: "blue", icon: "loading_outlined" });
   const all = texts(card);
-  // P023：创建前名字只是预填，摘要里注明可在飞书页面里修改。
-  assert.equal(all.includes("自动新建"), false, "P024：不再显示目录");
-  for (const v of ["测试bot（可在飞书页面里修改）", "Antigravity · Gemini 4 Hydrogen", "高", "直接执行 · 不用问我", "正在准备确认链接，马上发到下方。"]) assert.ok(all.includes(v), v);
+  assert.ok(all.includes("正在准备飞书确认链接，请稍候。"));
   assert.equal(JSON.stringify(card).includes("正在核对所选配置"), false);
   await waitUntil(() => Object.values(f.store.get().operations).length === 1, "operation accepted");
   assert.equal(Object.values(f.store.get().operations)[0].description, "由 Paseo 驱动的 AI 机器人");

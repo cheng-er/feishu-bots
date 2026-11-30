@@ -180,7 +180,7 @@ test("P022-R1-M3b displaySnapshot 5 秒读不到模型目录就放弃（假时�
   assert.ok(plainOf(updates[0]).includes("daily"));
 });
 
-// ---------- Minor-1：放弃重来时读不到配置，用 setupUnavailableCard ----------
+// ---------- Minor-1：旧提示卡点「放弃重来」时读不到配置，用 setupUnavailableCard ----------
 test("P022-R1-m1 提示卡点「放弃重来」时读不到配置：换成和 m12 一样的 setupUnavailableCard", async t => {
   const root = await mkdtemp(join(tmpdir(), "p022-r1m1-"));
   const store = new BotOperationsStore({ root }); await store.load();
@@ -189,18 +189,29 @@ test("P022-R1-m1 提示卡点「放弃重来」时读不到配置：换成和 m1
     models: [{ id: "g", label: "G", isDefault: true, thinkingOptions: [], defaultThinkingOptionId: null }] }];
   const dirs = { version: 1 as const, directories: [], autoCreateRoot: "D:\\Assistant\\bots" };
   const sent: any[] = [];
-  const wizard = createManagerMenu({ appId: "cli_manager", locale: "zh-CN", store, now: () => 1_000_000,
+  const makeWizard = () => createManagerMenu({ appId: "cli_manager", locale: "zh-CN", store, now: () => 1_000_000,
     identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt: "v1" }),
     config: async () => { if (broken) throw new Error("config down"); return { directories: dirs }; },
     catalog: async () => { if (broken) throw new Error("catalog down"); return catalog; },
     send: async (_o: string, card: unknown) => { sent.push(card); return { messageId: `msg-${sent.length}`, chatId: "private" }; },
     update: async () => {}, start: async () => {}, cancel: async () => {}, randomId: (() => { let n = 0; return () => `id-${++n}`; })() } as any);
+  let wizard = makeWizard();
   t.after(async () => { await wizard.stop(); await store.close(); await rm(root, { recursive: true, force: true }); });
   await wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-  await wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-  const abandon = findButtons(sent[1]).find(b => b.name === "abandon")!;
+  const formId = Object.keys(store.get().wizardForms ?? {})[0]!;
+  // Seed a legacy pre-upgrade prompt card targeting the open form (P026-G4 no longer sends prompt cards on menu tap).
+  await store.update(d => {
+    d.wizardPrompts = {
+      "prompt-legacy": {
+        appId: "cli_manager", owner: "owner", verifiedAt: "v1", messageId: "msg-2", chatId: "private",
+        expiresAt: 2_000_000, targetKind: "form", targetId: formId,
+      },
+    };
+  });
+  await wizard.stop();
+  wizard = makeWizard();
   broken = true;
-  const res: any = await wizard.action({ operatorOpenId: "owner", chatId: "private", messageId: "msg-2", value: abandon.behaviors[0].value } as any);
+  const res: any = await wizard.action({ operatorOpenId: "owner", chatId: "private", messageId: "msg-2", value: { action: "new_bot_prompt", promptId: "prompt-legacy", choice: "abandon" } } as any);
   assert.equal(res.toast.type, "error");
   assert.deepEqual(res.card.data, setupUnavailableCard("zh-CN"));
 });

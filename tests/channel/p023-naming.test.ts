@@ -126,8 +126,8 @@ test("P023-05 a step-1 submit without a name (P023 card) uses the default name a
   const f = await wizardFixture(t);
   const { step2, submitted, op } = await f.finish({ directoryKey: "w", providerModel: pm });
   assert.equal(op.name, "AI Assistant");
-  assert.ok(JSON.stringify(step2).includes(en.m3NameEditable.replace("{{name}}", "AI Assistant")), "step 2 summary marks the name as editable");
-  assert.ok(JSON.stringify(submitted).includes(en.m3NameEditable.replace("{{name}}", "AI Assistant")), "submitted card marks the name as editable");
+  assert.ok(JSON.stringify(step2).includes("AI Assistant"), "updated form card preserves default name");
+  assert.ok(JSON.stringify(submitted).includes("AI Assistant"), "creating card carries default name");
 
   let preset: any;
   const sdk = async (options: any) => { preset = options.appPreset; await options.onQRCodeReady({ url: "https://example.test/x", expireIn: 120 });

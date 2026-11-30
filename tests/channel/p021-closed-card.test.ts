@@ -34,7 +34,7 @@ const expectedTexts = {
     abandoned: "已放弃这次新建。",
     expired: "表单已过期（30 分钟内没有提交）。需要的话，请点下方菜单「新建机器人」重新开始。",
     reconcile: "如果你已经在飞书页面上点了确认，机器人可能已经建好，请打开「我的机器人」看一下。",
-    staleToast: "这张表单已失效",
+    staleToast: "这张卡已过期",
     cancelToast: "已取消",
   },
   en: {
@@ -42,7 +42,7 @@ const expectedTexts = {
     abandoned: "This setup was discarded.",
     expired: "This form expired (not submitted within 30 minutes). Tap “Create a bot” in the menu below to start again.",
     reconcile: "If you already confirmed on the Feishu page, the bot may have been created. Check “My bots”.",
-    staleToast: "This form is no longer valid",
+    staleToast: "This card has expired",
     cancelToast: "Cancelled",
   },
 } as const;
@@ -88,7 +88,7 @@ async function createMenuFixture(
   let now = 1_000_000;
   const sent: { owner: string; card: any; messageId: string }[] = [];
   const updated: { messageId: string; card: any }[] = [];
-  const wizard = createManagerMenu({
+  let wizard = createManagerMenu({
     appId: "cli_manager",
     locale,
     store,
@@ -113,6 +113,45 @@ async function createMenuFixture(
     cancel: async () => {},
     randomId: () => `id-${++seq}`,
   });
+  const rebuild = () => createManagerMenu({
+    appId: "cli_manager",
+    locale,
+    store,
+    now: () => now,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({
+      directories: {
+        version: 1,
+        directories: [{ key: "work", name: "Work", path: root }], autoCreateRoot: root,
+      },
+    }),
+    catalog: async () => catalog,
+    send: async (owner, card) => {
+      const messageId = `msg-${sent.length + 1}`;
+      sent.push({ owner, card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async (messageId, card) => {
+      updated.push({ messageId, card });
+    },
+    start: async () => {},
+    cancel: async () => {},
+    randomId: () => `id-${++seq}`,
+  });
+  const seedLegacyPrompt = async (targetKind: "form" | "operation", targetId: string) => {
+    const promptId = `prompt-${++seq}`;
+    const messageId = `prompt-msg-${seq}`;
+    await store.update(d => {
+      d.wizardPrompts ??= {};
+      d.wizardPrompts[promptId] = {
+        appId: "cli_manager", owner: "owner", verifiedAt, messageId, chatId: "private",
+        expiresAt: now + 30 * 60_000, targetKind, targetId,
+      };
+    });
+    await wizard.stop();
+    wizard = rebuild();
+    return { promptId, messageId };
+  };
   t.after(async () => {
     await wizard.stop();
     await store.close();
@@ -121,7 +160,8 @@ async function createMenuFixture(
   return {
     root,
     store,
-    wizard,
+    get wizard() { return wizard; },
+    seedLegacyPrompt,
     sent,
     updated,
     getNow: () => now,
@@ -132,19 +172,18 @@ async function createMenuFixture(
 for (const locale of ["zh-CN", "en"] as const) {
   const tExp = expectedTexts[locale];
 
-  test(`P021-01 ${locale} resume closes old form or old confirmation card with moved-below wording`, async t => {
-    // Form resume (manager-menu.ts:610)
+  test(`P021-01 ${locale} legacy prompt resume closes old form or old confirmation card with moved-below wording`, async t => {
+    // Legacy prompt form resume (L-PUBLISHED-FORMAT compatibility)
     const f = await createMenuFixture(t, locale);
     await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
     const formMsgId = f.sent[0].messageId;
-    await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const promptMsg = f.sent[1];
-    const resumeBtn = findButtons(promptMsg.card).find(b => b.name === "resume")!;
+    const formId = Object.keys(f.store.get().wizardForms ?? {})[0]!;
+    const promptMsg = await f.seedLegacyPrompt("form", formId);
     const resumed = await f.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
       messageId: promptMsg.messageId,
-      value: resumeBtn.behaviors[0].value,
+      value: { action: "new_bot_prompt", promptId: promptMsg.promptId, choice: "resume" },
     });
     assert.equal(resumed.card?.type, "raw");
     assert.equal(f.updated.length, 1);
@@ -152,112 +191,35 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(markdownContent(f.updated[0].card), tExp.moved);
     assert.doesNotMatch(JSON.stringify(f.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
 
-    // Confirmation card resume (manager-menu.ts:487)
-    const rootOp = await mkdtemp(join(tmpdir(), "p021-resume-op-"));
-    const storeOp = new BotOperationsStore({ root: rootOp });
-    await storeOp.load();
-    const sentOp: { card: any; messageId: string }[] = [];
-    const patchedOp: { messageId: string; card: any }[] = [];
-    let seqOp = 0;
-    const lateResult = Promise.withResolvers<any>();
-    lateResult.promise.catch(() => {});
-    const setup = await createSetupService({
-      appId: "cli_manager",
-      locale,
-      store: storeOp,
-      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
-      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: rootOp }], autoCreateRoot: rootOp } }),
-      catalog: async () => catalog,
-      send: async (_owner, card) => {
-        const messageId = `op-msg-${sentOp.length + 1}`;
-        sentOp.push({ card, messageId });
-        return { messageId, chatId: "private" };
-      },
-      update: async (messageId, card) => {
-        patchedOp.push({ messageId, card });
-      },
-      secrets: () => ({ read: async () => null, write: async () => {} }),
-      registerApp: async opts => {
-        await opts.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 300 });
-        opts.signal?.addEventListener("abort", () => lateResult.reject(new Error("aborted")), { once: true });
-        return lateResult.promise;
-      },
-      randomId: () => `op-${++seqOp}`,
-      sweepIntervalMs: 60_000,
-    });
-    t.after(async () => {
-      lateResult.reject(new Error("test cleanup"));
-      await setup.stop();
-      await storeOp.close();
-      await rm(rootOp, { recursive: true, force: true });
-    });
-
-    await setup.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const formId = findButtons(sentOp[0].card)[0].behaviors[0].value.formId;
-    await setup.action({
-      operatorOpenId: "owner",
-      chatId: "private",
-      messageId: sentOp[0].messageId,
-      value: { action: "new_bot_submit", formId, revision: 0, direction: "next" },
-      formValue: { role: "BotOne", directoryKey: "work", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) },
-    });
-    await setup.action({
-      operatorOpenId: "owner",
-      chatId: "private",
-      messageId: sentOp[0].messageId,
-      value: { action: "new_bot_submit", formId, revision: 1, direction: "next" },
-      formValue: { thinkingOptionId: "high", modeId: "full-access" },
-    });
-    await waitUntil(() => Object.values(storeOp.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "op awaiting confirmation");
-    const oldConfMsgId = Object.values(storeOp.get().operations)[0].confirmationMessageId!;
-
-    await setup.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const opPrompt = sentOp.find(s => isPromptCard(s.card))!;
-    const opResumeBtn = findButtons(opPrompt.card).find(b => b.name === "resume")!;
-    const opResumed = await setup.action({
-      operatorOpenId: "owner",
-      chatId: "private",
-      messageId: opPrompt.messageId,
-      value: opResumeBtn.behaviors[0].value,
-    });
-    assert.equal(opResumed.card?.type, "raw");
-    assert.match(JSON.stringify(opResumed.card?.data), /new_bot_cancel/);
-    const confPatch = patchedOp.find(p => p.messageId === oldConfMsgId);
-    assert.ok(confPatch, "Old confirmation card must be updated when resumed onto prompt card");
-    assert.equal(markdownContent(confPatch.card), tExp.moved);
-    assert.doesNotMatch(JSON.stringify(confPatch.card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
-
-    // Reverse/boundary: clicking Continue on an expired prompt returns expired wording instead of moved-below
+    // Reverse/boundary: clicking Continue on an expired legacy prompt returns expired wording instead of moved-below
     const fExpired = await createMenuFixture(t, locale);
     await fExpired.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    await fExpired.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const expiredPrompt = fExpired.sent[1];
-    const expiredResumeBtn = findButtons(expiredPrompt.card).find(b => b.name === "resume")!;
+    const expFormId = Object.keys(fExpired.store.get().wizardForms ?? {})[0]!;
+    const expiredPrompt = await fExpired.seedLegacyPrompt("form", expFormId);
     fExpired.setNow(fExpired.getNow() + 31 * 60_000);
     const staleResume = await fExpired.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
       messageId: expiredPrompt.messageId,
-      value: expiredResumeBtn.behaviors[0].value,
+      value: { action: "new_bot_prompt", promptId: expiredPrompt.promptId, choice: "resume" },
     });
     assert.equal(staleResume.toast?.type, "error");
     assert.equal(markdownContent(staleResume.card?.data), tExp.expired);
     assert.equal(fExpired.updated.length, 0);
   });
 
-  test(`P021-02 ${locale} abandon closes old form with abandoned wording in both fresh-form and replaceWithPrompt paths`, async t => {
-    // Path A: Abandon opens fresh form (manager-menu.ts:451)
+  test(`P021-02 ${locale} legacy prompt abandon closes old form with abandoned wording in both fresh-form and replaceWithPrompt paths`, async t => {
+    // Path A: Abandon opens fresh form
     const fA = await createMenuFixture(t, locale);
     await fA.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
     const oldFormMsgId = fA.sent[0].messageId;
-    await fA.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const promptA = fA.sent[1];
-    const abandonA = findButtons(promptA.card).find(b => b.name === "abandon")!;
+    const oldFormIdA = Object.keys(fA.store.get().wizardForms ?? {})[0]!;
+    const promptA = await fA.seedLegacyPrompt("form", oldFormIdA);
     const resA = await fA.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
       messageId: promptA.messageId,
-      value: abandonA.behaviors[0].value,
+      value: { action: "new_bot_prompt", promptId: promptA.promptId, choice: "abandon" },
     });
     assert.equal(resA.card?.type, "raw");
     assert.equal(fA.updated.length, 1);
@@ -265,13 +227,11 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(markdownContent(fA.updated[0].card), tExp.abandoned);
     assert.doesNotMatch(JSON.stringify(fA.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed|移到下方|moved to the latest/);
 
-    // Path B: Abandon encounters another incomplete op -> replaceWithPrompt closes oldForm (manager-menu.ts:366)
+    // Path B: Abandon encounters another incomplete op -> replaceWithPrompt closes oldForm
     const fB = await createMenuFixture(t, locale);
     await fB.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
     const oldFormMsgIdB = fB.sent[0].messageId;
-    await fB.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const promptB = fB.sent[1];
-    const abandonB = findButtons(promptB.card).find(b => b.name === "abandon")!;
+    const oldFormIdB = Object.keys(fB.store.get().wizardForms ?? {})[0]!;
     await fB.store.update(s => {
       s.operations["op-other"] = {
         id: "op-other",
@@ -289,11 +249,12 @@ for (const locale of ["zh-CN", "en"] as const) {
         cwd: fB.root,
       };
     });
+    const promptB = await fB.seedLegacyPrompt("form", oldFormIdB);
     const resB = await fB.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
       messageId: promptB.messageId,
-      value: abandonB.behaviors[0].value,
+      value: { action: "new_bot_prompt", promptId: promptB.promptId, choice: "abandon" },
     });
     assert.equal(isPromptCard(resB.card?.data), true);
     assert.equal(fB.updated.length, 1);
@@ -320,14 +281,12 @@ for (const locale of ["zh-CN", "en"] as const) {
         cwd: fC.root,
       };
     });
-    await fC.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const promptC = fC.sent[0];
-    const abandonC = findButtons(promptC.card).find(b => b.name === "abandon")!;
+    const promptC = await fC.seedLegacyPrompt("operation", "op-locked");
     const resC = await fC.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
       messageId: promptC.messageId,
-      value: abandonC.behaviors[0].value,
+      value: { action: "new_bot_prompt", promptId: promptC.promptId, choice: "abandon" },
     });
     assert.equal(resC.toast?.type, "error");
     assert.equal(resC.card, undefined);
@@ -335,27 +294,21 @@ for (const locale of ["zh-CN", "en"] as const) {
   });
 
   test(`P021-03 ${locale} stale/expired cards and sweepExpiredForms show expired-restart wording, while non-withdrawn stale keeps card absent`, async t => {
-    // Stale old form click after resume (staleCard(true) at manager-menu.ts:682/138)
+    // Superseded old form click after re-tapping new_bot (P026-G4)
     const f = await createMenuFixture(t, locale);
     await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
     const oldFormMsgId = f.sent[0].messageId;
-    const formId = findButtons(f.sent[0].card)[0].behaviors[0].value.formId;
+    const oldFormId = findButtons(f.sent[0].card)[0].behaviors[0].value.formId;
     await f.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
-    const promptMsg = f.sent[1];
-    const resumeBtn = findButtons(promptMsg.card).find(b => b.name === "resume")!;
-    await f.wizard.action({
-      operatorOpenId: "owner",
-      chatId: "private",
-      messageId: promptMsg.messageId,
-      value: resumeBtn.behaviors[0].value,
-    });
+    const newFormMsg = f.sent[1];
+    const newFormId = findButtons(newFormMsg.card)[0].behaviors[0].value.formId;
 
     const staleOldClick = await f.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
       messageId: oldFormMsgId,
-      value: { action: "new_bot_submit", formId, revision: 0, direction: "next" },
-      formValue: { role: "BotA", directoryKey: "work", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) },
+      value: { action: "new_bot_submit", formId: oldFormId, revision: 0, direction: "create" },
+      formValue: { role: "BotA", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]), modeId: "full-access" },
     });
     assert.equal(staleOldClick.toast?.type, "error");
     assert.equal(staleOldClick.toast?.content, tExp.staleToast);
@@ -363,12 +316,19 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(markdownContent(staleOldClick.card?.data), tExp.expired);
     assert.doesNotMatch(JSON.stringify(staleOldClick.card?.data), /如果你已经在飞书页面上点了确认|If you already confirmed/);
 
-    // Reverse/boundary: stale revision with matching messageId (withdraw=false at manager-menu.ts:692) does NOT withdraw card
+    // Reverse/boundary: stale revision with matching messageId does NOT withdraw card
+    await f.wizard.action({
+      operatorOpenId: "owner",
+      chatId: "private",
+      messageId: newFormMsg.messageId,
+      value: { action: "new_bot_submit", formId: newFormId, revision: 0, direction: "provider" },
+      option: JSON.stringify(["antigravity", "gemini-4-hydrogen"]),
+    });
     const staleRevClick = await f.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
-      messageId: promptMsg.messageId,
-      value: { action: "new_bot_submit", formId, revision: 0, direction: "next" },
+      messageId: newFormMsg.messageId,
+      value: { action: "new_bot_submit", formId: newFormId, revision: 0, direction: "create" },
       formValue: {},
     });
     assert.equal(staleRevClick.toast?.type, "error");
@@ -378,27 +338,27 @@ for (const locale of ["zh-CN", "en"] as const) {
     const wrongChatClick = await f.wizard.action({
       operatorOpenId: "owner",
       chatId: "group",
-      messageId: oldFormMsgId,
-      value: { action: "new_bot_submit", formId, revision: 0, direction: "next" },
+      messageId: newFormMsg.messageId,
+      value: { action: "new_bot_submit", formId: newFormId, revision: 1, direction: "create" },
       formValue: {},
     });
     assert.equal(wrongChatClick.toast?.type, "error");
     assert.equal(wrongChatClick.card, undefined);
 
-    // Expired form click (closeForm(id, form, true) at manager-menu.ts:685/147)
+    // Expired form click
     f.setNow(f.getNow() + 31 * 60_000);
     const expiredClick = await f.wizard.action({
       operatorOpenId: "owner",
       chatId: "private",
-      messageId: promptMsg.messageId,
-      value: { action: "new_bot_submit", formId, revision: 1, direction: "next" },
+      messageId: newFormMsg.messageId,
+      value: { action: "new_bot_submit", formId: newFormId, revision: 1, direction: "create" },
       formValue: {},
     });
     assert.equal(expiredClick.toast?.type, "error");
     assert.equal(expiredClick.card?.type, "raw");
     assert.equal(markdownContent(expiredClick.card?.data), tExp.expired);
 
-    // Background sweepExpiredForms (manager-menu.ts:817)
+    // Background sweepExpiredForms
     const fSweep = await createMenuFixture(t, locale);
     await fSweep.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
     const sweepFormMsgId = fSweep.sent[0].messageId;

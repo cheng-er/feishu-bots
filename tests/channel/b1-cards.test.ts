@@ -11,7 +11,7 @@ test("B1-05 form card uses JSON 2.0, required fields and server-issued form iden
  assert.deepEqual(inputs.map((e:any)=>[e.name,e.required]),[["role",true],["providerModel",true]]);
  assert.deepEqual(inputs[1].options.map((o:any)=>o.value),[JSON.stringify(["codex","m"])]);
  const submitBtn=form.elements.find((e:any)=>e.tag==="column_set").columns[0].elements[0];
- assert.equal(submitBtn.form_action_type,"submit");assert.equal(submitBtn.behaviors[0].type,"callback");assert.deepEqual(submitBtn.behaviors[0].value,{action:"new_bot_submit",formId:"form-1",revision:0,direction:"next"});
+ assert.equal(submitBtn.form_action_type,"submit");assert.equal(submitBtn.behaviors[0].type,"callback");assert.deepEqual(submitBtn.behaviors[0].value,{action:"new_bot_submit",formId:"form-1",revision:0,direction:"create",draft:{provider:"codex",model:"m"}});
  assert.ok(!JSON.stringify(card).includes("secret-path"));assert.ok(!JSON.stringify(card).includes("C:\\\\root"));assert.notEqual(JSON.stringify(card),JSON.stringify(api.setupWizardCard({locale:"en",formId:"form-1",revision:0,step:1,snapshot,draft:{}})));
 });
 test("B1-06 confirmation card opens only its HTTPS URL and supports cancellation", () => {

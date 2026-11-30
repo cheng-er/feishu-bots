@@ -211,14 +211,14 @@ for (const locale of ["zh-CN", "en"] as const) {
     const s2 = await fake.invoke({ ...step(1, {}), event: { ...step(1, {}).event, action: { ...step(1, {}).event.action, form_value: { modeId: "auto" } } } }) as any;
     assert.equal(s2.toast.type, "info");
     await linked;
-    await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-2", "Z1-05 confirmationMessageId persisted as out-2");
-    assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
-    assert.equal(fake.patched.length, 0);
+    await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-1", "Z1-05 confirmationMessageId persisted as out-1");
+    assert.equal(store.get().operations.op1.confirmationMessageId, "out-1");
+    assert.equal(fake.patched.length, 1, "confirmation link patched onto form card");
 
     const callbackResult: any = await fake.invoke(
       wireCardAction(
         { action: "new_bot_cancel", operationId: "op1" },
-        { openId: "owner", chatId: "chat-1", messageId: "out-2", eventId: "evt-cancel" },
+        { openId: "owner", chatId: "chat-1", messageId: "out-1", eventId: "evt-cancel" },
       ),
     );
     await waitUntil(() => store.get().operations.op1.phase === "cancelled", "Z1-05 cancelled phase persisted");
@@ -232,7 +232,7 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(inlineCard?.header?.template, "grey");
     assert.equal(inlineCard?.header?.title?.content, locale === "zh-CN" ? "已取消创建" : "Setup cancelled");
     assert.equal(hasInteractiveAction(inlineCard), false);
-    assert.equal(fake.patched.length, 0, "new_bot_cancel inline response must not trigger an extra patch");
+    assert.equal(fake.patched.length, 1, "new_bot_cancel inline response must not trigger an extra patch");
     assert.equal(store.get().operations.op1.confirmationClosedReason, "cancelled");
     assert.equal(store.get().operations.op1.phase, "cancelled");
   });
@@ -419,8 +419,11 @@ async function createTimingFixture(
       await fake.invoke(raw);
     }
     await linkReady.promise;
-    await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-2", "fixture confirmationMessageId persisted as out-2");
-    assert.equal(store.get().operations.op1.confirmationMessageId, "out-2");
+    await waitUntil(() => store.get().operations.op1?.confirmationMessageId === "out-1", "fixture confirmationMessageId persisted as out-1");
+    assert.equal(store.get().operations.op1.confirmationMessageId, "out-1");
+    // Reset patch tracking after the initial confirmation-link PATCH so timing tests count withdrawal PATCHes cleanly.
+    fake.patched.length = 0;
+    patchCount = 0;
   }
 
   return {
@@ -533,7 +536,7 @@ test("Z1-返工1-Timing3 missed inline card recovers via single PATCH >=10s and 
 test("Z1-返工1-Timing4 late registration success after fast inline cancel preserves credentials and sends 0 early PATCH, total <=1", async t => {
   const f = await createTimingFixture(t, { active: true });
   const closedAt = f.getNow();
-  const response: any = await f.invokeCancel("out-2");
+  const response: any = await f.invokeCancel("out-1");
   assert.equal(response?.card?.type, "raw");
   assert.equal(f.fake.patched.length, 0);
 
@@ -623,7 +626,7 @@ test("Z1-返工1-Timing5 slow cancel + late success + concurrent in-flight sweep
   systemClock.setTimeout = vSetTimeout;
   systemClock.clearTimeout = vClearTimeout;
   try {
-    const responsePromise = f.invokeCancel("out-2");
+    const responsePromise = f.invokeCancel("out-1");
     await holdEntered.promise;
     assert.equal(budgetMsSeen, 2500, "cardActionHandler must schedule the 2500ms callback budget");
 
@@ -720,7 +723,7 @@ test("Z1-返工2-01 persisted confirmationWithdrawn blocks duplicate PATCH acros
 
 test("Z1-返工2-02 failed confirmation PATCH retries on next sweep tick while registration remains active", async t => {
   const f = await createTimingFixture(t, { active: true });
-  const response: any = await f.invokeCancel("out-2");
+  const response: any = await f.invokeCancel("out-1");
   assert.equal(response?.card?.type, "raw");
   const deadline = f.store.get().operations.op1.confirmationNextAt!;
 
@@ -899,7 +902,7 @@ test("Z1-返工3-S2 cancelled REGISTRATION_UNKNOWN before expiresAt stays untouc
 
 test("Z1-返工3-S3 in-flight cancelled registration completing after expiresAt preserves appId/credentials in needs_reconciliation with 1 confirmation PATCH", async t => {
   const f = await createTimingFixture(t, { active: true });
-  const response: any = await f.invokeCancel("out-2");
+  const response: any = await f.invokeCancel("out-1");
   assert.equal(response?.card?.type, "raw");
   const opBefore = f.store.get().operations.op1;
   assert.ok(opBefore.confirmationNextAt);
@@ -907,10 +910,10 @@ test("Z1-返工3-S3 in-flight cancelled registration completing after expiresAt 
 
   f.setNow(opBefore.confirmationNextAt);
   await waitUntil(
-    () => f.fake.patched.filter(p => p.messageId === "out-2").length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
-    "Z1-返工3-S3 out-2 PATCH and confirmationWithdrawn persisted",
+    () => f.fake.patched.filter(p => p.messageId === "out-1").length >= 1 && Boolean(f.store.get().operations.op1.confirmationWithdrawn),
+    "Z1-返工3-S3 out-1 PATCH and confirmationWithdrawn persisted",
   );
-  assert.equal(f.fake.patched.filter(p => p.messageId === "out-2").length, 1);
+  assert.equal(f.fake.patched.filter(p => p.messageId === "out-1").length, 1);
 
   // Advance past expiresAt while registration is still in flight: must NOT finalize to expired.
   f.setNow(Date.parse(opBefore.expiresAt) + 5_000);
@@ -931,8 +934,8 @@ test("Z1-返工3-S3 in-flight cancelled registration completing after expiresAt 
   assert.deepEqual(f.getSavedSecret(), { appId: "cli_0000000000000022", appSecret: "late-secret" });
   assert.equal(opAfter.phase, "needs_reconciliation");
   assert.equal(opAfter.confirmationClosedReason, "cancelled");
-  assert.deepEqual(opAfter.confirmationWithdrawn, { messageId: "out-2", reason: "cancelled" });
-  assert.equal(f.fake.patched.filter(p => p.messageId === "out-2").length, 1, "original confirmation card must be PATCHed only once");
+  assert.deepEqual(opAfter.confirmationWithdrawn, { messageId: "out-1", reason: "cancelled" });
+  assert.equal(f.fake.patched.filter(p => p.messageId === "out-1").length, 1, "original confirmation card must be PATCHed only once");
 });
 
 test("Z1-返工3-S4 cancelled REGISTRATION_UNKNOWN with existing appId is NOT finalized to expired after expiresAt", async t => {
@@ -968,17 +971,17 @@ test("Z1-返工3-S5 uncancelled awaiting_confirmation expiry sets phase=expired,
   fActive.setNow(expiresAt + 1_000);
   await waitUntil(
     () => fActive.store.get().operations.op1.phase === "expired" &&
-      fActive.fake.patched.filter(p => p.messageId === "out-2").length >= 1 &&
+      fActive.fake.patched.filter(p => p.messageId === "out-1").length >= 1 &&
       Boolean(fActive.store.get().operations.op1.confirmationWithdrawn),
-    "Z1-返工3-S5 Path A phase=expired, out-2 PATCH, and confirmationWithdrawn persisted",
+    "Z1-返工3-S5 Path A phase=expired, out-1 PATCH, and confirmationWithdrawn persisted",
   );
   await delay(50);
 
   const activeOp = fActive.store.get().operations.op1;
   assert.equal(activeOp.phase, "expired");
   assert.equal(activeOp.confirmationClosedReason, "expired");
-  assert.deepEqual(activeOp.confirmationWithdrawn, { messageId: "out-2", reason: "expired" });
-  const activeConfirmPatches = fActive.fake.patched.filter(p => p.messageId === "out-2");
+  assert.deepEqual(activeOp.confirmationWithdrawn, { messageId: "out-1", reason: "expired" });
+  const activeConfirmPatches = fActive.fake.patched.filter(p => p.messageId === "out-1");
   assert.equal(activeConfirmPatches.length, 1);
   assert.equal((activeConfirmPatches[0].card as any).header?.title?.content, "Confirmation link expired");
   assert.equal(hasInteractiveAction(activeConfirmPatches[0].card), false);

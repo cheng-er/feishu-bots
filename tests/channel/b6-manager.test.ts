@@ -38,7 +38,7 @@ test("B6-11 form draft survives service restart and keeps selected provider",asy
  const ports={appId:"cli_manager",locale:"en" as const,store,identity:()=>({appId:"cli_manager",openId:"owner",verifiedAt:"time"}),config:async()=>({directories:{version:1,directories:[{key:"w",name:"Work",path:root}], autoCreateRoot: root}}),catalog:async()=>catalog,send:async()=>({messageId:"msg",chatId:"private"}),start:async()=>{},cancel:async()=>{},randomId:()=>"id"};
  let w=manager.createManagerMenu(ports);
  const act=(revision:number,formValue:object)=>({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision,direction:"next"},formValue});
- try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const step2=await w.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));assert.match(JSON.stringify(step2.card?.data),/High/);await w.stop();await store.close();
+ try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const step2=await w.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));assert.match(JSON.stringify(step2.card?.data),/full-access/);await w.stop();await store.close();
  const reopened=new BotOperationsStore({root});await reopened.load();w=manager.createManagerMenu({...ports,store:reopened});
  const back=await w.action({operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision:1,direction:"back"},formValue:{}});assert.equal(back.card?.type,"raw");assert.match(JSON.stringify(back.card?.data),/Codex/);
  await w.stop();await reopened.close();
@@ -60,7 +60,7 @@ test("B6-13 failed draft persistence does not advance the form or acknowledge th
  const input={operatorOpenId:"owner",chatId:"private",messageId:"msg",value:{action:"new_bot_submit",formId:"id",revision:0,direction:"next"},formValue:{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}};
  try{await w.menu({eventKey:"new_bot",operatorOpenId:"owner"});const original=store.update.bind(store);store.update=async()=>{throw Error("disk failed");};
  await assert.rejects(w.action(input),/disk failed/);assert.equal(store.get().wizardForms?.id.step,1);
- store.update=original;const response=await w.action(input);assert.equal(response.card?.type,"raw");assert.match(JSON.stringify(response.card?.data),/High/);
+ store.update=original;const response=await w.action(input);assert.equal(response.card?.type,"raw");assert.match(JSON.stringify(response.card?.data),/full-access/);
  }finally{await w.stop();await store.close();await rm(root,{recursive:true,force:true});}
 });
 
@@ -83,7 +83,7 @@ test("B6-06 two steps update the same card and validate live before accepting",a
   try {
     await wizard.menu({eventKey:"new_bot",operatorOpenId:"owner"});assert.equal(sent.length,1);
     const act=(revision:number,formValue:any,direction="next")=>({operatorOpenId:"owner",chatId:"private",messageId:"msg1",value:{action:"new_bot_submit",formId:"id",revision,direction},formValue});
-    const two=await wizard.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));assert.equal(two.card.type,"raw");assert.match(JSON.stringify(two.card.data),/High/);
+    const two=await wizard.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}));assert.equal(two.card.type,"raw");assert.match(JSON.stringify(two.card.data),/full-access/);
     assert.equal((await wizard.action(act(0,{role:"Bot",directoryKey:"w",providerModel:JSON.stringify(["codex","m"])}))).toast.type,"error");
     const response=await wizard.action(act(1,{thinkingOptionId:"high",modeId:"auto"}));assert.equal(response.toast.type,"info");
     assert.equal(Object.keys(store.get().operations).length,0);assert.equal(started,0);

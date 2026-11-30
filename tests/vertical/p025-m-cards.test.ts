@@ -81,9 +81,11 @@ const sampleRows: ManagementRow[] = [
 
 // ---------- M-01 ~ M-03: setup cards ----------
 
-test("M-01 「已就绪」卡带合法应用 ID 时与 3-created.json 一致，失败卡不放按钮", () => {
+test("M-01 「已创建」卡带合法应用 ID 时与 3-created.json 结构一致（标题为已创建），失败卡不放按钮", () => {
   const card = setupResultCard({ locale: "zh-CN", state: "created", name: "测试bot", appId: APP_ID }) as Node;
-  assert.deepEqual(card, readAfter("3-created.json"));
+  const expected = readAfter("3-created.json");
+  expected.header.title.content = "「测试bot」已创建";
+  assert.deepEqual(card, expected);
   assert.equal(card.body.elements[0].text.content, "它已经给你发了一条欢迎消息。");
   const btn = card.body.elements[1];
   assert.equal(btn.tag, "button");
@@ -98,13 +100,13 @@ test("M-01 「已就绪」卡带合法应用 ID 时与 3-created.json 一致，�
   assert.equal(JSON.stringify(failed).includes("open_url"), false);
 });
 
-test("M-02 「已就绪」卡缺应用 ID 或应用 ID 不合法时不放按钮，其余照常", () => {
+test("M-02 「已创建」卡缺应用 ID 或应用 ID 不合法时不放按钮，其余照常", () => {
   const invalidIds: (string | undefined)[] = [
     undefined, "", "   ", "app_123456", "cli_", "cli_bad&x=1", "cli_a b", "https://evil.test", "cli_" + "a".repeat(61),
   ];
   for (const appId of invalidIds) {
     const card = setupResultCard({ locale: "zh-CN", state: "created", name: "测试bot", appId }) as Node;
-    assert.equal(card.header.title.content, "「测试bot」已就绪");
+    assert.equal(card.header.title.content, "「测试bot」已创建");
     assert.equal(card.body.elements.length, 1, `unexpected button for appId=${String(appId)}`);
     assert.equal(card.body.elements[0].text.content, "它已经给你发了一条欢迎消息。");
     assert.equal(JSON.stringify(card).includes("open_url"), false);

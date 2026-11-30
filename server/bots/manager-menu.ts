@@ -4,6 +4,7 @@ import {
   AUTO_DIRECTORY_KEY,
   createWizardSnapshot,
   decodeProviderModel,
+  recommendedThinkingOptionId,
   validateWizardSelection,
   type WizardSnapshot,
   type WizardSelection,
@@ -16,11 +17,14 @@ import type { BotOperationsStore, BotSetupOperation } from "../store/bot-operati
 import { acceptProvision, discardUnstartedProvision, prepareWizardProvision } from "./provision.ts";
 import { botNameProblem, defaultBotName, isUsableBotName } from "./default-name.ts";
 import {
+  isKnownModeProvider,
+  modeLabel,
+  recommendedModeForProvider,
   setupClosedCard,
   setupConfirmationCard,
+  setupCreatingCard,
   setupIncompletePromptCard,
   setupOperationStatusCard,
-  setupSubmittedCard,
   setupUnavailableCard,
   setupWithdrawnCard,
   setupWizardCard,
@@ -152,13 +156,24 @@ export function createManagerMenu(ports: Ports) {
   }
   const denied = (): CardActionResponse => ({toast:{type:"error",content:texts.m3ActionFailed}});
   const staleCard = (withdraw = false): CardActionResponse => ({
-    toast: { type: "error", content: texts.m3FormInvalid },
+    toast: { type: "error", content: texts.m3FormExpired },
     ...(withdraw ? { card: { type: "raw" as const, data: closedCard("expired") } } : {}),
   });
-  const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.b6Checking}});
+  const checking = (): CardActionResponse => ({toast:{type:"info",content:texts.m3Creating}});
   const closedCard = (reason: "moved" | "abandoned" | "expired" | "reconcile") => setupClosedCard({ locale: ports.locale, reason });
   const authorized = (owner:string,verifiedAt?:string) => { const identity=ports.identity();return identity?.appId===ports.appId&&identity.openId===owner&&!!identity.verifiedAt&&(verifiedAt===undefined||identity.verifiedAt===verifiedAt); };
   const isCurrent = (form: Form) => !isStopped() && authorized(form.owner, form.verifiedAt) && now() < form.expiresAt;
+  const isFormClosedNow = (formId: string) => forms.get(formId)?.closed === true || ports.store.get().wizardForms?.[formId]?.closed === true;
+  const parseCarriedDraft = (rawDraft: unknown): Partial<WizardSelection> => {
+    if (!object(rawDraft)) return {};
+    const out: Partial<WizardSelection> = {};
+    if (typeof rawDraft.role === "string") out.role = rawDraft.role;
+    if (typeof rawDraft.provider === "string" && rawDraft.provider) out.provider = rawDraft.provider;
+    if (typeof rawDraft.model === "string" && rawDraft.model) out.model = rawDraft.model;
+    if (typeof rawDraft.modeId === "string" && rawDraft.modeId) out.modeId = rawDraft.modeId;
+    if (typeof rawDraft.thinkingOptionId === "string" && rawDraft.thinkingOptionId) out.thinkingOptionId = rawDraft.thinkingOptionId;
+    return out;
+  };
   const card = (id:string,form:Form) => setupWizardCard({locale:ports.locale,formId:id,revision:form.revision,step:form.step === 3 ? 2 : form.step as 1|2,snapshot:form.snapshot,draft:form.draft});
   const closeForm = async (id:string, form:Form, toastInvalid = false):Promise<CardActionResponse> => {
     if(!form.closed){form.closed=true;form.pending=false;await save(id,form,true);}
@@ -205,38 +220,11 @@ export function createManagerMenu(ports: Ports) {
     return current;
   }
 
-  async function sendIncompletePrompt(owner: string, verifiedAt: string, target: NonNullable<ReturnType<typeof findIncomplete>>) {
-    const promptId = randomId();
-    if (prompts.has(promptId)) throw new Error("Duplicate prompt identity");
-    const prompt: Prompt = {
-      owner,
-      verifiedAt,
-      messageId: "",
-      chatId: "",
-      expiresAt: now() + 30 * 60_000,
-      targetKind: target.kind,
-      targetId: target.id,
-    };
-    if (stopped || !authorized(owner, verifiedAt)) return;
-    const delivery = await ports.send(owner, setupIncompletePromptCard({ locale: ports.locale, promptId, name: target.name }));
-    if (!delivery.messageId || !delivery.chatId || stopped || !authorized(owner, verifiedAt)) {
-      throw new Error("Prompt delivery unavailable");
-    }
-    prompt.messageId = delivery.messageId;
-    prompt.chatId = delivery.chatId;
-    await savePrompt(promptId, prompt);
-  }
-
   function menu(event: { eventKey: string; operatorOpenId: string }): Promise<void> {
     if (stopped || event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return Promise.resolve();
     return inOwnerLane(event.operatorOpenId, async () => {
       if (stopped || event.eventKey !== "new_bot" || !authorized(event.operatorOpenId)) return;
       const verifiedAt = ports.identity()!.verifiedAt;
-      const incomplete = findIncomplete(event.operatorOpenId);
-      if (incomplete) {
-        await sendIncompletePrompt(event.operatorOpenId, verifiedAt, incomplete);
-        return;
-      }
       let data: WizardSnapshot;
       try {
         data = await snapshot();
@@ -251,11 +239,6 @@ export function createManagerMenu(ports: Ports) {
         return;
       }
       if (stopped || !authorized(event.operatorOpenId, verifiedAt)) return;
-      const postAwaitIncomplete = findIncomplete(event.operatorOpenId);
-      if (postAwaitIncomplete) {
-        await sendIncompletePrompt(event.operatorOpenId, verifiedAt, postAwaitIncomplete);
-        return;
-      }
       const formId = randomId();
       if (forms.has(formId)) throw new Error("Duplicate form identity");
       const form: Form = {
@@ -277,7 +260,49 @@ export function createManagerMenu(ports: Ports) {
       }
       form.messageId = delivery.messageId;
       form.chatId = delivery.chatId;
-      await save(formId, form);
+
+      // P026-G4: supersede all prior open forms for this owner without sending an incomplete prompt card.
+      const supersededMessageIds = new Set<string>();
+      const closedIds: string[] = [];
+      const assertValid = () => {
+        if (!isCurrent(form)) throw new Error("Form expired or authorization changed");
+      };
+      const persisted = await ports.store.update(state => {
+        assertValid();
+        state.wizardForms ??= {};
+        for (const [oldId, oldEntry] of Object.entries(state.wizardForms)) {
+          if (oldEntry.appId === ports.appId && oldEntry.owner === form.owner && !oldEntry.closed) {
+            oldEntry.closed = true;
+            oldEntry.pending = false;
+            oldEntry.withdrawn = true;
+            closedIds.push(oldId);
+            if (oldEntry.messageId && oldEntry.messageId !== form.messageId && !state.operations[oldEntry.operationId]) {
+              supersededMessageIds.add(oldEntry.messageId);
+            }
+          }
+        }
+        state.wizardForms[formId] = { appId: ports.appId, ...structuredClone(form) };
+        const withdrawn = Object.entries(state.wizardForms)
+          .filter(([, entry]) => entry.appId === ports.appId && entry.withdrawn)
+          .sort(([a, x], [b, y]) => x.expiresAt - y.expiresAt || a.localeCompare(b));
+        for (const [key] of withdrawn.slice(0, -withdrawnFormLimit)) delete state.wizardForms[key];
+      }, assertValid);
+      assertValid();
+      for (const oldId of closedIds) {
+        const mem = forms.get(oldId);
+        if (mem) {
+          mem.closed = true;
+          mem.pending = false;
+          mem.withdrawn = true;
+        }
+      }
+      for (const [key, entry] of forms) {
+        if (entry.withdrawn && !persisted.wizardForms?.[key]) forms.delete(key);
+      }
+      if (persisted.wizardForms?.[formId]) forms.set(formId, structuredClone(form));
+      for (const oldMsgId of supersededMessageIds) {
+        void ports.update?.(oldMsgId, closedCard("expired")).catch(() => {});
+      }
     });
   }
 
@@ -691,20 +716,65 @@ export function createManagerMenu(ports: Ports) {
     if(form.closed||form.expiresAt<=now()) {
       return closeForm(id,form,true);
     }
-    if(form.pending&&form.step===4&&input.value.direction==="next"&&input.value.revision===form.revision-1) {
+    if(form.pending&&form.step===4&&(input.value.direction==="next"||input.value.direction==="create")&&input.value.revision===form.revision-1) {
       if (validating.has(id)) return checking();
       form.pending=false;form.revision++;await save(id,form);
       return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
     }
     if(input.value.revision!==form.revision||form.pending) return staleCard(false);
     const raw=object(input.formValue)?input.formValue:{};
+    const carried=parseCarriedDraft(input.value.draft);
     const direction=input.value.direction;
     const shown=form.snapshot;
-    if ((direction==="next" && form.step<2) || direction==="restart" || direction==="back") {
+    const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
+
+    // P026-G4: switching provider/model updates mode options in place while preserving typed name & draft.
+    if (direction === "provider") {
+      let latest: WizardSnapshot;
+      try { latest = await within(snapshot(), 30_000, abort.signal); }
+      catch { return denied(); }
+      if (isStopped() || !authorized(form.owner, form.verifiedAt)) return staleCard(true);
+      if (isFormClosedNow(id) || forms.get(id)?.revision !== form.revision) return staleCard(false);
+      if (now() >= form.expiresAt) return closeForm(id, form, true);
+      const rawPm = typeof input.option === "string" && input.option ? input.option : raw.providerModel;
+      const pm = decodeProviderModel(rawPm);
+      if (!pm) return fail();
+      const provider = latest.providers.find(p => p.id === pm.provider);
+      const model = provider?.models.find(m => m.id === pm.model);
+      if (!latest.directories.autoCreateRoot || !provider || !model) {
+        form.snapshot = latest;
+        return fail();
+      }
+      const roleCandidate = typeof raw.role === "string" && isUsableBotName(raw.role)
+        ? raw.role.trim()
+        : (carried.role && isUsableBotName(carried.role) ? carried.role.trim() : form.draft.role);
+      const previousProvider = form.draft.provider ?? carried.provider;
+      const providerChanged = previousProvider !== pm.provider;
+      const rawMode = typeof raw.modeId === "string" && raw.modeId ? raw.modeId : undefined;
+      const modeCandidate = providerChanged ? undefined : (rawMode ?? carried.modeId ?? form.draft.modeId);
+      const validMode = modeCandidate && provider.modes.some(m => m.id === modeCandidate) &&
+        (!isKnownModeProvider(provider.id) || modeLabel(provider.id, modeCandidate, ports.locale) !== null)
+        ? modeCandidate
+        : recommendedModeForProvider(provider);
+      form.snapshot = latest;
+      form.draft = {
+        ...(roleCandidate ? { role: roleCandidate } : {}),
+        directoryKey: AUTO_DIRECTORY_KEY,
+        provider: pm.provider,
+        model: pm.model,
+        ...(validMode ? { modeId: validMode } : {}),
+      };
+      form.revision++;
+      await save(id, form);
+      return { card: { type: "raw", data: card(id, form) } };
+    }
+
+    if ((direction==="next" && form.step<2 && raw.modeId===undefined) || direction==="restart" || direction==="back") {
       let latest: WizardSnapshot;
       try { latest=await within(snapshot(),1200,abort.signal); }
       catch { return denied(); }
       if(stopped||!authorized(form.owner,form.verifiedAt)) return staleCard(true);
+      if (isFormClosedNow(id) || forms.get(id)?.revision !== form.revision) return staleCard(false);
       if(now()>=form.expiresAt) return closeForm(id,form,true);
       if(direction!=="restart" && (JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories) ||
           (direction==="back" && (form.step===2 || form.step===3) && !latest.providers.some(p=>p.id===form.draft.provider)))) {
@@ -715,24 +785,20 @@ export function createManagerMenu(ports: Ports) {
     }
     if(direction==="restart") {form.step=1;form.draft={};form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
     if(direction==="back"&&(form.step===2||form.step===3)) {form.step=1;form.revision++;await save(id,form);return {card:{type:"raw",data:card(id,form)}};}
-    if(direction!=="next"||form.step===4) return denied();
-    const fail=async():Promise<CardActionResponse>=>{form.revision++;await save(id,form);return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};};
-    if(form.step===1) {
-      // P024 补 1: a name that was typed but cannot be used is sent back with the reason. Only a toast:
-      // the card stays as it is (the chosen model too) and can be submitted again at the same revision.
+    if((direction!=="next"&&direction!=="create")||form.step===4) return denied();
+
+    // Legacy 2-step Step-1 card compatibility (L-PUBLISHED-FORMAT): direction==="next" at step 1 without modeId.
+    if (direction === "next" && form.step === 1 && raw.modeId === undefined) {
       const nameProblem=raw.role===undefined?null:botNameProblem(raw.role);
       if(nameProblem) return {toast:{type:"error",content:nameProblem==="too_long"?texts.m3NameTooLongToast:texts.m3NameUnusable}};
       const pm=decodeProviderModel(raw.providerModel);
       if(!pm) return fail();
-      // P024: no folder choice. An old card may still send directoryKey; it is ignored and the bot gets its own auto folder.
       const directory=!!form.snapshot.directories.autoCreateRoot;
       const provider=form.snapshot.providers.find(p=>p.id===pm.provider);
       const model=provider?.models.find(m=>m.id===pm.model);
       const shownModel=shown.providers.find(p=>p.id===pm.provider)?.models.some(m=>m.id===pm.model);
       if(!directory||!provider||!model||!shownModel) return fail();
       const samePm=form.draft.provider===pm.provider&&form.draft.model===pm.model;
-      // P024: the name comes from the input on step 1. A P023 card has no name field and gets the P023
-      // default name; the owner can still change it on the Feishu page.
       const role=isUsableBotName(raw.role)?raw.role.trim():await defaultName(form.owner);
       form.draft={
         role,
@@ -745,64 +811,140 @@ export function createManagerMenu(ports: Ports) {
       form.step=2;form.revision++;await save(id,form);
       return {card:{type:"raw",data:card(id,form)}};
     }
-    // P024: a form saved before the update may still hold a preset folder; it is created in the auto folder too.
-    const selection={...form.draft,directoryKey:AUTO_DIRECTORY_KEY,...(typeof raw.thinkingOptionId==="string"?{thinkingOptionId:raw.thinkingOptionId}:{}),...(typeof raw.modeId==="string"?{modeId:raw.modeId}:{})};
-    if(!validateWizardSelection(selection,form.snapshot).ok) return fail();
-    if(!shown.providers.find(p=>p.id===form.draft.provider)?.models.some(m=>m.id===form.draft.model)) return fail();
-    form.pending=true;form.step=4;form.revision++;await save(id,form);
+
+    // P026-G4 single-page create (direction === "create") or legacy step-2 final submission.
+    let role: string;
+    if (raw.role !== undefined) {
+      const nameProblem = botNameProblem(raw.role);
+      if (nameProblem) {
+        return { toast: { type: "error", content: nameProblem === "too_long" ? texts.m3NameTooLongToast : texts.m3NameUnusable } };
+      }
+      role = (raw.role as string).trim();
+    } else if (carried.role !== undefined || form.draft.role !== undefined) {
+      const candidate = carried.role ?? form.draft.role;
+      const nameProblem = botNameProblem(candidate);
+      if (nameProblem) {
+        return { toast: { type: "error", content: nameProblem === "too_long" ? texts.m3NameTooLongToast : texts.m3NameUnusable } };
+      }
+      role = candidate!.trim();
+    } else if (raw.directoryKey !== undefined) {
+      role = await defaultName(form.owner);
+    } else {
+      return { toast: { type: "error", content: texts.m3NameUnusable } };
+    }
+
+    const decodedPm = raw.providerModel !== undefined ? decodeProviderModel(raw.providerModel) : null;
+    if (raw.providerModel !== undefined && !decodedPm) return fail();
+    const providerId = decodedPm?.provider ?? carried.provider ?? form.draft.provider;
+    const modelId = decodedPm?.model ?? carried.model ?? form.draft.model;
+    const provider = providerId ? form.snapshot.providers.find(p => p.id === providerId) : undefined;
+    const model = provider && modelId ? provider.models.find(m => m.id === modelId) : undefined;
+    const shownModel = providerId && modelId
+      ? shown.providers.find(p => p.id === providerId)?.models.some(m => m.id === modelId)
+      : false;
+    if (!form.snapshot.directories.autoCreateRoot || !provider || !model || !shownModel) return fail();
+
+    let modeId: string | undefined;
+    if (provider.modes.length > 0) {
+      const candidateMode = typeof raw.modeId === "string" && raw.modeId
+        ? raw.modeId
+        : (carried.modeId ?? form.draft.modeId ?? recommendedModeForProvider(provider));
+      if (!candidateMode || !provider.modes.some(m => m.id === candidateMode)) return fail();
+      if (isKnownModeProvider(provider.id) && modeLabel(provider.id, candidateMode, ports.locale) === null) return fail();
+      modeId = candidateMode;
+    }
+
+    let thinkingOptionId: string | undefined;
+    if (model.thinkingOptions.length > 0) {
+      const candidateThinking = typeof raw.thinkingOptionId === "string" && raw.thinkingOptionId
+        ? raw.thinkingOptionId
+        : (carried.thinkingOptionId ?? form.draft.thinkingOptionId ?? recommendedThinkingOptionId(model) ?? model.thinkingOptions[0]?.id);
+      if (!candidateThinking || !model.thinkingOptions.some(t => t.id === candidateThinking)) return fail();
+      thinkingOptionId = candidateThinking;
+    }
+
+    const selection: WizardSelection = {
+      role,
+      directoryKey: AUTO_DIRECTORY_KEY,
+      provider: provider.id,
+      model: model.id,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      ...(modeId ? { modeId } : {}),
+    };
+    if (!validateWizardSelection(selection, form.snapshot).ok) return fail();
+    form.draft = selection;
+    form.pending = true;
+    form.step = 4;
+    form.revision++;
+    await save(id, form);
     validating.add(id);
-    const current = () => isCurrent(form);
+    const current = () => isCurrent(form) && !isFormClosedNow(id);
     const assertCurrent = () => {
       if (!current()) throw new Error("Form expired or authorization changed");
     };
-    const work=(async()=>{
+    const showInvalid = async (invalidCard: object) => {
+      if (ports.update) {
+        await ports.update(form.messageId, invalidCard);
+        if (current()) await save(id, form);
+      } else {
+        const delivery = await ports.send(form.owner, invalidCard);
+        if (delivery.chatId === form.chatId && current()) {
+          form.messageId = delivery.messageId;
+          await save(id, form);
+        }
+      }
+    };
+    const work = (async () => {
       try {
-        const latest=await snapshot();
+        const latest = await snapshot();
         assertCurrent();
-        const valid=validateWizardSelection(selection,latest);
-        if(!valid.ok||JSON.stringify(latest.directories)!==JSON.stringify(form.snapshot.directories)) {
-          form.snapshot=latest;form.pending=false;
-          const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision}));
-          if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);}
+        const valid = validateWizardSelection(selection, latest);
+        if (!valid.ok || JSON.stringify(latest.directories) !== JSON.stringify(form.snapshot.directories)) {
+          form.snapshot = latest;
+          form.pending = false;
+          form.step = 1;
+          await showInvalid(setupWizardInvalidCard({ locale: ports.locale, formId: id, revision: form.revision }));
           return;
         }
-        const data=await prepareWizardProvision(selection,latest,form.operationId);
+        const data = await prepareWizardProvision(selection, latest, form.operationId);
         assertCurrent();
-        const result=await acceptProvision(ports.store,{id:form.operationId,managerAppId:ports.appId,managerOwnerOpenId:form.owner,managerVerifiedAt:form.verifiedAt,formMessageId:form.messageId,formChatId:form.chatId,description:texts.m3AppDescription,...data},assertCurrent);
+        const result = await acceptProvision(ports.store, { id: form.operationId, managerAppId: ports.appId, managerOwnerOpenId: form.owner, managerVerifiedAt: form.verifiedAt, formMessageId: form.messageId, formChatId: form.chatId, description: texts.m3AppDescription, ...data }, assertCurrent);
         try { assertCurrent(); }
         catch (error) {
-          if(result.kind==="accepted") await discardUnstartedProvision(ports.store,result.operation.id,"starting");
+          if (result.kind === "accepted") await discardUnstartedProvision(ports.store, result.operation.id, "starting");
           throw error;
         }
-        if(result.kind==="busy") {
-          form.pending=false;
-          const op=result.operation;
-          const remaining=op.phase === "awaiting_confirmation" && !op.confirmationClosedReason && op.expiresAt
-            ? Math.max(0, Math.ceil((Date.parse(op.expiresAt)-now())/1000)) : undefined;
-          const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,kind:"busy",remainingSeconds:remaining}));
-          if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);}
+        if (result.kind === "busy") {
+          form.pending = false;
+          form.step = 1;
+          const op = result.operation;
+          const remaining = op.phase === "awaiting_confirmation" && !op.confirmationClosedReason && op.expiresAt
+            ? Math.max(0, Math.ceil((Date.parse(op.expiresAt) - now()) / 1000)) : undefined;
+          await showInvalid(setupWizardInvalidCard({ locale: ports.locale, formId: id, revision: form.revision, kind: "busy", remainingSeconds: remaining }));
           return;
         }
-        if(result.kind==="accepted") await ports.start(result.operation.id,current);
+        if (result.kind === "accepted") await ports.start(result.operation.id, current);
       } catch {
-        logDiagnostic("INTERNAL",{operation:"bot.setupAcceptance"});
-        form.pending=false;
-        if(!isStopped()&&authorized(form.owner,form.verifiedAt)) {
-          if(now()>=form.expiresAt) {
+        logDiagnostic("INTERNAL", { operation: "bot.setupAcceptance" });
+        form.pending = false;
+        form.step = 1;
+        if (!isStopped() && authorized(form.owner, form.verifiedAt)) {
+          if (now() >= form.expiresAt) {
             await inFormLane(id, async () => {
-              if(!isStopped()&&authorized(form.owner,form.verifiedAt)&&now()>=form.expiresAt&&!forms.get(id)?.closed) {
-                await closeForm(id,form);
+              if (!isStopped() && authorized(form.owner, form.verifiedAt) && now() >= form.expiresAt && !forms.get(id)?.closed) {
+                await closeForm(id, form);
               }
             });
             return;
           }
-          try { const delivery=await ports.send(form.owner,setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision,kind:"failed"})); if(delivery.chatId===form.chatId&&current()) {form.messageId=delivery.messageId;await save(id,form);} }
-          catch {logDiagnostic("INTERNAL",{operation:"bot.setupFeedback"});}
+          try {
+            await showInvalid(setupWizardInvalidCard({ locale: ports.locale, formId: id, revision: form.revision, kind: "failed" }));
+          } catch { logDiagnostic("INTERNAL", { operation: "bot.setupFeedback" }); }
         }
       }
     })();
-    tasks.add(work);void work.then(()=>{tasks.delete(work);validating.delete(id);},()=>{tasks.delete(work);validating.delete(id);});
-    return { ...checking(), card: { type: "raw", data: setupSubmittedCard({ locale: ports.locale, snapshot: form.snapshot, selection }) } };
+    tasks.add(work); void work.then(() => { tasks.delete(work); validating.delete(id); }, () => { tasks.delete(work); validating.delete(id); });
+    return { ...checking(), card: { type: "raw", data: setupCreatingCard({ locale: ports.locale, name: selection.role }) } };
   }
   function action(input: CardAction): Promise<CardActionResponse> {
     const startedAt = now();
@@ -821,7 +963,8 @@ export function createManagerMenu(ports: Ports) {
           if (isStopped() || !authorized(input.operatorOpenId)) return false;
           if (!formId) return true;
           const latest = forms.get(formId);
-          return !!latest && latest.messageId === input.messageId && latest.revision === expectedRevision;
+          if (!latest || isFormClosedNow(formId)) return false;
+          return latest.messageId === input.messageId && latest.revision === expectedRevision;
         },
         update: ports.update,
         onError: () => logDiagnostic("INTERNAL", { operation: "bot.setupSlowPatch" }),
@@ -837,6 +980,13 @@ export function createManagerMenu(ports: Ports) {
           const current = forms.get(id);
           if (isStopped() || !current || current.expiresAt > now() || current.withdrawn) return;
           const form = structuredClone(current);
+          if (ports.store.get().operations[form.operationId]) {
+            form.closed = true;
+            form.pending = false;
+            form.withdrawn = true;
+            await save(id, form, true);
+            return;
+          }
           if (!form.closed) {
             form.closed = true;
             form.pending = false;
@@ -901,11 +1051,10 @@ export async function createSetupService(ports: SetupServicePorts) {
     cards: { send: async (owner, card) => {
       const operation = Object.values(ports.store.get().operations).find(op => op.managerAppId === ports.appId && op.managerOwnerOpenId === owner && op.phase === "awaiting_confirmation");
       const identity = ports.identity();
-      if (!operation?.formChatId || !operation.managerVerifiedAt || stopped || identity?.appId !== ports.appId ||
+      if (!operation?.formMessageId || !operation.formChatId || !operation.managerVerifiedAt || stopped || identity?.appId !== ports.appId ||
           identity.openId !== owner || identity.verifiedAt !== operation.managerVerifiedAt) throw new Error("Confirmation source unavailable");
-      const result = await ports.send(owner, card);
-      if (result.chatId !== operation.formChatId) throw new Error("Confirmation chat changed");
-      return result.messageId;
+      await ports.update(operation.formMessageId, card);
+      return operation.formMessageId;
     }, update: (messageId, card) => ports.update(messageId, card) } });
   const manager = createManagerMenu({ ...ports,
     existingNames: ports.existingNames ?? (owner => ports.management?.ownedNames(owner) ?? []),

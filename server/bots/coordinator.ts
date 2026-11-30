@@ -27,7 +27,7 @@ import { managementZhCN } from "../../shared/i18n/zh-CN.ts";
 import type { Locale } from "../../shared/settings.ts";
 import { messages } from "../i18n.ts";
 import { welcomeFollowUpTexts } from "../channel/feishu/follow-up.ts";
-import { systemClock, wait } from "../paseo/deadline.ts";
+import { systemClock, wait, within } from "../paseo/deadline.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { ImportAppService, type ImportDraft, type ImportAgentTarget, type ImportHandoffRuntime, type ImportVerifier } from "./import-app.ts";
 import { createFeishuDeps, validateAppId } from "../channel/feishu/feishu-channel.ts";
@@ -621,7 +621,7 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
         const providerEntry = (input.provider ? providers.find(p => p.id === input.provider) : undefined) ??
           providers.find(p => p.modes.some(m => m.id === modeId));
         const modeEntry = providerEntry?.modes.find(m => m.id === modeId);
-        mode = formatWelcomeMode(modeId, modeEntry?.label ?? modeId, input.locale);
+        mode = formatWelcomeMode(modeId, modeEntry?.label ?? modeId, input.locale, providerEntry?.id ?? input.provider);
       }
       return { model, directory, mode };
     } catch {
@@ -1031,10 +1031,17 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
       ? await entry.connection.readDashboardStatus()
       : { pendingApprovals: 0, inFlightTasks: 0, sessionClosed: false };
     const op = Object.values(operations.get().operations).find(row => row.appId === appId && row.phase === "complete");
+    let provider = op?.provider;
+    let modeId = op?.modeId;
+    if (item.target) {
+      const live = await within(botSettingsPort.readConfig(item.target.agentId), 1000, lifetime.signal).catch(() => null);
+      if (live?.provider?.trim()) provider = live.provider.trim();
+      if (live?.modeId?.trim()) modeId = live.modeId.trim();
+    }
     return {
       ...activity,
-      ...(op?.provider ? { provider: op.provider } : {}),
-      ...(op?.modeId ? { modeId: op.modeId } : {}),
+      ...(provider ? { provider } : {}),
+      ...(modeId ? { modeId } : {}),
     };
   }
 

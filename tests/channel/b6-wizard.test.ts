@@ -23,7 +23,6 @@ test("B6-01 wizard shows available providers and provider-dependent defaults", (
   assert.equal(pm.initial_option,JSON.stringify(["codex","m1"]));
   const second = ui.setupWizardCard({locale:"en",formId:"form",revision:1,step:2,snapshot,draft:{role:"Bot",directoryKey:"work",provider:"codex",model:"m1"}});
   const elements=second.body.elements[0].elements;
-  assert.equal(elements.find((e:any)=>e.name==="thinkingOptionId").initial_option,"high");
   assert.equal(elements.find((e:any)=>e.name==="modeId").initial_option,"full-access");
 });
 

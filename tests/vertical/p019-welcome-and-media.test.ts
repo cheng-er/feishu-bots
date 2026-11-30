@@ -188,7 +188,7 @@ test("P019-A1 new bot sends welcome immediately after platform confirmation with
 
   await submit(0, { role: "TestBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) });
   await submit(1, { thinkingOptionId: "high", modeId: "full-access" });
-  await waitUntil(() => managerOpenIdSent.length === 2, 1500, "confirmation card sent");
+  await waitUntil(() => managerLark.patched.some(p => p.messageId === "mgr-1" && /new_bot_cancel/.test(JSON.stringify(p.card))), 1500, "confirmation card patched onto form message");
 
   // User confirms creation in Feishu Open Platform without sending any DM to the new bot.
   confirmRegistration.resolve();
@@ -659,30 +659,33 @@ test("P020+P019 cross-check: abandon aborts pending confirmation without phantom
     role: "CancelledBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]),
   });
   await submitStep(form1Id, 1, managerOpenIdSent[0].messageId, { thinkingOptionId: "high", modeId: "full-access" });
-  await waitUntil(() => managerOpenIdSent.length === 2, 1500, "first confirmation card sent");
+  await waitUntil(() => managerLark.patched.some(p => p.messageId === managerOpenIdSent[0].messageId && /new_bot_cancel/.test(JSON.stringify(p.card))), 1500, "first confirmation card patched onto form message");
   await waitUntil(async () => Object.values(await readOps()).some(op => op.phase === "awaiting_confirmation"), 1500, "op1 awaiting_confirmation");
+  const op1Id = Object.values(await readOps()).find(op => op.phase === "awaiting_confirmation")!.id;
 
-  // 2. Click new_bot -> prompt -> abandon while awaiting_confirmation
+  // 2. Cancel op1 in place on the single card, then open a fresh form via new_bot (P026-G4 removes the prompt card)
+  const clickCancel1 = wireCardAction({ action: "new_bot_cancel", operationId: op1Id }, {
+    openId: "manager-owner", chatId: "mgr-dm", messageId: managerOpenIdSent[0].messageId,
+  });
+  clickCancel1.header.app_id = managerAppId;
+  const cancelRes1 = await managerLark.invoke(clickCancel1) as { toast?: { type: string }; card?: { data: Record<string, unknown> } };
+  assert.equal(cancelRes1.toast?.type, "info");
+
+  await waitUntil(async () => Object.values(await readOps()).some(op => op.phase === "cancelled"), 2000, "op1 reaches cancelled after cancel + onRegistrationSettled");
+  assert.equal(roleOpenIdSent.length, 0, "cancelled op must never send a welcome card");
+  assert.equal(agentCreated.size, 0, "cancelled op must never provision an agent");
+  assert.equal(coordinator.status(roleAppId), undefined, "cancelled op must not start a role connection");
+
   await openNewBotMenu();
-  await waitUntil(() => managerOpenIdSent.length === 3, 1500, "prompt card sent for awaiting_confirmation op");
-  const prompt1 = managerOpenIdSent[2];
-  const abandonVal1 = findPromptBtn(prompt1.card, "abandon");
-  const clickAbandon1 = wireCardAction(abandonVal1, { openId: "manager-owner", chatId: "mgr-dm", messageId: prompt1.messageId });
-  clickAbandon1.header.app_id = managerAppId;
-  const abandonRes1 = await managerLark.invoke(clickAbandon1) as { card?: { data: Record<string, unknown> } };
-  assert.ok(abandonRes1.card?.data, "abandon must return fresh form card");
-  const form2Id = getFormId(abandonRes1.card!.data);
-
-  await waitUntil(async () => Object.values(await readOps()).some(op => op.phase === "cancelled"), 2000, "op1 reaches cancelled after abandon + onRegistrationSettled");
-  assert.equal(roleOpenIdSent.length, 0, "abandoned op must never send a welcome card");
-  assert.equal(agentCreated.size, 0, "abandoned op must never provision an agent");
-  assert.equal(coordinator.status(roleAppId), undefined, "abandoned op must not start a role connection");
+  await waitUntil(() => managerOpenIdSent.length === 2, 1500, "fresh wizard form sent after cancellation");
+  const form2Msg = managerOpenIdSent[1];
+  const form2Id = getFormId(form2Msg.card);
 
   // 3. Submit fresh form -> platform confirms immediately -> heldWelcomeApps active before role WS onReady
-  await submitStep(form2Id, 0, prompt1.messageId, {
+  await submitStep(form2Id, 0, form2Msg.messageId, {
     role: "ActiveBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]),
   });
-  await submitStep(form2Id, 1, prompt1.messageId, { thinkingOptionId: "high", modeId: "full-access" });
+  await submitStep(form2Id, 1, form2Msg.messageId, { thinkingOptionId: "high", modeId: "full-access" });
 
   await waitUntil(async () => {
     const ops = Object.values(await readOps());
@@ -691,18 +694,19 @@ test("P020+P019 cross-check: abandon aborts pending confirmation without phantom
       roleLark.sockets.length > 0;
   }, 4500, "op2 reaches connecting while role WS is held before onReady");
 
-  // 4. Trigger new_bot -> prompt -> abandon while connecting / waiting for welcome:
-  // must refuse abandon cleanly and MUST NOT release welcomeHold or disrupt completion
-  const sentBeforePrompt2 = managerOpenIdSent.length;
+  // 4. Trigger new_bot while connecting / waiting for welcome: sends fresh form, and submitting it is rejected as busy
+  // without releasing welcomeHold or disrupting op2 completion.
+  const sentBeforeBusy = managerOpenIdSent.length;
   await openNewBotMenu();
-  await waitUntil(() => managerOpenIdSent.length > sentBeforePrompt2, 1500, "prompt card sent for connecting op");
-  const prompt2 = managerOpenIdSent.at(-1)!;
-  const abandonVal2 = findPromptBtn(prompt2.card, "abandon");
-  const clickAbandon2 = wireCardAction(abandonVal2, { openId: "manager-owner", chatId: "mgr-dm", messageId: prompt2.messageId });
-  clickAbandon2.header.app_id = managerAppId;
-  const abandonRes2 = await managerLark.invoke(clickAbandon2) as { toast?: { type: string } };
-  assert.equal(abandonRes2.toast?.type, "error", "abandon must be blocked once appId/connecting stage reached");
-  assert.deepEqual(order, [], "blocked abandon must not dispatch anything before role onReady");
+  await waitUntil(() => managerOpenIdSent.length > sentBeforeBusy, 1500, "fresh form sent while op2 connecting");
+  const busyFormMsg = managerOpenIdSent.at(-1)!;
+  const busyFormId = getFormId(busyFormMsg.card);
+  await submitStep(busyFormId, 0, busyFormMsg.messageId, {
+    role: "BusyBot", directoryKey: "w", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]),
+  });
+  await submitStep(busyFormId, 1, busyFormMsg.messageId, { thinkingOptionId: "high", modeId: "full-access" });
+  await waitUntil(() => managerLark.patched.some(p => p.messageId === busyFormMsg.messageId && /restart/.test(JSON.stringify(p.card))), 1500, "busy form patched with busy/restart card");
+  assert.deepEqual(order, [], "busy submission must not dispatch anything before role onReady");
 
   // 5. Role WS becomes ready followed immediately by an early DM -> heldWelcomeApps keeps DM behind welcome, op2 completes
   roleLark.sockets.at(-1)!.onReady?.();

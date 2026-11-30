@@ -1,14 +1,14 @@
 import {
+  decodeProviderModel,
   encodeProviderModel,
   recommendedModeId,
   recommendedProviderModel,
-  recommendedThinkingOptionId,
   type WizardSelection,
   type WizardSnapshot,
 } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
 import { AppIdSchema } from "../../shared/state.ts";
-import { buttonRow, callbackButton, card, field, fillTemplate, header, hr, markdown, note, plain, text } from "../../shared/card-kit.ts";
+import { buttonRow, callbackButton, card, field, fillTemplate, header, markdown, note, plain, text } from "../../shared/card-kit.ts";
 import { messages } from "../i18n.ts";
 import { BOT_NAME_MAX } from "./default-name.ts";
 
@@ -43,6 +43,87 @@ export function translateThinking(optionId: string, fallback: string, m: Message
   }
 }
 
+type ModeMessageKey =
+  | "m3ModeCodexAuto"
+  | "m3ModeCodexAutoReview"
+  | "m3ModeFullAccessRecommended"
+  | "m3ModeConfirm"
+  | "m3ModeAcceptEditsAskCmd"
+  | "m3ModeAutoDecide"
+  | "m3ModePlan";
+
+const G5_MODE_KEYS: Record<string, Record<string, ModeMessageKey>> = Object.assign(Object.create(null), {
+  codex: Object.assign(Object.create(null), {
+    auto: "m3ModeCodexAuto",
+    "auto-review": "m3ModeCodexAutoReview",
+    "full-access": "m3ModeFullAccessRecommended",
+  }),
+  antigravity: Object.assign(Object.create(null), {
+    default: "m3ModeConfirm",
+    "accept-edits": "m3ModeAcceptEditsAskCmd",
+    auto: "m3ModeAutoDecide",
+    plan: "m3ModePlan",
+    "full-access": "m3ModeFullAccessRecommended",
+  }),
+  "terminal-claude": Object.assign(Object.create(null), {
+    default: "m3ModeConfirm",
+    acceptEdits: "m3ModeAcceptEditsAskCmd",
+    auto: "m3ModeAutoDecide",
+    plan: "m3ModePlan",
+    bypassPermissions: "m3ModeFullAccessRecommended",
+  }),
+});
+
+const G5_RECOMMENDED_MODE: Record<string, string> = Object.assign(Object.create(null), {
+  codex: "full-access",
+  antigravity: "full-access",
+  "terminal-claude": "bypassPermissions",
+});
+
+export function isKnownModeProvider(provider: string): boolean {
+  return typeof provider === "string" && Object.hasOwn(G5_MODE_KEYS, provider);
+}
+
+/** P026-G5: exact localized display label for a (provider, modeId) pair, or null when unlisted. */
+export function modeLabel(provider: string, modeId: string, locale: Locale = "zh-CN"): string | null {
+  if (typeof provider !== "string" || typeof modeId !== "string") return null;
+  if (!Object.hasOwn(G5_MODE_KEYS, provider)) return null;
+  const table = G5_MODE_KEYS[provider];
+  if (!Object.hasOwn(table, modeId)) return null;
+  return messages(locale)[table[modeId]];
+}
+
+/** P026-G5: filter a provider's actual modes through the G5 table without duplicates or unlisted modes. */
+export function providerModeOptions(
+  provider: { id: string; modes: readonly { id: string; label: string }[] },
+  locale: Locale = "zh-CN",
+): { id: string; label: string }[] {
+  const out: { id: string; label: string }[] = [];
+  const seenIds = new Set<string>();
+  const seenLabels = new Set<string>();
+  for (const mode of provider.modes) {
+    if (seenIds.has(mode.id)) continue;
+    const label = modeLabel(provider.id, mode.id, locale);
+    if (!label || seenLabels.has(label)) continue;
+    seenIds.add(mode.id);
+    seenLabels.add(label);
+    out.push({ id: mode.id, label });
+  }
+  return out;
+}
+
+/** P026-G5: recommended direct-execution mode ID for a provider. */
+export function recommendedModeForProvider(
+  provider: { id: string; modes: readonly { id: string; label: string }[] },
+): string | undefined {
+  const preferred = Object.hasOwn(G5_RECOMMENDED_MODE, provider.id) ? G5_RECOMMENDED_MODE[provider.id] : undefined;
+  if (preferred && provider.modes.some(m => m.id === preferred)) return preferred;
+  const legacyRec = recommendedModeId(provider as WizardSnapshot["providers"][number]);
+  if (legacyRec && (!isKnownModeProvider(provider.id) || modeLabel(provider.id, legacyRec) !== null)) return legacyRec;
+  if (isKnownModeProvider(provider.id)) return providerModeOptions(provider)[0]?.id;
+  return provider.modes[0]?.id;
+}
+
 export function translateMode(modeId: string, fallback: string, m: Messages): string {
   switch (modeId) {
     case "full-access":
@@ -54,8 +135,11 @@ export function translateMode(modeId: string, fallback: string, m: Messages): st
     case "default":
       return m.m3ModeConfirm;
     case "acceptEdits":
+    case "accept-edits":
     case "edit":
-      return m.m3ModeAcceptEdits;
+      return m.m3ModeAcceptEditsAskCmd;
+    case "auto-review":
+      return m.m3ModeCodexAutoReview;
     case "plan":
       return m.m3ModePlan;
     case "read-only":
@@ -125,6 +209,12 @@ export function setupResultCard({ locale, state, name, appId }: { locale: Locale
   return card(header("success", who ? fillTemplate(m.m3CreatedTitle, { name: who }) : m.m3Created), elements);
 }
 
+/** P026-G4: step 1 in-place transition immediately after tapping Create. */
+export function setupCreatingCard({ locale, name }: { locale: Locale; name?: string }) {
+  const m = messages(locale);
+  return card(header("progress", m.m3Creating, { subtitle: named(name), icon: "loading_outlined" }), [text(m.m3CreatingBody)]);
+}
+
 /** 飞书页面上确认之后、欢迎消息送达之前，确认卡原地换成这张。 */
 export function setupStartingCard({ locale, name }: { locale: Locale; name?: string }) {
   const m = messages(locale);
@@ -150,8 +240,9 @@ export type SetupWelcomeDetails = {
 
 const shortModeLabel = (full: string) => full.split(" · ")[0] || full;
 
-export function formatWelcomeMode(modeId: string, fallback: string, locale: Locale): string {
-  return shortModeLabel(translateMode(modeId, fallback, messages(locale)));
+export function formatWelcomeMode(modeId: string, fallback: string, locale: Locale, provider?: string): string {
+  const mapped = provider ? modeLabel(provider, modeId, locale) : null;
+  return shortModeLabel(mapped ?? translateMode(modeId, fallback, messages(locale)));
 }
 
 export function setupWelcomeCard(locale: Locale, name?: string, details?: SetupWelcomeDetails) {
@@ -180,17 +271,22 @@ export function setupWelcomeFailureCard(locale: Locale, code: string, name?: str
   return card(header("warn", m.m3WelcomeIssueTitle, { subtitle: named(name) }), elements);
 }
 
-export function setupWizardCard({ locale, formId, revision, step, snapshot, draft }: {
+export function setupWizardCard({ locale, formId, revision, snapshot, draft }: {
   locale: Locale;
   formId: string;
   revision: number;
-  step: 1 | 2 | 3;
+  step?: 1 | 2 | 3;
   snapshot: WizardSnapshot;
   draft: Partial<WizardSelection>;
 }) {
   const m = messages(locale);
-  const effectiveStep = step === 1 ? 1 : 2;
-  const select = (name: string, label: string, items: { id: string; label: string }[], initial?: string) => ({
+  const select = (
+    name: string,
+    label: string,
+    items: { id: string; label: string }[],
+    initial?: string,
+    behaviors?: object[],
+  ) => ({
     tag: "select_static",
     name,
     required: true,
@@ -198,101 +294,96 @@ export function setupWizardCard({ locale, formId, revision, step, snapshot, draf
     placeholder: plain(label),
     options: items.map(o => option(o.label, o.id)),
     ...(initial && items.some(o => o.id === initial) ? { initial_option: initial } : {}),
-  });
-  const wizardButton = (label: string, direction: "back" | "next", submit: boolean) => ({
-    tag: "button",
-    name: direction,
-    type: direction === "next" ? "primary_filled" : "default",
-    width: "fill",
-    ...(submit ? { form_action_type: "submit" } : {}),
-    text: plain(label),
-    behaviors: [{ type: "callback", value: { action: "new_bot_submit", formId: id(formId), revision, direction } }],
+    ...(behaviors ? { behaviors } : {}),
   });
 
-  let elements: object[];
-  if (effectiveStep === 1) {
-    const recPm = recommendedProviderModel(snapshot);
-    const recValue = recPm ? encodeProviderModel(recPm.provider, recPm.model) : undefined;
-    const providerModels = snapshot.providers.flatMap(provider =>
-      provider.models.map(model => {
-        const value = encodeProviderModel(provider.id, model.id);
-        const recommended = value === recValue;
-        return {
-          id: value,
-          label: formatRecommended(`${provider.label} · ${model.label}`, recommended, locale, m),
-          recommended,
-        };
-      }),
+  const recPm = recommendedProviderModel(snapshot);
+  const recValue = recPm ? encodeProviderModel(recPm.provider, recPm.model) : undefined;
+  const providerModels = snapshot.providers.flatMap(provider =>
+    provider.models.map(model => {
+      const value = encodeProviderModel(provider.id, model.id);
+      const recommended = value === recValue;
+      return {
+        id: value,
+        label: formatRecommended(`${provider.label} · ${model.label}`, recommended, locale, m),
+        recommended,
+      };
+    }),
+  );
+  providerModels.sort((a, b) => Number(b.recommended) - Number(a.recommended));
+
+  const draftPm = draft.provider && draft.model ? encodeProviderModel(draft.provider, draft.model) : undefined;
+  const initialPm = draftPm && providerModels.some(item => item.id === draftPm)
+    ? draftPm
+    : (recValue && providerModels.some(item => item.id === recValue) ? recValue : providerModels[0]?.id);
+  const selectedPm = decodeProviderModel(initialPm);
+  const selectedProvider = selectedPm ? snapshot.providers.find(p => p.id === selectedPm.provider) : undefined;
+  const selectedModel = selectedProvider && selectedPm
+    ? selectedProvider.models.find(x => x.id === selectedPm.model)
+    : undefined;
+
+  const recMode = selectedProvider ? recommendedModeForProvider(selectedProvider) : undefined;
+  const modeItems = !selectedProvider
+    ? []
+    : isKnownModeProvider(selectedProvider.id)
+      ? providerModeOptions(selectedProvider, locale)
+      : selectedProvider.modes.map(mode => ({
+        id: mode.id,
+        label: formatRecommended(translateMode(mode.id, mode.label, m), mode.id === recMode, locale, m),
+      }));
+  const initialMode = draft.modeId && modeItems.some(x => x.id === draft.modeId)
+    ? draft.modeId
+    : (recMode && modeItems.some(x => x.id === recMode) ? recMode : modeItems[0]?.id);
+
+  const carriedDraft: Partial<WizardSelection> = {
+    ...(draft.role ? { role: draft.role } : {}),
+    ...(selectedProvider && selectedModel ? { provider: selectedProvider.id, model: selectedModel.id } : {}),
+    ...(initialMode ? { modeId: initialMode } : {}),
+  };
+  const validFormId = id(formId);
+
+  const elements: object[] = [
+    fieldHeader(m.m3Role, m.m3RoleDesc),
+    {
+      tag: "input",
+      name: "role",
+      required: true,
+      width: "fill",
+      max_length: BOT_NAME_MAX,
+      placeholder: plain(m.m3RolePlaceholder),
+      ...(draft.role ? { default_value: draft.role } : {}),
+    },
+    fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
+    select(
+      "providerModel",
+      m.b6ProviderModelPlaceholder,
+      providerModels,
+      initialPm,
+      [{ type: "callback", value: { action: "new_bot_submit", formId: validFormId, revision, direction: "provider", draft: carriedDraft } }],
+    ),
+  ];
+
+  if (modeItems.length) {
+    elements.push(
+      fieldHeader(m.b6Mode, m.b6ModeDesc),
+      select("modeId", m.b6ModePlaceholder, modeItems, initialMode),
     );
-    providerModels.sort((a, b) => Number(b.recommended) - Number(a.recommended));
-
-    const draftPm = draft.provider && draft.model ? encodeProviderModel(draft.provider, draft.model) : undefined;
-    const initialPm = draftPm && providerModels.some(item => item.id === draftPm) ? draftPm : recValue;
-
-    // P024: the name input is back (on phones Feishu opens its editing window for it; the owner accepted
-    // that). There is no folder choice: every bot gets its own sub-folder under the auto-create root.
-    elements = [
-      fieldHeader(m.m3Role, m.m3RoleDesc),
-      {
-        tag: "input",
-        name: "role",
-        required: true,
-        width: "fill",
-        max_length: BOT_NAME_MAX,
-        placeholder: plain(m.m3RolePlaceholder),
-        ...(draft.role ? { default_value: draft.role } : {}),
-      },
-      fieldHeader(m.b6ProviderModel, m.b6ProviderModelDesc),
-      select("providerModel", m.b6ProviderModelPlaceholder, providerModels, initialPm),
-      buttonRow(wizardButton(m.b6Next, "next", true)),
-    ];
-  } else {
-    const provider = snapshot.providers.find(p => p.id === draft.provider);
-    const model = provider?.models.find(x => x.id === draft.model);
-    if (!provider || !model) throw new Error("Model unavailable");
-
-    // 第 1 步已填的内容放在最上面，两栏显示（P024 起没有目录）。
-    elements = [
-      markdown(`**${m.m3SummaryTitle}**`),
-      field(m.m3SummaryName, editableName(draft.role, m)),
-      field(m.m3SummaryModel, `${provider.label} · ${model.label}`),
-      hr(),
-    ];
-    const recThinking = recommendedThinkingOptionId(model);
-    const initialThinking = draft.thinkingOptionId && model.thinkingOptions.some(t => t.id === draft.thinkingOptionId)
-      ? draft.thinkingOptionId
-      : recThinking;
-    const thinkingItems = model.thinkingOptions.map(t => ({
-      id: t.id,
-      label: formatRecommended(translateThinking(t.id, t.label, m), t.id === recThinking, locale, m),
-    }));
-    if (thinkingItems.length) {
-      elements.push(
-        fieldHeader(m.b6Thinking, m.b6ThinkingDesc),
-        select("thinkingOptionId", m.b6ThinkingPlaceholder, thinkingItems, initialThinking),
-      );
-    }
-
-    const recMode = recommendedModeId(provider);
-    const initialMode = draft.modeId && provider.modes.some(x => x.id === draft.modeId)
-      ? draft.modeId
-      : recMode;
-    const modeItems = provider.modes.map(mode => ({
-      id: mode.id,
-      label: formatRecommended(translateMode(mode.id, mode.label, m), mode.id === recMode, locale, m),
-    }));
-    if (modeItems.length) {
-      elements.push(
-        fieldHeader(m.b6Mode, m.b6ModeDesc),
-        select("modeId", m.b6ModePlaceholder, modeItems, initialMode),
-      );
-    }
-
-    elements.push(buttonRow(wizardButton(m.b6Back, "back", false), wizardButton(m.b6Create, "next", true)));
   }
 
-  return card(header("form", m.m3Title, { subtitle: effectiveStep === 1 ? m.m3Step1Title : m.m3Step2Title }),
-    [{ tag: "form", name: "new_bot_form", elements }]);
+  elements.push(
+    note(m.m3AutoDirNote),
+    buttonRow({
+      tag: "button",
+      name: "create",
+      type: "primary_filled",
+      width: "fill",
+      form_action_type: "submit",
+      text: plain(m.m3CreateBtn),
+      behaviors: [{ type: "callback", value: { action: "new_bot_submit", formId: validFormId, revision, direction: "create", draft: carriedDraft } }],
+    }),
+  );
+
+  return card(header("form", m.m3Title), [{ tag: "form", name: "new_bot_form", elements }]);
 }
 
 /** 第 2 步提交后，表单原地换成这张摘要卡；之后不再更新。 */
@@ -310,7 +401,10 @@ export function setupSubmittedCard({ locale, snapshot, selection }: {
     field(m.m3SummaryModel, provider && model ? `${provider.label} · ${model.label}` : selection.model ?? m.m3Unnamed),
   ];
   if (thinking) elements.push(field(m.m3SummaryThinking, translateThinking(thinking.id, thinking.label, m)));
-  if (mode) elements.push(field(m.m3SummaryMode, translateMode(mode.id, mode.label, m)));
+  if (mode) {
+    const resolved = provider ? modeLabel(provider.id, mode.id, locale) : null;
+    elements.push(field(m.m3SummaryMode, resolved ?? translateMode(mode.id, mode.label, m)));
+  }
   elements.push(note(m.m3Submitted));
   return card(header("success", m.m3SubmittedTitle, { subtitle: `${m.m3Title} · ${name}` }), elements);
 }

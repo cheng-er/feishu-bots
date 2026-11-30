@@ -30,36 +30,38 @@ function nodes(card: unknown): any[] {
   return out;
 }
 
-test("P024-01 step 1 has a required name input and the model, no folder choice (both languages)", () => {
+test("P024-01 single form has required name input, model, mode and auto-folder note, no folder select (both languages)", () => {
   for (const [locale, m] of [["zh-CN", zhCN], ["en", en]] as const) {
     const snapshot = createWizardSnapshot(catalog, { version: 1, directories: [{ key: "w", name: "Work", path: "/w" }], autoCreateRoot: "/r" });
     const card = setupWizardCard({ locale, formId: "f", revision: 0, step: 1, snapshot, draft: {} });
     const form = nodes(card).find(n => n.tag === "form");
     assert.ok(form, locale + " fields are inside a form");
     const fields = nodes(form).filter(n => n.tag === "input" || n.tag === "select_static").map(n => [n.tag, n.name, n.required]);
-    assert.deepEqual(fields, [["input", "role", true], ["select_static", "providerModel", true]], locale);
+    assert.deepEqual(fields, [["input", "role", true], ["select_static", "providerModel", true], ["select_static", "modeId", true]], locale);
     const input = nodes(form).find(n => n.tag === "input");
     assert.equal(input.placeholder.content, m.m3RolePlaceholder);
     const json = JSON.stringify(card);
     assert.ok(json.includes(m.m3Role) && json.includes(m.m3RoleDesc), locale + " name field title and description");
     assert.doesNotMatch(json, /directoryKey/);
     assert.doesNotMatch(json, /名字和头像在后面打开的飞书页面里设置|You set the name and avatar on the Feishu page that opens later/,
-      locale + " no P023 'set the name later' note on step 1");
-    assert.doesNotMatch(card.header.subtitle.content, /目录|[Ff]older/, locale + " subtitle does not mention a folder");
+      locale + " no P023 'set the name later' note");
+    assert.ok(json.includes(m.m3AutoDirNote), locale + " auto-dir grey note present");
+    assert.equal(card.header.subtitle, undefined, locale + " single form has no step subtitle");
   }
 });
 
-test("P024-02 summary and submitted cards show no folder", () => {
-  for (const [locale, m] of [["zh-CN", zhCN], ["en", en]] as const) {
+test("P024-02 submitted card shows no folder and wizard form leaks no server paths", () => {
+  for (const [locale] of [["zh-CN", zhCN], ["en", en]] as const) {
     const snapshot = createWizardSnapshot(catalog, { version: 1, directories: [], autoCreateRoot: "/r" });
     const draft = { role: "研发助手", directoryKey: "__auto__", provider: "codex", model: "m" };
-    for (const card of [setupWizardCard({ locale, formId: "f", revision: 1, step: 2, snapshot, draft }),
-      setupSubmittedCard({ locale, snapshot, selection: { ...draft, thinkingOptionId: "high", modeId: "auto" } })]) {
-      const json = JSON.stringify(card);
-      assert.ok(!json.includes(locale === "en" ? "\"Folder\"" : "\"目录\""), locale + " no folder row");
-      assert.ok(!json.includes(locale === "en" ? "Create automatically" : "自动新建"), locale + " no auto-folder label");
-      assert.ok(json.includes("研发助手"));
-    }
+    const submitted = setupSubmittedCard({ locale, snapshot, selection: { ...draft, thinkingOptionId: "high", modeId: "auto" } });
+    const json = JSON.stringify(submitted);
+    assert.ok(!json.includes(locale === "en" ? "\"Folder\"" : "\"目录\""), locale + " no folder row");
+    assert.ok(!json.includes(locale === "en" ? "Create automatically" : "自动新建"), locale + " no auto-folder label");
+    assert.ok(json.includes("研发助手"));
+    const formCard = setupWizardCard({ locale, formId: "f", revision: 1, step: 2, snapshot, draft });
+    assert.ok(!JSON.stringify(formCard).includes("\"/r\""), locale + " must not leak autoCreateRoot");
+    assert.ok(JSON.stringify(formCard).includes("研发助手"));
   }
 });
 
