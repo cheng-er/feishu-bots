@@ -27,6 +27,7 @@ import { createDaemonNewSessionPort, summarizeSession, type NewSessionPort, type
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import { clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
+import { formatQuestionFallback, questionGrace, type QuestionFallbackTexts, type QuestionGrace } from "./core/question-fallback.ts";
 import { agentQueue, cancelQueuedJobs, chatQueueFull, judgePriorityAction, promoteQueuedJob } from "./core/queue.ts";
 import * as core from "./core/index.ts";
 import type { AgentProgress, CardAction, CardActionResponse, HostUploadResult, MembershipEvent, NormalizedMessage, PermissionRequest, ReplyThreadTarget, SendResult } from "./core/types.ts";
@@ -124,6 +125,7 @@ export function createRuntime(deps: Dependencies) {
   const readSecret = async () => storage ? (await storage()).secrets.read() : readAppSecret(deps.root);
   let followDeclaration: GCapabilitiesLoadResult = { status: "disabled" };
   const clock: Clock = deps.clock ?? { ...systemClock, now: () => new Date().toISOString() };
+  const questionFallback = createQuestionFallbackRunner(clock, () => store.get().jobs);
   const monotonic = deps.monotonic ?? (() => performance.now());
   const random = deps.random ?? (() => randomBytes(16).toString("hex"));
   let state: RuntimeStatus["state"] = "stopped";
@@ -1133,6 +1135,7 @@ export function createRuntime(deps: Dependencies) {
       }
       retries.delete(job.id); clearJobDispatchAttempts(job.id); clearAgentCode();
       await update(core.markSent(job));
+      if (live && generation === token && !signal.aborted) questionFallback.track(job.id);
       return 0;
     }
     if (!job.after) throw new UserFacingError("STORE_CORRUPT");
@@ -1141,6 +1144,14 @@ export function createRuntime(deps: Dependencies) {
     if (!live || generation !== token) return 0;
     const observed = store.get().jobs.find(row => row.id === job.id);
     if (!observed || isTerminal(observed)) return 0;
+    if (await questionFallback.probe(agent, job, job.id, signal, texts,
+      !!threadDestinations.get(job.id), update, () => {
+        const current = store.get().jobs.find(row => row.id === job.id);
+        return live && generation === token && !!current && !isTerminal(current) && current.reply === null &&
+          jobBindingCurrent(current) && !queueStops.has(job.agentId) && !stopPreparing.has(job.id) &&
+          !stopLatches.has(job.id) && !cardStopInFlight.has(job.id);
+      })) return 0;
+    if (!live || generation !== token || signal.aborted) return 0;
     const poll = new AbortController();
     replyPolls.set(job.agentId, poll);
     const pollSignal = AbortSignal.any([signal, poll.signal]);
@@ -1209,7 +1220,7 @@ export function createRuntime(deps: Dependencies) {
       }
       if (job.reply === null) previewReader?.watch({ id: job.id, agentId: job.agentId, after: job.after });
       observeProgress(agent, job, token, signal);
-      return retry(true);
+      return questionFallback.delay(job.id, retry(true));
     }
     if (reply.kind === "attention" && reply.reason === "permission" && lane) {
       let requests: PermissionRequest[];
@@ -2039,6 +2050,7 @@ export function createRuntime(deps: Dependencies) {
           clock,
           texts,
           progressOf: id => settledProgress(progressMap.get(id) ?? null, id),
+          questionFallbackOf: id => questionFallback.labels(id, texts()),
           isActive: () => live && generation === token,
           ...(limiter ? { limiter } : {}),
           timeZone: deps.timeZone,
@@ -2182,7 +2194,7 @@ export function createRuntime(deps: Dependencies) {
     const pendingExtensions = extensions?.stop();
     extensions = undefined;
     noteSender = undefined;
-    progressMap.clear(); replyFollowUps.reset(); threadDestinations.reset();
+    progressMap.clear(); replyFollowUps.reset(); threadDestinations.reset(); questionFallback.clear();
     progressInflight.clear();
     follow.stop();
     for (const timer of timers.values()) clock.clearTimeout(timer);
@@ -2553,7 +2565,7 @@ export function createRuntime(deps: Dependencies) {
 type Release = () => Promise<void>;
 type Role = BotCatalog["apps"][string];
 type RoleTarget = NonNullable<Role["target"]>;
-type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "permissionsRead" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent"> & Partial<Pick<AgentPort, "progress">>;
+type RoleAgent = Pick<AgentPort, "receiptsSupported" | "snapshot" | "agentInfo" | "tail" | "submitted" | "send" | "finalReply" | "permissions" | "permissionsRead" | "respondPermission" | "stopSnapshot" | "turnOf" | "turnOrigin" | "cancelAgent" | "questionFallback"> & Partial<Pick<AgentPort, "progress">>;
 
 async function checkPendingOnPort(
   agent: Pick<AgentPort, "permissions" | "permissionsRead" | "agentInfo">,
@@ -2614,6 +2626,7 @@ function createRoleQueue(
     signal.throwIfAborted();
   }
   const clock: Clock = injectedClock ?? { ...systemClock, now: () => new Date().toISOString() };
+  const questionFallback = createQuestionFallbackRunner(clock, () => store.get().jobs);
   const now = () => clock.now();
   const hash = (values: string[]) => createHash("sha256").update(JSON.stringify(values)).digest("hex");
   const authorized = (data: PluginState) => {
@@ -2845,6 +2858,7 @@ function createRoleQueue(
     clock, limiter,
     ...(cardBudget ? { cardBudget, appId, budgetNow: injectedClock ? () => Date.parse(clock.now()) : () => performance.now() } : {}),
     texts,
+    questionFallbackOf: id => questionFallback.labels(id, texts()),
     progressOf: id => {
       // P022-B4: a waiting flag whose requests the plugin has since seen answered no longer shows.
       const observed = progress.get(id) ?? null;
@@ -3169,9 +3183,17 @@ function createRoleQueue(
       if (sendResult.value === "accepted") {
         clearJobDispatchAttempts(job.id); onDispatchCode?.(null);
         await update(core.markSent(prepared));
+        if (!workSignal.aborted) questionFallback.track(job.id);
       }
       return sendResult.value === "accepted" ? 0 : 1000;
     }
+    if (await questionFallback.probe(agent, job, key, workSignal, texts,
+      isRoleGroupChat(store.get(), job.chatId), update, () => {
+        const current = store.get().jobs.find(row => row.id === job.id);
+        return !!current && current.reply === null && working(current) &&
+          !queueStops.has(job.agentId) && !cardStopInFlight.has(job.id);
+      })) return 0;
+    if (workSignal.aborted) return 0;
     const poll = new AbortController();
     replyPoll = poll;
     let result: Awaited<ReturnType<RoleAgent["finalReply"]>>;
@@ -3189,7 +3211,7 @@ function createRoleQueue(
         }
       }
       observeRoleProgress(job, workSignal);
-      return 1000;
+      return questionFallback.delay(job.id, 1000);
     }
     if (result.kind === "attention" && result.reason === "permission") {
       const priorSteps = progress.get(job.id)?.steps;
@@ -4863,4 +4885,76 @@ export function readRoleLocalStatus(state: PluginState, appId: string): RoleLoca
   ).length;
   const inFlightTasks = roleInFlightTasks(state, appId).length;
   return { pendingApprovals, inFlightTasks };
+}
+
+function createQuestionFallbackRunner(clock: Clock, jobs: () => readonly Job[]) {
+  type Attempt = { grace: QuestionGrace | null; claimed: boolean; answerIn?: "group" | "private" };
+  const attempts = new Map<string, Attempt>();
+  return {
+    track(id: string) {
+      const saved = new Set(jobs().map(job => job.id));
+      for (const key of attempts.keys()) if (!saved.has(key)) attempts.delete(key);
+      attempts.set(id, { grace: null, claimed: false });
+    },
+    clear() { attempts.clear(); },
+    delay(id: string, normal: number) {
+      const attempt = attempts.get(id);
+      if (!attempt?.grace || attempt.claimed) return normal;
+      return Math.max(0, Math.min(normal, 1000, attempt.grace.deadline - Date.parse(clock.now())));
+    },
+    labels(id: string, texts: QuestionFallbackTexts) {
+      const answerIn = attempts.get(id)?.answerIn;
+      if (!answerIn) return undefined;
+      return { title: texts.cardQuestionFallback,
+        detail: answerIn === "group" ? texts.cardQuestionFallbackGroup : texts.cardQuestionFallbackPrivate };
+    },
+    async probe(
+      agent: Pick<AgentPort, "questionFallback" | "cancelAgent">, job: Job, key: string, signal: AbortSignal,
+      texts: () => QuestionFallbackTexts, group: boolean, commit: (job: Job) => Promise<void>, current: () => boolean,
+    ): Promise<boolean> {
+      const attempt = attempts.get(job.id);
+      if (!attempt || attempt.claimed || !agent.questionFallback || !agent.cancelAgent || !job.after || !current()) return false;
+      const now = Date.parse(clock.now());
+      const due = attempt.grace !== null && attempt.grace.deadline <= now;
+      let observed;
+      try {
+        observed = await agent.questionFallback(job.agentId, job.after, key, due, signal);
+      } catch {
+        // A failed timeline read cannot confirm an uninterrupted grace period.
+        attempt.grace = null;
+        return false;
+      }
+      if (signal.aborted || attempts.get(job.id) !== attempt || !current()) return false;
+      if (observed === "unsupported" || observed === "permission") {
+        attempts.delete(job.id);
+        return false;
+      }
+      if (!observed) {
+        attempt.grace = null;
+        return false;
+      }
+      const previous = attempt.grace;
+      attempt.grace = questionGrace(previous, observed.callId, now);
+      if (!due || attempt.grace !== previous) return false;
+
+      // Claim before the remote call. An uncertain cancellation must never be retried here.
+      attempt.claimed = true;
+      attempt.answerIn = group ? "group" : "private";
+      try {
+        await agent.cancelAgent(job.agentId, signal);
+        if (signal.aborted || attempts.get(job.id) !== attempt || !current()) {
+          attempt.answerIn = undefined;
+          return false;
+        }
+        const content = formatQuestionFallback(observed.input, observed.text, group, texts());
+        await commit(core.queueReply(job, content, clock.now()));
+        return true;
+      } catch (error) {
+        attempt.answerIn = undefined;
+        if (!signal.aborted) logDiagnostic(isConnectionError(error) ? "PASEO_UNAVAILABLE" : "INTERNAL",
+          { operation: "job.questionFallback" });
+        return false;
+      }
+    },
+  };
 }

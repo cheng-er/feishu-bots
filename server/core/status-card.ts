@@ -45,7 +45,7 @@ export type StatusCardTexts = Record<"cardQueued" | "cardQueuedDetail" | "cardWo
   "cardFailed" | "cardStop" | "cardUpdatedAt" |
   "cardStepsTitle" | "cardStepsTitleOne" | "cardStepsEarlier" | "cardStepsEarlierOne" |
   "cardStepSep" | "cardStepRead" | "cardStepSearch" | "cardStepShell" | "cardStepEdit" |
-  "cardStepBrowse" | "cardStepTool", string>;
+  "cardStepBrowse" | "cardStepTool", string> & { cardDoneDetail?: string };
 
 export const STEP_LINE_MAX_CHARS = 80;
 export const STEPS_MAX_VISIBLE = 30;
@@ -151,7 +151,8 @@ export function finalStatusText(view: CardView, texts: StatusCardTexts, timeZone
     : view.kind === "cancelled" ? texts.cardCancelled
     : texts.cardFailed;
   const time = view.endedAt !== null ? " <font color='grey'>" + cardTime(view.endedAt, timeZone) + "</font>" : "";
-  const detail = view.kind === "cancelled" ? "\n<font color='grey'>" + texts.cardCancelledDetail + "</font>" : "";
+  const detailText = view.kind === "cancelled" ? texts.cardCancelledDetail : view.kind === "done" ? texts.cardDoneDetail : undefined;
+  const detail = detailText ? "\n<font color='grey'>" + detailText + "</font>" : "";
   return "**" + label + "**" + time + detail;
 }
 
@@ -291,7 +292,8 @@ export function renderStatusCard(view: CardView, opts: { texts: StatusCardTexts;
         { tag: "markdown", icon: { tag: "standard_icon", token, color }, content: "**" + label + "**" }] },
       { tag: "column", width: "auto", vertical_align: "center", elements: [plain(cardTime(view.endedAt, opts.timeZone))] },
     ] };
-  const detailEl = view.kind === "cancelled" ? plain(opts.texts.cardCancelledDetail) : null;
+  const detailText = view.kind === "cancelled" ? opts.texts.cardCancelledDetail : view.kind === "done" ? opts.texts.cardDoneDetail : undefined;
+  const detailEl = detailText ? plain(detailText) : null;
   const bodyEl = entity && (view.kind === "stopped" || view.kind === "cancelled" ||
       (view.kind === "failed" && opts.keepBody === true)) &&
       typeof opts.body === "string" && opts.body.trim() !== ""
