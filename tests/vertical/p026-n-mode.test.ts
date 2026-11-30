@@ -30,3 +30,9 @@ test("P026-N-19 未知旧 mode 按每步先问换算并说明原因", () => {
     modeId: "custom-mode", notes: [],
   });
 });
+test("P026-N-20 换模型卡上的权限名用 G5 的中文名表，不带（推荐）", () => {
+  assert.equal(sessions.displayModeLabel("antigravity", "accept-edits", "zh-CN"), "改文件不问 · 跑命令前问我");
+  assert.equal(sessions.displayModeLabel("codex", "auto-review", "zh-CN"), "自动审核 · 有风险才问我");
+  assert.equal(sessions.displayModeLabel("terminal-claude", "bypassPermissions", "zh-CN"), "直接执行 · 不用问我");
+  assert.equal(sessions.displayModeLabel("codex", "full-access", "zh-CN").includes("推荐"), false);
+});

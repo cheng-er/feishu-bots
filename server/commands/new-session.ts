@@ -7,7 +7,7 @@ import { buttonRow, callbackButton, card, fillTemplate, header, note, text } fro
 import type { Locale } from "../../shared/settings.ts";
 import { AppIdSchema, BindingSchema } from "../../shared/state.ts";
 import type { Binding, Job, PluginState } from "../../shared/state.ts";
-import { translateMode } from "../bots/setup-cards.ts";
+import { modeLabel, translateMode } from "../bots/setup-cards.ts";
 import { resumable } from "../core/jobs.ts";
 import type { CardAction, CardActionResponse, NormalizedMessage } from "../core/types.ts";
 import { messages } from "../i18n.ts";
@@ -35,8 +35,8 @@ export function modeForTier(provider: string, tier: PermissionTier): string | un
   return modes?.[tier] ?? modes?.ask;
 }
 
-export function displayModeLabel(_provider: string, modeId: string, locale: Locale = "zh-CN"): string {
-  return translateMode(modeId, modeId, messages(locale));
+export function displayModeLabel(provider: string, modeId: string, locale: Locale = "zh-CN"): string {
+  return modeLabel(provider, modeId, locale, { recommended: false }) ?? translateMode(modeId, modeId, messages(locale));
 }
 
 export function sessionProviderLabel(provider: string, locale: Locale): string {
