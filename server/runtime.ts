@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { closedSessionReplyCard, createGroupSessionActions, groupNewSessionCommand, hasSessionWork, isNewSessionAction, matchesSessionBinding, newSessionCommandCard } from "./commands/new-session.ts";
+import { closedSessionReplyCard, createGroupSessionActions, groupNewSessionCommand, hasSessionWork, isNewSessionAction, matchesSessionBinding, newSessionCommandCard, respondWithLatePatch } from "./commands/new-session.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
@@ -3939,13 +3939,16 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
   const roleSettings = deps.botSettings ? createBotSettingsController({
     locale: roleLocale,
     now: deps.clock ? () => Date.parse(deps.clock!.now()) : undefined,
-    isAuthorized: ownerOpenId => {
+    isAuthorized: (ownerOpenId, verifiedAt) => {
       const id = storage.state.get().verifiedFeishuIdentity;
-      return !!role.target && id?.appId === appId && id.openId === role.target.ownerOpenId && ownerOpenId === role.target.ownerOpenId;
+      return !!role.target && id?.appId === appId && id.openId === role.target.ownerOpenId &&
+        ownerOpenId === role.target.ownerOpenId && (verifiedAt === undefined || id.verifiedAt === verifiedAt);
     },
     deniedToast: () => messages(roleLocale()).approvalForbidden,
-    validateTarget: session => !!role.target && role.target.agentId === session.agentId && deps.botSettings!.validateTarget(appId, session.agentId),
+    validateTarget: session => !!role.target && session.appId === appId && role.target.agentId === session.agentId &&
+      deps.botSettings!.roleGeneration(appId) === session.generation && deps.botSettings!.validateTarget(appId, session.agentId),
     applyPort: deps.botSettings.port,
+    readCatalog: () => deps.botSettings!.port.readCatalog(),
   }) : undefined;
   let roleExtensions: ReturnType<typeof createExtensions> | undefined;
   let resumeRoleFeatures: (() => Promise<void>) | undefined;
@@ -4249,19 +4252,9 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
                 provider,
                 current: currentConfig,
               };
-              const sent = await channel.sendCard(message.chatId, roleSettings.buildCard(inspected), "settings:" + message.messageId, { beforePost });
-              if (sent.kind === "sent" && beforePost()) {
-                roleSettings.remember(sent.messageId, {
-                  appId,
-                  agentId: inspected.agentId,
-                  name: inspected.name,
-                  ownerOpenId: role.target.ownerOpenId,
-                  chatId: message.chatId,
-                  generation: inspected.generation,
-                  provider,
-                  current: currentConfig,
-                });
-              }
+              await channel.sendCard(message.chatId, roleSettings.buildCard(inspected, {
+                ownerOpenId: target.ownerOpenId, chatId: message.chatId, verifiedAt: id.verifiedAt,
+              }), "settings:" + message.messageId, { beforePost });
             } catch {
               logDiagnostic("INTERNAL", { operation: "bot.dmSettings" });
               await notify("botSettingsReadFailed");
@@ -4303,7 +4296,10 @@ export function createRoleRuntime(role: Role, storage: ReturnType<typeof assembl
       }, async action => {
         if (!roleActive() || state !== "ready") return {};
         if (roleSettings?.isBotSettingsAction(action.value)) {
-          return await roleSettings.handleAction(action) ?? {};
+          const active = () => roleActive() && state === "ready";
+          const pending = roleSettings.handleAction(action, active).then(response => response ?? {});
+          return respondWithLatePatch(pending, data => channel?.patchGuardedCard(action.messageId, data, () =>
+            active() && roleSettings.sessionCurrent(action)) ?? Promise.resolve());
         }
         const result = await roleExtensions?.action(action, appId);
         if (result) return result;

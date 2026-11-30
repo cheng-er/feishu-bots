@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
 import { settingsCommand } from "../../shared/i18n/zh-CN.ts";
 import { createWizardSnapshot } from "../../shared/provision.ts";
 import type { Locale } from "../../shared/settings.ts";
@@ -13,6 +15,7 @@ import {
 } from "../bots/management-cards.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { messages } from "../i18n.ts";
+import { logDiagnostic } from "../diag/log.ts";
 import type { AgentConfigUpdate, AgentLiveConfig, BotSettingsDaemonPort } from "../paseo/daemon.ts";
 
 export const SETTINGS_COMMAND = settingsCommand;
@@ -194,12 +197,43 @@ export type BotSettingsSession = {
   listMessageId?: string;
 };
 
+
+const SettingsRevisionSchema = z.object({
+  version: z.literal(1),
+  agentId: z.string().min(1),
+  generation: z.string(),
+  name: z.string(),
+  ownerOpenId: z.string().min(1),
+  chatId: z.string().min(1),
+  verifiedAt: z.string().min(1),
+  configVersion: z.string().length(64),
+});
+
+type SettingsCardContext = Pick<z.infer<typeof SettingsRevisionSchema>, "ownerOpenId" | "chatId" | "verifiedAt">;
+
+function configVersion(config: AgentLiveConfig) {
+  return createHash("sha256").update(JSON.stringify([
+    config.provider, config.model, config.thinkingOptionId, config.modeId, config.archived,
+  ])).digest("hex");
+}
+
+function settingsRevision(encoded: unknown) {
+  if (typeof encoded !== "string" || encoded.length > 2048) return;
+  try {
+    const parsed = SettingsRevisionSchema.safeParse(JSON.parse(encoded));
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Previously issued settings cards carried an opaque generation here.
+  }
+}
+
 export interface BotSettingsControllerPorts {
   locale(): Locale;
   now?: () => number;
   isAuthorized(ownerOpenId: string, verifiedAt?: string): boolean;
   deniedToast(): string;
-  validateTarget(session: BotSettingsSession): boolean;
+  validateTarget(session: Pick<BotSettingsSession, "appId" | "agentId" | "generation">): boolean;
+  readCatalog?(): Promise<unknown>;
   applyPort: Omit<BotSettingsDaemonPort, "readCatalog">;
   onUpdated?(session: BotSettingsSession, resolved: ResolvedSettingsSubmission): Promise<void> | void;
 }
@@ -223,22 +257,57 @@ export function createBotSettingsController(ports: BotSettingsControllerPorts) {
 
   const owns = (messageId: string) => sessions.has(messageId);
 
-  const buildCard = (inspected: BotSettingsInspectResult) =>
+  const buildCard = (inspected: BotSettingsInspectResult, context?: SettingsCardContext) =>
     botSettingsCard({
       locale: ports.locale(),
       appId: inspected.appId,
-      generation: inspected.generation,
+      generation: context ? JSON.stringify({
+        version: 1, agentId: inspected.agentId, generation: inspected.generation, name: inspected.name,
+        configVersion: configVersion(inspected.current), ...context,
+      }) : inspected.generation,
       name: inspected.name,
       provider: inspected.provider,
       current: inspected.current,
     });
 
-  async function handleAction(input: CardAction): Promise<CardActionResponse | null> {
+  async function handleAction(input: CardAction, active = () => true): Promise<CardActionResponse | null> {
     if (!isBotSettingsAction(input.value)) return null;
     const locale = ports.locale();
     const m = messages(locale);
     const denied = (): CardActionResponse => ({ toast: { type: "error", content: ports.deniedToast() } });
-    const session = sessions.get(input.messageId);
+    const readCatalog = ports.readCatalog;
+    const revision = readCatalog ? settingsRevision(input.value.generation) : undefined;
+    let session = sessions.get(input.messageId);
+    if (revision && readCatalog) {
+      if (revision.ownerOpenId !== input.operatorOpenId || revision.chatId !== input.chatId ||
+          !ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt)) return denied();
+      const target = { ...revision, appId: input.value.appId };
+      const expired = (): CardActionResponse => ({
+        card: { type: "raw", data: botSettingsExpiredCard({ locale, name: revision.name }) },
+        toast: { type: "error", content: m.botSettingsCommandExpired },
+      });
+      if (!ports.validateTarget(target)) return expired();
+      if (input.value.op === "cancel") return {
+        card: { type: "raw", data: botSettingsCancelledCard({ locale, name: revision.name }) },
+        toast: { type: "info", content: m.botSettingsCancelled },
+      };
+      if (input.value.op !== "save") return denied();
+      let current: AgentLiveConfig | null;
+      let catalog: unknown;
+      try {
+        [current, catalog] = await Promise.all([ports.applyPort.readConfig(target.agentId), readCatalog()]);
+      } catch {
+        logDiagnostic("INTERNAL", { operation: "bot.settingsReadback" });
+        return active() && ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt) && ports.validateTarget(target)
+          ? { toast: { type: "error", content: m.botSettingsReadFailed } } : denied();
+      }
+      if (!active()) return {};
+      if (!ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt)) return denied();
+      if (!current || configVersion(current) !== revision.configVersion || !ports.validateTarget(target)) return expired();
+      const provider = findProviderInCatalog(catalog, current.provider);
+      if (!provider) return expired();
+      session = { ...target, current, provider, expiresAt: Infinity };
+    }
     if (!session) {
       // After plugin restart (in-memory session lost): verified owner sees expired card; non-owner is denied.
       if (!ports.isAuthorized(input.operatorOpenId)) return denied();
@@ -282,11 +351,14 @@ export function createBotSettingsController(ports: BotSettingsControllerPorts) {
     });
     if (!resolved) return denied();
 
+    if (!active()) return {};
     const outcome = await applySettingsUpdate(ports.applyPort, session.agentId, resolved);
+    if (!active()) return {};
     sessions.delete(input.messageId);
 
     // L-AUTH-AFTER-AWAIT: re-check authorization before returning card.
     if (!ports.isAuthorized(session.ownerOpenId, session.verifiedAt)) return denied();
+    if (revision && !ports.validateTarget(session)) return { toast: { type: "error", content: m.botSettingsCommandExpired } };
 
     if (!outcome.ok) {
       return {
@@ -325,5 +397,13 @@ export function createBotSettingsController(ports: BotSettingsControllerPorts) {
     };
   }
 
-  return { remember, owns, isBotSettingsAction, buildCard, handleAction };
+  const sessionCurrent = (input: CardAction) => {
+    if (!isBotSettingsAction(input.value)) return false;
+    const revision = settingsRevision(input.value.generation);
+    return !!revision && revision.chatId === input.chatId && revision.ownerOpenId === input.operatorOpenId &&
+      ports.isAuthorized(revision.ownerOpenId, revision.verifiedAt) &&
+      ports.validateTarget({ appId: input.value.appId, agentId: revision.agentId, generation: revision.generation });
+  };
+
+  return { remember, owns, isBotSettingsAction, buildCard, handleAction, sessionCurrent };
 }

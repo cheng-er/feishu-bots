@@ -387,8 +387,9 @@ test("P025-M-E03 主人私聊发「设置」「 设置 」「Settings」弹设�
   assert.equal(dispatched.length, 0, "DM settings commands must never reach agent");
 
   // 2. Submitting the DM settings card works via role runtime cardAction!
+  const saveButton = nodes(roleLark.sent[0].card).find(node => node.tag === "button" && node.name === "save")!;
   const dmAction = wireCardAction(
-    { action: "bot_settings", appId: roleId, generation: "", op: "save" },
+    saveButton.behaviors[0].value,
     { openId: "owner", chatId: "dm-1", messageId: "out-1", eventId: "ev-dm-save" },
   );
   (dmAction.event.action as Record<string, unknown>).form_value = { model: "gemini-4-neon", thinkingOptionId: "high", modeId: "default" };
