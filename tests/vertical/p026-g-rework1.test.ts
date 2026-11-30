@@ -832,11 +832,8 @@ test("P026-G-R02b 断点 2：应用已建但未拿到 appId 时重启（REGISTRA
   assert.equal(opAfterRestart.phase, "needs_reconciliation");
   assert.equal(opAfterRestart.errorCode, "REGISTRATION_UNKNOWN");
   assert.equal(registerCallsAfterRestart, 0, "must never auto-retry registration");
+  assert.equal(patches2.length, 0, "startup recovery must not emit unsolicited PATCHes");
   const expectedCopy = "上次创建没有确认结果。请先在「我的机器人」里看看有没有「断点二机器」，再决定是否重新新建。";
-  assert.ok(
-    patches2.some(p => p.messageId === "form-1" && allTexts(p.card).join("\n").includes(expectedCopy) && !!buttonByText(p.card, "放弃这次")),
-    "startup recovery must PATCH create card with uncertain guidance + 放弃这次 button",
-  );
 
   // Clicking the old card must show the exact uncertain copy + 放弃这次 button, NOT 正在创建…
   const res = await svc2.action(click);

@@ -747,10 +747,13 @@ export function createManagerMenu(ports: Ports) {
     if(input.value.action==="new_bot_cancel"&&typeof input.value.operationId==="string") {
       const op=ports.store.get().operations[input.value.operationId];
       if (input.value.mode === "discard") {
+        const ownsFormCard = [...forms.values()].some(
+          f => f.messageId === input.messageId && f.owner === input.operatorOpenId && f.chatId === input.chatId,
+        );
         if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId ||
             !op.managerVerifiedAt || !authorized(input.operatorOpenId, op.managerVerifiedAt) ||
             op.formChatId !== input.chatId ||
-            (input.messageId !== op.formMessageId && input.messageId !== op.confirmationMessageId)) {
+            (input.messageId !== op.formMessageId && input.messageId !== op.confirmationMessageId && !ownsFormCard)) {
           return staleCard(false);
         }
         if (isTerminalOp(op)) return staleCard(true);
@@ -1022,6 +1025,10 @@ export function createManagerMenu(ports: Ports) {
           form.pending = false;
           form.step = 1;
           const op = result.operation;
+          if (isUncertainReconciliation(op) && op.managerOwnerOpenId === form.owner) {
+            await showInvalid(setupUncertainCard({ locale: ports.locale, operationId: op.id, name: op.name }));
+            return;
+          }
           const remaining = op.phase === "awaiting_confirmation" && !op.confirmationClosedReason && op.expiresAt
             ? Math.max(0, Math.ceil((Date.parse(op.expiresAt) - now()) / 1000)) : undefined;
           await showInvalid(setupWizardInvalidCard({ locale: ports.locale, formId: id, revision: form.revision, kind: "busy", remainingSeconds: remaining }));
@@ -1222,24 +1229,6 @@ export async function createSetupService(ports: SetupServicePorts) {
     ports.signal?.throwIfAborted();
     if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN"))) {
       await registration.recover(op.id, ports.signal);
-    }
-    ports.signal?.throwIfAborted();
-    // G-R02: after restart recovery into uncertain reconciliation, replace the create card with guidance + discard button.
-    const latest = ports.store.get().operations[op.id];
-    const identity = ports.identity();
-    if (
-      latest &&
-      latest.managerAppId === ports.appId &&
-      isUncertainReconciliation(latest) &&
-      latest.formMessageId &&
-      identity?.appId === ports.appId &&
-      identity.openId === latest.managerOwnerOpenId &&
-      !!latest.managerVerifiedAt &&
-      identity.verifiedAt === latest.managerVerifiedAt
-    ) {
-      await inMessageLane(latest.formMessageId, () =>
-        ports.update(latest.formMessageId, setupUncertainCard({ locale: ports.locale, operationId: latest.id, name: latest.name }))
-      ).catch(() => {});
     }
   }
   ports.signal?.throwIfAborted();
