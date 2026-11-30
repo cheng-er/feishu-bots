@@ -1,4 +1,4 @@
-﻿import type { Locale } from "../../shared/settings.ts";
+import type { Locale } from "../../shared/settings.ts";
 import type { CardAction, CardActionResponse } from "../core/types.ts";
 import { logDiagnostic } from "../diag/log.ts";
 import { messages } from "../i18n.ts";

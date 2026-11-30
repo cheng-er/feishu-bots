@@ -640,6 +640,45 @@ test("P026-G-15 管家卡的处理超过 2.5 秒：最后会被 PATCH 成结果�
   // Give microtasks ample opportunity to settle
   for (let i = 0; i < 10; i++) await Promise.resolve();
   assert.equal(patched.length, beforeCount, "must NOT PATCH when managementRevision changed during slow processing");
+
+  // Subcase C: service.list resolves cleanly after >2.5s while revisions() changed before PATCH -> patchIfSlow.canPatch (sameRevisions) blocks PATCH
+  let liveRev = rev1;
+  const subCClock = new FakeClock();
+  const subCGate = Promise.withResolvers<void>();
+  const subCPatched: { messageId: string; card: object }[] = [];
+  const subCHandler = createManagementHandler({
+    appId: MANAGER_ID,
+    locale: "zh-CN",
+    identity: () => ({ appId: MANAGER_ID, openId: "owner", verifiedAt: VERIFIED_AT }),
+    service: {
+      revisions: () => ({ [APP_A]: liveRev }),
+      list: async () => {
+        await subCGate.promise;
+        return {
+          rows: [{ appId: APP_A, name: "SlowBot", status: "online", model: "m", cwd: root, generation: "g1", managementRevision: rev1 }],
+        };
+      },
+      prepare: async () => ({ token: "c".repeat(48), inFlight: false, inFlightCount: 0 }),
+      bindConfirmation: async () => {},
+      confirm: async () => {},
+      cancel: async () => {},
+      enable: async () => {},
+    },
+    send: async () => ({ chatId: "mgr-dm", messageId: "list-subc" }),
+    update: async (messageId, card) => { subCPatched.push({ messageId, card }); },
+    now: () => Date.parse(subCClock.now()),
+  });
+  const subCAction = subCHandler.action({
+    operatorOpenId: "owner",
+    chatId: "mgr-dm",
+    messageId: "list-subc",
+    value: { action: "refresh" },
+  });
+  subCClock.advance(2600);
+  liveRev = rev2;
+  subCGate.resolve();
+  await subCAction;
+  assert.equal(subCPatched.length, 0, "patchIfSlow.canPatch must skip PATCH when managementRevision changed before PATCH");
 });
 
 test("P026-G-16 名字里带特殊字符（__proto__、引号、emoji）：照常显示和保存，卡片不坏", async t => {
