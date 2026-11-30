@@ -43,7 +43,7 @@ import { WriteChain } from "./store/chain.ts";
 import { watchPreferences, type PreferenceSource } from "./settings/preferences.ts";
 import { chatNames } from "./channel/feishu/chat-names.ts";
 import { probe } from "./channel/feishu/probe.ts"; import { createReplyFollowUpTracker, isReplyCodeFoldingEnabled, isReplyFollowUpBindingCurrent, pushWelcomeFollowUps, replyFollowUpTexts, shouldFallbackCodeFold, tripReplyCodeFoldFallback } from "./channel/feishu/follow-up.ts"; import { createThreadDestinationMap, createThreadedNoticeChannel, createThreadedStatusChannel } from "./channel/feishu/thread-reply.ts";
-import { createApprovalLane, verifyApprovalPath, type PendingCheckResult } from "./cards/approval-lane.ts"; import { isRichQuestionApproval, isRichQuestionRequest } from "./core/question-flow.ts"; import { dispatchQuestionCardAction, renderQuestionCard, tryAnswerOpenQuestion } from "./cards/question-card.ts";
+import { createApprovalLane, verifyApprovalPath, type PendingCheckResult } from "./cards/approval-lane.ts"; import { isRichQuestionApproval, usesQuestionCardRequest } from "./core/question-flow.ts"; import { dispatchQuestionCardAction, renderQuestionCard, tryAnswerOpenQuestion } from "./cards/question-card.ts";
 import { createPreviewReader } from "./cards/preview-reader.ts";
 import { createRateLimiter, type RateLimiter } from "./cards/rate-gate.ts";
 import { createStatusLane, createNoteSender } from "./cards/status-lane.ts";
@@ -1243,7 +1243,7 @@ export function createRuntime(deps: Dependencies) {
         }
         for (const request of remaining) {
           const existing = draft.approvals.find(a => a.agentId === current.agentId && a.requestId === request.requestId);
-          if (existing) { if (!lane.metaOf(existing.id)) metas.push([existing.id, core.approvalViewMeta(request, botCwd, pathChecks.get(request.requestId))]); if (!lane.questionsOf(existing.id) && isRichQuestionRequest(request)) qDefs.push([existing.id, request.questions]); continue; }
+          if (existing) { if (!lane.metaOf(existing.id)) metas.push([existing.id, core.approvalViewMeta(request, botCwd, pathChecks.get(request.requestId))]); if (!lane.questionsOf(existing.id) && usesQuestionCardRequest(request)) qDefs.push([existing.id, request.questions]); continue; }
           if (draft.approvals.length >= 200) {
             const evict = oldestTerminalApprovalIndex(draft.approvals, current.agentId, pendingSet);
             if (evict < 0) { fallback = true; break; }
@@ -1257,7 +1257,7 @@ export function createRuntime(deps: Dependencies) {
             draft.bindings.find(entry => entry.chatId === current.chatId && entry.agentId === current.agentId)?.ownerOpenId;
           draft.approvals.push(approval);
           created.push(approval.id);
-          metas.push([approval.id, core.approvalViewMeta(request, botCwd, pathCheck)]); if (isRichQuestionRequest(request)) qDefs.push([approval.id, request.questions]);
+          metas.push([approval.id, core.approvalViewMeta(request, botCwd, pathCheck)]); if (usesQuestionCardRequest(request)) qDefs.push([approval.id, request.questions]);
         }
       });
       if (!activeJob || !live || generation !== token) return 0;
@@ -1301,7 +1301,7 @@ export function createRuntime(deps: Dependencies) {
     }
     const candidate = core.pairCandidate(message.text);
     const candidateHash = candidate === null ? null : hashPairCode(candidate);
-    if (!stopCommand && !message.media && candidateHash === null && !isGroupStatusCommand(message.text) && parseIdentityCommand(m.text).kind !== "consume" && await tryAnswerOpenQuestion({ lane: approvalLane, message, text: message.text, botOpenId: source.botOpenId(), isCurrent: ap => { const j = store.get().jobs.find(r => r.id === ap.jobId); return approvalBindingCurrent(ap) && !!j && j.reply === null && !isTerminal(j) && !stopLatches.has(j.id) && !stopPreparing.has(j.id); }, commitSeen: async () => { let ok = false; await store.update(draft => { if (accepting && generation === token && !core.isSeen(draft.seen, m.messageId)) { draft.seen = core.remember(draft.seen, m.messageId); ok = true; } }); return ok; } })) return; const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
+    if (!stopCommand && !message.media && candidateHash === null && !isGroupStatusCommand(message.text) && parseIdentityCommand(m.text).kind !== "consume" && await tryAnswerOpenQuestion({ lane: approvalLane, message, text: message.text, botOpenId: source.botOpenId(), isCurrent: ap => { const j = store.get().jobs.find(r => r.id === ap.jobId); return approvalBindingCurrent(ap) && !!j && j.reply === null && !isTerminal(j) && !stopLatches.has(j.id) && !stopPreparing.has(j.id); }, commitSeen: async () => { let ok = false; await store.update(draft => { if (accepting && generation === token && !core.isSeen(draft.seen, m.messageId)) { draft.seen = core.remember(draft.seen, m.messageId); ok = true; } }); return ok; }, onTooLong: () => { const replyTo = message.chatType === "group" ? { chatId: message.chatId, replyToMessageId: message.messageId, replyInThread: true as const, ...(message.threadId ? { threadId: message.threadId } : {}), ...(message.rootId ? { rootId: message.rootId } : {}) } : undefined; void source.sendCard(message.chatId, core.renderReply(texts().questionAnswerTooLong)[0], core.cardUuid("q-long:" + message.messageId, 0), replyTo ? { replyTo } : undefined).catch(() => {}); } })) return; const wantsHint = core.wantsUnboundHint(message, source.botOpenId());
     let agent: string | undefined;
     let outcome: Outcome | undefined;
     let hint = false;
@@ -2020,11 +2020,11 @@ export function createRuntime(deps: Dependencies) {
           },
           clock,
           logic: {
-            render: (approval, meta, q) => isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0) ? renderQuestionCard({ approval, questions: q?.questions, answers: q?.answers, texts: texts() }) : core.renderApprovalCard(approval, texts(), meta),
+            render: (approval, meta, q) => isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0) ? renderQuestionCard({ approval, questions: q?.questions, answers: q?.answers, thread: q?.thread, texts: texts() }) : core.renderApprovalCard(approval, texts(), meta),
             markSent: (approval, result, now) => result.kind === "rejected" && result.code === "STOPPED"
               ? { ...approval, state: "dropped", nextAt: now }
               : core.markApprovalSent(approval, result, now),
-            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale, expiredText: () => texts().questionExpired, selectAtLeastOneText: () => texts().questionSelectAtLeastOne,
+            markAnswering: core.markAnswering, applyRespond: core.applyRespond, reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale, expiredText: () => texts().questionExpired, selectAtLeastOneText: () => texts().questionSelectAtLeastOne, tooLongText: () => texts().questionAnswerTooLong,
           },
           gate: { wait: signal => rawGate.wait(signal).catch(() => {}) },
           isActive: () => live && generation === token,
@@ -2714,11 +2714,12 @@ function createRoleQueue(
     },
     logic: {
       render: (approval, meta, q) => isRichQuestionApproval(approval) && (q?.questions || approval.choices.length > 0)
-        ? renderQuestionCard({ approval, questions: q?.questions, answers: q?.answers, texts: texts() })
+        ? renderQuestionCard({ approval, questions: q?.questions, answers: q?.answers, thread: q?.thread, texts: texts() })
         : core.renderApprovalCard(approval, texts(), meta),
       markSent: core.markApprovalSent, markAnswering: core.markAnswering, applyRespond: core.applyRespond,
       reconcile: core.reconcileApprovals, staleText: () => texts().approvalStale,
       expiredText: () => texts().questionExpired, selectAtLeastOneText: () => texts().questionSelectAtLeastOne,
+      tooLongText: () => texts().questionAnswerTooLong,
     },
     threadOf: jobId => threadDestinations.get(jobId),
     ownerOf: () => target.ownerOpenId,
@@ -3139,7 +3140,7 @@ function createRoleQueue(
           const existing = draft.approvals.find(row => row.agentId === job.agentId && row.requestId === request.requestId);
           if (existing) {
             if (!approvalLane.metaOf(existing.id)) metas.push([existing.id, core.approvalViewMeta(request, botCwd, pathChecks.get(request.requestId))]);
-            if (!approvalLane.questionsOf(existing.id) && isRichQuestionRequest(request)) qDefs.push([existing.id, request.questions]);
+            if (!approvalLane.questionsOf(existing.id) && usesQuestionCardRequest(request)) qDefs.push([existing.id, request.questions]);
             continue;
           }
           if (draft.approvals.length >= 200) {
@@ -3152,7 +3153,7 @@ function createRoleQueue(
           approval.appId = appId; approval.boundAt = job.boundAt; approval.ownerOpenId = job.ownerOpenId;
           draft.approvals.push(approval); created.push(approval.id);
           metas.push([approval.id, core.approvalViewMeta(request, botCwd, pathCheck)]);
-          if (isRichQuestionRequest(request)) qDefs.push([approval.id, request.questions]);
+          if (usesQuestionCardRequest(request)) qDefs.push([approval.id, request.questions]);
         }
       });
       for (const [id, meta] of metas) approvalLane.rememberMeta(id, meta);
@@ -3367,6 +3368,19 @@ function createRoleQueue(
           ok = true;
         });
         return ok;
+      },
+      onTooLong: () => {
+        const replyTo = message.chatType === "group" ? {
+          chatId: message.chatId, replyToMessageId: message.messageId, replyInThread: true as const,
+          ...(message.threadId ? { threadId: message.threadId } : {}),
+          ...(message.rootId ? { rootId: message.rootId } : {}),
+        } : undefined;
+        void source.sendCard(
+          message.chatId,
+          core.renderReply(texts().questionAnswerTooLong)[0],
+          core.cardUuid("q-long:" + message.messageId, 0),
+          replyTo ? { replyTo } : undefined,
+        ).catch(() => {});
       },
     })) return;
     if (!inline.length && message.chatType === "group" && extensions) {

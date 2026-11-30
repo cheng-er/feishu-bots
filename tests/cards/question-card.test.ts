@@ -85,11 +85,34 @@ test("Q-CARD-01 renders zh-CN and en multi-step, select, multi_select, open, con
   const elsewhereCard = renderQuestionCard({ approval: approvalOf({ state: "elsewhere" }), questions: qs, texts: zhCN }) as any;
   assert.equal(elsewhereCard.header.title.content, zhCN.approvalElsewhere);
   assert.equal(JSON.stringify(elsewhereCard).includes("callback"), false);
+
+  // Q-R01: thread anchor carried in callback value
+  const openWithThread = renderQuestionCard({
+    approval: approvalOf(),
+    questions: [{ header: "Open", question: "Open?", options: [] }],
+    thread: { threadId: "omt_card_1", rootId: "m_root_1" },
+    texts: zhCN,
+  }) as any;
+  const restartBtn = openWithThread.body.elements.find((e: any) => e.tag === "button");
+  assert.equal(restartBtn.behaviors[0].value.tid, "omt_card_1");
+  assert.equal(restartBtn.behaviors[0].value.rid, "m_root_1");
+
+  // Q-R02: multi-select with comma falls back without interactive controls
+  const commaCard = renderQuestionCard({
+    approval: approvalOf(),
+    questions: [{ header: "Cities", question: "Cities?", options: ["Portland, OR", "Seattle"], multiSelect: true }],
+    texts: zhCN,
+  }) as any;
+  const commaJson = JSON.stringify(commaCard);
+  assert.ok(commaJson.includes(zhCN.questionMultiCommaFallback));
+  assert.equal(commaJson.includes("multi_select_static"), false);
+  assert.equal(commaJson.includes("callback"), false);
 });
 
 test("Q-CARD-02 tryAnswerOpenQuestion short-circuits when unmatched and only applies after commitSeen succeeds", async () => {
   let committed = 0;
   let applied = 0;
+  let tooLongNotified = 0;
   const msg = {
     messageId: "m1", chatId: "c1", chatType: "p2p" as const, senderOpenId: "owner", senderType: "user" as const,
     text: "hi", mentions: [], createdAt: NOW,
@@ -97,7 +120,7 @@ test("Q-CARD-02 tryAnswerOpenQuestion short-circuits when unmatched and only app
   const unmatched = await tryAnswerOpenQuestion({
     lane: {
       matchOpenQuestion: () => null,
-      applyOpenQuestionAnswer: () => { applied++; return true; },
+      applyOpenQuestionAnswer: () => { applied++; return "applied"; },
     },
     message: msg, text: "hi", botOpenId: "bot", isCurrent: () => true,
     commitSeen: async () => { committed++; return true; },
@@ -109,7 +132,7 @@ test("Q-CARD-02 tryAnswerOpenQuestion short-circuits when unmatched and only app
   const dupe = await tryAnswerOpenQuestion({
     lane: {
       matchOpenQuestion: () => ({ approvalId: "ap_1", stepIndex: 0, answer: "hi" }),
-      applyOpenQuestionAnswer: () => { applied++; return true; },
+      applyOpenQuestionAnswer: () => { applied++; return "applied"; },
     },
     message: msg, text: "hi", botOpenId: "bot", isCurrent: () => true,
     commitSeen: async () => { committed++; return false; },
@@ -121,7 +144,7 @@ test("Q-CARD-02 tryAnswerOpenQuestion short-circuits when unmatched and only app
   const ok = await tryAnswerOpenQuestion({
     lane: {
       matchOpenQuestion: () => ({ approvalId: "ap_1", stepIndex: 0, answer: "hi" }),
-      applyOpenQuestionAnswer: () => { applied++; return true; },
+      applyOpenQuestionAnswer: () => { applied++; return "applied"; },
     },
     message: msg, text: "hi", botOpenId: "bot", isCurrent: () => true,
     commitSeen: async () => { committed++; return true; },
@@ -129,4 +152,16 @@ test("Q-CARD-02 tryAnswerOpenQuestion short-circuits when unmatched and only app
   assert.equal(ok, true);
   assert.equal(committed, 2);
   assert.equal(applied, 1);
+
+  const tooLong = await tryAnswerOpenQuestion({
+    lane: {
+      matchOpenQuestion: () => ({ approvalId: "ap_1", stepIndex: 0, answer: "a".repeat(2001) }),
+      applyOpenQuestionAnswer: () => "too_long",
+    },
+    message: msg, text: "a".repeat(2001), botOpenId: "bot", isCurrent: () => true,
+    commitSeen: async () => { committed++; return true; },
+    onTooLong: () => { tooLongNotified++; },
+  });
+  assert.equal(tooLong, true);
+  assert.equal(tooLongNotified, 1);
 });

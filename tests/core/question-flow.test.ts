@@ -2,12 +2,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  QUESTION_CARD_MAX_BYTES,
+  QUESTION_OPEN_ANSWER_MAX_CHARS,
   QUESTION_SUBMIT_CHOICE_ID,
   advanceQuestionFlow,
+  advanceQuestionNonce,
   buildQuestionReply,
+  cardJsonByteLength,
   clipQuestionText,
   extractSubmittedAnswerLines,
   formatOpenAnswerPreview,
+  hasMultiSelectCommaOption,
+  isOpenAnswerTooLong,
   isReservedQuestionCommand,
   isRichQuestionRequest,
   isSimpleQuestionRequest,
@@ -18,6 +24,7 @@ import {
   parseSingleSelectIndex,
   planQuestionStep,
   resolveQuestionKeys,
+  usesQuestionCardRequest,
   validateEncodedAnswers,
   type QuestionItem,
 } from "../../server/core/question-flow.ts";
@@ -215,7 +222,7 @@ test("Q-FLOW-05 validates parsers, open preview clipping, commands, and thread m
 
   // Open message matcher: rejects non-owner, missing @bot in group, commands, media
   const waiter = {
-    approvalId: "ap_1", jobId: "j1", chatId: "c1", messageId: "m1", ownerOpenId: "owner",
+    approvalId: "ap_1", jobId: "j1", chatId: "c1", messageId: "m1", ownerOpenId: "owner", nonce: NONCE,
     stepIndex: 0, answers: [], thread: { threadId: "t1", rootId: "r1" },
   };
   const msg = {
@@ -234,4 +241,44 @@ test("Q-FLOW-05 validates parsers, open preview clipping, commands, and thread m
   assert.equal(validateEncodedAnswers(qs, "not-json"), null);
   assert.equal(validateEncodedAnswers(qs, [5]), null);
   assert.deepEqual(advanceQuestionFlow(qs, { op: "multi", approvalId: "a", nonce: NONCE, stepIndex: 0, formValue: {}, rawAnswers: "[]" }), { kind: "invalid" });
+});
+
+test("Q-FLOW-06 rework 1 guards: thread anchor parsing, comma multi-select fallback, length/byte limits, nonce advance", () => {
+  // Q-R01: thread anchor parsed from fb:2 callback value
+  const verdict = judgeQuestionAction(stateOf(), {
+    operatorOpenId: "u1", chatId: "c1", messageId: "m1",
+    value: { fb: 2, a: "ap_0123456789abcdef01234567", n: NONCE, op: "restart", tid: "omt_1", rid: "m_root_1" },
+  });
+  assert.equal(verdict.kind, "proceed");
+  assert.deepEqual(verdict.payload.thread, { threadId: "omt_1", rootId: "m_root_1" });
+
+  // Q-R02: half-width & full-width comma multi-select detected and blocked from reply building
+  const halfComma: QuestionItem[] = [{ header: "Loc", question: "Loc?", options: ["Portland, OR", "Seattle"], multiSelect: true }];
+  const fullComma: QuestionItem[] = [{ header: "Loc", question: "Loc?", options: ["北京，上海", "深圳"], multiSelect: true }];
+  const singleComma: QuestionItem[] = [{ header: "Loc", question: "Loc?", options: ["Portland, OR", "Seattle"], multiSelect: false }];
+  assert.equal(hasMultiSelectCommaOption(halfComma), true);
+  assert.equal(hasMultiSelectCommaOption(fullComma), true);
+  assert.equal(hasMultiSelectCommaOption(singleComma), false);
+  assert.equal(isRichQuestionRequest(reqOf(halfComma)), false);
+  assert.equal(usesQuestionCardRequest(reqOf(halfComma)), true);
+  assert.equal(buildQuestionReply(halfComma, [[0, 1]]), null);
+  assert.deepEqual(
+    advanceQuestionFlow(halfComma, { op: "multi", approvalId: "a", nonce: NONCE, stepIndex: 0, formValue: { selected: ["0"] }, rawAnswers: "[]" }),
+    { kind: "invalid" },
+  );
+
+  // Q-R03: 2000-char open-text boundary & 28 KB UTF-8 card byte measurement
+  assert.equal(QUESTION_OPEN_ANSWER_MAX_CHARS, 2000);
+  assert.equal(QUESTION_CARD_MAX_BYTES, 28 * 1024);
+  assert.equal(isOpenAnswerTooLong("🦊".repeat(2000)), false);
+  assert.equal(isOpenAnswerTooLong("🦊".repeat(2001)), true);
+  assert.equal(isOpenAnswerTooLong("a".repeat(2000)), false);
+  assert.equal(isOpenAnswerTooLong("a".repeat(2001)), true);
+  assert.equal(cardJsonByteLength({ s: "🦊" }), Buffer.byteLength(JSON.stringify({ s: "🦊" }), "utf8"));
+
+  // Q-R04: deterministic 32-hex nonce advance wraps cleanly and stays valid
+  const next1 = advanceQuestionNonce(NONCE);
+  assert.match(next1, /^[0-9a-f]{32}$/);
+  assert.notEqual(next1, NONCE);
+  assert.equal(advanceQuestionNonce("f".repeat(32)), "0".repeat(32));
 });

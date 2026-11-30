@@ -1,15 +1,19 @@
 import type { Approval, PluginState } from "../../shared/state.ts";
 import { buttonRow, callbackButton, escapeMarkdown, fillTemplate, header, hr, markdown, note, plain, text } from "../../shared/card-kit.ts";
 import {
+  QUESTION_CARD_MAX_BYTES,
   QUESTION_CHOICE_LABEL_MAX,
+  cardJsonByteLength,
   clipQuestionText,
   extractSubmittedAnswerLines,
   formatOpenAnswerPreview,
+  hasMultiSelectCommaOption,
   judgeQuestionAction,
   planQuestionStep,
   type EncodedAnswer,
   type QuestionActionPayload,
   type QuestionItem,
+  type QuestionThreadAnchor,
 } from "../core/question-flow.ts";
 import type { ApprovalTexts } from "../core/approval.ts";
 import type { CardAction, CardActionResponse, NormalizedMessage } from "../core/types.ts";
@@ -28,7 +32,9 @@ export type QuestionCardTexts = ApprovalTexts & Record<
   | "questionOpenHint"
   | "questionOpenAnswered"
   | "questionExpired"
-  | "questionOptionFallback",
+  | "questionOptionFallback"
+  | "questionMultiCommaFallback"
+  | "questionAnswerTooLong",
   string
 >;
 
@@ -38,6 +44,8 @@ export type OpenQuestionMatch = {
   answer: string;
 };
 
+export type OpenQuestionApplyResult = "applied" | "too_long" | "missed";
+
 export interface OpenQuestionLane {
   matchOpenQuestion(input: {
     message: NormalizedMessage;
@@ -46,13 +54,23 @@ export interface OpenQuestionLane {
     hasInlineMedia?: boolean;
     isCurrent: (approval: Approval) => boolean;
   }): OpenQuestionMatch | null;
-  applyOpenQuestionAnswer(match: OpenQuestionMatch): boolean;
+  applyOpenQuestionAnswer(match: OpenQuestionMatch): OpenQuestionApplyResult;
 }
 
 function optionDisplayLabel(option: string, index: number, texts: QuestionCardTexts): string {
   const raw = option.replace(/\r?\n/g, " ").trim();
   const fallback = fillTemplate(texts.questionOptionFallback, { index: index + 1 });
   return clipQuestionText(raw || fallback, QUESTION_CHOICE_LABEL_MAX);
+}
+
+function threadValueFields(thread: QuestionThreadAnchor | undefined): Record<string, string> {
+  if (!thread) return {};
+  const out: Record<string, string> = {};
+  const tid = thread.threadId?.trim();
+  const rid = thread.rootId?.trim() || thread.replyToMessageId?.trim();
+  if (tid) out.tid = tid;
+  if (rid) out.rid = rid;
+  return out;
 }
 
 function renderSummaryLines(
@@ -96,13 +114,28 @@ function renderSummaryLines(
   return [markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**")];
 }
 
+function renderDesktopFallback(approval: Approval, title: string, notice: string, texts: QuestionCardTexts): object {
+  return {
+    schema: "2.0",
+    config: { update_multi: true, width_mode: "fill" },
+    header: header("approval", texts.approvalTitleQuestion),
+    body: {
+      elements: [
+        markdown("**" + escapeMarkdown(title, texts.approvalTitleQuestion) + "**"),
+        note(notice),
+      ],
+    },
+  };
+}
+
 export function renderQuestionCard(input: {
   approval: Approval;
   questions?: readonly QuestionItem[] | null;
   answers?: readonly EncodedAnswer[];
+  thread?: QuestionThreadAnchor;
   texts: QuestionCardTexts;
 }): object {
-  const { approval, questions, answers = [], texts } = input;
+  const { approval, questions, answers = [], thread, texts } = input;
   const wrap = (head: object, elements: object[]) => ({
     schema: "2.0",
     config: { update_multi: true, width_mode: "fill" },
@@ -139,16 +172,21 @@ export function renderQuestionCard(input: {
   }
 
   if (!questions || questions.length === 0) {
-    const elements: object[] = [
-      markdown("**" + escapeMarkdown(approval.title, texts.approvalTitleQuestion) + "**"),
-      note(texts.approvalAnswerInPaseo),
-    ];
-    return wrap(header("approval", texts.approvalTitleQuestion), elements);
+    return renderDesktopFallback(approval, approval.title, texts.approvalAnswerInPaseo, texts);
+  }
+  if (hasMultiSelectCommaOption(questions)) {
+    return renderDesktopFallback(
+      approval,
+      approval.title || questions[0].question,
+      texts.questionMultiCommaFallback,
+      texts,
+    );
   }
 
   const plan = planQuestionStep(questions, answers);
   const encodedAns = JSON.stringify(answers);
-  const restartValue = { fb: 2, a: approval.id, n: approval.nonce, op: "restart" };
+  const threadFields = threadValueFields(thread);
+  const restartValue = { fb: 2, a: approval.id, n: approval.nonce, op: "restart", ...threadFields };
 
   if (plan.phase === "confirm") {
     const elements = renderSummaryLines(approval, questions, answers, texts);
@@ -168,6 +206,7 @@ export function renderQuestionCard(input: {
           n: approval.nonce,
           op: "submit",
           ans: encodedAns,
+          ...threadFields,
         }),
         callbackButton(texts.questionRestart, "default", restartValue),
       ),
@@ -207,6 +246,7 @@ export function renderQuestionCard(input: {
             i: plan.stepIndex,
             o: optionIndex,
             ans: encodedAns,
+            ...threadFields,
           },
           { width: "fill" },
         ),
@@ -230,6 +270,7 @@ export function renderQuestionCard(input: {
           op: "select",
           i: plan.stepIndex,
           ans: encodedAns,
+          ...threadFields,
         },
       }],
     });
@@ -258,6 +299,7 @@ export function renderQuestionCard(input: {
             op: "multi",
             i: plan.stepIndex,
             ans: encodedAns,
+            ...threadFields,
           },
           { name: "confirm", width: "fill", form_action_type: "submit" },
         ),
@@ -268,7 +310,11 @@ export function renderQuestionCard(input: {
     elements.push(callbackButton(texts.questionRestart, "default", restartValue, { width: "fill" }));
   }
 
-  return wrap(header("approval", title), elements);
+  const card = wrap(header("approval", title), elements);
+  if (answers.length === 0 && cardJsonByteLength(card) > QUESTION_CARD_MAX_BYTES) {
+    return renderDesktopFallback(approval, approval.title, texts.approvalAnswerInPaseo, texts);
+  }
+  return card;
 }
 
 export interface QuestionActionLane {
@@ -314,7 +360,7 @@ export async function dispatchQuestionCardAction(input: {
 /**
  * Step 2 of inbound message routing: checks whether an incoming text message answers a waiting
  * open-text question in this chat (owner-only; in group chats requires @bot and matching card thread).
- * Returns true if the message was consumed as an answer (caller must not create a job or queue it).
+ * Returns true if the message was consumed as an answer or rejected as too long (caller must not create a job or queue it).
  */
 export async function tryAnswerOpenQuestion(input: {
   lane: OpenQuestionLane | undefined;
@@ -324,6 +370,7 @@ export async function tryAnswerOpenQuestion(input: {
   hasInlineMedia?: boolean;
   isCurrent: (approval: Approval) => boolean;
   commitSeen: () => Promise<boolean>;
+  onTooLong?: () => void;
 }): Promise<boolean> {
   if (!input.lane) return false;
   const match = input.lane.matchOpenQuestion({
@@ -336,5 +383,10 @@ export async function tryAnswerOpenQuestion(input: {
   if (!match) return false;
   const committed = await input.commitSeen();
   if (!committed) return false;
-  return input.lane.applyOpenQuestionAnswer(match);
+  const result = input.lane.applyOpenQuestionAnswer(match);
+  if (result === "too_long") {
+    input.onTooLong?.();
+    return true;
+  }
+  return result === "applied";
 }

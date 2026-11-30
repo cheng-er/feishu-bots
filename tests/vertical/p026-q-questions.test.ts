@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { approvalChoices, newApproval, renderApprovalCard } from "../../server/core/approval.ts";
 import { createJob } from "../../server/core/jobs.ts";
+import { renderQuestionCard } from "../../server/cards/question-card.ts";
 import { createRoleRuntime, createRuntime } from "../../server/runtime.ts";
 import { assembleStorage } from "../../server/store/paths.ts";
 import { writeAppSecret } from "../../server/store/secret-store.ts";
@@ -1221,4 +1222,318 @@ test("P026-Q-Q5 空题目列表降级显示「请到电脑上的 Paseo 里处理
   const { card } = await f.triggerQuestion("m-q5-empty", perm);
   assert.ok(plainTexts(card).includes(zhCN.approvalAnswerInPaseo));
   assert.equal(buttonsOf(card).length, 0);
+});
+
+const COMMA_FALLBACK_TEXT = "这道题的选项里带逗号，手机上没法准确交回，请到电脑上的 Paseo 里答";
+const TOO_LONG_TEXT = "回答太长（超过 2000 字），请缩短后再发，或者到电脑上的 Paseo 里答";
+const CARD_MAX_BYTES = 28 * 1024;
+
+function cardTextAll(card: unknown): string {
+  return [...plainTexts(card), ...markdowns(card)].join("\n");
+}
+
+test("P026-Q-R01 群话题 rootId 不等于 jobId 时重启后点「重新选」仍可恢复开放题，且别的话题不认", async t => {
+  await t.test("legacy group thread (rootId !== jobId)", async st => {
+    const f = await setupLegacy(st, { chatType: "group" });
+    const origThread = { chatType: "group" as const, mentionBotId: "bot", threadId: "omt_r01_orig", rootId: "m-preexisting-root" };
+    const perm = makeQuestionPerm("qr01-legacy", [{ header: "Open", question: "群话题开放题？", options: [] }]);
+    const { approval, card } = await f.triggerQuestion("m-r01-job", perm, origThread);
+    assert.ok(plainTexts(card).includes(zhCN.questionOpenHint));
+
+    const restartVal = callbackValue(buttonByText(card, "重新选"));
+    assert.ok(restartVal, "restart button exists");
+    assert.ok(restartVal.tid === "omt_r01_orig" || restartVal.rid === "m-preexisting-root", "button value carries thread anchor");
+
+    await f.restart();
+
+    const resetResp = await f.cardAction(restartVal, { messageId: approval.messageId! });
+    assert.equal(resetResp.card?.type, "raw");
+    assert.ok(plainTexts(resetResp.card!.data).includes(zhCN.questionOpenHint));
+
+    // Message in a different thread must NOT be consumed as answer
+    await f.emitMsg({ chatType: "group", mentionBotId: "bot", threadId: "omt_r01_other", rootId: "m-other-root", id: "m-r01-other", text: "别的话题不算" });
+    await f.until(async () => (await f.savedStateIfPresent())?.jobs.some(j => j.id === "m-r01-other") === true, "other thread creates job");
+    f.clock.advance(1000);
+    await delay(30);
+    assert.equal(f.lark.patched.some(p => plainTexts(p.card).includes("已回答：别的话题不算")), false, "other thread must not answer open question");
+
+    // Message in the original thread MUST be consumed as answer
+    await f.emitMsg({ ...origThread, id: "m-r01-ans", text: "群话题重启后作答" });
+    await f.advanceUntil(
+      () => f.lark.patched.some(p => p.messageId === approval.messageId && plainTexts(p.card).includes("已回答：群话题重启后作答")),
+      "original thread answer consumed after restart",
+    );
+    assert.equal((await f.savedState()).jobs.some(j => j.id === "m-r01-ans"), false, "original thread answer must not create a job");
+
+    const confirmCard = f.lark.patched.filter(p => p.messageId === approval.messageId).at(-1)!.card;
+    await f.cardAction(callbackValue(buttonByText(confirmCard, "提交")), { messageId: approval.messageId! });
+    await f.advanceUntil(() => f.paseo.responds.length === 1, "submitted recovered group answer");
+    assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow", updatedInput: { answers: { Open: "群话题重启后作答" } } });
+  });
+
+  await t.test("role group thread (rootId !== jobId)", async st => {
+    const f = await setupRole(st, { chatType: "group" });
+    const origThread = { chatType: "group" as const, mentionBotId: "bot-role", threadId: "omt_r01_role", rootId: "m-role-preexisting-root" };
+    const perm = makeQuestionPerm("qr01-role", [{ header: "Open", question: "角色群开放题？", options: [] }]);
+    const { approval, card } = await f.triggerQuestion("m-r01-role-job", perm, origThread);
+    const restartVal = callbackValue(buttonByText(card, "重新选"));
+    assert.ok(restartVal && (restartVal.tid === "omt_r01_role" || restartVal.rid === "m-role-preexisting-root"));
+
+    await f.restart();
+    const resetResp = await f.cardAction(restartVal, { messageId: approval.messageId! });
+    assert.equal(resetResp.card?.type, "raw");
+
+    // Different thread must not be consumed
+    await f.emitMsg({ chatType: "group", mentionBotId: "bot-role", threadId: "omt_r01_role_other", rootId: "m-role-other-root", id: "m-r01-role-other", text: "角色别的话题" });
+    await f.until(async () => (await f.savedStateIfPresent())?.jobs.some(j => j.id === "m-r01-role-other") === true, "role other thread creates job");
+    assert.equal(f.lark.patched.some(p => plainTexts(p.card).includes("已回答：角色别的话题")), false);
+
+    // Original thread must be consumed
+    await f.emitMsg({ ...origThread, id: "m-r01-role-ans", text: "角色群恢复答案" });
+    await f.advanceUntil(
+      () => f.lark.patched.some(p => p.messageId === approval.messageId && plainTexts(p.card).includes("已回答：角色群恢复答案")),
+      "role original thread answer consumed",
+    );
+    assert.equal((await f.savedState()).jobs.some(j => j.id === "m-r01-role-ans"), false);
+  });
+});
+
+test("P026-Q-R02 多选题选项含半角或全角逗号时不出控件且提示回电脑，Paseo 收到 0 次回复；无逗号多选照常可答", async t => {
+  await t.test("half-width comma multi-select falls back to Paseo", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr02-half", [
+      { header: "Locations", question: "选择城市？", options: ["Portland, OR", "Seattle"], multiSelect: true },
+    ]);
+    const { approval, card } = await f.triggerQuestion("m-r02-half", perm);
+    assert.equal(multiSelectsOf(card).length, 0, "must not render multi_select_static");
+    assert.equal(buttonsOf(card).length, 0, "must not render interactive buttons");
+    assert.equal(selectsOf(card).length, 0, "must not render select_static");
+    assert.ok(plainTexts(card).includes(COMMA_FALLBACK_TEXT), `card must show comma fallback text: ${plainTexts(card).join(" | ")}`);
+
+    // Even a forged fb:2 action against this approval must not submit to Paseo
+    const forged = await f.cardAction(
+      { fb: 2, a: approval.id, n: approval.nonce, op: "submit", ans: JSON.stringify([[0, 1]]) },
+      { messageId: approval.messageId! },
+    );
+    assert.equal(forged.toast?.content, zhCN.questionExpired);
+    f.clock.advance(1000);
+    await delay(30);
+    assert.equal(f.paseo.responds.length, 0, "Paseo must receive 0 responses");
+  });
+
+  await t.test("full-width comma multi-select inside multi-question falls back to Paseo", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr02-full", [
+      { header: "Env", question: "选环境？", options: ["测试", "生产"] },
+      { header: "Cities", question: "选区域？", options: ["北京，上海", "深圳"], multiSelect: true },
+    ]);
+    const { card } = await f.triggerQuestion("m-r02-full", perm);
+    assert.equal(multiSelectsOf(card).length, 0, "must not render multi_select_static");
+    assert.equal(buttonsOf(card).length, 0, "must not render buttons");
+    assert.ok(plainTexts(card).includes(COMMA_FALLBACK_TEXT), "card must show comma fallback text for full-width comma");
+    assert.equal(f.paseo.responds.length, 0);
+  });
+
+  await t.test("multi-select without commas still works normally", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr02-clean", [
+      { header: "Stack", question: "选技术栈？", options: ["TypeScript", "Rust", "Go"], multiSelect: true },
+    ]);
+    const { approval, card } = await f.triggerQuestion("m-r02-clean", perm);
+    assert.equal(multiSelectsOf(card).length, 1);
+    const r1 = await f.cardAction(callbackValue(buttonByText(card, "确定")), {
+      messageId: approval.messageId!,
+      formValue: { selected: ["0", "2"] },
+    });
+    assert.equal(r1.card?.type, "raw");
+    await f.cardAction(callbackValue(buttonByText(r1.card!.data, "提交")), { messageId: approval.messageId! });
+    await f.advanceUntil(() => f.paseo.responds.length === 1, "clean multi-select submitted");
+    assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow", updatedInput: { answers: { Stack: "TypeScript, Go" } } });
+  });
+});
+
+test("P026-Q-R03 开放题超 2000 字或卡片超 28 KB 时拒绝并提示、不改卡且照旧等着；边界内正常收答", async t => {
+  await t.test("single answer: 8000 emoji and 2001 chars rejected; exact 2000 chars accepted under 28 KB", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr03-single", [{ header: "Long", question: "请详细描述？", options: [] }]);
+    const { approval } = await f.triggerQuestion("m-r03-single", perm);
+    const patchesBefore = f.lark.patched.length;
+    const sentBefore = f.lark.sent.length;
+
+    // Sol's exact Q-R03 input: 8000 four-byte emojis (32,000 bytes, 8,000 chars)
+    await f.emitMsg({ id: "m-r03-8000", chatType: "p2p", text: "🦊".repeat(8000) });
+    await f.advanceUntil(
+      () => f.lark.sent.slice(sentBefore).some(s => cardTextAll(s.card).includes(TOO_LONG_TEXT)),
+      "too-long reply sent for 8000 emojis",
+    );
+    f.clock.advance(1000);
+    await delay(30);
+    assert.equal(f.lark.patched.length, patchesBefore, "card must not be patched on oversized answer");
+    assert.equal((await f.savedState()).jobs.some(j => j.id === "m-r03-8000"), false, "oversized answer must not create job");
+    assert.equal(f.paseo.responds.length, 0);
+
+    // Boundary + 1: 2001 ASCII chars must also be rejected while question stays waiting
+    const sentBefore2 = f.lark.sent.length;
+    await f.emitMsg({ id: "m-r03-2001", chatType: "p2p", text: "a".repeat(2001) });
+    await f.advanceUntil(
+      () => f.lark.sent.slice(sentBefore2).some(s => cardTextAll(s.card).includes(TOO_LONG_TEXT)),
+      "too-long reply sent for 2001 chars",
+    );
+    assert.equal(f.lark.patched.length, patchesBefore, "card still unchanged after 2001-char rejection");
+
+    // Exact boundary: 2000 four-byte emojis (2000 chars, 8000 bytes, card ~9 KB <= 28 KB) must be accepted
+    const exact2000 = "🦊".repeat(2000);
+    await f.emitMsg({ id: "m-r03-2000", chatType: "p2p", text: exact2000 });
+    await f.advanceUntil(
+      () => f.lark.patched.some(p => p.messageId === approval.messageId && buttonByText(p.card, "提交") !== undefined),
+      "exact 2000-char answer accepted",
+    );
+    const confirmCard = f.lark.patched.filter(p => p.messageId === approval.messageId).at(-1)!.card;
+    const cardBytes = Buffer.byteLength(JSON.stringify(confirmCard), "utf8");
+    assert.ok(cardBytes <= CARD_MAX_BYTES, `confirm card must fit 28 KiB, got ${cardBytes}`);
+
+    await f.cardAction(callbackValue(buttonByText(confirmCard, "提交")), { messageId: approval.messageId! });
+    await f.advanceUntil(() => f.paseo.responds.length === 1, "2000-char answer submitted");
+    assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow", updatedInput: { answers: { Long: exact2000 } } });
+  });
+
+  await t.test("cumulative multi-question open answers hit exact 28 KB boundary (28673 rejected, 28672 accepted)", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const qItems = [
+      { header: "Q1", question: "第一题？", options: [] as string[], multiSelect: false },
+      { header: "Q2", question: "第二题？", options: [] as string[], multiSelect: false },
+      { header: "Q3", question: "第三题？", options: [] as string[], multiSelect: false },
+      { header: "Q4", question: "第四题？", options: [] as string[], multiSelect: false },
+      { header: "Q5", question: "第五题？", options: [] as string[], multiSelect: false },
+    ];
+    const perm = makeQuestionPerm("qr03-cumul", qItems);
+    const { approval } = await f.triggerQuestion("m-r03-cumul", perm);
+
+    const chunk2000 = "🦊".repeat(2000);
+    const chunk500 = "🦊".repeat(500);
+    const firstFour = [chunk2000, chunk2000, chunk2000, chunk500];
+    for (let i = 0; i < firstFour.length; i++) {
+      const before = f.lark.patched.length;
+      await f.emitMsg({ id: `m-r03-q${i + 1}`, chatType: "p2p", text: firstFour[i] });
+      await f.advanceUntil(() => f.lark.patched.length > before, `Q${i + 1} patched`);
+      const patched = f.lark.patched.at(-1)!.card;
+      assert.ok(Buffer.byteLength(JSON.stringify(patched), "utf8") <= CARD_MAX_BYTES, `Q${i + 1} card <= 28 KiB`);
+    }
+
+    // Measure exact remaining byte room to 28,672 bytes (with >= 41 ASCII chars so preview length is constant)
+    const probe100 = "a".repeat(100);
+    const probeCard = renderQuestionCard({ approval, questions: qItems, answers: [...firstFour, probe100], texts: zhCN });
+    const probeBytes = Buffer.byteLength(JSON.stringify(probeCard), "utf8");
+    const exactFitLen = 100 + (CARD_MAX_BYTES - probeBytes);
+    assert.ok(exactFitLen >= 41 && exactFitLen < 2000, `exactFitLen (${exactFitLen}) must be inside (41, 2000)`);
+
+    // Exact boundary + 1 byte (28,673 B > 28,672 B) must be rejected without patching card
+    const patchesBeforeQ5 = f.lark.patched.length;
+    const sentBeforeQ5 = f.lark.sent.length;
+    await f.emitMsg({ id: "m-r03-q5-over", chatType: "p2p", text: "a".repeat(exactFitLen + 1) });
+    await f.advanceUntil(
+      () => f.lark.sent.slice(sentBeforeQ5).some(s => cardTextAll(s.card).includes(TOO_LONG_TEXT)),
+      "28673-byte confirm card rejected with too-long reply",
+    );
+    f.clock.advance(1000);
+    await delay(30);
+    assert.equal(f.lark.patched.length, patchesBeforeQ5, "card must not update when cumulative size is 28,673 B");
+    assert.equal(f.paseo.responds.length, 0);
+
+    // Exact boundary (28,672 B === 28 KiB) must be accepted and submitted verbatim
+    const exactFitAnswer = "a".repeat(exactFitLen);
+    await f.emitMsg({ id: "m-r03-q5-exact", chatType: "p2p", text: exactFitAnswer });
+    await f.advanceUntil(
+      () => f.lark.patched.slice(patchesBeforeQ5).some(p => buttonByText(p.card, "提交") !== undefined),
+      "exact 28,672-byte confirm card accepted",
+    );
+    const confirmCard = f.lark.patched.at(-1)!.card;
+    const confirmBytes = Buffer.byteLength(JSON.stringify(confirmCard), "utf8");
+    assert.equal(confirmBytes, CARD_MAX_BYTES, `confirm card must be exactly 28,672 B, got ${confirmBytes}`);
+
+    await f.cardAction(callbackValue(buttonByText(confirmCard, "提交")), { messageId: approval.messageId! });
+    await f.advanceUntil(() => f.paseo.responds.length === 1, "cumulative boundary answers submitted");
+    assert.deepEqual(f.paseo.responds[0].response, {
+      behavior: "allow",
+      updatedInput: { answers: { Q1: chunk2000, Q2: chunk2000, Q3: chunk2000, Q4: chunk500, Q5: exactFitAnswer } },
+    });
+  });
+});
+
+test("P026-Q-R04 「重新选」后晚到的旧提交和旧单题选择均被拒，Paseo 收到 0 次回复", async t => {
+  await t.test("sequential delayed submit, pick, and select after restart are rejected", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr04-seq", [
+      { header: "Q1", question: "第一题？", options: ["A", "B", "C", "D", "E", "F"] },
+      { header: "Q2", question: "第二题？", options: ["X", "Y"] },
+    ]);
+    const { approval, card: card1 } = await f.triggerQuestion("m-r04-seq", perm);
+    const opts = { messageId: approval.messageId! };
+
+    const oldSelectVal = callbackValue(selectsOf(card1)[0]);
+    const r1 = await f.cardAction(oldSelectVal, { ...opts, option: "0" });
+    assert.equal(r1.card?.type, "raw");
+
+    const oldPickVal = callbackValue(buttonByText(r1.card!.data, "X"));
+    const r2 = await f.cardAction(oldPickVal, opts);
+    assert.equal(r2.card?.type, "raw");
+
+    const oldSubmitVal = callbackValue(buttonByText(r2.card!.data, "提交"));
+    assert.ok(oldSubmitVal, "confirm card has submit button");
+
+    // Click 重新选 — must advance nonce/version and return to Q1
+    const resetResp = await f.cardAction(callbackValue(buttonByText(r2.card!.data, "重新选")), opts);
+    assert.equal(resetResp.card?.type, "raw");
+    assert.equal(selectsOf(resetResp.card!.data).length, 1);
+    const newSelectVal = callbackValue(selectsOf(resetResp.card!.data)[0]);
+    assert.notEqual(newSelectVal.n, oldSubmitVal.n, "restart must advance card nonce");
+
+    // Delayed old submit, delayed old pick, delayed old select must ALL be rejected with 0 Paseo calls
+    const lateSubmit = await f.cardAction(oldSubmitVal, opts);
+    assert.equal(lateSubmit.toast?.content, zhCN.questionExpired);
+    const latePick = await f.cardAction(oldPickVal, opts);
+    assert.equal(latePick.toast?.content, zhCN.questionExpired);
+    const lateSelect = await f.cardAction(oldSelectVal, { ...opts, option: "0" });
+    assert.equal(lateSelect.toast?.content, zhCN.questionExpired);
+
+    f.clock.advance(1000);
+    await delay(30);
+    assert.equal(f.paseo.responds.length, 0, "delayed actions after restart must produce 0 Paseo replies");
+
+    // Fresh answers using the new card version submit cleanly
+    const nr1 = await f.cardAction(newSelectVal, { ...opts, option: "1" });
+    const nr2 = await f.cardAction(callbackValue(buttonByText(nr1.card!.data, "Y")), opts);
+    await f.cardAction(callbackValue(buttonByText(nr2.card!.data, "提交")), opts);
+    await f.advanceUntil(() => f.paseo.responds.length === 1, "fresh post-restart answers submitted");
+    assert.deepEqual(f.paseo.responds[0].response, { behavior: "allow", updatedInput: { answers: { Q1: "B", Q2: "Y" } } });
+  });
+
+  await t.test("in-flight submit racing with restart is rejected on version recheck at claim", async st => {
+    const f = await setupLegacy(st, { chatType: "p2p" });
+    const perm = makeQuestionPerm("qr04-race", [
+      { header: "Pick", question: "选一项？", options: ["A", "B", "C", "D", "E", "F"] },
+    ]);
+    const { approval, card: card1 } = await f.triggerQuestion("m-r04-race", perm);
+    const opts = { messageId: approval.messageId! };
+    const r1 = await f.cardAction(callbackValue(selectsOf(card1)[0]), { ...opts, option: "0" });
+    const oldSubmitVal = callbackValue(buttonByText(r1.card!.data, "提交"));
+    const restartVal = callbackValue(buttonByText(r1.card!.data, "重新选"));
+
+    // Pause the first checkPending (from oldSubmit) while restart runs and advances nonce
+    let releaseSubmitCheck: (() => void) | undefined;
+    f.paseo.refreshGate = new Promise<void>(resolve => { releaseSubmitCheck = resolve; });
+
+    const submitPromise = f.cardAction(oldSubmitVal, opts);
+    await delay(20);
+    f.paseo.refreshGate = undefined;
+    const resetResp = await f.cardAction(restartVal, opts);
+    assert.equal(resetResp.card?.type, "raw");
+    releaseSubmitCheck!();
+
+    const lateSubmitResp = await submitPromise;
+    assert.equal(lateSubmitResp.toast?.content, zhCN.questionExpired);
+    f.clock.advance(1000);
+    await delay(30);
+    assert.equal(f.paseo.responds.length, 0, "racing submit after restart must not reply to Paseo");
+  });
 });

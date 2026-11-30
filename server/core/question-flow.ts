@@ -8,6 +8,13 @@ export const QUESTION_SUBMIT_CHOICE_ID = "q:submit";
 export const QUESTION_CHOICE_BUTTON_MAX = 5;
 export const QUESTION_OPEN_PREVIEW_MAX = 40;
 export const QUESTION_CHOICE_LABEL_MAX = 100;
+export const QUESTION_OPEN_ANSWER_MAX_CHARS = 2000;
+export const QUESTION_CARD_MAX_BYTES = 28 * 1024;
+export const MULTI_SELECT_COMMA_RE = /[,，]/;
+
+const NONCE_HEX32_RE = /^[0-9a-f]{32}$/;
+const NONCE_MASK_128 = (1n << 128n) - 1n;
+const utf8Encoder = new TextEncoder();
 
 export type QuestionItem = PermissionRequest["questions"][number];
 export type EncodedAnswer = number | number[] | string;
@@ -53,17 +60,18 @@ export type OpenQuestionWaiter = {
   chatId: string;
   messageId: string;
   ownerOpenId: string;
+  nonce: string;
   stepIndex: number;
   answers: EncodedAnswer[];
   thread?: QuestionThreadAnchor;
 };
 
 export type QuestionActionPayload =
-  | { op: "pick"; approvalId: string; nonce: string; stepIndex: number; optionIndex: number; rawAnswers: unknown }
-  | { op: "select"; approvalId: string; nonce: string; stepIndex: number; option: string | undefined; rawAnswers: unknown }
-  | { op: "multi"; approvalId: string; nonce: string; stepIndex: number; formValue: unknown; rawAnswers: unknown }
-  | { op: "submit"; approvalId: string; nonce: string; rawAnswers: unknown }
-  | { op: "restart"; approvalId: string; nonce: string };
+  | { op: "pick"; approvalId: string; nonce: string; stepIndex: number; optionIndex: number; rawAnswers: unknown; thread?: QuestionThreadAnchor }
+  | { op: "select"; approvalId: string; nonce: string; stepIndex: number; option: string | undefined; rawAnswers: unknown; thread?: QuestionThreadAnchor }
+  | { op: "multi"; approvalId: string; nonce: string; stepIndex: number; formValue: unknown; rawAnswers: unknown; thread?: QuestionThreadAnchor }
+  | { op: "submit"; approvalId: string; nonce: string; rawAnswers: unknown; thread?: QuestionThreadAnchor }
+  | { op: "restart"; approvalId: string; nonce: string; thread?: QuestionThreadAnchor };
 
 export type QuestionActionVerdict =
   | { kind: "ignore" }
@@ -77,6 +85,29 @@ export type QuestionTransition =
   | { kind: "empty_multi" }
   | { kind: "update"; answers: EncodedAnswer[] }
   | { kind: "submit"; answers: EncodedAnswer[]; reply: PermissionReply; summaryLabel: string };
+
+export function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
+export function cardJsonByteLength(card: object): number {
+  return utf8ByteLength(JSON.stringify(card));
+}
+
+export function charCount(value: string): number {
+  return Array.from(value).length;
+}
+
+export function isOpenAnswerTooLong(answer: string): boolean {
+  return charCount(answer) > QUESTION_OPEN_ANSWER_MAX_CHARS;
+}
+
+/** Deterministically advances a 32-hex approval nonce to invalidate prior card versions across restarts. */
+export function advanceQuestionNonce(nonce: string): string {
+  const hex = NONCE_HEX32_RE.test(nonce) ? nonce : "0".repeat(32);
+  const next = (BigInt("0x" + hex) + 1n) & NONCE_MASK_128;
+  return next.toString(16).padStart(32, "0");
+}
 
 /** Surrogate-pair-safe UTF-16 length clipper (guarantees result.length <= max). */
 export function clipQuestionText(value: string, max: number): string {
@@ -94,6 +125,10 @@ export function formatOpenAnswerPreview(answer: string, maxChars = QUESTION_OPEN
   const chars = Array.from(singleLine);
   if (chars.length <= maxChars) return singleLine;
   return chars.slice(0, maxChars).join("") + "…";
+}
+
+export function hasMultiSelectCommaOption(questions: readonly QuestionItem[]): boolean {
+  return questions.some(q => q.multiSelect && q.options.some(opt => MULTI_SELECT_COMMA_RE.test(opt)));
 }
 
 export function isSimpleQuestionRequest(request: PermissionRequest): boolean {
@@ -127,7 +162,14 @@ export function resolveQuestionKeys(questions: readonly QuestionItem[]): string[
 export function isRichQuestionRequest(request: PermissionRequest): boolean {
   if (request.kind !== "question" || request.questions.length === 0) return false;
   if (isSimpleQuestionRequest(request)) return false;
+  if (hasMultiSelectCommaOption(request.questions)) return false;
   return resolveQuestionKeys(request.questions) !== null;
+}
+
+export function usesQuestionCardRequest(request: PermissionRequest): boolean {
+  if (request.kind !== "question" || request.questions.length === 0) return false;
+  if (isSimpleQuestionRequest(request)) return false;
+  return isRichQuestionRequest(request) || hasMultiSelectCommaOption(request.questions);
 }
 
 export function isRichQuestionApproval(approval: Approval): boolean {
@@ -183,7 +225,7 @@ export function validateEncodedAnswers(
     const item = parsed[i];
     if (!q) return null;
     if (q.options.length === 0) {
-      if (typeof item !== "string" || isBlank(item)) return null;
+      if (typeof item !== "string" || isBlank(item) || isOpenAnswerTooLong(item)) return null;
       out.push(item);
     } else if (q.multiSelect) {
       if (!Array.isArray(item) || item.length === 0) return null;
@@ -275,6 +317,7 @@ export function buildQuestionReply(
   questions: readonly QuestionItem[],
   answers: readonly EncodedAnswer[],
 ): PermissionReply | null {
+  if (hasMultiSelectCommaOption(questions)) return null;
   const keys = resolveQuestionKeys(questions);
   if (!keys) return null;
   const validated = validateEncodedAnswers(questions, answers, questions.length);
@@ -293,6 +336,17 @@ export function extractSubmittedAnswerLines(approval: Approval): Array<{ key: st
   if (!answers || typeof answers !== "object" || Array.isArray(answers)) return null;
   const entries = Object.entries(answers as Record<string, unknown>).filter(([, v]) => typeof v === "string");
   return entries.length > 0 ? entries.map(([key, value]) => ({ key, value: value as string })) : null;
+}
+
+function extractCallbackThread(fields: Record<string, unknown>): QuestionThreadAnchor | undefined {
+  const tid = typeof fields.tid === "string" && fields.tid.trim().length > 0 && fields.tid.length <= 256
+    ? fields.tid.trim()
+    : undefined;
+  const rid = typeof fields.rid === "string" && fields.rid.trim().length > 0 && fields.rid.length <= 256
+    ? fields.rid.trim()
+    : undefined;
+  if (!tid && !rid) return undefined;
+  return { ...(tid ? { threadId: tid } : {}), ...(rid ? { rootId: rid } : {}) };
 }
 
 export function judgeQuestionAction(state: PluginState, action: CardAction): QuestionActionVerdict {
@@ -325,11 +379,16 @@ export function judgeQuestionAction(state: PluginState, action: CardAction): Que
   }
   if (approval.state !== "open") return { kind: "expired", approval };
 
+  const thread = extractCallbackThread(fields);
   if (op === "restart") {
-    return { kind: "proceed", approval, payload: { op: "restart", approvalId, nonce } };
+    return { kind: "proceed", approval, payload: { op: "restart", approvalId, nonce, ...(thread ? { thread } : {}) } };
   }
   if (op === "submit") {
-    return { kind: "proceed", approval, payload: { op: "submit", approvalId, nonce, rawAnswers: fields.ans } };
+    return {
+      kind: "proceed",
+      approval,
+      payload: { op: "submit", approvalId, nonce, rawAnswers: fields.ans, ...(thread ? { thread } : {}) },
+    };
   }
   const stepIndex = fields.i;
   if (typeof stepIndex !== "number" || !Number.isInteger(stepIndex) || stepIndex < 0) {
@@ -343,20 +402,20 @@ export function judgeQuestionAction(state: PluginState, action: CardAction): Que
     return {
       kind: "proceed",
       approval,
-      payload: { op: "pick", approvalId, nonce, stepIndex, optionIndex, rawAnswers: fields.ans },
+      payload: { op: "pick", approvalId, nonce, stepIndex, optionIndex, rawAnswers: fields.ans, ...(thread ? { thread } : {}) },
     };
   }
   if (op === "select") {
     return {
       kind: "proceed",
       approval,
-      payload: { op: "select", approvalId, nonce, stepIndex, option: action.option, rawAnswers: fields.ans },
+      payload: { op: "select", approvalId, nonce, stepIndex, option: action.option, rawAnswers: fields.ans, ...(thread ? { thread } : {}) },
     };
   }
   return {
     kind: "proceed",
     approval,
-    payload: { op: "multi", approvalId, nonce, stepIndex, formValue: action.formValue, rawAnswers: fields.ans },
+    payload: { op: "multi", approvalId, nonce, stepIndex, formValue: action.formValue, rawAnswers: fields.ans, ...(thread ? { thread } : {}) },
   };
 }
 
@@ -364,7 +423,7 @@ export function advanceQuestionFlow(
   questions: readonly QuestionItem[],
   payload: QuestionActionPayload,
 ): QuestionTransition {
-  if (questions.length === 0) return { kind: "invalid" };
+  if (questions.length === 0 || hasMultiSelectCommaOption(questions)) return { kind: "invalid" };
   if (payload.op === "restart") {
     return { kind: "update", answers: [] };
   }
