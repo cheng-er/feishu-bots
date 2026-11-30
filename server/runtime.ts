@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { closedSessionReplyCard, createGroupSessionActions, groupNewSessionCommand, hasSessionWork, isNewSessionAction, matchesSessionBinding, newSessionCommandCard } from "./commands/new-session.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createRegistrationAdapter, createSetupService } from "./bots/manager-menu.ts";
@@ -21,7 +22,7 @@ import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingSt
 import { canSendReplyFile, createFeishuDeps, FeishuChannel, sendReplyWithLongFileSupport, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
-import { connectLocalDaemon, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
+import { connectLocalDaemon, createDaemonNewSessionPort, type NewSessionPort, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
@@ -506,11 +507,31 @@ export function createRuntime(deps: Dependencies) {
     }
   }
 
+  const handleGroupSessionAction = createGroupSessionActions();
   async function cardAction(action: CardAction, token: number): Promise<CardActionResponse> {
     try {
       if (!live || generation !== token) {
         return { toast: isStopCardAction(action) ? { type: "info", content: texts().cardStopEnded } : { type: "error", content: texts().approvalStale } };
       }
+      const newSession = channel && channelAppId && isNewSessionAction(action.value) ? await handleGroupSessionAction(action, {
+        appId: channelAppId, locale: prefs.locale(), active: () => live && generation === token,
+        state: () => store.get(),
+        daemon: deps.newSessionPort ?? createDaemonNewSessionPort(deps.home, session.signal),
+        patch: (messageId, data, current) => channel?.patchGuardedCard(messageId, data, current) ?? Promise.resolve(),
+        rebind: async (scope, agentId) => {
+          await store.update(draft => {
+            const binding = draft.bindings.find(row => row.chatId === scope.chatId);
+            if (!live || generation !== token || !binding || !matchesSessionBinding(binding, scope) || hasSessionWork(draft, scope.chatId)) {
+              throw new UserFacingError("STOPPED");
+            }
+            binding.agentId = agentId;
+            binding.boundAt = nextBindingGeneration(binding.boundAt, clock.now());
+            if (followScoped(binding.chatId, draft)) rememberFollowBinding(draft, binding);
+            if (binding.groupStatusAuthorization?.appId === scope.appId) authorizeBindingStatus(draft, scope.appId, binding.chatId);
+          }, () => { if (!live || generation !== token) throw new UserFacingError("STOPPED"); });
+        },
+      }) : null;
+      if (newSession) return newSession;
       const extension = extensions ? await extensions.action(action, channelAppId ?? null) : null;
       if (extension !== null) return extension;
       const stopResponse = handleStopCardAction(action, token);
@@ -956,7 +977,17 @@ export function createRuntime(deps: Dependencies) {
         const cur = store.get().jobs.find(j => j.id === job.id);
         if (cur && !isTerminal(cur)) await update(next);
       };
-      const { totalCards, result, settled: preSettled } = await sendReplyWithLongFileSupport({
+      const binding = store.get().bindings.find(row =>
+        row.chatId === job.chatId && row.agentId === job.agentId && row.ownerOpenId === job.ownerOpenId && row.boundAt === job.boundAt);
+      const closed = binding && channelAppId ? closedSessionReplyCard(job.reply, prefs.locale(), { ...binding, appId: channelAppId }) : undefined;
+      const { totalCards, result, settled: preSettled } = closed ? {
+        totalCards: 1,
+        result: await channel!.sendCard(job.chatId, closed, core.cardUuid(job.id, 0), {
+          guard: "reply", replyTo: threadDestinations.get(job.id),
+          beforePost: () => beforePost() && matchesSessionBinding(store.get().bindings.find(row => row.chatId === job.chatId), binding!),
+        }),
+        settled: undefined,
+      } : await sendReplyWithLongFileSupport({
         channel: channel!, job, texts: texts(), now: () => clock.now(), timeZone: deps.timeZone, signal, beforePost, replyTo: () => threadDestinations.get(job.id), canSendFile, persist,
       });
       if (generation !== token || !live) return 0;
@@ -1310,6 +1341,7 @@ export function createRuntime(deps: Dependencies) {
     let statusLimited = false;
     let queuedMedia = false, mediaDenied = false;
     let stopRequest: StopRequest | null = null;
+    let newSessionRequest: { scope: Binding; data: object } | undefined;
     let evictedStop: string | undefined; let createdPrivateJobId: string | undefined; let createdGroupJobId: string | undefined; let evictedJobId: string | undefined;
     let pendingUnion: OwnerUnionRecord | undefined;
     const captureOwner = (draft: PluginState) => { pendingUnion = deps.withIdentityLock ? captureOwnerUnionCandidate(ownerUnion, appId, m, draft.verifiedFeishuIdentity) : undefined; };
@@ -1364,6 +1396,14 @@ export function createRuntime(deps: Dependencies) {
         return;
       }
       if (route.kind !== "dispatch" || draft.jobs.some(j => j.id === m.messageId)) return;
+      const sessionBinding = draft.bindings.find(row => row.chatId === message.chatId);
+      if (sessionBinding) {
+        const scope = groupNewSessionCommand(message, source.botOpenId(), sessionBinding, appId);
+        if (scope !== undefined) {
+          if (scope) newSessionRequest = { scope, data: newSessionCommandCard(prefs.locale(), draft, scope) };
+          return;
+        }
+      }
       // A locked owner passes P9 even for a live code. Keep that credential out of job text.
       if (candidateHash && draft.pairings.some(pair => pair.codeHash === candidateHash)) return;
       if (isGroupStatusCommand(message.text)) {
@@ -1430,6 +1470,13 @@ export function createRuntime(deps: Dependencies) {
     }); if (evictedJobId) { replyFollowUps.forget(evictedJobId); threadDestinations.forget(evictedJobId); } if (accepting && generation === token) { if (createdPrivateJobId) replyFollowUps.rememberPrivate(createdPrivateJobId); if (createdGroupJobId) threadDestinations.remember(createdGroupJobId, m); } await persistOwnerUnion(store, ownerUnion, pendingUnion, () => accepting && generation === token); };
     const writesIdentity = m.chatType === "p2p" || candidateHash !== null;
     await (deps.withIdentityLock && writesIdentity ? deps.withIdentityLock(receiveUpdate) : receiveUpdate());
+    if (newSessionRequest) {
+      const request = newSessionRequest as { scope: Binding; data: object };
+      const beforePost = () => accepting && generation === token &&
+        matchesSessionBinding(store.get().bindings.find(row => row.chatId === message.chatId), request.scope);
+      if (beforePost()) await source.sendCard(message.chatId, request.data, core.cardUuid("new-session:" + message.messageId, 0), { beforePost });
+      return;
+    }
     if (stopRequest !== null) {
       if (!live) {
         if (accepting && generation === token) earlyStops.push({ message, request: stopRequest, token });
@@ -1912,12 +1959,13 @@ export function createRuntime(deps: Dependencies) {
           m => receive(m, token, source, cred.appId),
           event => membership(event, token, cred.appId),
           connectionChanged,
-          deps.approvals === true || deps.statusCards !== false || activeSetup ? (action: CardAction) => {
+          (action: CardAction) => {
             const value = action.value;
             if (activeSetup && (activeSetup.ownsManagementCard(action.messageId) || value && typeof value === "object" && "action" in value &&
                 (value.action === "new_bot_submit" || value.action === "new_bot_cancel" || value.action === "new_bot_prompt" || value.action === "bot_settings"))) return activeSetup.action(action);
-            return cardAction(action, token);
-          } : undefined,
+            if (isNewSessionAction(value) || deps.approvals === true || deps.statusCards !== false || activeSetup) return cardAction(action, token);
+            return Promise.resolve({});
+          },
           undefined,
           activeSetup ? event => activeSetup.menu(event) : undefined,
           activeSetup || deps.withIdentityLock ? cred.appId : undefined,
@@ -4553,6 +4601,7 @@ interface Dependencies {
   provisionSecrets?: (appId: string) => ReturnType<typeof assembleStorage>["secrets"];
   claimApplication?: (appId: string) => Promise<() => Promise<void>>;
   home: string; root: string; connect?: (signal: AbortSignal) => Promise<Port>;
+  newSessionPort?: NewSessionPort;
   channel?: (cred: Credentials) => FeishuChannel;
   clock?: Clock;
   monotonic?: () => number;
