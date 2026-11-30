@@ -2,10 +2,64 @@ import { buttonRow, callbackButton, card, fillTemplate, header, note, text } fro
 import type { Locale } from "../../shared/settings.ts";
 import { AppIdSchema, BindingSchema } from "../../shared/state.ts";
 import type { Binding, Job, PluginState } from "../../shared/state.ts";
+import { translateMode } from "../bots/setup-cards.ts";
 import { resumable } from "../core/jobs.ts";
 import type { CardAction, CardActionResponse, NormalizedMessage } from "../core/types.ts";
 import { messages } from "../i18n.ts";
-import type { NewSessionPort, SessionConfig } from "../paseo/daemon.ts";
+import type { NewSessionPort, SessionConfig } from "../paseo/new-session.ts";
+
+
+const modesByProvider = new Map<string, Partial<Record<PermissionTier, string>>>([
+  ["codex", { ask: "auto", automatic: "auto-review", execute: "full-access" }],
+  ["antigravity", { ask: "default", edit: "accept-edits", automatic: "auto", plan: "plan", execute: "full-access" }],
+  ["terminal-claude", { ask: "default", edit: "acceptEdits", automatic: "auto", plan: "plan", execute: "bypassPermissions" }],
+]);
+
+const tierLabels = {
+  ask: "newSessionTierAsk", edit: "newSessionTierEdit", automatic: "newSessionTierAutomatic",
+  plan: "newSessionTierPlan", execute: "newSessionTierExecute",
+} as const;
+type PermissionTier = keyof typeof tierLabels;
+
+export function tierOfMode(provider: string, modeId: string | null): PermissionTier | undefined {
+  const modes = modesByProvider.get(provider);
+  return (Object.keys(tierLabels) as PermissionTier[]).find(tier => modes?.[tier] === modeId);
+}
+
+export function modeForTier(provider: string, tier: PermissionTier): string | undefined {
+  const modes = modesByProvider.get(provider);
+  return modes?.[tier] ?? modes?.ask;
+}
+
+export function displayModeLabel(_provider: string, modeId: string, locale: Locale = "zh-CN"): string {
+  return translateMode(modeId, modeId, messages(locale));
+}
+
+export function sessionProviderLabel(provider: string, locale: Locale): string {
+  switch (provider) {
+    case "codex": return "GPT";
+    case "antigravity": return "Gemini";
+    case "terminal-claude": return messages(locale).newSessionTerminalClaude;
+    default: return provider;
+  }
+}
+
+export function resolveSwitchMode(oldProvider: string, oldMode: string | null, provider: string, locale: Locale) {
+  const notes: string[] = [];
+  if (oldProvider === provider) return { modeId: oldMode, notes };
+
+  const m = messages(locale);
+  const oldTier = tierOfMode(oldProvider, oldMode);
+  const desiredTier = oldTier ?? "ask";
+  const modeId = modeForTier(provider, desiredTier);
+  const actualTier = tierOfMode(provider, modeId ?? null);
+  if (!oldTier) notes.push(m.newSessionUnknownTier);
+  if (actualTier && actualTier !== desiredTier) notes.push(fillTemplate(m.newSessionDowngradedTier, {
+    provider: sessionProviderLabel(provider, locale),
+    from: m[tierLabels[desiredTier]], to: m[tierLabels[actualTier]],
+  }));
+  return { modeId, notes };
+}
 
 export function isNewSessionAction(value: unknown): boolean {
   return !!value && typeof value === "object" && Reflect.get(value, "action") === "new_session";

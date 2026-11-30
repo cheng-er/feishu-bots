@@ -22,7 +22,8 @@ import { clearPendingStatusRevocation, hasPendingStatusRevocation, markPendingSt
 import { canSendReplyFile, createFeishuDeps, FeishuChannel, sendReplyWithLongFileSupport, validateAppId, type ConnectionState, type FeishuDeps } from "./channel/feishu/feishu-channel.ts";
 import { loadLark } from "./channel/feishu/runtime-loader.ts";
 import { wait, within, systemClock, type TimerClock } from "./paseo/deadline.ts";
-import { connectLocalDaemon, createDaemonNewSessionPort, type NewSessionPort, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
+import { connectLocalDaemon, type BotSettingsDaemonPort } from "./paseo/daemon.ts";
+import { createDaemonNewSessionPort, type NewSessionPort } from "./paseo/new-session.ts";
 import { createAgentPort, isConnectionError, type AgentPort } from "./paseo/agents.ts";
 import { isBlank } from "./core/text.ts";
 import { canInterrupt, clearInterrupt, settleInterrupt, withoutReply } from "./core/jobs.ts";
