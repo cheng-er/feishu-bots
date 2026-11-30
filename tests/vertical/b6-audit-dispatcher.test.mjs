@@ -42,7 +42,8 @@ test("AUD-01 real dispatcher rejects a cross-provider model, then accepts a vali
   const menu = wireEvent({ event_key: "new_bot", operator: { operator_id: { open_id: "owner" } } }, "application.bot.menu_v6");
   await fake.invoke({ ...menu, header: { ...menu.header, app_id: appId } });
   assert.equal(sent.length, 1);
-  const formId = sent[0].body.elements[0].elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
+  const form = sent[0].body.elements.find(e => e.tag === "form");
+  const formId = form.elements.find(e => e.tag === "column_set").columns[0].elements[0].behaviors[0].value.formId;
   const invoke = async (revision, formValue, direction = "next") => {
     const action = wireCardAction({action:"new_bot_submit",formId,revision,direction},{chatId:"private",messageId:"msg1"});
     action.header.app_id=appId;
