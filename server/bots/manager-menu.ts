@@ -26,6 +26,7 @@ import {
   setupIncompletePromptCard,
   setupOperationStatusCard,
   setupUnavailableCard,
+  setupUncertainCard,
   setupWithdrawnCard,
   setupWizardCard,
   setupWizardInvalidCard,
@@ -55,6 +56,8 @@ type Ports = {
   cancel(input: { operationId: string; managerAppId: string; ownerOpenId: string; messageId: string }): Promise<unknown>;
   abandon?(input: { operationId: string; managerAppId: string; ownerOpenId: string }): Promise<unknown>;
   confirmationUrl?(operationId: string): string | undefined;
+  isRegistrationPending?(operationId: string): boolean;
+  runInMessageLane?<T>(messageId: string, run: () => Promise<T>): Promise<T>;
   // P023: names of this owner's existing bots, so a default name can avoid them.
   existingNames?(owner: string): Promise<string[]> | string[];
   onRegistrationSettled?: (operationId: string) => void;
@@ -67,6 +70,46 @@ type Prompt = { owner:string; verifiedAt:string; messageId:string; chatId:string
 const withdrawnFormLimit = 100;
 const terminalPhases = new Set(["complete", "cancelled", "expired"]);
 const isTerminalOp = (op: BotSetupOperation) => terminalPhases.has(op.phase);
+const isUncertainReconciliation = (op: BotSetupOperation) =>
+  op.phase === "needs_reconciliation" &&
+  !op.confirmationClosedReason &&
+  op.errorCode !== "REGISTRATION_PENDING" &&
+  !op.welcomeUuid &&
+  !op.welcomeMessageId;
+const SETUP_STAGE = {
+  FORM: 0,
+  CREATING: 1,
+  AWAITING_CONFIRMATION: 2,
+  STARTING: 3,
+  TERMINAL: 4,
+} as const;
+function operationStageRank(op: BotSetupOperation | undefined): number {
+  if (!op) return SETUP_STAGE.FORM;
+  if (op.confirmationClosedReason) return SETUP_STAGE.TERMINAL;
+  switch (op.phase) {
+    case "starting":
+      return SETUP_STAGE.CREATING;
+    case "awaiting_confirmation":
+      return SETUP_STAGE.AWAITING_CONFIRMATION;
+    case "saving_credentials":
+    case "verifying_owner":
+    case "creating_agent":
+    case "connecting":
+    case "sending_welcome":
+    case "updating_confirmation":
+      return SETUP_STAGE.STARTING;
+    case "complete":
+    case "cancelled":
+    case "expired":
+      return SETUP_STAGE.TERMINAL;
+    case "needs_reconciliation":
+      if (op.errorCode === "REGISTRATION_PENDING") {
+        return op.confirmationMessageId ? SETUP_STAGE.AWAITING_CONFIRMATION : SETUP_STAGE.CREATING;
+      }
+      if (op.appId || op.plannedAgentId) return SETUP_STAGE.STARTING;
+      return SETUP_STAGE.TERMINAL;
+  }
+}
 const object = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 
 export function createManagerMenu(ports: Ports) {
@@ -217,6 +260,16 @@ export function createManagerMenu(ports: Ports) {
     const current = previous.catch(() => {}).then(run);
     lanes.set(key, current);
     void current.finally(() => { if (lanes.get(key) === current) lanes.delete(key); }).catch(() => {});
+    return current;
+  }
+
+  const localMessageLanes = new Map<string, Promise<unknown>>();
+  function inMessageLane<T>(messageId: string, run: () => Promise<T>): Promise<T> {
+    if (ports.runInMessageLane) return ports.runInMessageLane(messageId, run);
+    const previous = localMessageLanes.get(messageId) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(run);
+    localMessageLanes.set(messageId, current);
+    void current.finally(() => { if (localMessageLanes.get(messageId) === current) localMessageLanes.delete(messageId); }).catch(() => {});
     return current;
   }
 
@@ -693,6 +746,40 @@ export function createManagerMenu(ports: Ports) {
     if(stopped||!object(input.value)||!authorized(input.operatorOpenId)) return denied();
     if(input.value.action==="new_bot_cancel"&&typeof input.value.operationId==="string") {
       const op=ports.store.get().operations[input.value.operationId];
+      if (input.value.mode === "discard") {
+        if (!op || op.managerAppId !== ports.appId || op.managerOwnerOpenId !== input.operatorOpenId ||
+            !op.managerVerifiedAt || !authorized(input.operatorOpenId, op.managerVerifiedAt) ||
+            op.formChatId !== input.chatId ||
+            (input.messageId !== op.formMessageId && input.messageId !== op.confirmationMessageId)) {
+          return staleCard(false);
+        }
+        if (isTerminalOp(op)) return staleCard(true);
+        if (!isUncertainReconciliation(op)) return staleCard(false);
+        if (ports.isRegistrationPending?.(op.id)) {
+          return { toast: { type: "error", content: texts.m3AbandonStillFinishing } };
+        }
+        try {
+          const assertDiscardValid = () => {
+            if (isStopped() || !authorized(input.operatorOpenId, op.managerVerifiedAt)) {
+              throw new Error("Authorization changed");
+            }
+          };
+          await ports.store.update(state => {
+            assertDiscardValid();
+            const current = state.operations[op.id];
+            if (!current || !isUncertainReconciliation(current)) throw new Error("Operation is no longer discardable");
+            current.phase = "cancelled";
+            current.confirmationClosedReason ??= "cancelled";
+          }, assertDiscardValid);
+          return {
+            toast: { type: "info", content: texts.m3DiscardedToast },
+            card: { type: "raw", data: setupWithdrawnCard({ locale: ports.locale, reason: "cancelled", name: op.name }) },
+          };
+        } catch {
+          logDiagnostic("INTERNAL", { operation: "bot.discardUncertainSetup" });
+          return denied();
+        }
+      }
       if(!op||op.managerAppId!==ports.appId||op.managerOwnerOpenId!==input.operatorOpenId||!op.managerVerifiedAt||!authorized(input.operatorOpenId,op.managerVerifiedAt)||op.formChatId!==input.chatId||op.confirmationMessageId!==input.messageId) return staleCard(false);
       if(!isPendingRegistration(op)||op.confirmationClosedReason) return staleCard(false);
       try { await ports.cancel({operationId:op.id,managerAppId:ports.appId,ownerOpenId:input.operatorOpenId,messageId:input.messageId});return {toast:{type:"info",content:texts.m3CancelledToast},card:{type:"raw",data:setupWithdrawnCard({locale:ports.locale,reason:"cancelled",name:op.name})}}; }
@@ -706,7 +793,16 @@ export function createManagerMenu(ports: Ports) {
     const existing=Object.values(ports.store.get().operations).find(op=>op.managerAppId===ports.appId&&op.managerOwnerOpenId===input.operatorOpenId&&op.formMessageId===input.messageId);
     if(existing) {
       if(isTerminalOp(existing)) return staleCard(true);
-      return existing.managerVerifiedAt&&authorized(input.operatorOpenId,existing.managerVerifiedAt)&&existing.formChatId===input.chatId?checking():denied();
+      if (!existing.managerVerifiedAt || !authorized(input.operatorOpenId, existing.managerVerifiedAt) || existing.formChatId !== input.chatId) {
+        return denied();
+      }
+      if (isUncertainReconciliation(existing)) {
+        return {
+          toast: { type: "info", content: texts.m3NeedsAttentionTitle },
+          card: { type: "raw", data: setupUncertainCard({ locale: ports.locale, operationId: existing.id, name: existing.name }) },
+        };
+      }
+      return checking();
     }
     if(!form) return staleCard(false);
     if(form.owner!==input.operatorOpenId) return denied();
@@ -718,8 +814,16 @@ export function createManagerMenu(ports: Ports) {
     }
     if(form.pending&&form.step===4&&(input.value.direction==="next"||input.value.direction==="create")&&input.value.revision===form.revision-1) {
       if (validating.has(id)) return checking();
-      form.pending=false;form.revision++;await save(id,form);
-      return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
+      if (input.value.direction === "create") {
+        // G-R02 checkpoint 1: restart after "Creating..." before operation persisted (0 apps, 0 agents).
+        // Proceed with normal single-page creation strictly once instead of falsely reporting "options changed".
+        form.pending = false;
+        form.step = 1;
+        form.revision = input.value.revision;
+      } else {
+        form.pending=false;form.revision++;await save(id,form);
+        return {card:{type:"raw",data:setupWizardInvalidCard({locale:ports.locale,formId:id,revision:form.revision})}};
+      }
     }
     if(input.value.revision!==form.revision||form.pending) return staleCard(false);
     const raw=object(input.formValue)?input.formValue:{};
@@ -884,7 +988,7 @@ export function createManagerMenu(ports: Ports) {
     };
     const showInvalid = async (invalidCard: object) => {
       if (ports.update) {
-        await ports.update(form.messageId, invalidCard);
+        await inMessageLane(form.messageId, () => ports.update!(form.messageId, invalidCard));
         if (current()) await save(id, form);
       } else {
         const delivery = await ports.send(form.owner, invalidCard);
@@ -953,20 +1057,40 @@ export function createManagerMenu(ports: Ports) {
       ? inOwnerLane(input.operatorOpenId, () => handlePromptAction(input))
       : inFormLane(formId, () => handleAction(input));
     return run.then(response => {
-      const expectedRevision = formId ? forms.get(formId)?.revision : undefined;
+      const formSnapshot = formId ? forms.get(formId) : undefined;
+      const expectedRevision = formSnapshot?.revision;
+      const isCreating = !!formSnapshot && formSnapshot.pending === true && formSnapshot.step === 4;
+      const isExistingOp = formId !== "" && Object.values(ports.store.get().operations).some(
+        op => op.managerAppId === ports.appId && op.managerOwnerOpenId === input.operatorOpenId && op.formMessageId === input.messageId,
+      );
+      const cardStage = isCreating
+        ? SETUP_STAGE.CREATING
+        : isExistingOp || (object(input.value) && input.value.action === "new_bot_cancel")
+          ? SETUP_STAGE.TERMINAL
+          : SETUP_STAGE.FORM;
+      const canPatchNow = () => {
+        if (isStopped() || !authorized(input.operatorOpenId)) return false;
+        if (!formId || cardStage === SETUP_STAGE.TERMINAL) return true;
+        const latest = forms.get(formId);
+        if (!latest || isFormClosedNow(formId)) return false;
+        if (latest.messageId !== input.messageId || latest.revision !== expectedRevision) return false;
+        // G-R03: verify live operation phase before PATCHing so stages advance monotonically and never regress.
+        const liveOp = ports.store.get().operations[latest.operationId];
+        if (liveOp && operationStageRank(liveOp) > cardStage) return false;
+        return true;
+      };
       return patchIfSlow({
         startedAt,
         now,
         messageId: input.messageId,
         response,
-        canPatch: () => {
-          if (isStopped() || !authorized(input.operatorOpenId)) return false;
-          if (!formId) return true;
-          const latest = forms.get(formId);
-          if (!latest || isFormClosedNow(formId)) return false;
-          return latest.messageId === input.messageId && latest.revision === expectedRevision;
-        },
-        update: ports.update,
+        canPatch: canPatchNow,
+        update: ports.update
+          ? (messageId, nextCard) => inMessageLane(messageId, async () => {
+            if (!canPatchNow()) return;
+            await ports.update!(messageId, nextCard);
+          })
+          : undefined,
         onError: () => logDiagnostic("INTERNAL", { operation: "bot.setupSlowPatch" }),
       });
     });
@@ -993,7 +1117,10 @@ export function createManagerMenu(ports: Ports) {
             await save(id, form, true);
           }
           if (isStopped() || !ports.update) return;
-          await ports.update(form.messageId, closedCard("expired"));
+          await inMessageLane(form.messageId, async () => {
+            if (isStopped() || ports.store.get().operations[form.operationId]) return;
+            await ports.update!(form.messageId, closedCard("expired"));
+          });
           if (isStopped()) return;
           form.withdrawn = true;
           await save(id, form, true);
@@ -1020,7 +1147,7 @@ export function createManagerMenu(ports: Ports) {
     async stop() {
       stopped = true;
       abort.abort();
-      await Promise.allSettled([...ownerLanes.values(), ...lanes.values(), ...tasks, sweep]);
+      await Promise.allSettled([...ownerLanes.values(), ...lanes.values(), ...localMessageLanes.values(), ...tasks, sweep]);
     },
   };
 }
@@ -1044,6 +1171,15 @@ export async function createSetupService(ports: SetupServicePorts) {
     void promise.then(() => tasks.delete(promise), () => tasks.delete(promise));
     return promise;
   };
+  // G-R03: serialize all PATCH updates targeting the same setup card messageId so stage transitions never reorder.
+  const messageLanes = new Map<string, Promise<unknown>>();
+  const inMessageLane = <T>(messageId: string, run: () => Promise<T>): Promise<T> => {
+    const previous = messageLanes.get(messageId) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(run);
+    messageLanes.set(messageId, current);
+    void current.finally(() => { if (messageLanes.get(messageId) === current) messageLanes.delete(messageId); }).catch(() => {});
+    return current;
+  };
   const registration = new ProvisionRegistration({ store: ports.store, locale: ports.locale,
     now: ports.now ? () => new Date(ports.now!()) : undefined,
     registerApp: ports.registerApp, secrets: ports.secrets,
@@ -1053,11 +1189,17 @@ export async function createSetupService(ports: SetupServicePorts) {
       const identity = ports.identity();
       if (!operation?.formMessageId || !operation.formChatId || !operation.managerVerifiedAt || stopped || identity?.appId !== ports.appId ||
           identity.openId !== owner || identity.verifiedAt !== operation.managerVerifiedAt) throw new Error("Confirmation source unavailable");
-      await ports.update(operation.formMessageId, card);
+      await inMessageLane(operation.formMessageId, async () => {
+        const live = ports.store.get().operations[operation.id];
+        if (live && operationStageRank(live) > SETUP_STAGE.AWAITING_CONFIRMATION) return;
+        await ports.update(operation.formMessageId, card);
+      });
       return operation.formMessageId;
-    }, update: (messageId, card) => ports.update(messageId, card) } });
+    }, update: (messageId, card) => inMessageLane(messageId, () => ports.update(messageId, card)) } });
   const manager = createManagerMenu({ ...ports,
     existingNames: ports.existingNames ?? (owner => ports.management?.ownedNames(owner) ?? []),
+    runInMessageLane: inMessageLane,
+    isRegistrationPending: id => registration.pending(id),
     start: (id, isCurrent) => track(registration.start(id, () => !stopped && isCurrent()).finally(() => {
       if (!stopped) ports.onRegistrationSettled?.(id);
     })),
@@ -1080,6 +1222,24 @@ export async function createSetupService(ports: SetupServicePorts) {
     ports.signal?.throwIfAborted();
     if (op.managerAppId === ports.appId && (op.phase === "awaiting_confirmation" || op.phase === "saving_credentials" || (op.phase === "needs_reconciliation" && op.errorCode === "REGISTRATION_UNKNOWN"))) {
       await registration.recover(op.id, ports.signal);
+    }
+    ports.signal?.throwIfAborted();
+    // G-R02: after restart recovery into uncertain reconciliation, replace the create card with guidance + discard button.
+    const latest = ports.store.get().operations[op.id];
+    const identity = ports.identity();
+    if (
+      latest &&
+      latest.managerAppId === ports.appId &&
+      isUncertainReconciliation(latest) &&
+      latest.formMessageId &&
+      identity?.appId === ports.appId &&
+      identity.openId === latest.managerOwnerOpenId &&
+      !!latest.managerVerifiedAt &&
+      identity.verifiedAt === latest.managerVerifiedAt
+    ) {
+      await inMessageLane(latest.formMessageId, () =>
+        ports.update(latest.formMessageId, setupUncertainCard({ locale: ports.locale, operationId: latest.id, name: latest.name }))
+      ).catch(() => {});
     }
   }
   ports.signal?.throwIfAborted();
@@ -1113,6 +1273,6 @@ export async function createSetupService(ports: SetupServicePorts) {
     ),
     registrationPending: (id: string) => registration.pending(id),
     ownsManagementCard: (messageId: string, value?: unknown) => management?.owns(messageId, value) === true,
-    async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size) await Promise.allSettled([...tasks]); },
+    async stop() { stopped = true; clearInterval(timer); await manager.stop(); while (tasks.size || messageLanes.size) await Promise.allSettled([...tasks, ...messageLanes.values()]); },
   };
 }

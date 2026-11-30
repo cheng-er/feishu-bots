@@ -84,26 +84,41 @@ export function isKnownModeProvider(provider: string): boolean {
   return typeof provider === "string" && Object.hasOwn(G5_MODE_KEYS, provider);
 }
 
+export type ModeLabelOptions = {
+  /** Whether to append the "（推荐）" / "(recommended)" suffix on recommended direct-execution modes. Defaults to true (create form). */
+  recommended?: boolean;
+};
+
 /** P026-G5: exact localized display label for a (provider, modeId) pair, or null when unlisted. */
-export function modeLabel(provider: string, modeId: string, locale: Locale = "zh-CN"): string | null {
+export function modeLabel(
+  provider: string,
+  modeId: string,
+  locale: Locale = "zh-CN",
+  options?: ModeLabelOptions,
+): string | null {
   if (typeof provider !== "string" || typeof modeId !== "string") return null;
   if (!Object.hasOwn(G5_MODE_KEYS, provider)) return null;
   const table = G5_MODE_KEYS[provider];
   if (!Object.hasOwn(table, modeId)) return null;
-  return messages(locale)[table[modeId]];
+  const key = table[modeId];
+  if (options?.recommended === false && key === "m3ModeFullAccessRecommended") {
+    return messages(locale).m3ModeFullAccess;
+  }
+  return messages(locale)[key];
 }
 
 /** P026-G5: filter a provider's actual modes through the G5 table without duplicates or unlisted modes. */
 export function providerModeOptions(
   provider: { id: string; modes: readonly { id: string; label: string }[] },
   locale: Locale = "zh-CN",
+  options?: ModeLabelOptions,
 ): { id: string; label: string }[] {
   const out: { id: string; label: string }[] = [];
   const seenIds = new Set<string>();
   const seenLabels = new Set<string>();
   for (const mode of provider.modes) {
     if (seenIds.has(mode.id)) continue;
-    const label = modeLabel(provider.id, mode.id, locale);
+    const label = modeLabel(provider.id, mode.id, locale, options);
     if (!label || seenLabels.has(label)) continue;
     seenIds.add(mode.id);
     seenLabels.add(label);
@@ -241,7 +256,7 @@ export type SetupWelcomeDetails = {
 const shortModeLabel = (full: string) => full.split(" · ")[0] || full;
 
 export function formatWelcomeMode(modeId: string, fallback: string, locale: Locale, provider?: string): string {
-  const mapped = provider ? modeLabel(provider, modeId, locale) : null;
+  const mapped = provider ? modeLabel(provider, modeId, locale, { recommended: false }) : null;
   return shortModeLabel(mapped ?? translateMode(modeId, fallback, messages(locale)));
 }
 
@@ -402,7 +417,7 @@ export function setupSubmittedCard({ locale, snapshot, selection }: {
   ];
   if (thinking) elements.push(field(m.m3SummaryThinking, translateThinking(thinking.id, thinking.label, m)));
   if (mode) {
-    const resolved = provider ? modeLabel(provider.id, mode.id, locale) : null;
+    const resolved = provider ? modeLabel(provider.id, mode.id, locale, { recommended: false }) : null;
     elements.push(field(m.m3SummaryMode, resolved ?? translateMode(mode.id, mode.label, m)));
   }
   elements.push(note(m.m3Submitted));
@@ -467,6 +482,20 @@ export function setupClosedCard({ locale, reason }: { locale: Locale; reason: "m
     : reason === "expired" ? m.m3FormExpiredRestart
     : m.m3ConfirmationClosed;
   return card(header("ended", m.m3Title, { tags: [[m.m3ClosedTag, "neutral"]], icon: "robot-add_outlined" }), [text(body)]);
+}
+
+/** P026-G-R02: post-restart uncertain setup result card with an explicit discard button (never auto-retrying). */
+export function setupUncertainCard({ locale, operationId, name }: {
+  locale: Locale; operationId: string; name?: string;
+}) {
+  const m = messages(locale);
+  const displayName = named(name) ?? m.m3Unnamed;
+  return card(header("warn", m.m3NeedsAttentionTitle, { subtitle: named(name) }), [
+    text(fillTemplate(m.m3UncertainBody, { name: displayName })),
+    buttonRow(
+      callbackButton(m.m3DiscardBtn, "default", { action: "new_bot_cancel", operationId: id(operationId), mode: "discard" }, { width: "fill" }),
+    ),
+  ]);
 }
 
 /** 读不到模型或工作目录时回给主人的卡。 */

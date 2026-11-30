@@ -17,7 +17,7 @@ import { StoreCorruptError } from "../store/files.ts";
 import { createRateLimiter } from "../cards/rate-gate.ts";
 import { bindProvisionOwner, connectProvisionAgent, welcomeIntent, welcomeWindowOpen } from "./provision.ts";
 import { provisionAgent } from "../paseo/provision-agent.ts";
-import { formatWelcomeMode, setupResultCard, setupWelcomeCard, setupWelcomeFailureCard, type SetupWelcomeDetails } from "./setup-cards.ts";
+import { formatWelcomeMode, setupResultCard, setupUncertainCard, setupWelcomeCard, setupWelcomeFailureCard, type SetupWelcomeDetails } from "./setup-cards.ts";
 import { ManagementService, roleGeneration, type ManagementContext, type ManagementRuntime } from "./management.ts"; import { summarizeBotStatuses, type BotDashboardInput } from "./management-dashboard.ts";
 import type { ManagementSettingsPort } from "./management-handler.ts";
 import { findProviderInCatalog } from "../commands/settings.ts";
@@ -713,7 +713,21 @@ export function createBotCoordinator(deps: CoordinatorDeps, buildLegacy: typeof 
               create: async request => { assertUnbound(); await connection.host.create(request); },
             },
           });
-          if (result.kind !== "ready") return;
+          if (result.kind !== "ready") {
+            const latest = operations.get().operations[op.id];
+            const cardMessageId = latest?.confirmationMessageId ?? latest?.formMessageId;
+            if (latest && latest.phase === "needs_reconciliation" && !latest.confirmationClosedReason && cardMessageId && current()) {
+              try {
+                await legacy.finishProvisionCard(
+                  latest.managerAppId,
+                  cardMessageId,
+                  setupUncertainCard({ locale: legacy.locale(), operationId: latest.id, name: latest.name }),
+                  current,
+                );
+              } catch { /* best-effort UI guidance; user can still click card to see discard */ }
+            }
+            return;
+          }
         } finally {
           await connection.close();
         }

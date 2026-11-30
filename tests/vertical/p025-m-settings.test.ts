@@ -265,10 +265,7 @@ test("P025-M-E02 点「设置」生成与 E-settings.json 一致的设置卡；�
   assert.equal(openRes.toast?.type, "info");
   assert.equal(f.sent.length, 2, "must send settings card");
   const settingsCard = f.sent[1] as Node;
-  const expectedSettings = readAfter("E-settings.json");
-  const expectedModeSelect = nodes(expectedSettings).find(n => n.tag === "select_static" && n.name === "modeId")!;
-  expectedModeSelect.options.find((o: Node) => o.value === "full-access").text.content = "直接执行 · 不用问我（推荐）";
-  assert.deepEqual(settingsCard, expectedSettings);
+  assert.deepEqual(settingsCard, readAfter("E-settings.json"));
 
   // Check options match wizard step 2 and never include other providers' models.
   const selects = nodes(settingsCard).filter(n => n.tag === "select_static");

@@ -191,6 +191,91 @@ for (const locale of ["zh-CN", "en"] as const) {
     assert.equal(markdownContent(f.updated[0].card), tExp.moved);
     assert.doesNotMatch(JSON.stringify(f.updated[0].card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
 
+    // Confirmation card resume via legacy operation prompt (G-R07 restored from 0ab9ac7f)
+    const rootOp = await mkdtemp(join(tmpdir(), "p021-resume-op-"));
+    const storeOp = new BotOperationsStore({ root: rootOp });
+    await storeOp.load();
+    await storeOp.update(d => {
+      d.wizardPrompts ??= {};
+      d.wizardPrompts["legacy-op-prompt"] = {
+        appId: "cli_manager",
+        owner: "owner",
+        verifiedAt,
+        messageId: "op-prompt-msg",
+        chatId: "private",
+        expiresAt: Date.now() + 30 * 60_000,
+        targetKind: "operation",
+        targetId: "op-2",
+      };
+    });
+    const sentOp: { card: any; messageId: string }[] = [];
+    const patchedOp: { messageId: string; card: any }[] = [];
+    let seqOp = 0;
+    const lateResult = Promise.withResolvers<any>();
+    lateResult.promise.catch(() => {});
+    const setup = await createSetupService({
+      appId: "cli_manager",
+      locale,
+      store: storeOp,
+      identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+      config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "Work", path: rootOp }], autoCreateRoot: rootOp } }),
+      catalog: async () => catalog,
+      send: async (_owner, card) => {
+        const messageId = `op-msg-${sentOp.length + 1}`;
+        sentOp.push({ card, messageId });
+        return { messageId, chatId: "private" };
+      },
+      update: async (messageId, card) => {
+        patchedOp.push({ messageId, card });
+      },
+      secrets: () => ({ read: async () => null, write: async () => {} }),
+      registerApp: async opts => {
+        await opts.onQRCodeReady({ url: "https://example.test/confirm", expireIn: 300 });
+        opts.signal?.addEventListener("abort", () => lateResult.reject(new Error("aborted")), { once: true });
+        return lateResult.promise;
+      },
+      randomId: () => `op-${++seqOp}`,
+      sweepIntervalMs: 60_000,
+    });
+    t.after(async () => {
+      lateResult.reject(new Error("test cleanup"));
+      await setup.stop();
+      await storeOp.close();
+      await rm(rootOp, { recursive: true, force: true });
+    });
+
+    await setup.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+    const formIdOp = findButtons(sentOp[0].card)[0].behaviors[0].value.formId;
+    await setup.action({
+      operatorOpenId: "owner",
+      chatId: "private",
+      messageId: sentOp[0].messageId,
+      value: { action: "new_bot_submit", formId: formIdOp, revision: 0, direction: "next" },
+      formValue: { role: "BotOne", directoryKey: "work", providerModel: JSON.stringify(["antigravity", "gemini-4-hydrogen"]) },
+    });
+    await setup.action({
+      operatorOpenId: "owner",
+      chatId: "private",
+      messageId: sentOp[0].messageId,
+      value: { action: "new_bot_submit", formId: formIdOp, revision: 1, direction: "next" },
+      formValue: { thinkingOptionId: "high", modeId: "full-access" },
+    });
+    await waitUntil(() => Object.values(storeOp.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "op awaiting confirmation");
+    const oldConfMsgId = Object.values(storeOp.get().operations)[0].confirmationMessageId!;
+
+    const opResumed = await setup.action({
+      operatorOpenId: "owner",
+      chatId: "private",
+      messageId: "op-prompt-msg",
+      value: { action: "new_bot_prompt", promptId: "legacy-op-prompt", choice: "resume" },
+    });
+    assert.equal(opResumed.card?.type, "raw");
+    assert.match(JSON.stringify(opResumed.card?.data), /new_bot_cancel/);
+    const confPatch = patchedOp.filter(p => p.messageId === oldConfMsgId).at(-1);
+    assert.ok(confPatch, "Old confirmation card must be updated when resumed onto prompt card");
+    assert.equal(markdownContent(confPatch.card), tExp.moved);
+    assert.doesNotMatch(JSON.stringify(confPatch.card), /如果你已经在飞书页面上点了确认|If you already confirmed/);
+
     // Reverse/boundary: clicking Continue on an expired legacy prompt returns expired wording instead of moved-below
     const fExpired = await createMenuFixture(t, locale);
     await fExpired.wizard.menu({ eventKey: "new_bot", operatorOpenId: "owner" });

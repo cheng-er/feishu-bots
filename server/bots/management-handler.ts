@@ -33,6 +33,10 @@ type Service = Pick<ManagementService, "prepare" | "bindConfirmation" | "confirm
     tokenOrOptions?: string | { offset?: number; listRevision?: string },
   ): Promise<ListResult>;
   revisions?(context: Pick<ManagementContext, "managerAppId" | "ownerOpenId">): Record<string, string | undefined>;
+  inspectConfirmation?(
+    context: ManagementContext,
+    token: string,
+  ): Promise<{ action: "disable" | "delete"; appId: string; name: string } | null>;
 };
 
 type Identity = { appId: string; openId: string; verifiedAt: string } | null;
@@ -101,9 +105,31 @@ export function createManagementHandler(ports: Ports) {
   const inFlightConfirms = new Map<string, Promise<CardActionResponse>>();
   const settledTokens = new Set<string>();
   const inFlightEnables = new Map<string, Promise<CardActionResponse>>();
+  // Per-card monotonic operation sequence number (G-R04): incremented on every authorized click;
+  // late slow results with an older sequence number must never PATCH over newer card state.
+  const cardSeq = new Map<string, number>();
+  const nextCardSeq = (messageId: string, incomingSeq?: number): number => {
+    const prev = cardSeq.get(messageId) ?? 0;
+    const base = typeof incomingSeq === "number" && Number.isInteger(incomingSeq) && incomingSeq >= 0
+      ? Math.max(prev, incomingSeq)
+      : prev;
+    const next = base + 1;
+    if (!cardSeq.has(messageId)) {
+      while (cardSeq.size >= 1000) cardSeq.delete(cardSeq.keys().next().value!);
+    }
+    cardSeq.set(messageId, next);
+    return next;
+  };
+  // Fallback metadata only for mock services that omit inspectConfirmation (real ManagementService reads management.v1.json).
+  const preparedMeta = new Map<string, { action: "disable" | "delete"; appId: string; name: string }>();
+  const rememberPrepared = (token: string, meta: { action: "disable" | "delete"; appId: string; name: string }) => {
+    while (preparedMeta.size >= 500) preparedMeta.delete(preparedMeta.keys().next().value!);
+    preparedMeta.set(token, meta);
+  };
   const markSettled = (token: string) => {
     while (settledTokens.size >= 500) settledTokens.delete(settledTokens.values().next().value!);
     settledTokens.add(token);
+    preparedMeta.delete(token);
   };
 
   // 打开菜单时读一次显示用的模型目录；按钮回调里只用缓存，不在 3 秒的回调时限里等守护进程。
@@ -115,7 +141,7 @@ export function createManagementHandler(ports: Ports) {
 
   const renderListCard = (
     page: ListResult,
-    meta: { chatId: string; verifiedAt: string; confirming?: ManagementInlineConfirm },
+    meta: { chatId: string; verifiedAt: string; seq?: number; confirming?: ManagementInlineConfirm },
   ) =>
     managementListCard(page.rows, {
       ...page,
@@ -123,6 +149,7 @@ export function createManagementHandler(ports: Ports) {
       display,
       chatId: meta.chatId,
       verifiedAt: meta.verifiedAt,
+      ...(meta.seq !== undefined ? { seq: meta.seq } : {}),
       ...(meta.confirming ? { confirming: meta.confirming } : {}),
     });
 
@@ -168,9 +195,10 @@ export function createManagementHandler(ports: Ports) {
     onUpdated: async session => {
       if (!session.listMessageId || !session.verifiedAt) return;
       try {
+        const seq = nextCardSeq(session.listMessageId);
         const page = await ports.service.list(context(session.ownerOpenId, session.chatId, session.listMessageId, session.verifiedAt));
         if (!identityValid(session.ownerOpenId, session.verifiedAt)) return;
-        await ports.update(session.listMessageId, renderListCard(page, { chatId: session.chatId, verifiedAt: session.verifiedAt }));
+        await ports.update(session.listMessageId, renderListCard(page, { chatId: session.chatId, verifiedAt: session.verifiedAt, seq }));
       } catch {
         logDiagnostic("INTERNAL", { operation: "bot.managementRefresh" });
       }
@@ -182,10 +210,11 @@ export function createManagementHandler(ports: Ports) {
     const verifiedAt = ports.identity()!.verifiedAt;
     const delivery = await ports.send(event.operatorOpenId, managementLoadingCard(ports.locale));
     if (!delivery.messageId || !delivery.chatId || !identityValid(event.operatorOpenId, verifiedAt)) throw new Error("List delivery unavailable");
+    const seq = nextCardSeq(delivery.messageId);
     const ctx = context(event.operatorOpenId, delivery.chatId, delivery.messageId, verifiedAt);
     const [page] = await Promise.all([ports.service.list(ctx), loadDisplay()]);
     if (!identityValid(event.operatorOpenId, verifiedAt)) throw new Error("Identity changed");
-    await ports.update(delivery.messageId, renderListCard(page, { chatId: delivery.chatId, verifiedAt }));
+    await ports.update(delivery.messageId, renderListCard(page, { chatId: delivery.chatId, verifiedAt, seq }));
   }
 
   async function action(input: CardAction): Promise<CardActionResponse> {
@@ -211,10 +240,12 @@ export function createManagementHandler(ports: Ports) {
     const ctx = context(owner, input.chatId, input.messageId, verifiedAt);
     const startedAt = now();
     const initialRevisions = readRevisions(ctx);
+    const incomingSeq = typeof value.seq === "number" && Number.isInteger(value.seq) && value.seq >= 0 ? value.seq : undefined;
 
     const finalize = (
       response: CardActionResponse,
       expectedRevisions: Record<string, string | undefined> | undefined = initialRevisions,
+      opSeq?: number,
     ) =>
       patchIfSlow({
         startedAt,
@@ -224,6 +255,7 @@ export function createManagementHandler(ports: Ports) {
         response,
         canPatch: () => {
           if (!identityValid(owner, verifiedAt)) return false;
+          if (opSeq !== undefined && cardSeq.get(input.messageId) !== opSeq) return false;
           const live = readRevisions(ctx);
           return sameRevisions(expectedRevisions, live);
         },
@@ -234,13 +266,14 @@ export function createManagementHandler(ports: Ports) {
     try {
       // G1: Refresh button (updates card in place with latest statuses)
       if (value.action === "refresh") {
+        const opSeq = nextCardSeq(input.messageId, incomingSeq);
         const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : 0;
         const page = offset > 0
           ? await ports.service.list(ctx, { offset })
           : await ports.service.list(ctx);
         if (!identityValid(owner, verifiedAt)) return denied();
-        const data = renderListCard(page, { chatId: input.chatId, verifiedAt });
-        return await finalize({ card: { type: "raw", data } }, initialRevisions);
+        const data = renderListCard(page, { chatId: input.chatId, verifiedAt, seq: opSeq });
+        return await finalize({ card: { type: "raw", data } }, initialRevisions, opSeq);
       }
 
       // G2: Pagination (supports both opaque token and stateless offset+listRevision across restarts)
@@ -249,6 +282,7 @@ export function createManagementHandler(ports: Ports) {
         const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : undefined;
         const listRevision = typeof value.listRevision === "string" ? value.listRevision : undefined;
         if (!token && offset === undefined) return denied();
+        const opSeq = nextCardSeq(input.messageId, incomingSeq);
         let page: ListResult;
         try {
           page = token ? await ports.service.list(ctx, token) : await ports.service.list(ctx, { offset, listRevision });
@@ -264,8 +298,8 @@ export function createManagementHandler(ports: Ports) {
           }
         }
         if (!identityValid(owner, verifiedAt)) return denied();
-        const data = renderListCard(page, { chatId: input.chatId, verifiedAt });
-        return await finalize({ card: { type: "raw", data } }, initialRevisions);
+        const data = renderListCard(page, { chatId: input.chatId, verifiedAt, seq: opSeq });
+        return await finalize({ card: { type: "raw", data } }, initialRevisions, opSeq);
       }
 
       // G3 + L-PUBLISHED-FORMAT: Confirm or cancel (inline on list card OR legacy separate confirmation card)
@@ -275,21 +309,24 @@ export function createManagementHandler(ports: Ports) {
         const opKind = value.op === "disable" || value.op === "delete" ? value.op : undefined;
 
         if (value.action === "cancel") {
+          const opSeq = nextCardSeq(input.messageId, incomingSeq);
           if (isInline) {
             if (typeof value.generation !== "string" || !value.generation) return denied();
             const found = await findRowAndPage(ctx, value.appId as string);
             if (!identityValid(owner, verifiedAt)) return denied();
             if (!found || !versionMatches(found.row, value)) return expired();
             await ports.service.cancel(ctx, token);
+            preparedMeta.delete(token);
             if (!identityValid(owner, verifiedAt)) return denied();
             const offset = typeof value.offset === "number" && Number.isInteger(value.offset) && value.offset >= 0 ? value.offset : 0;
             const refreshed = offset > 0 ? await ports.service.list(ctx, { offset }) : await ports.service.list(ctx);
             if (!identityValid(owner, verifiedAt)) return denied();
-            const data = renderListCard(refreshed, { chatId: input.chatId, verifiedAt });
-            return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: t.doneCancel } }, initialRevisions);
+            const data = renderListCard(refreshed, { chatId: input.chatId, verifiedAt, seq: opSeq });
+            return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: t.doneCancel } }, initialRevisions, opSeq);
           }
           // Legacy separate confirmation card
           await ports.service.cancel(ctx, token);
+          preparedMeta.delete(token);
           if (!identityValid(owner, verifiedAt)) return denied();
           return await finalize(
             {
@@ -297,22 +334,34 @@ export function createManagementHandler(ports: Ports) {
               toast: { type: "info", content: t.doneCancel },
             },
             initialRevisions,
+            opSeq,
           );
         }
 
-        // action === "confirm" (L-ONE-OPERATION: coalesce rapid duplicate clicks per token)
+        // action === "confirm" (L-ONE-OPERATION: coalesce rapid duplicate clicks per token before bumping seq)
         const existingRun = inFlightConfirms.get(token);
         if (existingRun) return await existingRun;
         if (settledTokens.has(token)) return expired();
 
+        const opSeq = nextCardSeq(input.messageId, incomingSeq);
         const runConfirm = (async (): Promise<CardActionResponse> => {
           let confirmedName = "";
+          let legacyAction: "disable" | "delete" | undefined = opKind;
           if (isInline) {
             if (typeof value.generation !== "string" || !value.generation) return denied();
             const found = await findRowAndPage(ctx, value.appId as string);
             if (!identityValid(owner, verifiedAt)) return denied();
             if (!found || !versionMatches(found.row, value)) return expired();
             confirmedName = found.row.name;
+          } else if (!legacyAction) {
+            // G-R05: legacy confirmation card (e.g. 9913bce6) omits op/appId — read persisted record before confirm().
+            const record = ports.service.inspectConfirmation
+              ? await ports.service.inspectConfirmation(ctx, token)
+              : (preparedMeta.get(token) ?? null);
+            if (!identityValid(owner, verifiedAt)) return denied();
+            if (!record) return expired();
+            legacyAction = record.action;
+            confirmedName = record.name;
           }
           await ports.service.confirm(ctx, token);
           markSettled(token);
@@ -324,22 +373,24 @@ export function createManagementHandler(ports: Ports) {
               const refreshed = offset > 0 ? await ports.service.list(ctx, { offset }) : await ports.service.list(ctx);
               if (!identityValid(owner, verifiedAt)) return denied();
               const postRevisions = readRevisions(ctx) ?? rowRevisions(refreshed.rows);
-              const data = renderListCard(refreshed, { chatId: input.chatId, verifiedAt });
-              return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: doneToast } }, postRevisions);
+              const data = renderListCard(refreshed, { chatId: input.chatId, verifiedAt, seq: opSeq });
+              return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: doneToast } }, postRevisions, opSeq);
             } catch {
               logDiagnostic("INTERNAL", { operation: "bot.managementRefresh" });
               return { toast: { type: "info", content: t.doneRefresh } };
             }
           }
-          // Legacy separate confirmation card
+          // Legacy separate confirmation card: echo exact original action & bot name
           const postRevisions = readRevisions(ctx);
-          const doneAction = opKind ?? "disable";
+          const doneAction = legacyAction!;
+          const doneToast = managementDoneToast(doneAction, confirmedName, ports.locale);
           return await finalize(
             {
               card: { type: "raw", data: managementResultCard({ action: doneAction, name: confirmedName, locale: ports.locale }) },
-              toast: { type: "info", content: t.done },
+              toast: { type: "info", content: doneToast },
             },
             postRevisions,
+            opSeq,
           );
         })();
         inFlightConfirms.set(token, runConfirm);
@@ -361,6 +412,7 @@ export function createManagementHandler(ports: Ports) {
         const enableKey = `${appId}:${generation}`;
         const existingEnable = inFlightEnables.get(enableKey);
         if (existingEnable) return await existingEnable;
+        const opSeq = nextCardSeq(input.messageId, incomingSeq);
         const runEnable = (async (): Promise<CardActionResponse> => {
           const found = await findRowAndPage(ctx, appId);
           if (!identityValid(owner, verifiedAt)) return denied();
@@ -371,8 +423,8 @@ export function createManagementHandler(ports: Ports) {
             const page = offset > 0 ? await ports.service.list(ctx, { offset }) : await ports.service.list(ctx);
             if (!identityValid(owner, verifiedAt)) return denied();
             const postRevisions = readRevisions(ctx) ?? rowRevisions(page.rows);
-            const data = renderListCard(page, { chatId: input.chatId, verifiedAt });
-            return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: t.enabled } }, postRevisions);
+            const data = renderListCard(page, { chatId: input.chatId, verifiedAt, seq: opSeq });
+            return await finalize({ card: { type: "raw", data }, toast: { type: "info", content: t.enabled } }, postRevisions, opSeq);
           } catch {
             logDiagnostic("INTERNAL", { operation: "bot.managementRefresh" });
             return { toast: { type: "info", content: t.enabledRefresh } };
@@ -415,6 +467,7 @@ export function createManagementHandler(ports: Ports) {
       if (selected !== "disable" && selected !== "delete") return denied();
 
       // G3: Enter in-place confirmation on the list card (no separate confirmation card sent)
+      const opSeq = nextCardSeq(input.messageId, incomingSeq);
       const found = await findRowAndPage(ctx, appId);
       if (!identityValid(owner, verifiedAt)) return denied();
       if (!found || !versionMatches(found.row, value)) return expired();
@@ -422,9 +475,11 @@ export function createManagementHandler(ports: Ports) {
       if (!identityValid(owner, verifiedAt)) return denied();
       await ports.service.bindConfirmation(ctx, prepared.token, input.messageId);
       if (!identityValid(owner, verifiedAt)) return denied();
+      rememberPrepared(prepared.token, { action: selected, appId, name: found.row.name });
       const data = renderListCard(found.page, {
         chatId: input.chatId,
         verifiedAt,
+        seq: opSeq,
         confirming: {
           appId,
           action: selected,
@@ -432,7 +487,7 @@ export function createManagementHandler(ports: Ports) {
           inFlightCount: prepared.inFlightCount,
         },
       });
-      return await finalize({ card: { type: "raw", data } }, initialRevisions);
+      return await finalize({ card: { type: "raw", data } }, initialRevisions, opSeq);
     } catch {
       logDiagnostic("INTERNAL", { operation: "bot.managementAction" });
       return denied();

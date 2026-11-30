@@ -87,6 +87,7 @@ export function managementListCard(
     listRevision?: string;
     chatId?: string;
     verifiedAt?: string;
+    seq?: number;
     confirming?: ManagementInlineConfirm;
   } = {},
 ) {
@@ -106,6 +107,7 @@ export function managementListCard(
     ...(options.chatId ? { chatId: options.chatId } : {}),
     ...(options.verifiedAt ? { verifiedAt: options.verifiedAt } : {}),
     ...(options.offset !== undefined ? { offset: options.offset } : {}),
+    ...(typeof options.seq === "number" && Number.isInteger(options.seq) && options.seq >= 0 ? { seq: options.seq } : {}),
   };
   if (!sorted.length) elements.push(markdown(t.empty, { icon: standardIcon("robot-add_outlined", "grey") }));
   sorted.forEach((row, index) => {
@@ -154,7 +156,7 @@ export function managementListCard(
     elements.push(field(t.modelLabel, bounded(modelLabel(row.model, options.display), 100)));
     elements.push(field(t.dirLabel, bounded(directoryLabel(row.cwd, t, options.display), 300)));
     if (row.provider && row.modeId) {
-      const resolvedMode = modeLabel(row.provider, row.modeId, options.locale ?? "zh-CN");
+      const resolvedMode = modeLabel(row.provider, row.modeId, options.locale ?? "zh-CN", { recommended: false });
       if (resolvedMode) {
         elements.push(field(t.modeLabel, bounded(shortModeLabel(resolvedMode), 80)));
       }
@@ -182,20 +184,20 @@ export function managementListCard(
   const currentOffset = options.offset ?? 0;
   if (options.previousToken) {
     footer.push(callbackButton(t.previous, "default", {
+      ...cardMeta,
       action: "page",
       token: options.previousToken,
       ...(options.offset !== undefined ? { offset: Math.max(0, currentOffset - 5) } : {}),
       ...(options.listRevision ? { listRevision: options.listRevision } : {}),
-      ...cardMeta,
     }));
   }
   if (options.nextToken) {
     footer.push(callbackButton(t.next, "default", {
+      ...cardMeta,
       action: "page",
       token: options.nextToken,
       ...(options.offset !== undefined ? { offset: currentOffset + 5 } : {}),
       ...(options.listRevision ? { listRevision: options.listRevision } : {}),
-      ...cardMeta,
     }));
   }
   footer.push(callbackButton(t.refresh, "default", {
@@ -264,7 +266,7 @@ function formatSettingsSummary(
     ? translateThinking(values.thinkingOptionId, thinkingEntry?.label ?? values.thinkingOptionId, m)
     : m.botSettingsNone;
   const modeEntry = values.modeId ? provider.modes.find(item => item.id === values.modeId) : undefined;
-  const resolvedMode = values.modeId ? modeLabel(provider.id, values.modeId, locale) : null;
+  const resolvedMode = values.modeId ? modeLabel(provider.id, values.modeId, locale, { recommended: false }) : null;
   const modeText = values.modeId
     ? shortModeLabel(resolvedMode ?? translateMode(values.modeId, modeEntry?.label ?? values.modeId, m))
     : m.botSettingsNone;
@@ -325,7 +327,7 @@ export function botSettingsCard(input: {
   }
 
   const modeItems = isKnownModeProvider(input.provider.id)
-    ? providerModeOptions(input.provider, locale)
+    ? providerModeOptions(input.provider, locale, { recommended: false })
     : input.provider.modes.map(item => ({ id: item.id, label: translateMode(item.id, item.label, m) }));
   if (modeItems.length) {
     elements.push(

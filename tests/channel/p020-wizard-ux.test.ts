@@ -811,6 +811,151 @@ test("P020-RW1-Major1 (REPRO-1A/1B/1C): legacy stale prompt abandon rejects comp
 });
 
 test("P020-RW1-Major2: legacy prompt abandon blocks fresh form unless cancelled without appId and converts phase-race / withdraw errors to toast", async t => {
+  // Case 2a (restored from 0ab9ac7f via seeded legacy operation prompt):
+  // registerApp ignores abort past 800ms -> stays needs_reconciliation -> must not open new form
+  const rootA = await mkdtemp(join(tmpdir(), "p020-rw1-m2a-"));
+  const storeA = new BotOperationsStore({ root: rootA });
+  await storeA.load();
+  await storeA.update(d => {
+    d.wizardPrompts ??= {};
+    d.wizardPrompts["prompt-m2a"] = {
+      appId: "cli_manager",
+      owner: "owner",
+      verifiedAt,
+      messageId: "m2a-prompt",
+      chatId: "private",
+      expiresAt: Date.now() + 30 * 60_000,
+      targetKind: "operation",
+      targetId: "m2a-2",
+    };
+  });
+  const sentA: any[] = [];
+  let seqA = 0;
+  const slowGateA = Promise.withResolvers<any>();
+  slowGateA.promise.catch(() => {});
+  const setupA = await createSetupService({
+    appId: "cli_manager",
+    locale: "zh-CN",
+    store: storeA,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootA }], autoCreateRoot: rootA } }),
+    catalog: async () => richCatalog,
+    send: async (_owner, card) => {
+      const messageId = `m2a-${sentA.length + 1}`;
+      sentA.push({ card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async () => {},
+    secrets: () => ({ read: async () => null, write: async () => {} }),
+    registerApp: async opts => {
+      await opts.onQRCodeReady({ url: "https://example.test/m2a", expireIn: 120 });
+      return slowGateA.promise;
+    },
+    randomId: () => `m2a-${++seqA}`,
+    sweepIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    slowGateA.reject(new Error("cleanup"));
+    await setupA.stop();
+    await storeA.close();
+    await rm(rootA, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+  await setupA.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const fIdA = findButtons(sentA[0].card)[0].behaviors[0].value.formId;
+  await setupA.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentA[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdA, revision: 0, direction: "next" },
+    formValue: { role: "超时只", directoryKey: "work", providerModel: encodePM("antigravity", "gemini-4-hydrogen") },
+  });
+  await setupA.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentA[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdA, revision: 1, direction: "next" },
+    formValue: { thinkingOptionId: "high", modeId: "full-access" },
+  });
+  await waitUntil(() => Object.values(storeA.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "opA awaiting");
+  const res2A = await setupA.action({
+    operatorOpenId: "owner", chatId: "private", messageId: "m2a-prompt",
+    value: { action: "new_bot_prompt", promptId: "prompt-m2a", choice: "abandon" },
+  });
+  assert.equal(res2A.toast?.type, "error");
+  assert.match(res2A.toast?.content ?? "", /收尾|稍后再试/);
+  assert.equal(isWizardCard(res2A.card?.data), false, "Must NOT open new form while old op is still finishing");
+  assert.equal(Object.keys(storeA.get().wizardForms ?? {}).length, 1, "Only original submitted form may exist; no fresh form created");
+
+  // Case 2b (restored from 0ab9ac7f via seeded legacy operation prompt):
+  // registerApp resolves appId during abort race -> stays needs_reconciliation with appId -> blocked with active toast
+  const rootB = await mkdtemp(join(tmpdir(), "p020-rw1-m2b-"));
+  const storeB = new BotOperationsStore({ root: rootB });
+  await storeB.load();
+  await storeB.update(d => {
+    d.wizardPrompts ??= {};
+    d.wizardPrompts["prompt-m2b"] = {
+      appId: "cli_manager",
+      owner: "owner",
+      verifiedAt,
+      messageId: "m2b-prompt",
+      chatId: "private",
+      expiresAt: Date.now() + 30 * 60_000,
+      targetKind: "operation",
+      targetId: "m2b-2",
+    };
+  });
+  const sentB: any[] = [];
+  let seqB = 0;
+  const setupB = await createSetupService({
+    appId: "cli_manager",
+    locale: "zh-CN",
+    store: storeB,
+    identity: () => ({ appId: "cli_manager", openId: "owner", verifiedAt }),
+    config: async () => ({ directories: { version: 1, directories: [{ key: "work", name: "工作区", path: rootB }], autoCreateRoot: rootB } }),
+    catalog: async () => richCatalog,
+    send: async (_owner, card) => {
+      const messageId = `m2b-${sentB.length + 1}`;
+      sentB.push({ card, messageId });
+      return { messageId, chatId: "private" };
+    },
+    update: async () => {},
+    secrets: () => ({ read: async () => null, write: async () => {} }),
+    registerApp: async opts => {
+      await opts.onQRCodeReady({ url: "https://example.test/m2b", expireIn: 120 });
+      return await new Promise(resolve => {
+        opts.signal?.addEventListener("abort", () => resolve({
+          client_id: "cli_0000000000000123",
+          client_secret: "sec-123",
+          user_info: { open_id: "owner" },
+        }), { once: true });
+      });
+    },
+    randomId: () => `m2b-${++seqB}`,
+    sweepIntervalMs: 60_000,
+  });
+  t.after(async () => {
+    await setupB.stop();
+    await storeB.close();
+    await rm(rootB, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+  await setupB.menu({ eventKey: "new_bot", operatorOpenId: "owner" });
+  const fIdB = findButtons(sentB[0].card)[0].behaviors[0].value.formId;
+  await setupB.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentB[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdB, revision: 0, direction: "next" },
+    formValue: { role: "抢先确认", directoryKey: "work", providerModel: encodePM("antigravity", "gemini-4-hydrogen") },
+  });
+  await setupB.action({
+    operatorOpenId: "owner", chatId: "private", messageId: sentB[0].messageId,
+    value: { action: "new_bot_submit", formId: fIdB, revision: 1, direction: "next" },
+    formValue: { thinkingOptionId: "high", modeId: "full-access" },
+  });
+  await waitUntil(() => Object.values(storeB.get().operations).some(o => o.phase === "awaiting_confirmation" && o.confirmationMessageId), "opB awaiting");
+  const res2B = await setupB.action({
+    operatorOpenId: "owner", chatId: "private", messageId: "m2b-prompt",
+    value: { action: "new_bot_prompt", promptId: "prompt-m2b", choice: "abandon" },
+  });
+  assert.equal(res2B.toast?.type, "error");
+  assert.equal(isWizardCard(res2B.card?.data), false, "Must NOT open new form when appId was assigned during abort race");
+  const opB = Object.values(storeB.get().operations)[0];
+  assert.equal(opB.appId, "cli_0000000000000123");
+
   // Case 2d: phase-race error thrown inside ProvisionRegistration.abandon converts to active error toast
   const rootD = await mkdtemp(join(tmpdir(), "p020-rw1-m2d-"));
   const storeD = new BotOperationsStore({ root: rootD });

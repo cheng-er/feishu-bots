@@ -527,7 +527,7 @@ test("M-13 列表翻页：上一页、下一页按钮与回调行为不变", asy
   await f.handler.menu({ eventKey: "list_bots", operatorOpenId: "owner" });
   const firstCard = f.updated[0].card as Node;
   const nextBtn = nodes(firstCard).find(n => n.tag === "button" && n.behaviors?.[0]?.value?.action === "page");
-  assert.deepEqual(nextBtn?.behaviors[0].value, { action: "page", token: "tok-2", chatId: "chat-1", verifiedAt: "v1" });
+  assert.deepEqual(nextBtn?.behaviors[0].value, { action: "page", token: "tok-2", chatId: "chat-1", verifiedAt: "v1", seq: 1 });
 
   const nextRes = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",
@@ -535,7 +535,7 @@ test("M-13 列表翻页：上一页、下一页按钮与回调行为不变", asy
   });
   assert.equal(nextRes.card?.type, "raw");
   const prevBtn = nodes(nextRes.card?.data).find(n => n.tag === "button" && n.behaviors?.[0]?.value?.action === "page");
-  assert.deepEqual(prevBtn?.behaviors[0].value, { action: "page", token: "tok-1", chatId: "chat-1", verifiedAt: "v1" });
+  assert.deepEqual(prevBtn?.behaviors[0].value, { action: "page", token: "tok-1", chatId: "chat-1", verifiedAt: "v1", seq: 2 });
 
   const prevRes = await f.handler.action({
     operatorOpenId: "owner", chatId: "chat-1", messageId: "list-msg",

@@ -128,6 +128,28 @@ export class ManagementService {
       await this.save(next);
     });
   }
+  /** P026-G-R05: read original action and target name for a persisted confirmation token without mutating state. */
+  async inspectConfirmation(
+    context: ManagementContext,
+    token: string,
+  ): Promise<{ action: "disable" | "delete"; appId: string; name: string } | null> {
+    await this.authorize(context);
+    const op = this.getJournal().operations.find(item => item.token === token);
+    if (!op || !op.context || !op.confirmationMessageId) return null;
+    if (!sameContext(op.context, { ...context, messageId: op.context.messageId }) || context.messageId !== op.confirmationMessageId) {
+      return null;
+    }
+    if (op.state === "cancelled" || op.state === "done") return null;
+    const role = this.options.catalog.get().apps[op.appId];
+    if (op.state === "pending") {
+      if (op.expires <= Date.now()) return null;
+      if (!role || role.managedBy.appId !== context.managerAppId || role.managedBy.openId !== context.ownerOpenId || roleGeneration(role) !== op.generation) {
+        return null;
+      }
+      return { action: op.action, appId: op.appId, name: role.name };
+    }
+    return { action: op.action, appId: op.appId, name: role?.name ?? "" };
+  }
   async confirm(context: ManagementContext, token: string) {
     return this.chain.run(async () => {
       await this.authorize(context);
