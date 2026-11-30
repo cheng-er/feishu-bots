@@ -26,7 +26,7 @@ export interface StatusLaneDeps {
   channel: StatusChannel;
   clock: TimerClock & { now(): string };
   texts: () => core.StatusCardTexts & Partial<Record<
-    "cardSuperseded" | "cardQueueAhead" | "cardQueueFirst" | "cardQueueCancelled" | "cardStopQueueCount" | "cardStopUnverified", string>>;
+    "cardSuperseded" | "cardQueueAhead" | "cardQueueOtherChat" | "cardQueueFirst" | "cardQueueCancelled" | "cardStopQueueCount" | "cardStopUnverified", string>>;
   progressOf: (jobId: string) => AgentProgress | null;
   isActive: () => boolean;
   limiter?: RateLimiter;
@@ -38,10 +38,15 @@ export interface StatusLaneDeps {
   onCreateFailed?: (job: Job) => void; onCardCreated?: (jobId: string, messageId: string) => void; onCardClosed?: (jobId: string) => void;
 }
 
-interface JobContext {
+interface QueueView {
+  ahead: number;
+  headInOtherChat: boolean;
+}
+
+interface JobContext extends QueueView {
   job: Job;
   now: string;
-  view: CardView; ahead: number; steps?: readonly ProgressStep[]; warning?: { unverified: boolean };
+  view: CardView; steps?: readonly ProgressStep[]; warning?: { unverified: boolean };
 }
 
 type CollapseFailure = { cardId: string; nextCard: StatusCard; unknown: boolean };
@@ -60,7 +65,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
   const shownStepCounts = new Map<string, number>();
   const stopWarnings = new Map<string, NonNullable<JobContext["warning"]>>();
   const stoppedQueueCounts = new Map<string, number>();
-  const shownAhead = new Map<string, number>();
+  const shownQueue = new Map<string, QueueView>();
   const shownStopUncertain = new Set<string>();
   const pendingFallbackBudget = new Set<string>();
   const BUDGET_BUSY_WAIT_MS = 250;
@@ -155,6 +160,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     if (!job) return null;
     const queue = agentQueue(snapshot.jobs, job.agentId).filter(j => !deps.isStopped?.(j));
     const ahead = queueAhead(queue, job);
+    const headInOtherChat = ahead > 0 && queue[0].chatId !== job.chatId;
     const progress = deps.progressOf(jobId);
     const now = deps.clock.now();
     const cancellationPending = deps.isStopInFlight?.(job.id) ||
@@ -176,7 +182,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       if (cached && cached.length > 0) steps = cached;
     }
     const warning = !FINAL_KINDS.has(view.kind) && !shownStopUncertain.has(jobId) ? stopWarnings.get(jobId) : undefined;
-    return { job, now, view, ahead, steps, warning };
+    return { job, now, view, ahead, headInOtherChat, steps, warning };
   }
 
   function cardTexts(job: Job): core.StatusCardTexts {
@@ -189,15 +195,17 @@ export function createStatusLane(deps: StatusLaneDeps) {
     const labels = { ...options.texts };
     const cancelledInQueue = ctx.job.stoppedAt !== undefined && ctx.job.dispatch === "failed" && ctx.job.after === null;
     if (cancelledInQueue && texts.cardQueueCancelled) labels.cardCancelled = texts.cardQueueCancelled;
-    if (ctx.ahead && texts.cardQueueAhead) labels.cardQueuedDetail = fillTemplate(texts.cardQueueAhead, { count: ctx.ahead });
-    const card = core.renderStatusCard(ctx.view, { ...options, texts: labels }) as {
+    const queueLabel = ctx.headInOtherChat ? texts.cardQueueOtherChat : texts.cardQueueAhead;
+    if (ctx.ahead && queueLabel) labels.cardQueuedDetail = fillTemplate(queueLabel, { count: ctx.ahead });
+    const jobId = ctx.view.kind === "queued" && ctx.headInOtherChat ? null : options.jobId;
+    const card = core.renderStatusCard(ctx.view, { ...options, jobId, texts: labels }) as {
       body: { elements: object[] };
     };
-    if (ctx.view.kind === "queued" && texts.cardQueueFirst && options.jobId) {
+    if (ctx.view.kind === "queued" && texts.cardQueueFirst && jobId) {
       const row = card.body.elements[0] as { columns: Array<{ elements: object[] }> };
       row.columns[1].elements = [{
         tag: "button", type: "default", size: "small", text: { tag: "plain_text", content: texts.cardQueueFirst },
-        behaviors: [{ type: "callback", value: { action: PRIORITIZE_JOB, jobId: options.jobId } }],
+        behaviors: [{ type: "callback", value: { action: PRIORITIZE_JOB, jobId } }],
       }];
     }
     if (ctx.warning) {
@@ -252,14 +260,19 @@ export function createStatusLane(deps: StatusLaneDeps) {
     waitTimers.set(jobId, timer);
   }
 
+  function queueChanged(ctx: JobContext): boolean {
+    const shown = shownQueue.get(ctx.job.id);
+    return ctx.view.kind === "queued" &&
+      (ctx.ahead !== shown?.ahead || ctx.headInOtherChat !== shown.headInOtherChat);
+  }
+
   function decideStep(ctx: JobContext): core.CardStep {
     const rawStep = core.nextCardStep(ctx.job, ctx.view, ctx.now);
     const uncreated = ctx.job.card === null || ctx.job.card.messageId === null;
     if (FINAL_KINDS.has(ctx.view.kind) && (rawStep.kind === "create" || (rawStep.kind === "wait" && uncreated))) {
       return { kind: "abandon" as const };
     }
-    const aheadChanged = ctx.view.kind === "queued" && ctx.ahead !== shownAhead.get(ctx.job.id);
-    if ((ctx.warning || aheadChanged) && ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null) {
+    if ((ctx.warning || queueChanged(ctx)) && ctx.job.card !== null && !ctx.job.card.closed && ctx.job.card.messageId !== null) {
       return Date.parse(ctx.now) < Date.parse(ctx.job.card.nextAt)
         ? { kind: "wait" as const, at: ctx.job.card.nextAt }
         : { kind: "patch" as const };
@@ -323,8 +336,9 @@ export function createStatusLane(deps: StatusLaneDeps) {
     }
     if (result?.kind === "sent") {
       shownStepCounts.set(jobId, ctx.steps?.length ?? 0);
-      if (ctx.view.kind === "queued") shownAhead.set(jobId, ctx.ahead);
-      else shownAhead.delete(jobId);
+      if (ctx.view.kind === "queued") {
+        shownQueue.set(jobId, { ahead: ctx.ahead, headInOtherChat: ctx.headInOtherChat });
+      } else shownQueue.delete(jobId);
       if (ctx.warning && stopWarnings.get(jobId) === ctx.warning) shownStopUncertain.add(jobId);
       else if (!ctx.warning && shownStopUncertain.delete(jobId)) stopWarnings.delete(jobId);
       pendingFallbackBudget.delete(jobId);
@@ -341,7 +355,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
       jobSteps.delete(jobId);
       stopWarnings.delete(jobId);
       stoppedQueueCounts.delete(jobId);
-      shownAhead.delete(jobId);
+      shownQueue.delete(jobId);
       shownStopUncertain.delete(jobId);
       deps.onCardClosed?.(jobId);
       if (nextCard.cardId !== null) {
@@ -352,14 +366,13 @@ export function createStatusLane(deps: StatusLaneDeps) {
       return;
     }
     const post = readContext(jobId);
-    const queueChanged = post?.view.kind === "queued" && post.ahead !== shownAhead.get(jobId);
     const stepsChanged = !entity && !processPanelsDisabled && post !== null &&
       !FINAL_KINDS.has(post.view.kind) &&
       (post.steps?.length ?? 0) > 0 &&
       (post.steps?.length ?? 0) !== (shownStepCounts.get(jobId) ?? 0);
     const fallbackPending = !entity && pendingFallbackBudget.has(jobId);
     const previewReady = entity && deps.previewOf && nextCard.cardId !== null && result?.kind === "sent";
-    if (post && (post.warning || queueChanged || !sameView(nextCard.shown, post.view) || stepsChanged || fallbackPending || previewReady)) kick(jobId);
+    if (post && (post.warning || queueChanged(post) || !sameView(nextCard.shown, post.view) || stepsChanged || fallbackPending || previewReady)) kick(jobId);
   }
 
   async function runEntitySend(jobId: string) {
@@ -982,7 +995,7 @@ export function createStatusLane(deps: StatusLaneDeps) {
     jobSteps.clear();
     shownStepCounts.clear();
     stopWarnings.clear();
-    shownAhead.clear();
+    shownQueue.clear();
     stoppedQueueCounts.clear();
     shownStopUncertain.clear();
     pendingFallbackBudget.clear();
