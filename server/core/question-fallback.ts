@@ -77,5 +77,6 @@ export function formatQuestionFallback(input: unknown, text: string, group: bool
     const choices = labels.length ? (/[:：]$/.test(title) ? "" : "：") + labels.join("／") : "";
     return (index + 1) + ". " + literalMarkdown(title) + choices;
   });
-  return [texts.questionFallbackIntro, ...lines, hint].join("\n");
+  // A blank line ends the numbered list; otherwise Feishu Markdown folds the hint into the last item.
+  return [texts.questionFallbackIntro, ...lines].join("\n") + "\n\n" + hint;
 }

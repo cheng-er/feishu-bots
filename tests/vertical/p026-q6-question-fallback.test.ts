@@ -27,7 +27,7 @@ const START = "2026-11-29T08:00:00.000Z";
 const CHOICE = { questions: [{ question: "选一个颜色", options: ["红", "绿"] }] };
 const PRIVATE_HINT = "直接回一条消息作答就行。";
 const GROUP_HINT = "在这个话题里 @我 回答就行。";
-const COLOR_REPLY = "它想问你：\n1. 选一个颜色：红／绿\n" + PRIVATE_HINT;
+const COLOR_REPLY = "它想问你：\n1. 选一个颜色：红／绿\n\n" + PRIVATE_HINT;
 const permission = {
   id: "real-question", kind: "question", name: "request_user_input",
   input: { questions: [{ question: "给项目起个名字", options: [] }] },
@@ -349,13 +349,13 @@ test("P026-Q6-08 优先用结构化单选、多选、开放题", async t => {
     { question: "请选择水果", allowMultiple: true, options: ["(Recommended) 苹果", "香蕉", "橙子", "葡萄", "Other (please specify)"] },
     { question: "你想给这个项目起什么名字？" },
   ] }, "不该使用这段文字");
-  await f.fallback("它想问你：\n1. 请选择一个颜色：红（推荐）／绿／蓝\n2. 请选择水果（可多选）：苹果（推荐）／香蕉／橙子／葡萄\n3. 你想给这个项目起什么名字？\n" + PRIVATE_HINT);
+  await f.fallback("它想问你：\n1. 请选择一个颜色：红（推荐）／绿／蓝\n2. 请选择水果（可多选）：苹果（推荐）／香蕉／橙子／葡萄\n3. 你想给这个项目起什么名字？\n\n" + PRIVATE_HINT);
 });
 
 test("P026-Q6-09 缺结构化输入时使用已累积的回答文字", async t => {
   const f = await setup(t);
   await f.start({}, "\n请选择一个颜色：\n- [1] (Recommended) 红\n- [2] 绿\n- [3] 蓝\n\n请选择水果（可多选）：\n- [1] (Recommended) 苹果\n- [2] 香蕉\n- [3] 橙子\n- [4] 葡萄\n\n你想给这个项目起什么名字？\n- [1] (Recommended) 自定义输入\n- [2] 暂不命名\n");
-  await f.fallback("它想问你：\n1. 请选择一个颜色：红（推荐）／绿／蓝\n2. 请选择水果（可多选）：苹果（推荐）／香蕉／橙子／葡萄\n3. 你想给这个项目起什么名字？\n" + PRIVATE_HINT);
+  await f.fallback("它想问你：\n1. 请选择一个颜色：红（推荐）／绿／蓝\n2. 请选择水果（可多选）：苹果（推荐）／香蕉／橙子／葡萄\n3. 你想给这个项目起什么名字？\n\n" + PRIVATE_HINT);
 });
 
 test("P026-Q6-10 没有题目时用约定的缺省正文", async t => {
@@ -404,7 +404,7 @@ test("P026-Q6-13 特殊字符保留，长回复沿用回复分页", async t => {
   const question = '看 __proto__ 和 "引号"\n下一行 🙂';
   const long = "长".repeat(12000);
   await f.start({ questions: [{ question, options: ["__proto__", long] }] });
-  const expected = "它想问你：\n1. " + question + "：__proto__／" + long + "\n" + PRIVATE_HINT;
+  const expected = "它想问你：\n1. " + question + "：__proto__／" + long + "\n\n" + PRIVATE_HINT;
   await f.until(async () => (await f.maybeSaved())?.jobs.find(j => j.id === FIRST)?.reply?.state === "sent", "long reply sent");
   const job = (await f.saved()).jobs.find(j => j.id === FIRST)!;
   assert.equal(job.reply?.text.replaceAll("&#95;", "_") === expected, true, "escaped reply decodes to the original question");
